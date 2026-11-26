@@ -32,7 +32,7 @@
   (:export #:gpu-view #:gpu-shader #:gpu-pipeline #:gpu-buffer #:gpu-write
            #:gpu-pass-begin #:gpu-pass-end #:with-gpu-pass #:gpu-use #:gpu-bind #:gpu-draw #:floats
            #:gpu-view-size #:gpu-depth #:gpu-cull #:gpu-constants #:gpu-texture #:gpu-bind-texture
-           #:gpu-indices #:gpu-draw-indexed #:gpu-print))
+           #:gpu-indices #:gpu-draw-indexed #:gpu-print #:gpu-free))
 
 (in-package #:kiln-gpu)
 
@@ -71,6 +71,12 @@
                (%call "gpu_buffer_new" 0 data)
                (multiple-value-bind (a n) (%data data) (%call "gpu_buffer_new" a n)))))
     (and (plusp h) h)))
+
+(defun gpu-free (buffer)
+  "BUFFER (GPU-BUFFER's or GPU-INDICES's) given back: drawn from no more.  A frame still drawing from it keeps it
+   until it is done.  NIL is let be."
+  (when buffer (ignore-errors (%call "gpu_buffer_free" buffer)))   ; (a host from before it: kept, as before)
+  nil)
 
 (defun gpu-write (buffer data &optional (offset 0))
   (multiple-value-bind (a n) (%data data)
