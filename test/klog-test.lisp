@@ -68,8 +68,10 @@
   (let ((ms (/ (- (get-internal-real-time) t0) (/ internal-time-units-per-second 1000))))
     (check (format nil "50 events enqueued in under 1s (took ~,1f ms)" ms)
            (< ms 1000))))
+;; *KLOG-DROPPED-TOTAL*, not *KLOG-DROPPED*: the sender thread resets the latter each time
+;; it takes a line, so reading it here raced the sender (and failed when the sender won).
 (check "overflow is counted, queue stays bounded"
-       (and (plusp *klog-dropped*) (<= *klog-queued* *klog-capacity*)))
+       (and (plusp *klog-dropped-total*) (<= *klog-queued* *klog-capacity*)))
 
 (format t "~&~:[ALL PASS~;~d FAILED~]~%" (plusp *fails*) *fails*)
 (finish-output)

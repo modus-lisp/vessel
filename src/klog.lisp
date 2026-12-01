@@ -48,6 +48,9 @@
 (defvar *klog-queue* '())
 (defvar *klog-queued* 0)
 (defvar *klog-dropped* 0)
+(defvar *klog-dropped-total* 0
+  "Every line ever dropped.  *KLOG-DROPPED* is reset each time the sender takes a line,
+   to report drops in order; this one only grows, so it can be read at any time.")
 (defvar *klog-thread* nil)
 
 (defun klog-unix-time ()
@@ -62,7 +65,8 @@
      (let ((line (format nil "~d ~a ~?" (klog-unix-time) level fmt args)))
        (sb-thread:with-mutex (*klog-lock*)
          (cond ((>= *klog-queued* *klog-capacity*)
-                (incf *klog-dropped*))
+                (incf *klog-dropped*)
+                (incf *klog-dropped-total*))
                (t
                 (setf *klog-queue* (nconc *klog-queue* (list line)))
                 (incf *klog-queued*)
