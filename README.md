@@ -62,4 +62,25 @@ loads `src/wm-desktop.lisp` from the workspace; `kiln ios` / `kiln android` load
 checkout with `--workspace`): it copies them, with the libraries they load, into one
 `kiln-zero` system the board installs.
 
+## Tests
+
+```sh
+bin/test        # offline, a second or two
+```
+
+`bin/test` runs `(asdf:test-system "vessel")`, which loads `test/klog-test.lisp`: the event
+log's gift-wrap chain to the baked npub, and a queue that returns at once and stays bounded
+with no relay answering.  It is a Lisp file that runs on `$LISP` (default `sbcl`):
+`LISP=modus bin/test`.  It finds cl-nostr and its libraries checked out beside this repo.
+`vessel.asd` exists for the tests: kiln loads vessel's files one by one, never as a system.
+
+Run by hand, because they need more than a runner has:
+
+- `$LISP --non-interactive --load test/klog-live.lisp [ws://host:port]`: the log through
+  a real relay, read back by the recipient.
+- `test/mac68k-unlzma/run.sh [IMAGE]`: the Mac floppy's LZMA decoder against xz, under
+  `qemu-m68k-static`, with a `m68k-linux-gnu` toolchain.
+
+vessel has no command of its own; kiln is what people type.
+
 The history before November 2026 is kiln's, carried over with the files.

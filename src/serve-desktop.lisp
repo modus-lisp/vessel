@@ -1,6 +1,6 @@
 ;;;; serve-desktop.lisp — kiln's desktop: glass's window manager (glass/wm) over RFB (blocks).
 ;;;;
-;;;;   sbcl --control-stack-size 256 --dynamic-space-size 4096 --load vessel/src/serve-desktop.lisp
+;;;;   $LISP --control-stack-size 256 --dynamic-space-size 4096 --load vessel/src/serve-desktop.lisp
 ;;;;
 ;;;; This replaces glass's backend/inspect/serve-desktop.lisp, the McCLIM desktop's launcher,
 ;;;; which glass removed on 2026-11-25 (glass 0bfc8e8) when glass/wm replaced that desktop; the

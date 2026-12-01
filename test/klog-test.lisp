@@ -1,7 +1,7 @@
 ;;;; klog-test.lisp — offline checks for src/klog.lisp.
 ;;;;
-;;;;   sbcl --non-interactive --load test/klog-test.lisp   (quicklisp at ~/quicklisp)
-;;;; --script swallows the output (and the exit flush), so it is not used here.
+;;;;   bin/test          (asdf:test-system "vessel" loads this file)
+;;;;   $LISP --non-interactive --load test/klog-test.lisp
 ;;;;
 ;;;; No relay is needed.  What is checked:
 ;;;;   1. the baked npub, decoded and wrapped, is readable ONLY by its own nsec —
@@ -11,12 +11,15 @@
 ;;;;      counted rather than blocking or growing the queue.
 
 (require :asdf)
-(load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))
-(handler-bind ((warning #'muffle-warning))
-  (let ((*standard-output* (make-broadcast-stream)))
-    (ql:quickload :cl-nostr :silent t)))
+;; Under bin/test, cl-nostr is loaded already (vessel/test depends on it).
+(unless (asdf:component-loaded-p "cl-nostr")
+  (let ((ql (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+    (unless (or (find-package "QL") (not (probe-file ql))) (load ql)))
+  (handler-bind ((warning #'muffle-warning))
+    (let ((*standard-output* (make-broadcast-stream)))
+      (asdf:load-system "cl-nostr"))))
 
-(defvar *fails* 0)
+(defparameter *fails* 0)
 (defmacro check (label form)
   `(let ((ok (handler-case ,form (error (e) (format t "   error: ~a~%" e) nil))))
      (format t "~:[FAIL~;PASS~] ~a~%" ok ,label)
@@ -70,4 +73,9 @@
 
 (format t "~&~:[ALL PASS~;~d FAILED~]~%" (plusp *fails*) *fails*)
 (finish-output)
-(sb-ext:exit :code (if (plusp *fails*) 1 0) :abort t)
+;; The logger's thread is still trying 127.0.0.1:9.  Stop it: the image that loaded this
+;; (bin/test's) has more to do, and an exit waits for its threads.
+(when *klog-thread* (ignore-errors (sb-thread:terminate-thread *klog-thread*)))
+;; An error, not an exit: bin/test loads this file into its image, and test-op ignores
+;; what PERFORM returns.  Run on its own with --non-interactive, it still exits non-zero.
+(when (plusp *fails*) (error "klog-test: ~d failed" *fails*))

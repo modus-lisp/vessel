@@ -1,6 +1,6 @@
 ;;;; klog-live.lisp — end to end: src/klog.lisp -> a real relay -> decrypted by the recipient.
 ;;;;
-;;;;   sbcl --non-interactive --load test/klog-live.lisp [ws://host:port]
+;;;;   $LISP --non-interactive --load test/klog-live.lisp [ws://host:port]
 ;;;;
 ;;;; Default relay is ws://127.0.0.1:7780 (a beacon started with
 ;;;;   ~/beacon/run.sh --port 7780 --dir /tmp/beacon-data).

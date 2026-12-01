@@ -1,7 +1,7 @@
 ;;;; strip.lisp -- the Listener band of a MAME run's screenshots, stacked into one
 ;;;; image to read all the results from.
 ;;;;
-;;;;   sbcl --script tools/mac68k/period-lisps/strip.lisp RUNDIR [Y0 Y1]
+;;;;   $LISP --script tools/mac68k/period-lisps/strip.lisp RUNDIR [Y0 Y1]
 ;;;;
 ;;;; RUNDIR/shot-02.png .. shot-NN.png (run-lisp.sh's; shot-01 is before the first
 ;;;; form), rows Y0..Y1 of each (default 215..330), stacked with a 2-pixel grey

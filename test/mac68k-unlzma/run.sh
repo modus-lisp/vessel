@@ -28,7 +28,7 @@ done
 # with a dictionary: the harness reads DICT then the stream; DICTEND is the
 # dictionary's end in the input buffer, far from the output
 dict() {  # NAME DICTFILE INPUTFILE
-  sbcl --script "$here/dict.lisp" "$2" "$3" "$tmp/ds" > /dev/null 2>&1
+  "${LISP:-sbcl}" --script "$here/dict.lisp" "$2" "$3" "$tmp/ds" > /dev/null 2>&1
   n=$(stat -c %s "$3"); dn=$(stat -c %s "$2")
   if cat "$2" "$tmp/ds" | qemu-m68k-static -cpu m68040 "$tmp/harness" "$n" "$dn" | cmp -s - "$3"
   then echo "ok   $1 ($n bytes, $(stat -c %s "$tmp/ds") packed, dictionary $dn)"
