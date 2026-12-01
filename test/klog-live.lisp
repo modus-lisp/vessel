@@ -11,7 +11,7 @@
 (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))
 (handler-bind ((warning #'muffle-warning))
   (let ((*standard-output* (make-broadcast-stream)))
-    (ql:quickload :cl-nostr :silent t)))
+    (require :cl-nostr)))
 
 (defvar *fails* 0)
 (defmacro check (label form)
