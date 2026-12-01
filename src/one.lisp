@@ -6,7 +6,7 @@
 ;;;; the same or the difference will keep being discovered the hard way.
 ;;;;
 ;;;; Neither file is forked to do it.  serve-desktop.lisp ends by blocking in
-;;;; RUN-WM, and gateway.lisp ends by parking in (loop (sleep 5)) purely to keep
+;;;; SERVE-WM, and gateway.lisp ends by parking in (loop (sleep 5)) purely to keep
 ;;;; its own process alive — so the gateway is loaded on a thread, where its park
 ;;;; costs nothing, and the desktop keeps the main thread it wants.
 ;;;;
@@ -24,7 +24,10 @@
 (defvar *display* (or (ignore-errors (parse-integer (kiln-env "GLASS_DISPLAY" "1"))) 1))
 
 (defvar *desktop-file*
-  (format nil "~a/glass/backend/inspect/serve-desktop.lisp" *root*))
+  ;; vessel's own, on glass's window manager (glass/wm).  It was glass's
+  ;; backend/inspect/serve-desktop.lisp, the McCLIM desktop, until glass removed that
+  ;; on 2026-11-25 (it lives on in glass-mcclim).
+  (format nil "~a/vessel/src/serve-desktop.lisp" *root*))
 (defvar *gateway-system* "glass-webrtc"
   "The gateway is a SYSTEM now, not a file beside webrtc-data.  It used to be loaded
    by absolute path — and loading it was the same act as starting it, because the file
