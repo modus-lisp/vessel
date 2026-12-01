@@ -1,7 +1,7 @@
 ;;;; klog.lisp — kiln's event log, delivered as private nostr DMs.
 ;;;;
 ;;;; WHO RECEIVES.  *KLOG-NPUB* is the recipient.  It defaults to the npub kiln ships
-;;;; (the same one one.lisp defaults NSITE_NPUB to, for login links), and KILN_LOG_NPUB
+;;;; (the same one bin/kiln defaults NSITE_NPUB to, for login links), and KILN_LOG_NPUB
 ;;;; overrides it when this file loads.  A recipient is a public key, so
 ;;;; the default is not a secret; what is private is who can READ the log, and that
 ;;;; is whoever holds the matching nsec.
@@ -29,7 +29,7 @@
 (defparameter *klog-default-npub*
   "npub1ajvjnhgcmdxkng22lzsh22qvl63es78gk6p9mwksepju974teguq4l4evc"
   "The npub kiln ships as the default recipient.  Kept in step with the NSITE_NPUB
-   default in one.lisp and bin/kiln; if one of them moves, the others move with it.")
+   default in bin/kiln; if one of them moves, the other moves with it.")
 
 (defvar *klog-npub* (klog-env "KILN_LOG_NPUB" *klog-default-npub*))
 

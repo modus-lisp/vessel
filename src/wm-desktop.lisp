@@ -1,7 +1,7 @@
 ;;;; wm-desktop.lisp — what every kiln desktop on glass's window manager (glass/wm) shares.
 ;;;;
-;;;; Two launchers start one: serve-desktop.lisp (the container's `desktop', one.lisp's `web')
-;;;; and the boot file `kiln local' generates.  They differ in what they were asked for; they
+;;;; Two launchers start one: serve-desktop.lisp (kiln bundle's kiln-run, and anything that
+;;;; starts a desktop from the environment) and the boot file `kiln local' generates.  They differ in what they were asked for; they
 ;;;; must not differ in what the systems, the control socket or a window's name mean.  So those
 ;;;; live here, once:
 ;;;;

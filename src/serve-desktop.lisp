@@ -4,9 +4,8 @@
 ;;;;
 ;;;; This replaces glass's backend/inspect/serve-desktop.lisp, the McCLIM desktop's launcher,
 ;;;; which glass removed on 2026-11-25 (glass 0bfc8e8) when glass/wm replaced that desktop; the
-;;;; McCLIM one lives on in glass-mcclim.  kiln's container entrypoint (`desktop') and vessel's
-;;;; one.lisp (`web') both load this file.  It reads the same environment the old one did, so
-;;;; nothing that starts a desktop had to change what it says:
+;;;; McCLIM one lives on in glass-mcclim.  kiln bundle's kiln-run loads this file.  It reads the
+;;;; same environment the old one did:
 ;;;;
 ;;;;   GLASS_DISPLAY     N, X-style (default 1): VNC on 5900+N, sound on 5910+N, control on 4008+N
 ;;;;   GLASS_BIND        the interface the screen binds (default 127.0.0.1)
