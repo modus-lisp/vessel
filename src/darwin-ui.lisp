@@ -108,6 +108,10 @@
 (defvar *alert-block* (make-array 1 :initial-element 0) "every alert button's handler, recording which was tapped")
 (defvar *alert-reader* (kiln-c:make-ring-reader))
 
+(defvar *bar-items* (make-hash-table) "a toolbar's UIBarButtonItem: (toolbar-handle . index)")
+(defvar *gestures* (make-hash-table)
+  "a recognizer of ours: (kind handle extra active last-x) -- kind :longpress :pan :edge :tap :swipe")
+
 (defun %mint ()
   "A new handle, for something that is not a view (an alert)."
   (let ((h (svref *next* 0))) (setf (svref *next* 0) (1+ h)) h))
@@ -119,7 +123,8 @@
     (let ((cls (kiln-c:objc-define-recorder-class
                 "ModusUITarget" nil
                 (append (mapcar (lambda (s) (cons s "v@:@")) '("tap:" "switch:" "slider:" "select:" "step:" "text:"
-                                                                "page:" "date:" "textViewDidChange:"))
+                                                                "page:" "date:" "textViewDidChange:" "item:"
+                                                                "gesture:"))
                         '(("tabBar:didSelectItem:" . "v@:@@") ("searchBar:textDidChange:" . "v@:@@"))))))
       (setf (svref *target* 0) (kiln-c:objc-recorder cls 256))
       (kiln-swift:add-poller '%poll)))
@@ -135,6 +140,7 @@
 
 (defun %poll ()
   "The controls' actions since the last frame, as the Swift side's events."
+  (let ((fired '()))
   (dolist (call (kiln-c:c-ring-take (kiln-c:objc-recorder-ring (svref *target* 0)) *reader*))
     (let* ((sender (third call)) (h (gethash sender *handles*))
            (name (kiln-c:c-string (kiln-c:c-call "sel_getName" :pointer (second call)))))
@@ -152,7 +158,12 @@
                  (let ((date (kiln-c:objc-send sender "date" :pointer)))
                    (deliver :date (kiln-c:objc-send date "timeIntervalSince1970" :double))))
                 ((string= name "tabBar:didSelectItem:") (deliver :select (kiln-c:objc-send (fourth call) "tag" :s64))))))
+      (let ((item (gethash sender *bar-items*)))                    ; a toolbar's button: (:select toolbar index)
+        (when (and item (string= name "item:")) (kiln-swift::%deliver :select (car item) (cdr item))))
+      (when (and (gethash sender *gestures*) (string= name "gesture:")) (pushnew sender fired))
       (kiln-c:objc-release-recorded call)))
+  ;; each recognizer that fired since the last frame, once, by the state it is in now
+  (dolist (r (nreverse fired)) (%gesture r)))
   ;; an alert's buttons: one block for all of them, x1 the UIAlertAction tapped
   (unless (zerop (svref *alert-block* 0))
     (dolist (call (kiln-c:c-ring-take (kiln-c:c-block-ring (svref *alert-block* 0)) *alert-reader*))
@@ -323,6 +334,7 @@
           (case (and (%mine-p parent) (%kind parent))
             (:scroll (main (third (gethash parent *views*)) "addArrangedSubview:" :void c))
             (:stack (main p "addArrangedSubview:" :void c))
+            (:blur (main (main p "contentView" :pointer) "addSubview:" :void c))
             (t (main p "addSubview:" :void c))))
         0)))
 
@@ -490,6 +502,123 @@
                            (main popover "setPermittedArrowDirections:" :void 0)))
                        (main controller "presentViewController:animated:completion:" :void alert 1 0)
                        1))))))))
+
+;;; Batch 3: symbol buttons, toolbar, blur; and gestures on any view, Lisp's or Swift's.
+
+(defui "ui_symbol_button_new" (p n x y w h)
+  (with-objects ((name (%string (%text p n))))
+    (with-objects ((image (main (kiln-c:objc-class "UIImage") "systemImageNamed:" :retained name))
+                   (c (main (kiln-c:objc-class "UIButtonConfiguration") "grayButtonConfiguration" :retained)))
+      (main c "setImage:" :void image)
+      (let ((v (main (kiln-c:objc-class "UIButton") "buttonWithConfiguration:primaryAction:" :retained c 0)))
+        (%frame v x y w h)
+        (%on v "tap:" +touch-up-inside+)
+        (%adopt v :symbol-button)))))
+
+(defui "ui_symbol_button_set" (h on)
+  (if (not (%mine-p h))
+      (funcall *swift-call* "ui_symbol_button_set" h on)
+      (let ((v (%view h)))
+        (if (not (eq (%kind h) :symbol-button))
+            0
+            (let ((image (main (main v "configuration" :pointer) "image" :pointer)))   ; the button holds both
+              (with-objects ((c (main (kiln-c:objc-class "UIButtonConfiguration")
+                                      (if (zerop on) "grayButtonConfiguration" "filledButtonConfiguration") :retained)))
+                (main c "setImage:" :void image)
+                (main v "setConfiguration:" :void c))
+              1)))))
+
+(defui "ui_toolbar_new" (p n x y w h)
+  (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+         (v (%new "UIToolbar" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0)))
+         (handle (progn (with-objects ((white (%white)) (back (%gray 0.12)))
+                          (main v "setTintColor:" :void white)
+                          (main v "setBarTintColor:" :void back))
+                        (%adopt v :toolbar)))
+         (items (main (kiln-c:objc-class "NSMutableArray") "array" :retained)))
+    (loop for title in titles for i from 0
+          do (when (plusp i)
+               (with-objects ((space (%new "UIBarButtonItem" "initWithBarButtonSystemItem:target:action:" 5 0 0)))
+                 (main items "addObject:" :void space)))                        ; flexible space between
+             (with-objects ((s (%string title)))
+               (let ((item (%new "UIBarButtonItem" "initWithTitle:style:target:action:" s 0 (%target)
+                                 (kiln-c:objc-sel "item:"))))
+                 (setf (gethash item *bar-items*) (cons handle i))              ; the toolbar keeps the item
+                 (main items "addObject:" :void item)
+                 (kiln-c:objc-release item))))
+    (main v "setItems:" :void items)
+    (kiln-c:objc-release items)
+    handle))
+
+(defui "ui_blur_new" (x y w h)
+  (with-objects ((effect (main (kiln-c:objc-class "UIBlurEffect") "effectWithStyle:" :retained 17)))  ; thin, dark
+    (let ((v (%new "UIVisualEffectView" "initWithEffect:" effect)))
+      (%frame v x y w h)
+      (%adopt v :blur))))
+
+(defun %recognize (h kind class selector-args &optional extra (view (%swift-view h)))
+  "A recognizer of CLASS on VIEW (H's), its action our target's gesture:; known by *GESTURES*."
+  (if (or (null view) (zerop view))
+      0
+      (let ((r (apply #'%new class "initWithTarget:action:" (%target) (kiln-c:objc-sel "gesture:") selector-args)))
+        (setf (gethash r *gestures*) (list kind h extra nil 0d0))
+        (main view "setUserInteractionEnabled:" :void 1)
+        (main view "addGestureRecognizer:" :void r)
+        r)))
+
+(defun %gesture (r)
+  "R fired since the last frame: deliver what its kind delivers, by the state it is in now (Swift read it as each
+   action came; here the actions are recorded, read a frame later)."
+  (let* ((g (gethash r *gestures*)) (h (second g))
+         (state (kiln-c:objc-send r "state" :s64))                     ; 0 possible, 1 began, 2 changed, 3 ended
+         (moving (member state '(1 2))))
+    (flet ((deliver (kind &optional value) (kiln-swift::%deliver kind h value)))
+      (ecase (first g)
+        (:longpress (cond ((and moving (not (fourth g))) (setf (fourth g) t) (deliver :longpress))
+                          ((not moving)
+                           (unless (fourth g) (when (= state 3) (deliver :longpress)))   ; began and ended in a frame
+                           (setf (fourth g) nil))))
+        (:pan (let ((x (kiln-c:objc-send r "translationInView:" :doubles (kiln-c:objc-send r "view" :pointer))))
+                (if moving
+                    (setf (fourth g) t (fifth g) x)
+                    (progn (deliver :pan (if (zerop x) (fifth g) x))     ; reset to 0 after it ended: the last seen
+                           (setf (fourth g) nil (fifth g) 0d0)))))
+        (:edge (unless moving (deliver :edge)))
+        (:tap (deliver :tap))
+        (:swipe (deliver :swipe (third g)))))))
+
+(defui "ui_long_press_on" (h ms)
+  (let ((r (%recognize h :longpress "UILongPressGestureRecognizer" '())))
+    (if (eql r 0) 0 (progn (main r "setMinimumPressDuration:" :void (/ ms 1000d0)) (kiln-c:objc-release r) 1))))
+
+(defui "ui_tap_on" (h)
+  (let ((r (%recognize h :tap "UITapGestureRecognizer" '())))
+    (if (eql r 0) 0 (progn (kiln-c:objc-release r) 1))))
+
+(defui "ui_pan_on" (h)
+  (let ((r (%recognize h :pan "UIPanGestureRecognizer" '())))
+    (if (eql r 0) 0 (progn (kiln-c:objc-release r) 1))))
+
+(defui "ui_swipe_on" (h dir)
+  (let ((r (%recognize h :swipe "UISwipeGestureRecognizer" '() dir)))
+    (if (eql r 0)
+        0
+        (progn (main r "setDirection:" :void (case dir (0 2) (1 1) (2 4) (t 8)))   ; left right up down
+               (kiln-c:objc-release r)
+               1))))
+
+(defvar *edges* (make-hash-table) "a handle's screen-edge recognizer, on the root view")
+
+(defui "ui_edge_pan_on" (h)
+  (let ((root (kiln-c:ui-root-view)))
+    (if (zerop root)
+        0
+        (let ((old (gethash h *edges*)))
+          (when old (main root "removeGestureRecognizer:" :void old) (remhash old *gestures*) (kiln-c:objc-release old))
+          (let ((r (%recognize h :edge "UIScreenEdgePanGestureRecognizer" '() nil root)))
+            (main r "setEdges:" :void 2)                                      ; UIRectEdgeLeft
+            (setf (gethash h *edges*) r)                                      ; kept (+1), to take off again
+            1)))))
 
 (defui "ui_remove" (h)
   (cond

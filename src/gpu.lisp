@@ -139,6 +139,7 @@
       (plusp bw))))
 
 (defun %d-view-size (g)
+  (unless (gview-view g) (return-from %d-view-size (values 0 0)))   ; removed
   (%fit g)                     ; a size is asked for before anything is drawn: the layer fitted first (as layout did)
   (multiple-value-bind (w h) (kiln-c:objc-send-main (gview-layer g) "drawableSize" :doubles)
     (values (max 0 (round w)) (max 0 (round h)))))
@@ -206,7 +207,7 @@
 
 (defun %d-pass-begin (g clear)
   (%device)
-  (when (and g (%fit g))
+  (when (and g (gview-view g) (%fit g))                    ; a view UI-REMOVE took: no pass
     (let* ((pool (kiln-c:c-call "objc_autoreleasePoolPush" :pointer))
            (drawable (kiln-c:objc-send (gview-layer g) "nextDrawable" :pointer))
            (commands (if (zerop drawable) 0 (kiln-c:objc-send (svref *metal* 1) "commandBuffer" :pointer))))
@@ -442,7 +443,9 @@
     (kiln-c:objc-release (gview-depth g))
     (kiln-c:objc-release (gview-layer g))
     (kiln-c:objc-release (gview-view g))
-    (setf (gview-view g) nil (gview-depth g) 0 (gview-fitted g) nil)))
+    ;; all of it forgotten: a frame hook still drawing into G finds no view and no pass begins (its WITH-GPU-PASS
+    ;; answers NIL), where the layer's old address would be a freed object's
+    (setf (gview-view g) nil (gview-layer g) 0 (gview-depth g) 0 (gview-fitted g) nil)))
 
 (defun %d-free (buffer)
   (when (plusp (gbuffer-length buffer))
