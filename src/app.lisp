@@ -902,6 +902,15 @@
   "True where pseudo-syscall 1001 answers 3..6 with the safe area's insets (iOS: src/ios.lisp).
    Elsewhere it answers something else for them -- the Zero, 1 -- and the layout is portrait's.")
 
+(defun %kiln-move-kind (e)
+  "What a run of events E must share to coalesce into its last, or NIL if E never does: a finger's
+   move (type 2), or a Mac's pointer (type 12) with the same buttons held and no wheel step."
+  (let ((type (logand (floor e 1099511627776) #xFF)))
+    (cond ((= (floor e 1099511627776) 2) 2)
+          ((= type 12)
+           (let ((mask (logand (ash e -48) #xFF)))
+             (and (zerop (logand mask #xF8)) (+ 1200 mask)))))))
+
 (defun %kiln-layout (sw sh k top &optional full (bottom 20))
   (when full                                       ; over the whole screen: no margins at all
     (return-from %kiln-layout (list 0 0 (floor sw k) (floor sh k))))
@@ -1155,6 +1164,7 @@
     ;; must not take the app down (an error out of here ends the process).
     (let ((vsync (and (not (fboundp '%kiln-frame-wait)) (>= (%kiln-sys 1008 34 0 0) 0)))
           (held nil)
+          (buttons 0)                     ; what the last Mac pointer event delivered held
           (full nil))                     ; the desk is over the whole screen, for a unit that asked
     (format t "~&kiln: frames paced by ~:[a sleep~;the display~]~%" vsync)
     (loop
@@ -1163,11 +1173,15 @@
         ;; MOVES COALESCE: of a run of finger moves waiting together only the last matters -- a
         ;; drag recomposited the window for every one, and a 120 Hz touch screen reports two or
         ;; more a frame.  The first event that is not a move is held for the next pass.
-        (when (= (floor e 1099511627776) 2)
-          (loop (let ((n (%kiln-sys 1004 0 0 0)))
-                  (cond ((zerop n) (return))
-                        ((= (floor n 1099511627776) 2) (setq e n))
-                        (t (setq held n) (return))))))
+        ;; A Mac's pointer (type 12) coalesces the same way while its buttons stay as they are: a
+        ;; press or release is delivered where it happened (it is not a move: its buttons differ
+        ;; from the last event's), and a wheel step (its bits are each a step) is never merged away.
+        (let ((kind (%kiln-move-kind e)))
+          (when (and kind (or (= kind 2) (= kind (+ 1200 buttons))))
+            (loop (let ((n (%kiln-sys 1004 0 0 0)))
+                    (cond ((zerop n) (return))
+                          ((eql (%kiln-move-kind n) kind) (setq e n))
+                          (t (setq held n) (return)))))))
         (if (zerop e)
             (let ((t0 (get-internal-real-time))
                   (queued (and *kiln-stats* mixer (%kiln-sys 1012 0 0 0)))
@@ -1255,6 +1269,7 @@
                 ;; A POINTER WITH ITS BUTTONS (type 12, a Mac's): X11's mask in bits 48 up -- 1 left, 2
                 ;; middle, 4 right, 8 and 16 the wheel up and down, 32 and 64 left and right
                 ((= type 12)
+                 (setq buttons (logand (ash e -48) 7))
                  (%kiln-stats-add :events 1)
                  (%kiln-timed (:input)
                    (%kiln-desk-pointer desk (logand (ash e -48) #xFF)
