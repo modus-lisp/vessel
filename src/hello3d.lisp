@@ -882,7 +882,9 @@ float4 line_fragment(LineOut i) : SV_Target {
   "A notification ten seconds on.  The first time, the person is told what it is for before the system asks."
   (flet ((post ()
            (kiln-notify:notify "Hello 3D" "The cubes are still turning." :after 10
-                               :on-click (lambda () (flip g)))
+                               :on-click (lambda ()
+                                           (format t "~&hello3d: the reminder, clicked~%") (finish-output)
+                                           (flip g)))
            (format t "~&hello3d: a reminder in 10 seconds~%") (finish-output)))
     (case (kiln-notify:notify-permission)
       (:allowed (post))
@@ -1066,6 +1068,8 @@ float4 line_fragment(LineOut i) : SV_Target {
     (format t "~&hello3d: running~%")
     ;; HELLO3D_SUN=1: the light from the sun at once, as the Mac's menu item asks for it (for trying a build)
     (let ((v (modus-int::%cli-getenv "HELLO3D_SUN"))) (when (and v (plusp (length v))) (light-from-sun g)))
+    ;; HELLO3D_REMIND=1: the reminder at once, as the Mac's menu item asks for it (for trying a build)
+    (let ((v (modus-int::%cli-getenv "HELLO3D_REMIND"))) (when (and v (plusp (length v))) (remind g)))
     (loop
       (%sys 1008 34 0 0)                                ; the screen's next refresh
       (loop for e = (%sys 1004 0 0 0) until (zerop e) do (handle-event g e))

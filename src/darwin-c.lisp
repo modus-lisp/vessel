@@ -21,6 +21,16 @@
 ;;;;   (objc-send obj "setDesiredAccuracy:" :void 100d0)   a message: objc_msgSend, by C-CALL
 ;;;;   (objc-send-main ...)  (with-autorelease-pool () ...)
 ;;;;
+;;;; WHAT COMES BACK LATER -- a completion block, a delegate's method -- is recorded by the host into a ring of C
+;;;; memory (modus's MODUS_RECORD_BLOCK and MODUS_RECORD_METHOD) and read here when it suits, so no Lisp runs on the
+;;;; thread the system calls back on:
+;;;;   (c-block 4 :retain '(1))           a block to pass as a completion handler; (c-block-ring b) its ring
+;;;;   (objc-define-recorder-class "ModusNotifyDelegate" "UNUserNotificationCenterDelegate"
+;;;;                               '(("userNotificationCenter:willPresentNotification:withCompletionHandler:" . "v@:@@@?")))
+;;;;   (objc-recorder class 16 :retain '(3 4))   an instance: every method recorded into its ring
+;;;;   (c-ring-take ring reader)          the calls since the reader last looked: lists of x0..x7
+;;;;   (c-call-block block :void 26)      call a block the system handed over (a completion handler)
+;;;;
 ;;;; AN OCTET VECTOR'S ADDRESS HOLDS FOR THE CALL.  It is taken after the call's own record is made, and nothing
 ;;;; allocates from there to the call, and a thread inside a C call reaches no safepoint, so no collection moves
 ;;;; the vector under the callee.  It does NOT hold after: a pointer that C KEEPS (a callback's context, a buffer
@@ -43,7 +53,10 @@
   (:use #:cl)
   (:export #:c-library #:c-symbol #:c-call #:c-call-main #:c-alloc #:c-free #:c-ref #:c-set #:c-ref-u32 #:c-ref-u8
            #:c-copy-out #:c-copy-in #:c-string #:c-variable
-           #:objc-class #:objc-sel #:objc-send #:objc-send-main #:objc-string #:with-autorelease-pool))
+           #:objc-class #:objc-sel #:objc-send #:objc-send-main #:objc-string #:with-autorelease-pool
+           #:objc-retain #:objc-release
+           #:c-block #:c-block-ring #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
+           #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring))
 
 (in-package #:kiln-c)
 
@@ -312,3 +325,85 @@
     `(let ((,pool (c-call "objc_autoreleasePoolPush" :pointer)))
        (unwind-protect (progn ,@body)
          (c-call "objc_autoreleasePoolPop" :void ,pool)))))
+
+(defun objc-retain (object) (unless (zerop object) (c-call "objc_retain" :pointer object)) object)
+(defun objc-release (object) (unless (zerop object) (c-call "objc_release" :void object)) nil)
+
+;;; ------------------------------------------------------------------ what comes back later
+
+(defun %mask (indexes) (reduce #'logior (mapcar (lambda (i) (ash 1 i)) indexes) :initial-value 0))
+
+(defun %ring-init (ring entries retain &optional blocks)
+  "RETAIN: which of x0..x7 the host retains (objc_retain) as it records them; BLOCKS: which are blocks, which it
+   copies (_Block_copy: one handed to a delegate may be on the caller's stack) -- the entry holds the copy.  The
+   caller releases both (OBJC-RELEASE, C-BLOCK-RELEASE)."
+  (c-set ring 0 (if retain (c-symbol "objc_retain") 0))
+  (c-set ring 8 (%mask retain))
+  (c-set ring 40 (%mask blocks))
+  (c-set ring 16 0)
+  (c-set ring 24 entries)
+  (c-set ring 32 0)                                    ; the lock, unlocked
+  ring)
+
+(defun %ring-bytes (entries) (+ 48 (* 64 entries)))   ; the header (and its lock), then the entries
+
+(defun make-ring-reader () "How far a reader has read a ring: a cell of its own." (make-array 1 :initial-element 0))
+
+(defun c-ring-take (ring reader)
+  "The calls recorded in RING since READER last looked, oldest first: each a list of its x0..x7.  Calls the ring
+   no longer holds (it wraps) are skipped."
+  (let* ((n (c-ref ring 16)) (cap (c-ref ring 24)) (from (max (svref reader 0) (- n cap))) (out '()))
+    (loop for k from from below n
+          do (let ((e (+ ring 48 (* 64 (mod k cap)))))
+               (push (loop for i below 8 collect (c-ref e (* 8 i))) out)))
+    (setf (svref reader 0) n)
+    (nreverse out)))
+
+(defun c-block (entries &key retain blocks)
+  "A block for a completion handler (or any block argument): each call's arguments -- x0 the block, then the
+   block's own -- are recorded into its ring, ENTRIES of them before it wraps.  A global block in C memory, so the
+   system's copies and releases do nothing to it; C-FREE it when no call can come any more."
+  (let* ((b (c-alloc (+ 32 (%ring-bytes entries) 16)))
+         (desc (+ b 32 (%ring-bytes entries))))
+    (c-set desc 0 0) (c-set desc 8 32)                         ; Block_descriptor: reserved, size
+    (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
+    (c-set b 8 (ash 1 28))                                     ; flags BLOCK_IS_GLOBAL, reserved 0
+    (c-set b 16 (c-symbol "modus_record_block"))
+    (c-set b 24 desc)
+    (%ring-init (+ b 32) entries retain blocks)
+    b))
+
+(defun c-block-release (block) (unless (zerop block) (c-call "_Block_release" :void block)) nil)
+
+(defun c-block-ring (block) (+ block 32))
+
+(defmacro c-call-block (block return &rest args)
+  "Call BLOCK (one the system handed over) with ARGS: its invoke function, the block first."
+  (let ((b (gensym "B")))
+    `(let ((,b ,block)) (c-call (c-ref ,b 16) ,return ,b ,@args))))
+
+(defun objc-define-recorder-class (name protocol methods &optional (superclass "NSObject"))
+  "The class NAME (made once per process), whose METHODS -- (selector . type-encoding) -- each record their call
+   into the instance's ring (modus's MODUS_RECORD_METHOD), and which says it conforms to PROTOCOL (or NIL)."
+  (let ((existing (objc-class name)))
+    (if (plusp existing)
+        existing
+        (let ((cls (c-call "objc_allocateClassPair" :pointer (objc-class superclass) (%octets name) 0))
+              (imp (c-symbol "modus_record_method")))
+          (dolist (m methods)
+            (c-call "class_addMethod" :bool cls (objc-sel (car m)) imp (%octets (cdr m))))
+          (when protocol
+            (let ((p (c-call "objc_getProtocol" :pointer (%octets protocol))))
+              (unless (zerop p) (c-call "class_addProtocol" :bool cls p))))
+          (c-call "objc_registerClassPair" :void cls)
+          cls))))
+
+(defun objc-recorder (class entries &key retain blocks)
+  "An instance of a recorder CLASS (retained, +1) with a ring of ENTRIES calls in its own extra bytes: x0 the
+   object, x1 the selector, then the method's arguments."
+  (let ((o (c-call "class_createInstance" :pointer class (%ring-bytes entries))))
+    (setf o (objc-send o "init" :pointer))
+    (%ring-init (objc-recorder-ring o) entries retain blocks)
+    o))
+
+(defun objc-recorder-ring (object) (c-call "object_getIndexedIvars" :pointer object))
