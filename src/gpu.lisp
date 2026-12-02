@@ -89,21 +89,6 @@
         (kiln-c:objc-release sd))))
   (svref *metal* 0))
 
-(defun %root ()
-  "The view the UI's components go into: the Mac's window view, the phone's key window's root view."
-  (if (%mac-p)
-      (kiln-c:c-call "modus_mac_root_view" :pointer)
-      ;; each answer RETAINED where it was given: the main queue lets its autoreleased objects go block by block
-      (let* ((app (kiln-c:objc-send-main (kiln-c:objc-class "UIApplication") "sharedApplication" :pointer))
-             (scenes (kiln-c:objc-send-main app "connectedScenes" :retained))
-             (scene (kiln-c:objc-send-main scenes "anyObject" :retained))
-             (windows (if (zerop scene) 0 (kiln-c:objc-send-main scene "windows" :retained)))
-             (window (if (zerop windows) 0 (kiln-c:objc-send-main windows "firstObject" :retained)))
-             (root (if (zerop window) 0
-                       (kiln-c:objc-send-main (kiln-c:objc-send-main window "rootViewController" :pointer) "view" :pointer))))
-        (mapc #'kiln-c:objc-release (list window windows scene scenes))
-        root)))
-
 (defun %d-view (x y w h)
   (%device)
   (let* ((fill (and (zerop w) (zerop h)))
@@ -111,7 +96,7 @@
          (v (kiln-c:objc-send-main (kiln-c:objc-send-main cls "alloc" :pointer) "initWithFrame:" :pointer
                                    (float x 1d0) (float y 1d0) (float (max w 1) 1d0) (float (max h 1) 1d0)))
          (layer (kiln-c:objc-send-main (kiln-c:objc-class "CAMetalLayer") "layer" :retained))
-         (root (%root)))
+         (root (kiln-c:ui-root-view)))
     (kiln-c:objc-send-main layer "setDevice:" :void (%device))
     (kiln-c:objc-send-main layer "setPixelFormat:" :void +bgra8+)
     (kiln-c:objc-send-main layer "setFramebufferOnly:" :void 0)           ; a frame can be copied out (printing)
@@ -373,7 +358,7 @@
             (kiln-c:objc-send info "setHorizontallyCentered:" :void 1)
             (kiln-c:objc-send info "setVerticallyCentered:" :void 1)
             (let ((op (kiln-c:objc-send-main (kiln-c:objc-class "NSPrintOperation") "printOperationWithView:printInfo:" :retained iv info))
-                  (window (kiln-c:objc-send-main (%root) "window" :pointer)))
+                  (window (kiln-c:objc-send-main (kiln-c:ui-root-view) "window" :pointer)))
               (kiln-c:objc-send-main op "setJobTitle:" :void (kiln-c:objc-string "Picture"))
               (if (zerop window)
                   (kiln-c:objc-send-main op "runOperation" :bool)
@@ -449,6 +434,15 @@
                (kiln-c:objc-send (kiln-c:objc-class "AVPlayer") "eligibleForHDRPlayback" :bool))
       (setf h (max h 4d0)))
     (max 1d0 h)))
+
+(defun %d-remove (g)
+  "G off the screen (UI-REMOVE): its view out of its superview, its layer and depth texture let go."
+  (when (gview-view g)
+    (kiln-c:objc-send-main (gview-view g) "removeFromSuperview" :void)
+    (kiln-c:objc-release (gview-depth g))
+    (kiln-c:objc-release (gview-layer g))
+    (kiln-c:objc-release (gview-view g))
+    (setf (gview-view g) nil (gview-depth g) 0 (gview-fitted g) nil)))
 
 (defun %d-free (buffer)
   (when (plusp (gbuffer-length buffer))

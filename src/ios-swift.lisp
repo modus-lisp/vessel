@@ -91,11 +91,11 @@
 
 (defun ui-label (text x y w h)
   (let ((b (%octets text)))
-    (swift-call "ui_label_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_label_new" b (length b) x y w h)))
 
 (defun ui-button (title x y w h)
   (let ((b (%octets title)))
-    (swift-call "ui_button_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_button_new" b (length b) x y w h)))
 
 (defun ui-switch (on x y)
   (swift-call "ui_switch_new" (if on 1 0) x y))
@@ -105,17 +105,17 @@
 
 (defun ui-text-field (placeholder x y w h)
   (let ((b (%octets placeholder)))
-    (swift-call "ui_text_field_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_text_field_new" b (length b) x y w h)))
 
 (defun ui-text-view (text x y w h)
   "A multi-line text view with TEXT.  Its changes are :text events (read it with UI-TEXT-VALUE)."
   (let ((b (%octets text)))
-    (swift-call "ui_text_view_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_text_view_new" b (length b) x y w h)))
 
 (defun ui-segmented (titles x y w h)
   "A segmented control: one segment per string in TITLES.  Choosing one is a :select event with its index."
   (let ((b (%term-octets titles)))
-    (swift-call "ui_segmented_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_segmented_new" b (length b) x y w h)))
 
 (defun ui-progress (percent x y w h)
   "A progress bar at PERCENT (0 to 100); UI-SET-VALUE moves it."
@@ -148,22 +148,22 @@
    an :alert event with the alert's handle and the button's index."
   (let ((tb (%octets title))
         (mb (%octets message)))
-    (swift-call "ui_alert_new" (%addr tb) (length tb) (%addr mb) (length mb) (if sheet 1 0))))
+    (swift-call "ui_alert_new" tb (length tb) mb (length mb) (if sheet 1 0))))
 
 (defun ui-search-bar (placeholder x y w h)
   "A search bar with PLACEHOLDER.  Each change of its text is a :text event (read it with UI-TEXT-VALUE)."
   (let ((b (%octets placeholder)))
-    (swift-call "ui_search_bar_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_search_bar_new" b (length b) x y w h)))
 
 (defun ui-toolbar (titles x y w h)
   "A toolbar with a button per string in TITLES, spaced evenly.  Tapping one is a :select event with its index."
   (let ((b (%term-octets titles)))
-    (swift-call "ui_toolbar_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_toolbar_new" b (length b) x y w h)))
 
 (defun ui-alert-action (alert title)
   "A button of ALERT, titled TITLE, in the order added."
   (let ((b (%octets title)))
-    (swift-call "ui_alert_action" alert (%addr b) (length b))))
+    (swift-call "ui_alert_action" alert b (length b))))
 
 (defun ui-alert-present (alert)
   "Show ALERT over the app's screen."
@@ -172,7 +172,7 @@
 (defun ui-tab-bar (titles x y w h)
   "A tab bar, an item per string in TITLES.  Choosing one is a :select event with its index."
   (let ((b (%term-octets titles)))
-    (swift-call "ui_tab_bar_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_tab_bar_new" b (length b) x y w h)))
 
 (defun ui-on-refresh (list-handle)
   "Pulling the list LIST-HANDLE down is a :refresh event with its handle.  UI-SET-VALUE with 0 stops its spinner."
@@ -187,7 +187,7 @@
   "A wheel of rows, one per string in TITLES.  Choosing a row is a :select event with its index; UI-SET-VALUE
    selects a row from code."
   (let ((b (%term-octets titles)))
-    (swift-call "ui_picker_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_picker_new" b (length b) x y w h)))
 
 (defun ui-blur (x y w h)
   "A blur of what is behind it.  Its children (UI-ADD) go on top of the blur."
@@ -200,12 +200,12 @@
 (defun ui-grid (titles x y w h)
   "A grid of tiles, one per string in TITLES.  Tapping one is a :select event with its index."
   (let ((b (%term-octets titles)))
-    (swift-call "ui_grid_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_grid_new" b (length b) x y w h)))
 
 (defun ui-menu-button (choices x y w h)
   "A button, 'options', whose menu offers the strings in CHOICES.  Choosing one is a :menu event with its index."
   (let ((b (%term-octets choices)))
-    (swift-call "ui_menu_button_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_menu_button_new" b (length b) x y w h)))
 
 (defun ui-color-well (rgb x y w h)
   "A colour well showing RGB (0xRRGGBB).  A new colour is a :color event with it as RGB; UI-SET-VALUE sets it."
@@ -220,7 +220,7 @@
    BAR's handle."
   (let ((tb (%octets title))
         (rb (%octets (or right ""))))
-    (swift-call "ui_nav_push" bar (%addr tb) (length tb) (%addr rb) (length rb))))
+    (swift-call "ui_nav_push" bar tb (length tb) rb (length rb))))
 
 (defun ui-nav-pop (bar)
   "Pop the top item of BAR."
@@ -230,7 +230,7 @@
   "A context menu on the view HANDLE, of the strings in CHOICES: a long press opens it, and a choice is a :context
    event with HANDLE and the choice's index."
   (let ((b (%term-octets choices)))
-    (swift-call "ui_context_menu_on" handle (%addr b) (length b))))
+    (swift-call "ui_context_menu_on" handle b (length b))))
 
 (defun ui-animate-to (handle x y w h ms)
   "The view HANDLE's frame moves to X Y W H over MS milliseconds."
@@ -249,12 +249,12 @@
   "The share sheet, with TEXT as its item.  Returns its handle: its completion is a :share event with the handle and
    1 (an activity was completed) or 0."
   (let ((b (%octets text)))
-    (swift-call "ui_share_present" (%addr b) (length b))))
+    (swift-call "ui_share_present" b (length b))))
 
 (defun ui-set-accessibility (handle text)
   "The accessibility label of the view HANDLE: what VoiceOver reads, and what the accessibility tree lists."
   (let ((b (%octets text)))
-    (swift-call "ui_set_accessibility" handle (%addr b) (length b))))
+    (swift-call "ui_set_accessibility" handle b (length b))))
 
 (defun ui-haptic (strength)
   "An impact feedback: STRENGTH :light, :medium or :heavy."
@@ -285,18 +285,18 @@
   "Swipe actions for the rows of the list LIST-HANDLE: a button per string in TITLES.  Tapping one is a :rowaction
    event with the list's handle and the button's index."
   (let ((b (%term-octets titles)))
-    (swift-call "ui_list_actions" list-handle (%addr b) (length b))))
+    (swift-call "ui_list_actions" list-handle b (length b))))
 
 (defun ui-announce (text)
   "VoiceOver announces TEXT (nothing changes on the screen)."
   (let ((b (%octets text)))
-    (swift-call "ui_announce" (%addr b) (length b))))
+    (swift-call "ui_announce" b (length b))))
 
 (defun ui-tab-controller (titles)
   "A tab bar controller with a tab per string in TITLES.  Its tabs' views come from UI-TAB-CONTENT; show it with
    UI-MODAL-PRESENT.  A tab picked is a :select event with its index."
   (let ((b (%term-octets titles)))
-    (swift-call "ui_tab_controller_new" (%addr b) (length b))))
+    (swift-call "ui_tab_controller_new" b (length b))))
 
 (defun ui-tab-content (tabs index)
   "The view of tab INDEX of TABS, to add to with UI-ADD."
@@ -314,17 +314,17 @@
 (defun ui-nav-push-view (nav title)
   "Push a view titled TITLE onto NAV; its handle is returned, to add to with UI-ADD."
   (let ((b (%octets title)))
-    (swift-call "ui_nav_push_view" nav (%addr b) (length b))))
+    (swift-call "ui_nav_push_view" nav b (length b))))
 
 (defun ui-attributed-label (text x y w h)
   "A label of attributed text: TEXT, underlined and tinted."
   (let ((b (%octets text)))
-    (swift-call "ui_attributed_label_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_attributed_label_new" b (length b) x y w h)))
 
 (defun ui-dynamic-label (text x y w h)
   "A label in a text style that follows the user's text size (Dynamic Type)."
   (let ((b (%octets text)))
-    (swift-call "ui_dynamic_label_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_dynamic_label_new" b (length b) x y w h)))
 
 (defun ui-safe-area-top ()
   "The top safe-area inset of the screen, in points."
@@ -377,7 +377,7 @@
   "A long press on the view HANDLE opens an edit menu of the strings in CHOICES.  Choosing one is an :edit event
    with HANDLE and the choice's index."
   (let ((b (%term-octets choices)))
-    (swift-call "ui_edit_menu_on" handle (%addr b) (length b))))
+    (swift-call "ui_edit_menu_on" handle b (length b))))
 
 (defun ui-popover (modal source)
   "Show MODAL (from UI-MODAL) as a popover from the view SOURCE.  On a phone it is a sheet."
@@ -402,7 +402,7 @@
 (defun ui-unavailable (text x y w h)
   "A content-unavailable view: an image and TEXT, as an empty screen shows."
   (let ((b (%octets text)))
-    (swift-call "ui_unavailable_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_unavailable_new" b (length b) x y w h)))
 
 (defun ui-color-picker ()
   "The system colour picker, over the app.  Returns its handle: a colour picked is a :color event with it as RGB."
@@ -415,7 +415,7 @@
 (defun ui-input-keys (field keys)
   "The text field FIELD's keyboard is an input view of a key per string in KEYS; a key types its string."
   (let ((b (%term-octets keys)))
-    (swift-call "ui_input_keys_on" field (%addr b) (length b))))
+    (swift-call "ui_input_keys_on" field b (length b))))
 
 (defun ui-image-picker ()
   "The system's photo picker over the app.  Its Cancel closes it."
@@ -426,7 +426,7 @@
    :SECTION), three tiles to a row under a header per section.  A tap on a tile is a :select event with the row's
    index among all the rows."
   (let ((b (%term-octets rows)))
-    (swift-call "ui_collection_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_collection_new" b (length b) x y w h)))
 
 (defun ui-keyboard-avoid (handle)
   "The view HANDLE moves up out of the keyboard's way when the keyboard comes up, and returns when it goes down."
@@ -454,7 +454,7 @@
   "The watch's Digital Crown, turning a value from 0 to 100 shown after LABEL.  Each change is a :crown event
    with the value.  (watchOS only.)"
   (let ((b (%octets label)))
-    (swift-call "ui_crown_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_crown_new" b (length b) x y w h)))
 
 (defun ui-panel (x y w h rgb)
   (swift-call "ui_panel_new" x y w h rgb))
@@ -471,7 +471,7 @@
   "A button showing the SF Symbol NAME (\"headphones\"), with a toggle's look: off until UI-SYMBOL-BUTTON-SET says.
    A tap is a :tap event."
   (let ((b (%octets name)))
-    (swift-call "ui_symbol_button_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_symbol_button_new" b (length b) x y w h)))
 
 (defun ui-symbol-button-set (handle on)
   "Show HANDLE (a UI-SYMBOL-BUTTON) as on or off."
@@ -480,7 +480,7 @@
 (defun ui-image (name x y w h)
   "An SF Symbol by NAME (\"star.fill\"), in white."
   (let ((b (%octets name)))
-    (swift-call "ui_image_new" (%addr b) (length b) x y w h)))
+    (swift-call "ui_image_new" b (length b) x y w h)))
 
 (defun ui-add (parent child)
   "Put CHILD into PARENT: a stack's arranged children, a scroll view's content, or a view's subviews."
@@ -494,11 +494,11 @@
 (defun ui-list-set-data (handle rows)
   "ROWS: a list of plists, each (:title \"...\" :subtitle \"...\") -- the list's rows, in order, as a term."
   (let ((b (%term-octets rows)))
-    (swift-call "ui_list_set_data" handle (%addr b) (length b))))
+    (swift-call "ui_list_set_data" handle b (length b))))
 
 (defun ui-set-text (handle text)
   (let ((b (%octets text)))
-    (swift-call "ui_set_text" handle (%addr b) (length b))))
+    (swift-call "ui_set_text" handle b (length b))))
 
 (defun ui-set-value (handle value)
   "A switch's state (T or NIL), or a slider's value."
@@ -508,11 +508,11 @@
   "The text of a text field (or label), as a string."
   (let* ((cap 1024)
          (buf (make-array cap :element-type '(unsigned-byte 8) :initial-element 0))
-         (n (swift-call "ui_text_value" handle (%addr buf) cap)))
+         (n (swift-call "ui_text_value" handle buf cap)))
     (cond ((zerop n) "")
           ((> n cap)
            (let ((big (make-array n :element-type '(unsigned-byte 8) :initial-element 0)))
-             (swift-call "ui_text_value" handle (%addr big) n)
+             (swift-call "ui_text_value" handle big n)
              (seal:utf8-decode big :end n)))
           (t (seal:utf8-decode buf :end n)))))
 
@@ -536,7 +536,7 @@
   "The oldest event from the native side, as its term: (kind handle [value]), or NIL when there is none."
   (let* ((cap 1024)
          (buf (make-array cap :element-type '(unsigned-byte 8) :initial-element 0))
-         (n (swift-call "ui_events_next" (%addr buf) cap)))
+         (n (swift-call "ui_events_next" buf cap)))
     (when (> n 0)
       ;; the decoder reads from the event's bytes: point its cursor (the one it reads, the world's) at them
       (setf (cl-user::mem-ref (cl-user::decode-ptr-addr) :u64) (%addr buf))

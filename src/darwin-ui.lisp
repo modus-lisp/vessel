@@ -1,0 +1,401 @@
+;;;; darwin-ui.lisp -- the phone's native components made from Lisp: UIKit views by objc_msgSend (darwin-c.lisp), in
+;;;; place of modus's host/ios/swift/ModusSwift.swift, a component at a time.  The calls keep their names
+;;;; ("ui_label_new" ...): kiln-swift's SWIFT-CALL looks here first, and what is not here yet goes to Swift as before
+;;;; -- as win-host.lisp answers the same names on Windows.  Load it after ios-swift.lisp and darwin-c.lisp.
+;;;;
+;;;; HANDLES.  A view made here is named by a handle from 1,000,000 up, so it is never one of Swift's (which count from
+;;;; 1).  The generic calls -- ui_add, ui_set_text, ui_set_value, ui_text_value, ui_set_frame, ui_remove, ui_send_tap,
+;;;; ui_label_style, ui_view_border -- answer for a handle of either kind: one of these here, one of Swift's there.
+;;;; A view of each kind put into the other is reached through ui_view_pointer, Swift's; and each view made here is
+;;;; known to Swift's side too (ui_adopt_pointer), so the calls still there (a gesture, an animation) find it.
+;;;;
+;;;; EVENTS.  A control's action goes to one object of a class made here, whose methods the host records (modus's
+;;;; MODUS_RECORD_METHOD), one selector per kind; each frame (kiln-swift's pump) they are read and given to the
+;;;; handlers ON-EVENT keeps, as the Swift side's events are: (:tap h), (:switch h 1|0), (:slider h value),
+;;;; (:select h index), (:step h value), (:text h).
+;;;;
+;;;; Only where UIKit is (the phone; the Mac's components are AppKit's, still Swift's), and only under :KILN-C.
+
+(defpackage #:kiln-ui
+  (:use #:cl)
+  (:export #:install))
+
+(in-package #:kiln-ui)
+
+#+kiln-c
+(progn
+(defconstant +first-handle+ 1000000)
+
+(defvar *calls* (make-hash-table :test 'equal) "a call's name -> its function here")
+(defvar *views* (make-hash-table) "handle -> (view kind extra): the UIView (retained) and what it is")
+(defvar *handles* (make-hash-table) "a view's address -> its handle (for the events)")
+(defvar *next* (make-array 1 :initial-element +first-handle+))
+(defvar *target* (make-array 1 :initial-element 0) "the object every control's action goes to")
+(defvar *reader* (kiln-c:make-ring-reader))
+(defvar *swift-call* nil "kiln-swift's own SWIFT-CALL: where a call not answered here goes")
+
+(defmacro defui (name args &body body)
+  "NAME's function here: ARGS as SWIFT-CALL passes them (missing ones 0)."
+  `(setf (gethash ,name *calls*)
+         (lambda (&optional ,@(loop for a in args collect `(,a 0)) &rest more)
+           (declare (ignore more) (ignorable ,@args))
+           ,@body)))
+
+(defun %uikit-p ()
+  "Components from here: where UIKit is (the phone), unless KILN_SWIFT_UI=1 asks for Swift's (a comparison, or a way
+   round one of these that misbehaves)."
+  (and (plusp (kiln-c:objc-class "UIApplication"))
+       (not (equal (modus-int::%cli-getenv "KILN_SWIFT_UI") "1"))))
+(defun %tv-p ()
+  (= 2 (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "UIDevice") "currentDevice" :pointer)
+                         "userInterfaceIdiom" :s64)))          ; UIUserInterfaceIdiomTV
+
+(defun %text (bytes n)
+  "The UTF-8 text in BYTES (an octet vector, as SWIFT-CALL is given), N long."
+  (if (and (vectorp bytes) (plusp n)) (seal:utf8-decode bytes :end (min n (length bytes))) ""))
+
+(defun %term (bytes n)
+  "The term encoded in BYTES, N long (a list of titles, say) -- decoded from C memory, which no collection moves."
+  (when (and (vectorp bytes) (plusp n))
+    (let ((p (kiln-c:c-alloc n)))
+      (unwind-protect
+           (progn (kiln-c:c-copy-in bytes p :end n)
+                  (setf (cl-user::mem-ref (cl-user::decode-ptr-addr) :u64) p)
+                  (ignore-errors (cl-user::term-decode-step)))
+        (kiln-c:c-free p)))))
+
+;;; ---- UIKit, on the main thread ------------------------------------------------------------------------------------
+
+(defmacro main (object selector return &rest args) `(kiln-c:objc-send-main ,object ,selector ,return ,@args))
+
+(defun %new (class &optional (init "init") &rest args)
+  "[[CLASS alloc] INIT args...], made on the main thread (+1)."
+  (let ((o (main (kiln-c:objc-class class) "alloc" :pointer)))
+    (kiln-c::%call-main (kiln-c:c-symbol "objc_msgSend") :pointer (list* o (kiln-c:objc-sel init) args))))
+
+(defun %frame (v x y w h) (main v "setFrame:" :void (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0)))
+
+(defun %color (rgb &optional (alpha 1d0))
+  "A UIColor of 0xRRGGBB (retained)."
+  (main (kiln-c:objc-class "UIColor") "colorWithRed:green:blue:alpha:" :retained
+        (/ (ldb (byte 8 16) rgb) 255d0) (/ (ldb (byte 8 8) rgb) 255d0) (/ (ldb (byte 8 0) rgb) 255d0) alpha))
+
+(defun %white () (%color #xffffff))
+
+(defun %string (text)
+  "An NSString of TEXT, retained (made off the main thread, where nothing would let it go)."
+  (kiln-c:objc-retain (kiln-c:with-autorelease-pool () (kiln-c:objc-retain (kiln-c:objc-string text)))))
+
+(defmacro with-objects ((&rest bindings) &body body)
+  "BODY with retained objects bound, released after."
+  `(let ,bindings (unwind-protect (progn ,@body) (mapc #'kiln-c:objc-release (list ,@(mapcar #'first bindings))))))
+
+(defun %adopt (view kind &optional extra)
+  "VIEW (retained) into the app's root view: its handle."
+  (let ((h (svref *next* 0)) (root (kiln-c:ui-root-view)))
+    (setf (svref *next* 0) (1+ h)
+          (gethash h *views*) (list view kind extra)
+          (gethash view *handles*) h)
+    (unless (zerop root) (main root "addSubview:" :void view))
+    ;; known to Swift's side too, while it answers the calls not here yet (a gesture on this view, say)
+    (funcall *swift-call* "ui_adopt_pointer" h view)
+    h))
+
+(defun %view (h) (first (gethash h *views*)))
+(defun %kind (h) (second (gethash h *views*)))
+(defun %mine-p (h) (and (integerp h) (>= h +first-handle+)))
+
+(defun %target ()
+  (when (zerop (svref *target* 0))
+    (let ((cls (kiln-c:objc-define-recorder-class
+                "ModusUITarget" nil
+                (mapcar (lambda (s) (cons s "v@:@")) '("tap:" "switch:" "slider:" "select:" "step:" "text:")))))
+      (setf (svref *target* 0) (kiln-c:objc-recorder cls 256))
+      (kiln-swift:add-poller '%poll)))
+  (svref *target* 0))
+
+(defun %on (control selector events)
+  "CONTROL's EVENTS (UIControlEvents) to our target's SELECTOR."
+  (main control "addTarget:action:forControlEvents:" :void (%target) (kiln-c:objc-sel selector) events))
+
+(defconstant +touch-up-inside+ 64)
+(defconstant +value-changed+ 4096)
+(defconstant +editing-changed+ 131072)
+
+(defun %poll ()
+  "The controls' actions since the last frame, as the Swift side's events."
+  (dolist (call (kiln-c:c-ring-take (kiln-c:objc-recorder-ring (svref *target* 0)) *reader*))
+    (let* ((sender (third call)) (h (gethash sender *handles*))
+           (name (kiln-c:c-string (kiln-c:c-call "sel_getName" :pointer (second call)))))
+      (when h
+        (flet ((deliver (kind &optional value) (kiln-swift::%deliver kind h value)))
+          (cond ((string= name "tap:") (deliver :tap))
+                ((string= name "switch:") (deliver :switch (if (kiln-c:objc-send sender "isOn" :bool) 1 0)))
+                ((string= name "slider:") (deliver :slider (float (kiln-c:objc-send sender "value" :float) 1d0)))
+                ((string= name "select:") (deliver :select (kiln-c:objc-send sender "selectedSegmentIndex" :s64)))
+                ((string= name "step:") (deliver :step (kiln-c:objc-send sender "value" :double)))
+                ((string= name "text:") (deliver :text)))))
+      (kiln-c:objc-release-recorded call)))
+  nil)
+
+;;; ---- the components -----------------------------------------------------------------------------------------------
+
+(defui "ui_label_new" (p n x y w h)
+  (let ((v (%new "UILabel" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+    (with-objects ((s (%string (%text p n))) (white (%white)))
+      (main v "setText:" :void s)
+      (with-objects ((font (main (kiln-c:objc-class "UIFont") "systemFontOfSize:" :retained 18d0)))
+        (main v "setFont:" :void font))
+      (main v "setTextColor:" :void white)
+      (main v "setNumberOfLines:" :void 0))
+    (%adopt v :label)))
+
+(defui "ui_button_new" (p n x y w h)
+  (let ((v (main (kiln-c:objc-class "UIButton") "buttonWithType:" :retained 1)))      ; system
+    (%frame v x y w h)
+    (with-objects ((s (%string (%text p n)))) (main v "setTitle:forState:" :void s 0))
+    (%on v "tap:" +touch-up-inside+)
+    (%adopt v :button)))
+
+(defun %at (v x y)
+  "V at X, Y in its own size."
+  (main v "sizeToFit" :void)
+  (multiple-value-bind (fx fy w h) (main v "frame" :doubles)
+    (declare (ignore fx fy))
+    (%frame v x y w h)))
+
+(defui "ui_switch_new" (on x y)
+  (if (%tv-p) 0
+      (let ((v (%new "UISwitch")))
+        (%at v x y)
+        (main v "setOn:" :void (if (zerop on) 0 1))
+        (%on v "switch:" +value-changed+)
+        (%adopt v :switch))))
+
+(defui "ui_slider_new" (value x y w h)
+  (if (%tv-p) 0
+      (let ((v (%new "UISlider" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+        (main v "setMinimumValue:" :void 0.0)
+        (main v "setMaximumValue:" :void 100.0)
+        (main v "setValue:" :void (float value 1.0))
+        (%on v "slider:" +value-changed+)
+        (%adopt v :slider))))
+
+(defui "ui_text_field_new" (p n x y w h)
+  (let ((v (%new "UITextField" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+    (main v "setBorderStyle:" :void 3)                                       ; rounded
+    (with-objects ((s (%string (%text p n))) (white (%white)))
+      (main v "setPlaceholder:" :void s)
+      (main v "setTextColor:" :void white))
+    (%on v "text:" +editing-changed+)
+    (%adopt v :text-field)))
+
+(defui "ui_segmented_new" (p n x y w h)
+  (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+         (items (main (kiln-c:objc-class "NSMutableArray") "array" :retained)))
+    (dolist (title titles) (with-objects ((s (%string title))) (main items "addObject:" :void s)))
+    (let ((v (%new "UISegmentedControl" "initWithItems:" items)))
+      (kiln-c:objc-release items)
+      (%frame v x y w h)
+      (when titles (main v "setSelectedSegmentIndex:" :void 0))
+      (%on v "select:" +value-changed+)
+      (%adopt v :segmented))))
+
+(defui "ui_progress_new" (percent x y w h)
+  (let ((v (%new "UIProgressView" "initWithProgressViewStyle:" 0)))
+    (%frame v x y w h)
+    (with-objects ((white (%white))
+                   (track (main (kiln-c:objc-class "UIColor") "colorWithWhite:alpha:" :retained 0.3d0 1d0)))
+      (main v "setProgressTintColor:" :void white)
+      (main v "setTrackTintColor:" :void track))
+    (main v "setProgress:" :void (/ (min percent 100) 100.0))
+    (%adopt v :progress)))
+
+(defui "ui_spinner_new" (x y w h)
+  (let ((v (%new "UIActivityIndicatorView" "initWithActivityIndicatorStyle:" 100)))   ; medium
+    (%frame v x y w h)
+    (with-objects ((white (%white))) (main v "setColor:" :void white))
+    (main v "startAnimating" :void)
+    (%adopt v :spinner)))
+
+(defui "ui_stepper_new" (value x y)
+  (if (%tv-p) 0
+      (let ((v (%new "UIStepper")))
+        (main v "setMinimumValue:" :void 0d0)
+        (main v "setMaximumValue:" :void 100d0)
+        (main v "setStepValue:" :void 1d0)
+        (main v "setValue:" :void (float value 1d0))
+        (%at v x y)
+        (%on v "step:" +value-changed+)
+        (%adopt v :stepper))))
+
+(defui "ui_panel_new" (x y w h rgb)
+  (let ((v (if (zerop w)
+               (multiple-value-bind (bx by bw bh) (main (kiln-c:ui-root-view) "bounds" :doubles)
+                 (declare (ignore bx by))
+                 (%new "UIView" "initWithFrame:" (float x 1d0) (float y 1d0) bw bh))
+               (%new "UIView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0)))))
+    (with-objects ((c (%color rgb))) (main v "setBackgroundColor:" :void c))
+    (%adopt v :panel)))
+
+(defui "ui_stack_new" (axis spacing x y w h)
+  (let ((v (%new "UIStackView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+    (main v "setAxis:" :void (if (= axis 1) 0 1))           ; UILayoutConstraintAxis: 0 horizontal, 1 vertical
+    (main v "setSpacing:" :void (float spacing 1d0))
+    (%adopt v :stack)))
+
+(defui "ui_scroll_new" (x y w h)
+  ;; a scroll view whose children stack vertically in its content: a stack held to the content layout guide,
+  ;; 12 points in, as wide as the frame less 24
+  (let ((scroll (%new "UIScrollView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0)))
+        (content (%new "UIStackView")))
+    (main content "setAxis:" :void 1)
+    (main content "setSpacing:" :void 12d0)
+    (main content "setTranslatesAutoresizingMaskIntoConstraints:" :void 0)
+    (main scroll "addSubview:" :void content)
+    (let ((guide (main scroll "contentLayoutGuide" :pointer)) (frame (main scroll "frameLayoutGuide" :pointer))
+          (constraints (main (kiln-c:objc-class "NSMutableArray") "array" :retained)))
+      ;; every answer RETAINED where given: an anchor or a constraint is autoreleased, gone with the main queue's block
+      (flet ((tie (mine theirs of constant)
+               (with-objects ((a (main content mine :retained)) (b (main of theirs :retained)))
+                 (with-objects ((c (main a "constraintEqualToAnchor:constant:" :retained b (float constant 1d0))))
+                   (main constraints "addObject:" :void c)))))
+        (tie "topAnchor" "topAnchor" guide 12)
+        (tie "bottomAnchor" "bottomAnchor" guide -12)
+        (tie "leadingAnchor" "leadingAnchor" guide 12)
+        (tie "trailingAnchor" "trailingAnchor" guide -12)
+        (tie "widthAnchor" "widthAnchor" frame -24))
+      (main (kiln-c:objc-class "NSLayoutConstraint") "activateConstraints:" :void constraints)
+      (kiln-c:objc-release constraints))
+    (%adopt scroll :scroll content)))
+
+(defui "ui_image_new" (p n x y w h)
+  (let ((v (%new "UIImageView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+    (with-objects ((name (%string (%text p n))) (white (%white)))
+      (with-objects ((image (main (kiln-c:objc-class "UIImage") "systemImageNamed:" :retained name)))
+        (main v "setImage:" :void image))
+      (main v "setTintColor:" :void white))
+    (main v "setContentMode:" :void 1)                                       ; aspect fit
+    (%adopt v :image)))
+
+;;; ---- the calls on any view: here for a view of these, Swift's for one of Swift's ------------------------------
+
+(defun %gpu-view (h)
+  "H's UIView when H is a GPU view (gpu.lisp's, a Lisp object -- a UI handle all the same: UI-REMOVE takes it), else
+   NIL."
+  (let ((type (find-symbol "GVIEW" "KILN-GPU")))
+    (and type (typep h type) (funcall (find-symbol "GVIEW-VIEW" "KILN-GPU") h))))
+
+(defun %swift-view (h)
+  (cond ((%mine-p h) (%view h))
+        ((%gpu-view h))
+        (t (funcall *swift-call* "ui_view_pointer" h))))
+
+(defui "ui_add" (parent child)
+  ;; a parent of Swift's: Swift's own adding, which knows its kinds (a blur's content view, a scroll's stack) and
+  ;; knows a child of ours (ui_adopt_pointer)
+  (if (and (not (%mine-p parent)) (not (%gpu-view child)))
+      (funcall *swift-call* "ui_add" parent child)
+      (let ((p (%swift-view parent)) (c (%swift-view child)))
+        (unless (or (zerop p) (zerop c))
+          (case (and (%mine-p parent) (%kind parent))
+            (:scroll (main (third (gethash parent *views*)) "addArrangedSubview:" :void c))
+            (:stack (main p "addArrangedSubview:" :void c))
+            (t (main p "addSubview:" :void c))))
+        0)))
+
+(defui "ui_set_text" (h p n)
+  (if (not (%mine-p h))
+      (funcall *swift-call* "ui_set_text" h p n)
+      (let ((v (%view h)))
+        (with-objects ((s (%string (%text p n))))
+          (case (%kind h)
+            (:button (main v "setTitle:forState:" :void s 0))
+            ((:label :text-field) (main v "setText:" :void s))))
+        0)))
+
+(defui "ui_set_value" (h value)
+  (if (not (%mine-p h))
+      (funcall *swift-call* "ui_set_value" h value)
+      (let ((v (%view h)))
+        (case (%kind h)
+          (:progress (main v "setProgress:" :void (/ (min value 100) 100.0)))
+          (:spinner (main v (if (zerop value) "stopAnimating" "startAnimating") :void))
+          (:switch (main v "setOn:" :void (if (zerop value) 0 1)))
+          (:slider (main v "setValue:" :void (float value 1.0)))
+          (:stepper (main v "setValue:" :void (float value 1d0))))
+        0)))
+
+(defui "ui_text_value" (h buf cap)
+  (if (not (%mine-p h))
+      (funcall *swift-call* "ui_text_value" h buf cap)
+      (let* ((s (if (member (%kind h) '(:label :text-field))
+                    (let ((ns (main (%view h) "text" :retained)))
+                      (prog1 (if (zerop ns) "" (kiln-c:c-string (kiln-c:objc-send ns "UTF8String" :pointer)))
+                        (kiln-c:objc-release ns)))
+                    ""))
+             (bytes (seal:utf8-encode s)))
+        (when (and (vectorp buf) (<= (length bytes) cap)) (replace buf bytes))
+        (length bytes))))
+
+(defui "ui_set_frame" (h x y w hh)
+  (let ((v (or (and (%mine-p h) (%view h)) (%gpu-view h))))
+    (if v (progn (%frame v x y w hh) 0) (funcall *swift-call* "ui_set_frame" h x y w hh))))
+
+(defui "ui_remove" (h)
+  (cond
+    ((%gpu-view h)                                  ; a GPU view: off the screen, its layer and depth let go
+     (funcall (find-symbol "%D-REMOVE" "KILN-GPU") h)
+     0)
+    ((not (%mine-p h))
+      (funcall *swift-call* "ui_remove" h))
+    (t
+      (let ((v (%view h)))
+        (when v
+          (main v "removeFromSuperview" :void)
+          (remhash v *handles*) (remhash h *views*)
+          (funcall *swift-call* "ui_remove" h)                ; Swift's side forgets it too
+          (kiln-c:objc-release v))
+        0))))
+
+(defui "ui_send_tap" (h)
+  (if (%mine-p h) (progn (main (%view h) "sendActionsForControlEvents:" :void +touch-up-inside+) 0)
+      (funcall *swift-call* "ui_send_tap" h)))
+
+(defui "ui_label_style" (h size rgb weight align)
+  (if (not (and (%mine-p h) (eq (%kind h) :label) (< weight 10)))      ; pixel text (weight 10 up): Swift's still
+      (if (%mine-p h) 0 (funcall *swift-call* "ui_label_style" h size rgb weight align))
+      (let ((v (%view h)) (s (float (max size 1) 1d0)))
+        (with-objects ((font (if (= weight 4)
+                                 (main (kiln-c:objc-class "UIFont") "monospacedDigitSystemFontOfSize:weight:" :retained s 0.4d0)
+                                 (main (kiln-c:objc-class "UIFont") "systemFontOfSize:weight:" :retained s
+                                       (svref #(0d0 0.3d0 0.4d0 0.56d0 0.4d0) (min weight 4))))))   ; regular semibold bold heavy
+          (main v "setFont:" :void font))
+        (with-objects ((c (%color rgb))) (main v "setTextColor:" :void c))
+        (main v "setTextAlignment:" :void (case align (1 1) (2 2) (t 0)))           ; left center right
+        1)))
+
+(defui "ui_view_border" (h width rgb radius)
+  (if (not (%mine-p h))
+      (funcall *swift-call* "ui_view_border" h width rgb radius)
+      (let ((layer (main (%view h) "layer" :pointer)))
+        (main layer "setBorderWidth:" :void (float width 1d0))
+        (with-objects ((c (%color rgb))) (main layer "setBorderColor:" :void (main c "CGColor" :pointer)))
+        (main layer "setCornerRadius:" :void (float radius 1d0))
+        1)))
+)   ; #+kiln-c
+
+(defun install ()
+  "SWIFT-CALL looks here first, where UIKit is (the phone): a name answered here runs here, any other goes to Swift.
+   Called once, after ios-swift.lisp is loaded."
+  #+kiln-c
+  (let* ((sym (find-symbol "SWIFT-CALL" "KILN-SWIFT")) (swift (fdefinition sym)))
+    (unless *swift-call*
+      (setf *swift-call* swift
+            (fdefinition sym)
+            (lambda (name &rest args)
+              (let ((fn (and (%uikit-p) (gethash name *calls*))))
+                (if fn (apply fn args) (apply *swift-call* name args))))))
+    t))
+
+(install)

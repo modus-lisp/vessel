@@ -60,6 +60,7 @@
            #:objc-class #:objc-sel #:objc-send #:objc-send-main #:objc-string #:with-autorelease-pool
            #:objc-retain #:objc-release
            #:c-block #:c-block-ring #:c-constant-block #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
+           #:ui-root-view #:forget-process
            #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-release-recorded))
 
 (in-package #:kiln-c)
@@ -279,6 +280,12 @@
   (let ((here (%lookup "dlsym")))
     (unless (= here (svref *process* 0))
       (setf (svref *process* 0) here))))
+
+(defun forget-process ()
+  "Before a world is saved: every address, selector and class kept so far is this process's, and the saved world
+   starts in another, maybe before anything calls C-LIBRARY (which would notice) -- so each is looked up again at
+   its first use there."
+  (setf (svref *process* 0) 0))
 
 (defun c-library (path)
   "Load the library or framework at PATH (dlopen, RTLD_NOW): its symbols are found from then on.  True if it
@@ -511,3 +518,20 @@
                  (case k (:object (objc-release a)) (:block (c-block-release a))))))))
 
 (defun objc-recorder-ring (object) (c-call "object_getIndexedIvars" :pointer object))
+
+;;; ------------------------------------------------------------------ the app's views
+
+(defun ui-root-view ()
+  "The view the UI's components go into: the Mac's window view, the phone's key window's root view."
+  (if (zerop (objc-class "UIApplication"))
+      (c-call "modus_mac_root_view" :pointer)
+      ;; each answer RETAINED where it was given: the main queue lets its autoreleased objects go block by block
+      (let* ((app (objc-send-main (objc-class "UIApplication") "sharedApplication" :pointer))
+             (scenes (objc-send-main app "connectedScenes" :retained))
+             (scene (objc-send-main scenes "anyObject" :retained))
+             (windows (if (zerop scene) 0 (objc-send-main scene "windows" :retained)))
+             (window (if (zerop windows) 0 (objc-send-main windows "firstObject" :retained)))
+             (root (if (zerop window) 0
+                       (objc-send-main (objc-send-main window "rootViewController" :pointer) "view" :pointer))))
+        (mapc #'objc-release (list window windows scene scenes))
+        root)))
