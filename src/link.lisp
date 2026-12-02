@@ -22,7 +22,12 @@
 ;;; the host's link_* calls, by SWIFT-CALL, as before.
 
 (defun %darwin-p ()
-  (let ((sym (find-symbol "C-SYMBOL" "KILN-C"))) (and sym (funcall sym "objc_msgSend") t)))
+  "True where darwin-c.lisp was loaded first (it pushes :KILN-C): the phone, the Mac, the TV.  Elsewhere -- Windows,
+   the watch -- the code below is not even read."
+  #+kiln-c t #-kiln-c nil)
+
+#+kiln-c
+(progn
 
 (defparameter +link-methods+
   '(("session:activationDidCompleteWithState:error:" . "v@:@q@")
@@ -108,6 +113,7 @@
       t)))
 
 (defvar *link* nil "The link's handle, once open: its events come from it.")
+)   ; #+kiln-c
 
 (defun %call (name &rest args)
   (and (find-package "KILN-SWIFT") (apply #'kiln-swift:swift-call name args)))

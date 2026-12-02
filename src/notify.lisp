@@ -24,7 +24,12 @@
 ;;; the same names) the host's notify_* calls, by SWIFT-CALL, as before.
 
 (defun %darwin-p ()
-  (let ((sym (find-symbol "C-SYMBOL" "KILN-C"))) (and sym (funcall sym "objc_msgSend") t)))
+  "True where darwin-c.lisp was loaded first (it pushes :KILN-C): the phone, the Mac, the TV.  Elsewhere -- Windows,
+   the watch -- the code below is not even read."
+  #+kiln-c t #-kiln-c nil)
+
+#+kiln-c
+(progn
 
 (defvar *state* (make-array 4 :initial-element 0)
   "0 the center, 1 its delegate (ours), 2 the permission as last known (0 not asked, 1 allowed, 2 refused),
@@ -92,27 +97,17 @@
             (kiln-c:c-free b)
             (setf (svref *state* 2) (case st (0 0) (1 2) (t 1))))))))
 
-(defun %call (name &rest args) (apply #'kiln-swift:swift-call name args))
-
-(defun notify-permission ()
-  (case (if (%darwin-p) (%darwin-permission) (%call "notify_permission")) (0 :not-asked) (1 :allowed) (t :refused)))
-
-(defun notify-ask (fn)
-  "Ask the system for notifications; FN gets T if allowed, NIL if not."
-  (if (not (%darwin-p))
-      (progn
-        (kiln-swift:on-event :notifyask 0 (lambda (ok h) (declare (ignore h)) (funcall fn (eql ok 1))))
-        (%call "notify_ask"))
-      (let ((b (kiln-c:c-block 2)) (reader (kiln-c:make-ring-reader)))
-        (kiln-c:objc-send (%center) "requestAuthorizationWithOptions:completionHandler:" :void (logior 4 2 1) b)  ; alert sound badge
-        (kiln-swift:add-poller (lambda ()
-                                 (let ((call (first (kiln-c:c-ring-take (kiln-c:c-block-ring b) reader))))
-                                   (when call
-                                     (let ((ok (/= 0 (ldb (byte 8 0) (second call)))))   ; x1, the BOOL granted
-                                       (setf (svref *state* 2) (if ok 1 2))
-                                       (kiln-c:c-free b)
-                                       (funcall fn ok))
-                                     t)))))))
+(defun %darwin-ask (fn)
+  (let ((b (kiln-c:c-block 2)) (reader (kiln-c:make-ring-reader)))
+    (kiln-c:objc-send (%center) "requestAuthorizationWithOptions:completionHandler:" :void (logior 4 2 1) b)  ; alert sound badge
+    (kiln-swift:add-poller (lambda ()
+                             (let ((call (first (kiln-c:c-ring-take (kiln-c:c-block-ring b) reader))))
+                               (when call
+                                 (let ((ok (/= 0 (ldb (byte 8 0) (second call)))))   ; x1, the BOOL granted
+                                   (setf (svref *state* 2) (if ok 1 2))
+                                   (kiln-c:c-free b)
+                                   (funcall fn ok))
+                                 t))))))
 
 (defun %darwin-post (title body after)
   (let ((h (svref *state* 3)) (center (%center)))
@@ -149,6 +144,23 @@
         (kiln-c:objc-release content)))
     h))
 
+(defun %darwin-badge (count)
+  (kiln-c:objc-send (%center) "setBadgeCount:withCompletionHandler:" :void (max 0 count) 0))
+)   ; #+kiln-c
+
+(defun %call (name &rest args) (apply #'kiln-swift:swift-call name args))
+
+(defun notify-permission ()
+  (case (if (%darwin-p) (%darwin-permission) (%call "notify_permission")) (0 :not-asked) (1 :allowed) (t :refused)))
+
+(defun notify-ask (fn)
+  "Ask the system for notifications; FN gets T if allowed, NIL if not."
+  (if (not (%darwin-p))
+      (progn
+        (kiln-swift:on-event :notifyask 0 (lambda (ok h) (declare (ignore h)) (funcall fn (eql ok 1))))
+        (%call "notify_ask"))
+      (%darwin-ask fn)))
+
 (defun notify (title body &key (after 0) on-click)
   "A notification with TITLE and BODY, now or AFTER seconds; ON-CLICK is called if it is clicked.  Its handle."
   (let ((h (if (%darwin-p)
@@ -162,5 +174,5 @@
 
 (defun notify-badge (count)
   (if (%darwin-p)
-      (kiln-c:objc-send (%center) "setBadgeCount:withCompletionHandler:" :void (max 0 count) 0)
+      (%darwin-badge count)
       (%call "notify_badge" (max 0 count))))

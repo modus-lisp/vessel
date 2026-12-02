@@ -22,7 +22,12 @@
 ;;; names) the host's location_* calls, by SWIFT-CALL, as before.
 
 (defun %darwin-p ()
-  (let ((sym (find-symbol "C-SYMBOL" "KILN-C"))) (and sym (funcall sym "objc_msgSend") t)))
+  "True where darwin-c.lisp was loaded first (it pushes :KILN-C): the phone, the Mac, the TV.  Elsewhere -- Windows,
+   the watch -- the code below is not even read."
+  #+kiln-c t #-kiln-c nil)
+
+#+kiln-c
+(progn
 
 (defvar *manager* (make-array 1 :initial-element 0) "the CLLocationManager (retained): an address")
 
@@ -44,6 +49,33 @@
           ((kiln-c:objc-send (kiln-c:objc-class "CLLocationManager") "locationServicesEnabled" :bool) 1)
           (t 2))))
 
+(defun %darwin-ask (fn)
+  (let ((now (%darwin-permission)))
+    (if (/= now 0)
+        (funcall fn (= now 1))                  ; answered before: say so at once
+        (progn
+          ;; a Mac asks once, for always; a phone for while in use
+          (kiln-c:objc-send-main (%manager) (if (zerop (kiln-c:objc-class "UIApplication"))
+                                                "requestAlwaysAuthorization"
+                                                "requestWhenInUseAuthorization")
+                                 :void)
+          (kiln-swift:add-poller (lambda ()
+                                   (let ((p (%darwin-permission)))
+                                     (when (/= p 0) (funcall fn (= p 1)) t))))))))
+
+(defun %darwin-start () (kiln-c:objc-send-main (%manager) "startUpdatingLocation" :void))
+(defun %darwin-stop () (kiln-c:objc-send-main (%manager) "stopUpdatingLocation" :void))
+
+(defun %darwin-location ()
+  (kiln-c:with-autorelease-pool ()
+    (let ((fix (kiln-c:objc-send (%manager) "location" :pointer)))
+      (unless (zerop fix)
+        (multiple-value-bind (lat lon) (kiln-c:objc-send fix "coordinate" :doubles)
+          (values (float lat 1.0) (float lon 1.0)
+                  (float (kiln-c:objc-send fix "horizontalAccuracy" :double) 1.0)
+                  (float (kiln-c:objc-send fix "altitude" :double) 1.0)))))))
+)   ; #+kiln-c
+
 (defun %call (name &rest args) (apply #'kiln-swift:swift-call name args))
 
 (defun location-permission ()
@@ -55,37 +87,20 @@
       (progn
         (kiln-swift:on-event :locationask 0 (lambda (ok h) (declare (ignore h)) (funcall fn (eql ok 1))))
         (%call "location_ask"))
-      (let ((now (%darwin-permission)))
-        (if (/= now 0)
-            (funcall fn (= now 1))                  ; answered before: say so at once
-            (progn
-              ;; a Mac asks once, for always; a phone for while in use
-              (kiln-c:objc-send-main (%manager) (if (zerop (kiln-c:objc-class "UIApplication"))
-                                                    "requestAlwaysAuthorization"
-                                                    "requestWhenInUseAuthorization")
-                                     :void)
-              (kiln-swift:add-poller (lambda ()
-                                       (let ((p (%darwin-permission)))
-                                         (when (/= p 0) (funcall fn (= p 1)) t)))))))))
+      (%darwin-ask fn)))
 
 (defun location-start ()
-  (if (%darwin-p) (kiln-c:objc-send-main (%manager) "startUpdatingLocation" :void) (%call "location_start")))
+  (if (%darwin-p) (%darwin-start) (%call "location_start")))
 
 (defun location-stop ()
-  (if (%darwin-p) (kiln-c:objc-send-main (%manager) "stopUpdatingLocation" :void) (%call "location_stop")))
+  (if (%darwin-p) (%darwin-stop) (%call "location_stop")))
 
 (defvar *fix* (make-array 4 :element-type 'single-float :initial-element 0.0))
 
 (defun location ()
   "The latest fix: (values latitude longitude accuracy altitude) -- degrees, then metres -- or NIL if none yet."
   (if (%darwin-p)
-      (kiln-c:with-autorelease-pool ()
-        (let ((fix (kiln-c:objc-send (%manager) "location" :pointer)))
-          (unless (zerop fix)
-            (multiple-value-bind (lat lon) (kiln-c:objc-send fix "coordinate" :doubles)
-              (values (float lat 1.0) (float lon 1.0)
-                      (float (kiln-c:objc-send fix "horizontalAccuracy" :double) 1.0)
-                      (float (kiln-c:objc-send fix "altitude" :double) 1.0))))))
+      (%darwin-location)
       (when (eql 1 (%call "location_get" (kiln-swift::%addr *fix*)))
         (values (aref *fix* 0) (aref *fix* 1) (aref *fix* 2) (aref *fix* 3)))))
 

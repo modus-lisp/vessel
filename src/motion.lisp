@@ -22,7 +22,12 @@
 ;;; no device motion.  On the watch (its world has no darwin-c.lisp) the host's device_* calls, by SWIFT-CALL.
 
 (defun %darwin-p ()
-  (let ((sym (find-symbol "C-SYMBOL" "KILN-C"))) (and sym (funcall sym "objc_msgSend") t)))
+  "True where darwin-c.lisp was loaded first (it pushes :KILN-C): the phone, the Mac, the TV.  Elsewhere -- Windows,
+   the watch -- the code below is not even read."
+  #+kiln-c t #-kiln-c nil)
+
+#+kiln-c
+(progn
 
 (defvar *m* (make-array 2 :initial-element 0) "0 the CMMotionManager, 1 when the neutral pose stops settling")
 (defvar *reference* (make-array 9 :initial-element 0d0) "the neutral pose's rotation matrix (CoreMotion's, rows)")
@@ -93,6 +98,7 @@
           (setf (aref out (+ (* 3 i) j))
                 (float (loop for k below 3 sum (* (svref to (+ (* 3 i) k)) (svref mm (+ (* 3 k) j)))) 1.0)))))
     out))
+)   ; #+kiln-c
 
 (defun %call (name &rest args)
   (and (find-package "KILN-SWIFT") (apply #'kiln-swift:swift-call name args)))

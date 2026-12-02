@@ -13,7 +13,7 @@
 ;;;; octet vector (passed as the address of its first byte), (VECTOR . OFFSET) (the address of its byte OFFSET),
 ;;;; or a DOUBLE-FLOAT / SINGLE-FLOAT (a floating-point register).  Up to eight of each kind go in registers, in order; integers past the eighth go on the stack.
 ;;;; RETURN is :VOID, :POINTER / :U64, :S64, :S32 (an OSStatus), :U32, :U8 (a Boolean), :BOOL (true or false),
-;;;; :DOUBLE, or a struct: :DOUBLES (up to four doubles -- a CGRect, a CLLocationCoordinate2D -- as four values),
+;;;; :DOUBLE, :FLOAT (a C float, in s0), or a struct: :DOUBLES (up to four doubles -- a CGRect, a CLLocationCoordinate2D -- as four values),
 ;;;; :PAIR (up to 16 bytes of integers, as two values), or (:STRUCT-DOUBLES N) (a larger struct of N doubles, which
 ;;;; C returns in memory -- a CMRotationMatrix, a CGAffineTransform -- as a list).
 ;;;;
@@ -62,6 +62,10 @@
 
 (in-package #:kiln-c)
 
+;; :KILN-C, for the files that call C here and are also loaded where this is not (Windows, the watch): their
+;; #+kiln-c sections are read only after this file
+(pushnew :kiln-c *features*)
+
 (defconstant +record-bytes+ 256)
 
 (defun %addr (array)
@@ -96,6 +100,12 @@
             (if (plusp be)
                 (logior (if (minusp s) (ash 1 31) 0) (ash be 23) (ldb (byte 23 0) m))
                 (logior (if (minusp s) (ash 1 31) 0) (ash m (- be 1)))))))))
+
+(defun %bits-single (bits)
+  (let ((s (ldb (byte 1 31) bits)) (be (ldb (byte 8 23) bits)) (m (ldb (byte 23 0) bits)))
+    (let ((v (cond ((zerop be) (scale-float (coerce m 'single-float) -149))
+                   (t (scale-float (coerce (logior m (ash 1 23)) 'single-float) (- be 150))))))
+      (if (= s 1) (- v) v))))
 
 (defun %bits-double (bits)
   (let ((s (ldb (byte 1 63) bits)) (be (ldb (byte 11 52) bits)) (m (ldb (byte 52 0) bits)))
@@ -158,7 +168,7 @@
            (cond ((< xi 8) (%put-word r (+ 8 (* 8 xi)) w) (incf xi))
                  ((< si 8) (%put-word r (+ 136 (* 8 si)) w) (incf si))
                  (t (error "c: more than sixteen integer arguments")))))))
-    (when (member return '(:double :doubles)) (%put-word r 200 1))
+    (when (member return '(:double :doubles :float)) (%put-word r 200 1))
     (when (consp return) (%put-word r 200 2))                 ; (:struct-doubles n): in memory, where +208 says
     (values r vectors)))
 
@@ -169,7 +179,7 @@
       (%put-word r (car v) (if (consp a) (+ (%addr (car a)) (cdr a)) (%addr a))))))
 
 (defun %result (r return)
-  (let ((w (%get-word r (if (eq return :double) 216 208))))   ; x0, or d0
+  (let ((w (%get-word r (if (member return '(:double :float)) 216 208))))   ; x0, or d0
     (ecase return
       (:void nil)
       ((:pointer :u64) w)
@@ -179,6 +189,7 @@
       (:u8 (ldb (byte 8 0) w))
       (:bool (/= 0 (ldb (byte 8 0) w)))
       (:double (%bits-double w))
+      (:float (%bits-single (ldb (byte 32 0) w)))                  ; s0: d0's low half
       (:doubles (values (%bits-double (%get-word r 216)) (%bits-double (%get-word r 224))
                         (%bits-double (%get-word r 232)) (%bits-double (%get-word r 240))))
       (:pair (values w (%get-word r 248))))))
