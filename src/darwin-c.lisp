@@ -61,7 +61,8 @@
            #:objc-retain #:objc-release
            #:c-block #:c-block-ring #:c-constant-block #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
            #:ui-root-view #:forget-process
-           #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-release-recorded))
+           #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-recorder-answer
+           #:objc-release-recorded))
 
 (in-package #:kiln-c)
 
@@ -464,27 +465,53 @@
 
 (defun objc-define-recorder-class (name protocol methods &optional (superclass "NSObject"))
   "The class NAME (made once per process), whose METHODS -- (selector . type-encoding) -- each record their call
-   into the instance's ring (modus's MODUS_RECORD_METHOD), and which says it conforms to PROTOCOL (or NIL)."
+   into the instance's ring (modus's MODUS_RECORD_METHOD), and which says it conforms to PROTOCOL (or NIL).  A
+   method (selector type-encoding :answer) instead ANSWERS, from the instance's table (OBJC-RECORDER-ANSWER) --
+   for a data source UIKit asks while it draws, when the image is not there to be asked."
   (let ((existing (objc-class name)))
     (if (plusp existing)
         existing
         (let ((cls (c-call "objc_allocateClassPair" :pointer (objc-class superclass) (%octets name) 0))
-              (imp (c-symbol "modus_record_method")))
+              (imp (c-symbol "modus_record_method"))
+              (answer (c-symbol "modus_answer_method")))
           (dolist (m methods)
-            (c-call "class_addMethod" :bool cls (objc-sel (car m)) imp (%octets (cdr m))))
+            (let ((encoding (if (consp (cdr m)) (second m) (cdr m)))
+                  (answers (and (consp (cdr m)) (eq (third m) :answer))))
+              (when (and answers (zerop answer)) (error "c: this host has no MODUS_ANSWER_METHOD"))
+              (c-call "class_addMethod" :bool cls (objc-sel (car m)) (if answers answer imp) (%octets encoding))))
           (when protocol
             (let ((p (c-call "objc_getProtocol" :pointer (%octets protocol))))
               (unless (zerop p) (c-call "class_addProtocol" :bool cls p))))
           (c-call "objc_registerClassPair" :void cls)
           cls))))
 
-(defun objc-recorder (class entries)
+(defun objc-recorder (class entries &key (answers 0))
   "An instance of a recorder CLASS (retained, +1) with a ring of ENTRIES calls in its own extra bytes: x0 the
    object, x1 the selector, then the method's arguments.  Each call keeps its object arguments (retained) and its
-   blocks (copied) as THAT method's type encoding names them -- release them with OBJC-RELEASE-RECORDED."
-  (let ((o (c-call "class_createInstance" :pointer class (%ring-bytes entries))))
+   blocks (copied) as THAT method's type encoding names them -- release them with OBJC-RELEASE-RECORDED.  ANSWERS:
+   room for that many answering selectors' answers, after the ring (OBJC-RECORDER-ANSWER)."
+  (let ((o (c-call "class_createInstance" :pointer class (+ (%ring-bytes entries) 8 (* 32 answers)))))
     (setf o (objc-send o "init" :pointer))
     (%ring-init (objc-recorder-ring o) entries nil)
+    (c-set (%answers o) 0 0)
+    o))
+
+(defun %answers (o)
+  (let ((ring (objc-recorder-ring o))) (+ ring (%ring-bytes (c-ref ring 24)))))
+
+(defun objc-recorder-answer (o selector value &key index-arg (count 0))
+  "What O's answering method SELECTOR answers from now on: VALUE (a word -- an object, an integer); or, with
+   INDEX-ARG k, the word at x_k of VALUE, an array of COUNT words in C memory (0 past its end) -- a row's title from
+   its index.  O must have been made with room for it (OBJC-RECORDER's ANSWERS).  Set an entry before anything can
+   ask for it: the table is read on whatever thread asks."
+  (let* ((table (%answers o)) (n (c-ref table 0)) (sel (objc-sel selector))
+         (i (or (loop for i below n when (= (c-ref table (+ 8 (* 32 i))) sel) return i) n))
+         (e (+ table 8 (* 32 i))))
+    (c-set e 24 (if index-arg (logior (ash index-arg 32) count) 0))
+    (c-set e 16 value)
+    (c-set e 8 (if index-arg 1 0))
+    (c-set e 0 sel)
+    (when (= i n) (c-set table 0 (1+ n)))
     o))
 
 (defun %arg-kinds (encoding)

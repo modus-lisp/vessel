@@ -164,6 +164,7 @@
       (kiln-c:objc-release-recorded call)))
   ;; each recognizer that fired since the last frame, once, by the state it is in now
   (dolist (r (nreverse fired)) (%gesture r)))
+  (%poll-sources)
   ;; an alert's buttons: one block for all of them, x1 the UIAlertAction tapped
   (unless (zerop (svref *alert-block* 0))
     (dolist (call (kiln-c:c-ring-take (kiln-c:c-block-ring (svref *alert-block* 0)) *alert-reader*))
@@ -359,6 +360,7 @@
           (:slider (main v "setValue:" :void (float value 1.0)))
           (:stepper (main v "setValue:" :void (float value 1d0)))
           (:page (main v "setCurrentPage:" :void value))
+          (:picker (main v "selectRow:inComponent:animated:" :void value 0 0))
           (:date (with-objects ((date (main (kiln-c:objc-class "NSDate") "dateWithTimeIntervalSince1970:" :retained
                                             (float value 1d0))))
                    (main v "setDate:" :void date))))
@@ -502,6 +504,52 @@
                            (main popover "setPermittedArrowDirections:" :void 0)))
                        (main controller "presentViewController:animated:completion:" :void alert 1 0)
                        1))))))))
+
+;;; Data sources: UIKit asks them as it draws (a picker's rows, a row's title), on the main thread, at once -- the
+;;; image is not there to be asked.  So each is an object of its own whose answers are put in ahead (modus's
+;;; MODUS_ANSWER_METHOD, KILN-C:OBJC-RECORDER-ANSWER) and whose other methods record, read each frame by %POLL.
+
+(defvar *sources* (make-array 1 :initial-element nil)
+  "the data sources made here: (object reader handle . strings-array) each -- a cell, set where they are made")
+
+(defun %source-class ()
+  (kiln-c:objc-define-recorder-class
+   "ModusUISource" nil
+   '(("numberOfComponentsInPickerView:" "q@:@" :answer)
+     ("pickerView:numberOfRowsInComponent:" "q@:@q" :answer)
+     ("pickerView:titleForRow:forComponent:" "@@:@qq" :answer)
+     ("pickerView:didSelectRow:inComponent:" . "v@:@qq"))))
+
+(defun %strings (titles)
+  "TITLES as NSStrings (retained) in a C array: (values array count)."
+  (let ((a (kiln-c:c-alloc (* 8 (max 1 (length titles))))))
+    (loop for title in titles for i from 0 do (kiln-c:c-set a (* 8 i) (%string title)))
+    (values a (length titles))))
+
+(defun %poll-sources ()
+  (dolist (src (svref *sources* 0))
+    (destructuring-bind (o reader h . nil) src
+      (dolist (call (kiln-c:c-ring-take (kiln-c:objc-recorder-ring o) reader))
+        (kiln-swift::%deliver :select h (fourth call))                    ; didSelectRow: x3 the row
+        (kiln-c:objc-release-recorded call)))))
+
+(defui "ui_picker_new" (p n x y w h)
+  (if (%tv-p)
+      0                                                                   ; a TV has no wheel
+      (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+             (o (kiln-c:objc-recorder (%source-class) 32 :answers 3)))
+        (multiple-value-bind (array count) (%strings titles)
+          (kiln-c:objc-recorder-answer o "numberOfComponentsInPickerView:" 1)
+          (kiln-c:objc-recorder-answer o "pickerView:numberOfRowsInComponent:" count)
+          (kiln-c:objc-recorder-answer o "pickerView:titleForRow:forComponent:" array :index-arg 3 :count count)
+          (let ((v (%new "UIPickerView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+            (%dark v)
+            (main v "setDataSource:" :void o)                             ; both weak: O kept in *SOURCES*
+            (main v "setDelegate:" :void o)
+            (let ((handle (%adopt v :picker)))
+              (%target)                                                    ; %POLL running, which reads the sources
+              (push (list* o (kiln-c:make-ring-reader) handle array) (svref *sources* 0))
+              handle))))))
 
 ;;; Batch 3: symbol buttons, toolbar, blur; and gestures on any view, Lisp's or Swift's.
 
