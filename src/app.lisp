@@ -554,9 +554,10 @@
 (defun %kiln-desk-fb (desk)
   (if (%wm-desk-p desk) (%wm-call "WM-FB" desk) (glass.desk:desk-fb desk)))
 
-(defun %kiln-desk-register-app (desk label make-fn &key (width 400) (height 300))
+(defun %kiln-desk-register-app (desk label make-fn &key (width 400) (height 300) density-aware)
+  "DENSITY-AWARE: MAKE-FN draws in screen pixels (glass.wm's WM-REGISTER-APP); glass.desk has one density."
   (if (%wm-desk-p desk)
-      (%wm-call "WM-REGISTER-APP" desk label make-fn :width width :height height)
+      (%wm-call "WM-REGISTER-APP" desk label make-fn :width width :height height :density-aware density-aware)
       (glass.desk:desk-register-app desk label make-fn :width width :height height)))
 
 (defun %kiln-desk-register-action (desk label thunk)
@@ -1056,6 +1057,15 @@
                                                      (when (and resync consumer) (funcall resync consumer)))))))
                                      :width dw :height 440))))
     (%kiln-desk-register-app desk "Clock" #'%kiln-clock-app :width 260 :height 110)
+    ;; THE STATION CLOCK (glass desk-apps): its second hand sweeps every frame -- a stutter in this
+    ;; loop shows in it
+    (let ((app (find-symbol "STATION-CLOCK-APP" "GLASS.DESK")))
+      (when (and app (fboundp app))
+        (%kiln-desk-register-app desk "Station Clock"
+                                 (lambda (fb)
+                                   (funcall app fb :zone (and (boundp '*kiln-time-zone*)
+                                                              (symbol-value '*kiln-time-zone*))))
+                                 :width 300 :height 300 :density-aware t)))
     (%kiln-desk-register-app desk "Notes" #'%kiln-notes-app
                                   :width (if media dw (min dw 420)) :height 300)
     ;; PAINT, glass's own (desk-apps), as the served desktop has it: a finger draws
