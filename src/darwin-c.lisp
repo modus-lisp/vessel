@@ -57,7 +57,7 @@
            #:c-copy-out #:c-copy-in #:c-string #:c-variable
            #:objc-class #:objc-sel #:objc-send #:objc-send-main #:objc-string #:with-autorelease-pool
            #:objc-retain #:objc-release
-           #:c-block #:c-block-ring #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
+           #:c-block #:c-block-ring #:c-constant-block #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
            #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-release-recorded))
 
 (in-package #:kiln-c)
@@ -404,6 +404,19 @@
 (defun c-block-release (block) (unless (zerop block) (c-call "_Block_release" :void block)) nil)
 
 (defun c-block-ring (block) (+ block 32))
+
+(defun c-constant-block (value)
+  "A block that answers VALUE (a word: an object, an integer) whenever it is called -- for an API that asks a block
+   for something the image has already (modus's MODUS_CONSTANT_BLOCK).  Global, in C memory, kept: C-FREE it only
+   when nothing can call it any more."
+  (let ((b (c-alloc (+ 32 8 16))))
+    (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
+    (c-set b 8 (ash 1 28))                                     ; BLOCK_IS_GLOBAL
+    (c-set b 16 (c-symbol "modus_constant_block"))
+    (c-set b 24 (+ b 40))                                      ; its descriptor, after the value
+    (c-set b 32 value)
+    (c-set b 40 0) (c-set b 48 32)
+    b))
 
 (defmacro c-call-block (block return &rest args)
   "Call BLOCK (one the system handed over) with ARGS: its invoke function, the block first."

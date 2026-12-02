@@ -1,6 +1,6 @@
 ;;;; now-playing.lisp -- the system's Now Playing and the media keys, from Lisp: say what is playing, and hear the
-;;;; play/pause, next and previous keys (a Mac's keyboard, headphone buttons, Control Center, the lock screen).  The
-;;;; Swift side is modus's host/ios/swift/NowPlaying.swift (np_*), the same on the phone and on the Mac.
+;;;; play/pause, next and previous keys (a Mac's keyboard, headphone buttons, Control Center, the lock screen).
+;;;; MediaPlayer called from here (darwin-c.lisp), the same on the phone and the Mac; the host's np_* elsewhere.
 ;;;;
 ;;;;   (now-playing &key title artist album duration position playing artwork)
 ;;;;        shown as what is playing: DURATION and POSITION in seconds, PLAYING true or false (the system moves the
@@ -16,33 +16,165 @@
 
 (in-package #:kiln-media)
 
+;;; ON APPLE'S SYSTEMS, MediaPlayer from here (darwin-c.lisp): MPNowPlayingInfoCenter given a dictionary, and the
+;;; remote commands' target an object of a class made here whose methods the host records (each answers success, 0),
+;;; read each frame from swift-pump into the MEDIA and SEEK events NowPlaying.swift sent.  An artwork's image is
+;;; handed back by a constant block.  Nothing native.  Elsewhere (Windows) the host's np_* calls, as before.
+
+(defun %darwin-p ()
+  "True where darwin-c.lisp was loaded first (it pushes :KILN-C)."
+  #+kiln-c t #-kiln-c nil)
+
+#+kiln-c
+(progn
+(defconstant +np-handle+ 7002 "the handle the media commands' events come from")
+(defvar *np* (make-array 4 :initial-element 0) "0 the info dictionary, 1 the commands' target, 2 the artwork's image, 3 enabled")
+(defvar *np-reader* (kiln-c:make-ring-reader))
+(defparameter +np-commands+
+  '(("playCommand" . "play") ("pauseCommand" . "pause") ("togglePlayPauseCommand" . "toggle")
+    ("stopCommand" . "stop") ("nextTrackCommand" . "next") ("previousTrackCommand" . "previous")
+    ("changePlaybackPositionCommand" . "seek")))
+
+(defun %mac-p () (zerop (kiln-c:objc-class "UIApplication")))
+
+(defun %info ()
+  (when (zerop (svref *np* 0))
+    (kiln-c:c-library "/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer")
+    (setf (svref *np* 0) (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "NSMutableDictionary") "alloc" :pointer)
+                                           "init" :pointer)))
+  (svref *np* 0))
+
+(defun %publish (&optional (playing nil playing-p))
+  (let ((center (kiln-c:objc-send (kiln-c:objc-class "MPNowPlayingInfoCenter") "defaultCenter" :pointer))
+        (info (%info)))
+    (kiln-c:objc-send center "setNowPlayingInfo:" :void (if (zerop (kiln-c:objc-send info "count" :u64)) 0 info))
+    ;; a Mac decides which app the media keys go to by its playback state
+    (when (and playing-p (%mac-p)) (kiln-c:objc-send center "setPlaybackState:" :void (if playing 1 2)))))
+
+(defun %put (key value)
+  "KEY (a MediaPlayer constant's name) := VALUE (an object), or removed when VALUE is 0."
+  (let ((k (kiln-c:c-variable key)))
+    (if (zerop value)
+        (kiln-c:objc-send (%info) "removeObjectForKey:" :void k)
+        (kiln-c:objc-send (%info) "setObject:forKey:" :void value k))))
+
+(defun %np-poll ()
+  (dolist (call (kiln-c:c-ring-take (kiln-c:objc-recorder-ring (svref *np* 1)) *np-reader*))
+    (let ((name (kiln-c:c-string (kiln-c:c-call "sel_getName" :pointer (second call)))))
+      (if (string= name "seek:")
+          (kiln-swift::%deliver :seek +np-handle+ (round (* 1000 (kiln-c:objc-send (third call) "positionTime" :double))))
+          (kiln-swift::%deliver :media +np-handle+ (subseq name 0 (1- (length name))))))
+    (kiln-c:objc-release-recorded call))
+  nil)
+
+(defun %darwin-enable ()
+  (when (zerop (svref *np* 3))
+    (%info)
+    (let* ((cls (kiln-c:objc-define-recorder-class
+                 "ModusMediaCommands" nil
+                 (mapcar (lambda (c) (cons (concatenate 'string (cdr c) ":") "q@:@")) +np-commands+)))
+           (target (kiln-c:objc-recorder cls 16))
+           (cc (kiln-c:objc-send-main (kiln-c:objc-class "MPRemoteCommandCenter") "sharedCommandCenter" :pointer)))
+      (setf (svref *np* 1) target)
+      (kiln-swift:add-poller '%np-poll)
+      (dolist (c +np-commands+)
+        (let ((command (kiln-c:objc-send-main cc (car c) :pointer)))
+          (kiln-c:objc-send-main command "setEnabled:" :void 1)
+          (kiln-c:objc-send-main command "addTarget:action:" :pointer target (kiln-c:objc-sel (concatenate 'string (cdr c) ":")))))
+      ;; the phone shows an app in Now Playing only while its audio session is playback, and not mixed with others
+      (unless (%mac-p)
+        (let ((session (kiln-c:objc-send (kiln-c:objc-class "AVAudioSession") "sharedInstance" :pointer)))
+          (kiln-c:objc-send session "setCategory:mode:options:error:" :bool
+                            (kiln-c:c-variable "AVAudioSessionCategoryPlayback") (kiln-c:c-variable "AVAudioSessionModeDefault") 0 0)
+          (kiln-c:objc-send session "setActive:error:" :bool 1 0)))
+      (setf (svref *np* 3) 1)))
+  +np-handle+)
+
+(defun %darwin-text (field text)
+  (kiln-c:with-autorelease-pool ()
+    (%put (case field (0 "MPMediaItemPropertyTitle") (1 "MPMediaItemPropertyArtist") (t "MPMediaItemPropertyAlbumTitle"))
+          (if (zerop (length text)) 0 (kiln-c:objc-string text)))
+    (%publish)))
+
+(defun %darwin-times (duration-ms position-ms playing)
+  (kiln-c:with-autorelease-pool ()
+    (flet ((num (x) (kiln-c:objc-send (kiln-c:objc-class "NSNumber") "numberWithDouble:" :pointer (float x 1d0))))
+      ;; no length: a live stream (a radio station), shown as live rather than as a track of no length
+      (%put "MPMediaItemPropertyPlaybackDuration" (if (zerop duration-ms) 0 (num (/ duration-ms 1000))))
+      (%put "MPNowPlayingInfoPropertyIsLiveStream"
+            (kiln-c:objc-send (kiln-c:objc-class "NSNumber") "numberWithBool:" :pointer (if (zerop duration-ms) 1 0)))
+      (%put "MPNowPlayingInfoPropertyElapsedPlaybackTime" (num (/ position-ms 1000)))
+      (%put "MPNowPlayingInfoPropertyPlaybackRate" (num (if playing 1 0)))
+      (%publish playing))))
+
+(defun %darwin-artwork-image (image)
+  "IMAGE (a UIImage or NSImage, +1, or 0) as the artwork, the last one let go."
+  (kiln-c:objc-release (shiftf (svref *np* 2) image))
+  (kiln-c:with-autorelease-pool ()
+    (if (zerop image)
+        (%put "MPMediaItemPropertyArtwork" 0)
+        (multiple-value-bind (w h) (kiln-c:objc-send image "size" :doubles)
+          (let ((art (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "MPMediaItemArtwork") "alloc" :pointer)
+                                       "initWithBoundsSize:requestHandler:" :pointer w h (kiln-c:c-constant-block image))))
+            (%put "MPMediaItemPropertyArtwork" art)
+            (kiln-c:objc-release art))))
+    (%publish))
+  (if (zerop image) 0 1))
+
+(defun %image-class () (kiln-c:objc-class (if (%mac-p) "NSImage" "UIImage")))
+
+(defun %darwin-artwork (path)
+  (%darwin-artwork-image
+   (if (zerop (length path)) 0
+       (kiln-c:with-autorelease-pool ()
+         (kiln-c:objc-send (kiln-c:objc-send (%image-class) "alloc" :pointer) "initWithContentsOfFile:" :pointer
+                           (kiln-c:objc-string path))))))
+
+(defun %darwin-artwork-data (bytes)
+  (%darwin-artwork-image
+   (if (zerop (length bytes)) 0
+       (kiln-c:with-autorelease-pool ()
+         (kiln-c:objc-send (kiln-c:objc-send (%image-class) "alloc" :pointer) "initWithData:" :pointer
+                           (kiln-c:objc-send (kiln-c:objc-class "NSData") "dataWithBytes:length:" :pointer
+                                             bytes (length bytes)))))))
+
+(defun %darwin-clear ()
+  (kiln-c:objc-send (%info) "removeAllObjects" :void)
+  (let ((center (kiln-c:objc-send (kiln-c:objc-class "MPNowPlayingInfoCenter") "defaultCenter" :pointer)))
+    (kiln-c:objc-send center "setNowPlayingInfo:" :void 0)
+    (when (%mac-p) (kiln-c:objc-send center "setPlaybackState:" :void 3))))   ; stopped
+)   ; #+kiln-c
+
 (defvar *handle* nil "The handle the media commands' events come from: taking them is asked for once.")
 
 (defun %handle ()
-  (or *handle* (setf *handle* (kiln-swift:swift-call "np_enable"))))
+  (or *handle* (setf *handle* (if (%darwin-p) (%darwin-enable) (kiln-swift:swift-call "np_enable")))))
 
 (defun %text (field text)
-  (let ((b (kiln-swift::%octets (or text ""))))
-    (kiln-swift:swift-call "np_text" field (kiln-swift::%addr b) (length b))))
+  (if (%darwin-p)
+      (%darwin-text field (or text ""))
+      (let ((b (kiln-swift::%octets (or text ""))))
+        (kiln-swift:swift-call "np_text" field (kiln-swift::%addr b) (length b)))))
 
 (defun now-playing (&key title artist album (duration 0) (position 0) playing artwork)
   "Show TITLE, ARTIST and ALBUM as what is playing, DURATION seconds long, at POSITION, PLAYING or paused; ARTWORK
-   an image file's path."
+   an image file's path, or the image's own bytes (a cover read out of the track)."
   (%handle)
   (%text 0 title)
   (%text 1 artist)
   (%text 2 album)
-  ;; ARTWORK: an image file's path, or the image's own bytes (a cover read out of the track)
-  (if (and (vectorp artwork) (not (stringp artwork)))
-      (kiln-swift:swift-call "np_artwork_data" (kiln-swift::%addr artwork) (length artwork))
-      (let ((b (kiln-swift::%octets (or artwork ""))))
-        (kiln-swift:swift-call "np_artwork" (kiln-swift::%addr b) (length b))))
-  (kiln-swift:swift-call "np_times" (max 0 (round (* 1000 duration))) (max 0 (round (* 1000 position)))
-                         (if playing 1 0))
+  (let ((bytes (and (vectorp artwork) (not (stringp artwork))
+                    (coerce artwork '(simple-array (unsigned-byte 8) (*))))))
+    (cond ((%darwin-p) (if bytes (%darwin-artwork-data bytes) (%darwin-artwork (or artwork ""))))
+          (bytes (kiln-swift:swift-call "np_artwork_data" (kiln-swift::%addr bytes) (length bytes)))
+          (t (let ((b (kiln-swift::%octets (or artwork ""))))
+               (kiln-swift:swift-call "np_artwork" (kiln-swift::%addr b) (length b))))))
+  (let ((d (max 0 (round (* 1000 duration)))) (p (max 0 (round (* 1000 position)))))
+    (if (%darwin-p) (%darwin-times d p playing) (kiln-swift:swift-call "np_times" d p (if playing 1 0))))
   t)
 
 (defun now-playing-clear ()
-  (kiln-swift:swift-call "np_clear")
+  (if (%darwin-p) (%darwin-clear) (kiln-swift:swift-call "np_clear"))
   t)
 
 ;;; ---- a warp-media player as Now Playing -----------------------------------------------------------------------
