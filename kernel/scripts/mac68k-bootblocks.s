@@ -39,8 +39,9 @@ bbbase: .ascii  "LK"                    | bbID
 | FIRST, OUT OF THE WAY: when the ROM runs boot blocks its stack -- and these
 | blocks -- sit in the middle of RAM (measured: #x1FFBFC on a 4 MB Classic,
 | #x20FB8C on a 4 MB LC), inside the range a big image is read to.  So copy
-| these 1024 bytes to 64 KB under the top of RAM or the screen, whichever is
-| lower (MemTop $108, ScrnBase $824; an LC's screen is not in RAM), put the
+| these 1024 bytes to 64 KB under the top of RAM, of what the ROM lets a boot
+| use, or the screen, whichever is lowest (MemTop $108, BufPtr $10C, ScrnBase
+| $824; an LC's screen is not in RAM), put the
 | stack under them, and go on from the copy.
 start:  move.l  memtop(%pc), %d0        | the RAM the map needs (0: any):
         beq     91f                     |   MemTop under it is _SysError 25,
@@ -50,8 +51,12 @@ start:  move.l  memtop(%pc), %d0        | the RAM the map needs (0: any):
         .word   0xA9C9                  | _SysError
         bra     90b
 91:     move.l  0x108, %d0              | MemTop
-        move.l  0x824, %d1              | ScrnBase
-        cmp.l   %d1, %d0
+        move.l  0x10C, %d1              | BufPtr: the top of what the ROM lets a
+        cmp.l   %d1, %d0                |   boot use.  On a Quadra 950 with more
+        bls     3f                      |   than 8 MB, MemTop is the RAM's end but
+        move.l  %d1, %d0                |   BufPtr is #x7FFCD8 and the page under
+3:      move.l  0x824, %d1              |   MemTop bus-errors (a Sad Mac 0F/01).
+        cmp.l   %d1, %d0                | ScrnBase
         bls     1f
         move.l  %d1, %d0
 1:      sub.l   #0x10000, %d0

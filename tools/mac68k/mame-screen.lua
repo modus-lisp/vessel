@@ -114,8 +114,14 @@ end
 
 emu.register_frame_done(function()
   local t = manager.machine.time:as_double()
-  if os.getenv("FAKESCREEN") and t > 8.5 and t < 11 then mem:write_u32(0x824, tonumber(os.getenv("FAKESCREEN"))) end
-  if os.getenv("SCREENROW") and t > 8.5 and t < 11 then mem:write_u16(0x106, tonumber(os.getenv("SCREENROW"))) end
+  -- from 8.5 s on, and whenever the ROM has set them again: with more RAM its
+  -- start-up runs longer (32 MB: past 11 s) and sets ScrnBase after a fixed window
+  if os.getenv("FAKESCREEN") and t > 8.5 and mem:read_u32(0x824) ~= tonumber(os.getenv("FAKESCREEN")) then
+    mem:write_u32(0x824, tonumber(os.getenv("FAKESCREEN")))
+  end
+  if os.getenv("SCREENROW") and t > 8.5 and mem:read_u16(0x106) ~= tonumber(os.getenv("SCREENROW")) then
+    mem:write_u16(0x106, tonumber(os.getenv("SCREENROW")))
+  end
   if os.getenv("PCLOG") and t > tonumber(os.getenv("PCLOG")) and math.floor(t * 20) ~= lastpcl then
     lastpcl = math.floor(t * 20)
     out:write(string.format("[pc %.2f PC=%X SR=%X A7=%X A5=%X D0=%X A0=%X A1=%X]\n", t, cpu.state["PC"].value,
