@@ -1200,6 +1200,10 @@
           (buttons 0)                     ; what the last Mac pointer event delivered held
           (full nil))                     ; the desk is over the whole screen, for a unit that asked
     (format t "~&kiln: frames paced by ~:[a sleep~;the display~]~%" vsync)
+    ;; which decoder Media's films go to: the platform's (native-video.lisp, where it loaded), or reel alone
+    (let ((s (find-symbol "*NATIVE-VIDEO-DECODER*" "CASSETTE")))
+      (when (and media s (boundp s))
+        (format t "~&kiln: video in ~:[reel~;the platform's decoder, reel where it declines~]~%" (symbol-value s))))
     (loop
      (handler-case
       (let ((e (or (shiftf held nil) (%kiln-sys 1004 0 0 0))))
