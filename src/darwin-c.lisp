@@ -28,7 +28,8 @@
 ;;;;   (c-block 4 :retain '(1))           a block to pass as a completion handler; (c-block-ring b) its ring
 ;;;;   (objc-define-recorder-class "ModusNotifyDelegate" "UNUserNotificationCenterDelegate"
 ;;;;                               '(("userNotificationCenter:willPresentNotification:withCompletionHandler:" . "v@:@@@?")))
-;;;;   (objc-recorder class 16 :retain '(3 4))   an instance: every method recorded into its ring
+;;;;   (objc-recorder class 16)            an instance: every method recorded into its ring, its objects kept
+;;;;   (objc-release-recorded call)        ...and let go once read
 ;;;;   (c-ring-take ring reader)          the calls since the reader last looked: lists of x0..x7
 ;;;;   (c-call-block block :void 26)      call a block the system handed over (a completion handler)
 ;;;;
@@ -57,7 +58,7 @@
            #:objc-class #:objc-sel #:objc-send #:objc-send-main #:objc-string #:with-autorelease-pool
            #:objc-retain #:objc-release
            #:c-block #:c-block-ring #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
-           #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring))
+           #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-release-recorded))
 
 (in-package #:kiln-c)
 
@@ -414,12 +415,50 @@
           (c-call "objc_registerClassPair" :void cls)
           cls))))
 
-(defun objc-recorder (class entries &key retain blocks)
+(defun objc-recorder (class entries)
   "An instance of a recorder CLASS (retained, +1) with a ring of ENTRIES calls in its own extra bytes: x0 the
-   object, x1 the selector, then the method's arguments."
+   object, x1 the selector, then the method's arguments.  Each call keeps its object arguments (retained) and its
+   blocks (copied) as THAT method's type encoding names them -- release them with OBJC-RELEASE-RECORDED."
   (let ((o (c-call "class_createInstance" :pointer class (%ring-bytes entries))))
     (setf o (objc-send o "init" :pointer))
-    (%ring-init (objc-recorder-ring o) entries retain blocks)
+    (%ring-init (objc-recorder-ring o) entries nil)
     o))
+
+(defun %arg-kinds (encoding)
+  "A method's type ENCODING (\"v@:@q@?\") as the kinds of its x-register arguments, x0 first: :object, :block or
+   NIL -- as modus's recorder reads it (floating-point arguments take no x register)."
+  (let ((i 0) (n (length encoding)) (kinds '()))
+    (labels ((one ()
+               (loop while (and (< i n) (find (char encoding i) "rnNoORV")) do (incf i))
+               (let ((c (if (< i n) (char encoding i) #\Nul)) (kind nil))
+                 (case c
+                   (#\@ (if (and (< (1+ i) n) (char= (char encoding (1+ i)) #\?))
+                            (setf kind :block i (+ i 2))
+                            (progn (setf kind :object i (1+ i))
+                                   (when (and (< i n) (char= (char encoding i) #\"))
+                                     (setf i (1+ (or (position #\" encoding :start (1+ i)) (1- n))))))))
+                   ((#\d #\f) (setf kind :float i (1+ i)))
+                   (#\^ (incf i) (one) (setf kind nil))
+                   (#\{ (let ((depth 0))
+                          (loop do (case (char encoding i) (#\{ (incf depth)) (#\} (decf depth)))
+                                   (incf i)
+                                while (and (< i n) (plusp depth)))))
+                   (t (incf i)))
+                 (loop while (and (< i n) (digit-char-p (char encoding i))) do (incf i))
+                 kind)))
+      (one)                                                     ; the return
+      (loop while (< i n)
+            do (let ((k (one))) (unless (eq k :float) (push k kinds)))))
+    (nreverse kinds)))
+
+(defun objc-release-recorded (call)
+  "Let go of what a recorder kept of CALL (a list of x0..x7 from C-RING-TAKE): its object and block arguments, as
+   its method's encoding names them."
+  (destructuring-bind (self sel &rest args) call
+    (let* ((m (c-call "class_getInstanceMethod" :pointer (c-call "object_getClass" :pointer self) sel))
+           (kinds (and (plusp m) (cddr (%arg-kinds (c-string (c-call "method_getTypeEncoding" :pointer m)))))))
+      (loop for a in args for k in kinds
+            do (unless (zerop a)
+                 (case k (:object (objc-release a)) (:block (c-block-release a))))))))
 
 (defun objc-recorder-ring (object) (c-call "object_getIndexedIvars" :pointer object))

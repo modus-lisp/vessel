@@ -44,8 +44,8 @@
                (cls (kiln-c:objc-define-recorder-class
                      "ModusNotifyDelegate" "UNUserNotificationCenterDelegate"
                      (list (cons +will-present+ "v@:@@@?") (cons +did-receive+ "v@:@@@?"))))
-               ;; both methods: x3 the notification (or the response) and x4 the completion handler, kept for us
-               (d (kiln-c:objc-recorder cls 16 :retain '(3) :blocks '(4))))
+               ;; both methods' center, notification (or response) and completion handler are kept for us
+               (d (kiln-c:objc-recorder cls 16)))
           (kiln-c:objc-send c "setDelegate:" :void d)
           (setf (svref *state* 1) d (svref *state* 3) 1)
           (kiln-swift:add-poller '%delegate-poll)
@@ -68,7 +68,7 @@
                          "integerValue" :s64))))
                (kiln-c:c-call-block done :void)
                (kiln-swift::%deliver :notified h nil))))
-      (kiln-c:objc-release what) (kiln-c:c-block-release done)))
+      (kiln-c:objc-release-recorded call)))
   nil)
 
 (defun %await-block (block seconds)
