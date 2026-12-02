@@ -163,7 +163,7 @@
        (conch:serve *port* :host-key host-key :authorized-keys keys
                            :handler #'session :allow-forwarding nil)))))
 
-;;; Run on load only when this file IS the program.  one.lisp sets
+;;; Run on load only when this file IS the program.  kiln local's boot file (--ssh) sets
 ;;; KILN_SSHD_EMBEDDED and calls START on a thread of its own instead.
 (unless (sb-ext:posix-getenv "KILN_SSHD_EMBEDDED")
   (unless (start) (sb-ext:quit :unix-status 1)))

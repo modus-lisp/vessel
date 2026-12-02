@@ -31,10 +31,10 @@ MCL and Modus on one volume (System 6.0.8 for the Classic, 7.5.3 for the Quadra 
 
 ```sh
 L=/mnt/data-fast/claude/rss/lisps
-sbcl --script modus/scripts/mac68k-chain.lisp /tmp/rss/m-n68j/c.dsk $L/modus/n68j/Modus.bin --forks $L/modus/n68j
-MODUS_FORKS=$L/modus/n68j sbcl --script vessel/tools/mac68k/period-lisps/mkvol.lisp mcl,modus mm.hfv 24 modus
-SYSTEM=753 MODUS_FORKS=$L/modus/q3 sbcl --script vessel/tools/mac68k/period-lisps/mkvol.lisp mcl,modus mmq.hfv 48 mcl
-sbcl --script modus/scripts/mac68k-hd.lisp mm.hfv mm.hd --chd "env LD_LIBRARY_PATH=/tmp/rss/mame/root/usr/lib/x86_64-linux-gnu /tmp/rss/mame/root/usr/bin/chdman"
+$LISP --script modus/scripts/mac68k-chain.lisp /tmp/rss/m-n68j/c.dsk $L/modus/n68j/Modus.bin --forks $L/modus/n68j
+MODUS_FORKS=$L/modus/n68j $LISP --script vessel/tools/mac68k/period-lisps/mkvol.lisp mcl,modus mm.hfv 24 modus
+SYSTEM=753 MODUS_FORKS=$L/modus/q3 $LISP --script vessel/tools/mac68k/period-lisps/mkvol.lisp mcl,modus mmq.hfv 48 mcl
+$LISP --script modus/scripts/mac68k-hd.lisp mm.hfv mm.hd --chd "env LD_LIBRARY_PATH=/tmp/rss/mame/root/usr/lib/x86_64-linux-gnu /tmp/rss/mame/root/usr/bin/chdman"
 ```
 
 `macqd950` is not in MAME 0.251. `run-lisp.sh` uses the Quadra-only 0.289 build at

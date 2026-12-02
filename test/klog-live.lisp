@@ -1,6 +1,6 @@
 ;;;; klog-live.lisp — end to end: src/klog.lisp -> a real relay -> decrypted by the recipient.
 ;;;;
-;;;;   sbcl --non-interactive --load test/klog-live.lisp [ws://host:port]
+;;;;   $LISP --non-interactive --load test/klog-live.lisp [ws://host:port]
 ;;;;
 ;;;; Default relay is ws://127.0.0.1:7780 (a beacon started with
 ;;;;   ~/beacon/run.sh --port 7780 --dir /tmp/beacon-data).
@@ -11,7 +11,7 @@
 (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))
 (handler-bind ((warning #'muffle-warning))
   (let ((*standard-output* (make-broadcast-stream)))
-    (ql:quickload :cl-nostr :silent t)))
+    (require :cl-nostr)))
 
 (defvar *fails* 0)
 (defmacro check (label form)

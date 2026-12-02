@@ -4,7 +4,8 @@
 ;;;;
 ;;;; One API, a backend per platform, under the same call names: Metal on the phone and the Mac (modus's
 ;;;; host/ios/swift/GPU.swift, through the Swift bridge), WebGPU in a browser (the web build's bridge, answered in
-;;;; JavaScript).  Shaders are the one place they differ: Metal Shading Language here, WGSL there.
+;;;; JavaScript), Direct3D 11 on Windows (win-host.lisp).  Shaders are the one place they differ: Metal Shading
+;;;; Language, WGSL, HLSL -- (gpu-language) says which this platform takes.
 ;;;;
 ;;;;   (gpu-view x y w h)                       a view the GPU draws; a UI handle (UI-REMOVE removes it)
 ;;;;   (gpu-shader "msl source")                a shader module
@@ -32,7 +33,8 @@
   (:export #:gpu-view #:gpu-shader #:gpu-pipeline #:gpu-buffer #:gpu-write
            #:gpu-pass-begin #:gpu-pass-end #:with-gpu-pass #:gpu-use #:gpu-bind #:gpu-draw #:floats
            #:gpu-view-size #:gpu-depth #:gpu-cull #:gpu-constants #:gpu-texture #:gpu-bind-texture
-           #:gpu-indices #:gpu-draw-indexed #:gpu-print #:gpu-free))
+           #:gpu-indices #:gpu-draw-indexed #:gpu-print #:gpu-free #:gpu-view-hdr #:gpu-headroom
+           #:gpu-language))
 
 (in-package #:kiln-gpu)
 
@@ -49,8 +51,27 @@
     (loop for x in xs for i from 0 do (setf (aref v i) (float x 1.0)))
     v))
 
+(defun gpu-language ()
+  "The shading language this platform's GPU takes: :MSL (Metal), :HLSL (Direct3D) or :WGSL (WebGPU)."
+  (case (ignore-errors (%call "gpu_language")) (1 :hlsl) (2 :wgsl) (t :msl)))
+
 (defun gpu-view (x y w h)
   (%call "gpu_view_new" x y w h))
+
+;;; HIGH DYNAMIC RANGE: WebGPU's configure({format: 'rgba16float', toneMapping: {mode: 'extended'}}).  The view
+;;; draws half floats in extended sRGB: what a shader wrote before looks the same, and past 1.0 is brighter than
+;;; white, up to GPU-HEADROOM.  On a TV it also asks for an HDR10 mode (taken when Match Content > Dynamic Range
+;;; is on).  Pipelines follow their view's format by themselves.
+
+(defun gpu-view-hdr (view &optional (on t))
+  "VIEW in extended range (ON) or back to 8 bits; true if it is HDR now, NIL where the host has no HDR."
+  (handler-case (plusp (%call "gpu_view_hdr" view (if on 1 0)))
+    (error () nil)))
+
+(defun gpu-headroom ()
+  "How many times SDR white the screen can show now: 1.0 on an SDR screen, or a TV not yet in an HDR mode."
+  (handler-case (/ (%call "gpu_headroom") 1000.0)
+    (error () 1.0)))
 
 (defun gpu-shader (source)
   "A shader module compiled from SOURCE, or NIL (the log says why)."

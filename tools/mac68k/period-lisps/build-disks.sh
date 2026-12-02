@@ -30,7 +30,7 @@ elif command -v unar > /dev/null; then :
 elif [ -x $R/usr/bin/unar ]; then
   unar() { LD_LIBRARY_PATH=$R/usr/lib:$R/usr/lib/x86_64-linux-gnu:$R/lib/x86_64-linux-gnu $R/usr/bin/unar "$@"; }
 else echo "build-disks: no unar: install Debian's unar, or set UNAR"; exit 1; fi
-LISP="sbcl --script"; export WORKSPACE=${WORKSPACE:-$REPO/..}
+LISP="${LISP:-sbcl} --script"; export WORKSPACE=${WORKSPACE:-$REPO/..}
 
 # 3. the uploads, unpacked with resource forks as AppleDouble ._ files
 cp -n $UP/e5caa33d-pearllisp11_0.sit $LISPS/in/pearl.sit
@@ -61,6 +61,6 @@ cd $LISPS/disks
 for w in $WHICH; do
   $LISP $HERE/mkvol.lisp $w $w.hfv
   rm -f $w.hd $w.hd.chd
-  sbcl --script $REPO/scripts/mac68k-hd.lisp $w.hfv $w.hd --chd "env LD_LIBRARY_PATH=$L $MAME/root/usr/bin/chdman" | tail -1
+  $LISP $REPO/scripts/mac68k-hd.lisp $w.hfv $w.hd --chd "env LD_LIBRARY_PATH=$L $MAME/root/usr/bin/chdman" | tail -1
 done
 ls -la $LISPS/disks
