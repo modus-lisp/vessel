@@ -8,6 +8,7 @@
 ;;;;
 ;;;;   (native-video-available-p codec-id)  -> true if this device decodes CODEC-ID in hardware
 ;;;;   *native-video* -- NIL turns it off: every track to reel (so does KILN_NATIVE_VIDEO=0 in the environment)
+;;;;   *native-video-max* -- NIL, or (W H): a larger picture is scaled down by the decoder to fit, keeping its shape
 ;;;;
 ;;;; HOW A PICTURE COMES BACK.  A decompression session hands each picture to a C callback.  Ours is the host's
 ;;;; MODUS_RECORD_CALLBACK over a ring of C memory: it keeps each call's arguments and retains the picture (its fifth,
@@ -24,11 +25,25 @@
 
 (defpackage #:kiln-native-video
   (:use #:cl #:kiln-c)
-  (:export #:native-video-available-p #:*native-video*))
+  (:export #:native-video-available-p #:*native-video* #:*native-video-max*))
 
 (in-package #:kiln-native-video)
 
 (defvar *native-video* t "NIL: the platform's decoder is not offered, and reel decodes everything.")
+
+(defvar *native-video-max* nil
+  "NIL, or (W H): the largest picture to hand out.  A larger one is scaled down to fit, keeping its shape, by the
+   decoder itself (the session's output size), so no full-size picture is ever copied, converted or drawn here.
+   A phone sets it to what its player shows: Media's 1080p film is 6 MB a picture in RGB, a worker's heap is 16,
+   and the window it plays in is 400 points wide.")
+
+(defun %output-size (width height)
+  "WIDTH x HEIGHT, fitted within *NATIVE-VIDEO-MAX* if it is larger, both even; NIL if it already fits."
+  (when *native-video-max*
+    (destructuring-bind (mw mh) *native-video-max*
+      (when (or (> width mw) (> height mh))
+        (let ((k (min (/ mw width) (/ mh height))))
+          (values (max 2 (* 2 (floor (* width k) 2))) (max 2 (* 2 (floor (* height k) 2)))))))))
 
 (defconstant +ring-entries+ 32)
 (defconstant +ring-bytes+ (+ 32 (* 64 +ring-entries+)))
@@ -126,10 +141,13 @@
       (%release ext atoms data name)
       (c-free out))))
 
-(defun %session (format ring)
+(defun %session (format ring width height)
+  (multiple-value-bind (ow oh) (%output-size width height)
   (let* ((key (c-variable "kCVPixelBufferPixelFormatTypeKey"))
          (fmt (%cfnumber +y420+))
-         (attrs (%cfdict (list (cons key fmt))))
+         (size (and ow (list (cons (c-variable "kCVPixelBufferWidthKey") (%cfnumber ow))
+                             (cons (c-variable "kCVPixelBufferHeightKey") (%cfnumber oh)))))
+         (attrs (%cfdict (list* (cons key fmt) size)))
          (cb (c-alloc 16))
          (out (c-alloc 8)))
     (c-set cb 0 (c-symbol "modus_record_callback"))
@@ -137,8 +155,8 @@
     (unwind-protect
          (let ((st (c-call "VTDecompressionSessionCreate" :s32 0 format 0 attrs cb out)))
            (if (zerop st) (c-ref out) (progn (%log "session: ~d" st) nil)))
-      (%release attrs fmt)
-      (c-free cb) (c-free out))))
+      (%release attrs fmt (cdr (first size)) (cdr (second size)))
+      (c-free cb) (c-free out)))))
 
 (defun %drain (vt)
   "Move what the callback recorded into VT's queue, in order: (microseconds . picture), picture 0 for a failure."
@@ -251,8 +269,9 @@
              (session (and ring
                            (progn (c-set ring 0 (c-symbol "CFRetain")) (c-set ring 8 4)   ; retain the picture
                                   (c-set ring 24 +ring-entries+)
-                                  (%session format ring)))))
-        (%log "~a: ~:[declined~;decoding~] (~dx~d)" codec-id session width height)
+                                  (%session format ring width height)))))
+        (%log "~a: ~:[declined~;decoding~] (~dx~d~@[ as ~{~dx~d~}~])" codec-id session width height
+              (multiple-value-bind (ow oh) (%output-size width height) (and ow (list ow oh))))
         (if (not session)
             (progn (%release format) (c-free ring) nil)
             (let ((vt (%make-vt :session session :format format :ring ring :sizes (c-alloc 96)
