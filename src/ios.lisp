@@ -14,9 +14,9 @@
 ;;;; %GC-WORD-OF, %CLI-COLLECT-ARGV), which a script names unqualified.
 
 (defun %kiln-sys (n a b c &optional (d 0) (e 8))
-  ;; E, bytes a pixel, is always 8 here: the iOS image does not pack (unsigned-byte 32) vectors
-  (declare (ignore e))
-  (modus-int::%gc-safe-block-6 n a b c d))
+  ;; E, bytes a pixel (a blit's): 4 where (unsigned-byte 32) vectors pack, said to the host in bit 32 of D, the
+  ;; source's row length (modus's host/ios/modus-ui.m and host/macos/modus-ui-mac.m blit)
+  (modus-int::%gc-safe-block-6 n a b c (if (= e 4) (logior d (ash 1 32)) d)))
 
 ;; the iOS shim answers 1001 3..6 with the safe area's insets (modus-ui.m), so a turned phone
 ;; lays the desk out inside it (%KILN-LAYOUT).  A SETQ, not a DEFVAR: app.lisp's DEFVAR may come first.

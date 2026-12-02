@@ -49,14 +49,14 @@
 (defun %kiln-sys (n a b c &optional (d 0) (e 8))
   (case n
     ;; BLIT: A is the first pixel, B = w | h<<16, C = x | y<<16, D the source's
-    ;; row length in pixels (0: rows are contiguous).  E, bytes a pixel, is always 8 here: the
-    ;; Android image does not pack (unsigned-byte 32) vectors, and the shim takes tagged words.
+    ;; row length in pixels (0: rows are contiguous).  E, bytes a pixel: 8, tagged words, or 4 where
+    ;; (unsigned-byte 32) vectors pack -- the launcher tells them apart by the bytes sent.
     (1005 (let* ((w (logand b #xFFFF)) (h (floor b 65536))
                  (stride (if (zerop d) w d)))
-            (%kiln-ui-send 1005 b c (* 8 w h))
+            (%kiln-ui-send 1005 b c (* e w h))
             (if (= stride w)
-                (%kiln-ui-write-all a (* 8 w h))
-                (dotimes (r h) (%kiln-ui-write-all (+ a (* 8 r stride)) (* 8 w))))
+                (%kiln-ui-write-all a (* e w h))
+                (dotimes (r h) (%kiln-ui-write-all (+ a (* e r stride)) (* e w))))
             0))
     ;; SPEAKER WRITE: A is the sample vector's first element, B the count.
     (1011 (%kiln-ui-send 1011 b 0 0)
