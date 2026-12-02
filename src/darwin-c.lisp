@@ -13,8 +13,9 @@
 ;;;; octet vector (passed as the address of its first byte), (VECTOR . OFFSET) (the address of its byte OFFSET),
 ;;;; or a DOUBLE-FLOAT / SINGLE-FLOAT (a floating-point register).  Up to eight of each kind go in registers, in order; integers past the eighth go on the stack.
 ;;;; RETURN is :VOID, :POINTER / :U64, :S64, :S32 (an OSStatus), :U32, :U8 (a Boolean), :BOOL (true or false),
-;;;; :DOUBLE, or a struct: :DOUBLES (up to four doubles -- a CGRect, a CLLocationCoordinate2D -- as four values) or
-;;;; :PAIR (up to 16 bytes of integers, as two values).
+;;;; :DOUBLE, or a struct: :DOUBLES (up to four doubles -- a CGRect, a CLLocationCoordinate2D -- as four values),
+;;;; :PAIR (up to 16 bytes of integers, as two values), or (:STRUCT-DOUBLES N) (a larger struct of N doubles, which
+;;;; C returns in memory -- a CMRotationMatrix, a CGAffineTransform -- as a list).
 ;;;;
 ;;;;   (c-call-main ...)                              the same, made on the main thread (UIKit, AppKit)
 ;;;;   (objc-class "CLLocationManager")  (objc-sel "startUpdatingLocation")
@@ -157,6 +158,7 @@
                  ((< si 8) (%put-word r (+ 136 (* 8 si)) w) (incf si))
                  (t (error "c: more than sixteen integer arguments")))))))
     (when (member return '(:double :doubles)) (%put-word r 200 1))
+    (when (consp return) (%put-word r 200 2))                 ; (:struct-doubles n): in memory, where +208 says
     (values r vectors)))
 
 (defun %addresses (r vectors)
@@ -181,11 +183,25 @@
       (:pair (values w (%get-word r 248))))))
 
 (defun %call (fn return args)
-  (multiple-value-bind (r vectors) (%record fn return args)
-    ;; FROM HERE TO THE CALL, NOTHING ALLOCATES: the vectors' addresses hold until C returns
-    (%addresses r vectors)
-    (modus-int::syscall6 1041 (%addr r) 0 0 0 0 0)
-    (%result r return)))
+  (if (consp return)
+      (%call-big fn return args)
+      (multiple-value-bind (r vectors) (%record fn return args)
+        ;; FROM HERE TO THE CALL, NOTHING ALLOCATES: the vectors' addresses hold until C returns
+        (%addresses r vectors)
+        (modus-int::syscall6 1041 (%addr r) 0 0 0 0 0)
+        (%result r return))))
+
+(defun %call-big (fn return args)
+  "RETURN (:STRUCT-DOUBLES N): a struct of N doubles returned in memory (more than four: a CMRotationMatrix's
+   nine) -- a list of them."
+  (let ((place (c-alloc 128)))
+    (unwind-protect
+         (multiple-value-bind (r vectors) (%record fn return args)
+           (%put-word r 208 place)
+           (%addresses r vectors)
+           (modus-int::syscall6 1041 (%addr r) 0 0 0 0 0)
+           (loop for i below (second return) collect (%bits-double (c-ref place (* 8 i)))))
+      (c-free place))))
 
 (defun %call-named (name cell return args)
   (let ((fn (%address name cell)))
