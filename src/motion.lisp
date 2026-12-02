@@ -51,11 +51,12 @@
   (let ((app (kiln-c:objc-class "UIApplication")))
     (if (zerop app)
         '(1 0 0 1)                                                     ; a Mac
-        (case (kiln-c:with-autorelease-pool ()
-                (let* ((shared (kiln-c:objc-send-main app "sharedApplication" :pointer))
-                       (scene (kiln-c:objc-send-main (kiln-c:objc-send-main shared "connectedScenes" :pointer)
-                                                     "anyObject" :pointer)))
-                  (if (zerop scene) 1 (kiln-c:objc-send-main scene "interfaceOrientation" :s64))))
+        (case (let* ((shared (kiln-c:objc-send-main app "sharedApplication" :pointer))
+                     ;; retained where answered: the main queue lets its autoreleased objects go block by block
+                     (scenes (kiln-c:objc-send-main shared "connectedScenes" :retained))
+                     (scene (kiln-c:objc-send-main scenes "anyObject" :retained)))
+                (prog1 (if (zerop scene) 1 (kiln-c:objc-send-main scene "interfaceOrientation" :s64))
+                  (kiln-c:objc-release scene) (kiln-c:objc-release scenes)))
           (2 '(-1 0 0 -1))                                             ; upside down
           (4 '(0 -1 1 0))                                              ; landscape right: the top to the left
           (3 '(0 1 -1 0))                                              ; landscape left

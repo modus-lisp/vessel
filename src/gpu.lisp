@@ -2,8 +2,8 @@
 ;;;; and a frame recorded as a render pass -- set the pipeline, bind buffers, draw -- then submitted.  Nothing
 ;;;; draws until the pass ends; the GPU then runs it while Lisp goes on.
 ;;;;
-;;;; One API, a backend per platform, under the same call names: Metal on the phone and the Mac (modus's
-;;;; host/ios/swift/GPU.swift, through the Swift bridge), WebGPU in a browser (the web build's bridge, answered in
+;;;; One API, a backend per platform, under the same call names: Metal on the phone and the Mac (called from here,
+;;;; darwin-c.lisp), WebGPU in a browser (the web build's bridge, answered in
 ;;;; JavaScript), Direct3D 11 on Windows (win-host.lisp).  Shaders are the one place they differ: Metal Shading
 ;;;; Language, WGSL, HLSL -- (gpu-language) says which this platform takes.
 ;;;;
@@ -38,6 +38,428 @@
 
 (in-package #:kiln-gpu)
 
+;;; ON APPLE'S SYSTEMS, Metal from here (darwin-c.lisp): the device, queues, libraries, pipelines, buffers, textures
+;;; and passes by objc_msgSend, and a view that is a plain UIView or NSView with a CAMetalLayer for a sublayer, sized
+;;; when a pass begins.  Nothing native.  Its handles are Lisp objects.  Elsewhere (Windows' Direct3D, the web's
+;;; WebGPU) the host's gpu_* calls, by SWIFT-CALL, as before.
+
+(defun %darwin-p ()
+  "True where darwin-c.lisp was loaded first (it pushes :KILN-C)."
+  #+kiln-c t #-kiln-c nil)
+
+#+kiln-c
+(progn
+(defconstant +bgra8+ 80) (defconstant +rgba8+ 70) (defconstant +rgba16f+ 115) (defconstant +depth32f+ 252)
+
+(defvar *metal* (make-array 6 :initial-element 0)
+  "0 the device, 1 the queue, 2..4 the depth states (none, test and write, test only), 5 the sampler")
+
+(defstruct (gview (:constructor %make-gview)) view layer (depth 0) (depth-w 0) (depth-h 0) (pixel 1) fill
+  (fitted nil) (print nil))
+(defstruct (gpipeline (:constructor %make-gpipeline)) descriptor (states '()))
+(defstruct (gpass (:constructor %make-gpass)) pool drawable commands encoder view format)
+(defstruct (gbuffer (:constructor %make-gbuffer)) buffer length)
+
+(defun %mac-p () (zerop (kiln-c:objc-class "UIApplication")))
+
+(defun %device ()
+  (when (zerop (svref *metal* 0))
+    (kiln-c:c-library "/System/Library/Frameworks/Metal.framework/Metal")
+    (kiln-c:c-library "/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
+    (let ((d (kiln-c:c-call "MTLCreateSystemDefaultDevice" :pointer)))
+      (setf (svref *metal* 0) d
+            (svref *metal* 1) (kiln-c:objc-send d "newCommandQueue" :pointer))
+      (flet ((depth (compare write)
+               (kiln-c:with-autorelease-pool ()
+                 (let ((dd (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "MTLDepthStencilDescriptor") "alloc" :pointer)
+                                             "init" :pointer)))
+                   (kiln-c:objc-send dd "setDepthCompareFunction:" :void compare)
+                   (kiln-c:objc-send dd "setDepthWriteEnabled:" :void (if write 1 0))
+                   (prog1 (kiln-c:objc-send d "newDepthStencilStateWithDescriptor:" :pointer dd)
+                     (kiln-c:objc-release dd))))))
+        (setf (svref *metal* 2) (depth 7 nil)          ; always, no write
+              (svref *metal* 3) (depth 3 t)            ; less-or-equal, written
+              (svref *metal* 4) (depth 3 nil)))        ; less-or-equal, tested only
+      (let ((sd (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "MTLSamplerDescriptor") "alloc" :pointer) "init" :pointer)))
+        (kiln-c:objc-send sd "setMinFilter:" :void 1) (kiln-c:objc-send sd "setMagFilter:" :void 1)   ; linear
+        (kiln-c:objc-send sd "setMipFilter:" :void 2)                                                  ; linear
+        (kiln-c:objc-send sd "setSAddressMode:" :void 2) (kiln-c:objc-send sd "setTAddressMode:" :void 2)   ; repeat
+        (kiln-c:objc-send sd "setMaxAnisotropy:" :void 8)
+        (setf (svref *metal* 5) (kiln-c:objc-send d "newSamplerStateWithDescriptor:" :pointer sd))
+        (kiln-c:objc-release sd))))
+  (svref *metal* 0))
+
+(defun %root ()
+  "The view the UI's components go into: the Mac's window view, the phone's key window's root view."
+  (if (%mac-p)
+      (kiln-c:c-call "modus_mac_root_view" :pointer)
+      ;; each answer RETAINED where it was given: the main queue lets its autoreleased objects go block by block
+      (let* ((app (kiln-c:objc-send-main (kiln-c:objc-class "UIApplication") "sharedApplication" :pointer))
+             (scenes (kiln-c:objc-send-main app "connectedScenes" :retained))
+             (scene (kiln-c:objc-send-main scenes "anyObject" :retained))
+             (windows (if (zerop scene) 0 (kiln-c:objc-send-main scene "windows" :retained)))
+             (window (if (zerop windows) 0 (kiln-c:objc-send-main windows "firstObject" :retained)))
+             (root (if (zerop window) 0
+                       (kiln-c:objc-send-main (kiln-c:objc-send-main window "rootViewController" :pointer) "view" :pointer))))
+        (mapc #'kiln-c:objc-release (list window windows scene scenes))
+        root)))
+
+(defun %d-view (x y w h)
+  (%device)
+  (let* ((fill (and (zerop w) (zerop h)))
+         (cls (kiln-c:objc-class (if (%mac-p) "NSView" "UIView")))
+         (v (kiln-c:objc-send-main (kiln-c:objc-send-main cls "alloc" :pointer) "initWithFrame:" :pointer
+                                   (float x 1d0) (float y 1d0) (float (max w 1) 1d0) (float (max h 1) 1d0)))
+         (layer (kiln-c:objc-send-main (kiln-c:objc-class "CAMetalLayer") "layer" :retained))
+         (root (%root)))
+    (kiln-c:objc-send-main layer "setDevice:" :void (%device))
+    (kiln-c:objc-send-main layer "setPixelFormat:" :void +bgra8+)
+    (kiln-c:objc-send-main layer "setFramebufferOnly:" :void 0)           ; a frame can be copied out (printing)
+    (if (%mac-p)
+        (kiln-c:objc-send-main v "setWantsLayer:" :void 1)
+        (kiln-c:objc-send-main v "setUserInteractionEnabled:" :void 0))
+    (kiln-c:objc-send-main (kiln-c:objc-send-main v "layer" :pointer) "addSublayer:" :void layer)
+    (unless (zerop root)
+      (kiln-c:objc-send-main root "addSubview:" :void v)
+      (when fill                                   ; the whole window, and following it
+        (multiple-value-bind (bx by bw bh) (kiln-c:objc-send-main root "bounds" :doubles)
+          (kiln-c:objc-send-main v "setFrame:" :void bx by bw bh))
+        (kiln-c:objc-send-main v "setAutoresizingMask:" :void 18)))  ; flexible width and height, both kits
+    (let ((g (%make-gview :view v :layer layer :fill fill)))
+      (%fit g)
+      g)))
+
+(defun %fit (g)
+  "G's layer fitted to its view, in pixels (its drawable), when the view's size or the screen's scale changed."
+  (multiple-value-bind (bx by bw bh) (kiln-c:objc-send-main (gview-view g) "bounds" :doubles)
+    (declare (ignore bx by))
+    (let* ((scale (if (%mac-p)
+                      (let ((w (kiln-c:objc-send-main (gview-view g) "window" :pointer)))
+                        (if (zerop w) 2d0 (kiln-c:objc-send-main w "backingScaleFactor" :double)))
+                      (kiln-c:objc-send-main (kiln-c:objc-send-main (kiln-c:objc-class "UIScreen") "mainScreen" :pointer)
+                                             "scale" :double)))
+           (key (list bw bh scale (gview-pixel g))))
+      (unless (equal key (gview-fitted g))
+        (setf (gview-fitted g) key)
+        (let ((tx (kiln-c:objc-class "CATransaction")) (layer (gview-layer g)) (px (gview-pixel g)))
+          (kiln-c:objc-send-main tx "begin" :void)
+          (kiln-c:objc-send-main tx "setDisableActions:" :void 1)        ; no animation of the size
+          (kiln-c:objc-send-main layer "setFrame:" :void 0d0 0d0 bw bh)
+          (kiln-c:objc-send-main layer "setContentsScale:" :void scale)
+          (kiln-c:objc-send-main layer "setMagnificationFilter:" :void
+                                 (kiln-c:c-variable (if (> px 1) "kCAFilterNearest" "kCAFilterLinear")))
+          (kiln-c:objc-send-main layer "setDrawableSize:" :void
+                                 (float (max 1 (round (/ (* bw scale) px))) 1d0) (float (max 1 (round (/ (* bh scale) px))) 1d0))
+          (kiln-c:objc-send-main tx "commit" :void)))
+      (plusp bw))))
+
+(defun %d-view-size (g)
+  (%fit g)                     ; a size is asked for before anything is drawn: the layer fitted first (as layout did)
+  (multiple-value-bind (w h) (kiln-c:objc-send-main (gview-layer g) "drawableSize" :doubles)
+    (values (max 0 (round w)) (max 0 (round h)))))
+
+(defun %d-shader (source)
+  (let ((err (kiln-c:c-alloc 8)))
+    (unwind-protect
+         (kiln-c:with-autorelease-pool ()
+           (let ((lib (kiln-c:objc-send (%device) "newLibraryWithSource:options:error:" :pointer
+                                        (kiln-c:objc-string source) 0 err)))
+             (when (zerop lib)
+               (let ((e (kiln-c:c-ref err)))
+                 (format *error-output* "~&modus gpu: the shader does not compile: ~a~%"
+                         (if (zerop e) "?" (kiln-c:c-string (kiln-c:objc-send (kiln-c:objc-send e "localizedDescription" :pointer)
+                                                                               "UTF8String" :pointer))))))
+             (and (plusp lib) lib)))
+      (kiln-c:c-free err))))
+
+(defun %pipeline-state (p format)
+  (or (cdr (assoc format (gpipeline-states p)))
+      (let ((d (gpipeline-descriptor p)) (err (kiln-c:c-alloc 8)))
+        (unwind-protect
+             (kiln-c:with-autorelease-pool ()
+               (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-send d "colorAttachments" :pointer)
+                                                   "objectAtIndexedSubscript:" :pointer 0)
+                                 "setPixelFormat:" :void format)
+               (let ((st (kiln-c:objc-send (%device) "newRenderPipelineStateWithDescriptor:error:" :pointer d err)))
+                 (if (zerop st)
+                     (progn (format *error-output* "~&modus gpu: the pipeline does not build~%") nil)
+                     (progn (push (cons format st) (gpipeline-states p)) st))))
+          (kiln-c:c-free err)))))
+
+(defun %d-pipeline (shader vertex-fn fragment-fn)
+  (kiln-c:with-autorelease-pool ()
+    (let ((v (kiln-c:objc-send shader "newFunctionWithName:" :pointer (kiln-c:objc-string vertex-fn)))
+          (f (kiln-c:objc-send shader "newFunctionWithName:" :pointer (kiln-c:objc-string fragment-fn))))
+      (when (and (plusp v) (plusp f))
+        (let* ((d (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "MTLRenderPipelineDescriptor") "alloc" :pointer)
+                                    "init" :pointer))
+               (colour (kiln-c:objc-send (kiln-c:objc-send d "colorAttachments" :pointer) "objectAtIndexedSubscript:" :pointer 0)))
+          (kiln-c:objc-send d "setVertexFunction:" :void v)
+          (kiln-c:objc-send d "setFragmentFunction:" :void f)
+          (kiln-c:objc-release v) (kiln-c:objc-release f)
+          (kiln-c:objc-send colour "setBlendingEnabled:" :void 1)                 ; straight alpha, over
+          (kiln-c:objc-send colour "setSourceRGBBlendFactor:" :void 4)           ; source alpha
+          (kiln-c:objc-send colour "setDestinationRGBBlendFactor:" :void 5)      ; one minus source alpha
+          (kiln-c:objc-send colour "setSourceAlphaBlendFactor:" :void 1)         ; one
+          (kiln-c:objc-send colour "setDestinationAlphaBlendFactor:" :void 5)
+          (kiln-c:objc-send d "setDepthAttachmentPixelFormat:" :void +depth32f+)  ; every view has one
+          (let ((p (%make-gpipeline :descriptor d)))
+            (and (%pipeline-state p +bgra8+) p)))))))          ; built now, so an error is said now
+
+(defun %d-buffer (data)
+  (let* ((n (if (integerp data) data (%bytes data)))
+         (b (if (integerp data)
+                (kiln-c:objc-send (%device) "newBufferWithLength:options:" :pointer (max n 1) 0)
+                (kiln-c:objc-send (%device) "newBufferWithBytes:length:options:" :pointer data n 0))))
+    (and (plusp b) (%make-gbuffer :buffer b :length n))))
+
+(defun %d-write (buffer data offset)
+  (let ((n (%bytes data)))
+    (when (<= (+ offset n) (gbuffer-length buffer))
+      (kiln-c:c-call "memcpy" :pointer (+ (kiln-c:objc-send (gbuffer-buffer buffer) "contents" :pointer) offset) data n)
+      1)))
+
+(defun %d-pass-begin (g clear)
+  (%device)
+  (when (and g (%fit g))
+    (let* ((pool (kiln-c:c-call "objc_autoreleasePoolPush" :pointer))
+           (drawable (kiln-c:objc-send (gview-layer g) "nextDrawable" :pointer))
+           (commands (if (zerop drawable) 0 (kiln-c:objc-send (svref *metal* 1) "commandBuffer" :pointer))))
+      (if (zerop commands)
+          (progn (kiln-c:c-call "objc_autoreleasePoolPop" :void pool) nil)
+          (let* ((tex (kiln-c:objc-send drawable "texture" :pointer))
+                 (w (kiln-c:objc-send tex "width" :u64)) (h (kiln-c:objc-send tex "height" :u64))
+                 (d (kiln-c:objc-send (kiln-c:objc-class "MTLRenderPassDescriptor") "renderPassDescriptor" :pointer))
+                 (colour (kiln-c:objc-send (kiln-c:objc-send d "colorAttachments" :pointer) "objectAtIndexedSubscript:" :pointer 0)))
+            (kiln-c:objc-send colour "setTexture:" :void tex)
+            (kiln-c:objc-send colour "setLoadAction:" :void 2)       ; clear
+            (kiln-c:objc-send colour "setStoreAction:" :void 1)      ; store
+            (kiln-c:objc-send colour "setClearColor:" :void (/ (ldb (byte 8 16) clear) 255d0) (/ (ldb (byte 8 8) clear) 255d0)
+                              (/ (ldb (byte 8 0) clear) 255d0) 1d0)
+            ;; THE DEPTH BUFFER, made again when the drawable's size changes (the window resized)
+            (unless (and (plusp (gview-depth g)) (= w (gview-depth-w g)) (= h (gview-depth-h g)))
+              (kiln-c:objc-release (gview-depth g))
+              (let ((td (kiln-c:objc-send (kiln-c:objc-class "MTLTextureDescriptor")
+                                          "texture2DDescriptorWithPixelFormat:width:height:mipmapped:" :pointer
+                                          +depth32f+ w h 0)))
+                (kiln-c:objc-send td "setUsage:" :void 4)            ; render target
+                (kiln-c:objc-send td "setStorageMode:" :void 2)      ; private
+                (setf (gview-depth g) (kiln-c:objc-send (%device) "newTextureWithDescriptor:" :pointer td)
+                      (gview-depth-w g) w (gview-depth-h g) h)))
+            (let ((da (kiln-c:objc-send d "depthAttachment" :pointer)))
+              (kiln-c:objc-send da "setTexture:" :void (gview-depth g))
+              (kiln-c:objc-send da "setLoadAction:" :void 2)
+              (kiln-c:objc-send da "setClearDepth:" :void 1d0)
+              (kiln-c:objc-send da "setStoreAction:" :void 0))       ; don't care
+            (let ((enc (kiln-c:objc-send commands "renderCommandEncoderWithDescriptor:" :pointer d)))
+              (kiln-c:objc-send enc "setDepthStencilState:" :void (svref *metal* 3))
+              ;; COUNTER-CLOCKWISE IS THE FRONT, as Lisp's geometry is wound (OpenGL's way)
+              (kiln-c:objc-send enc "setFrontFacingWinding:" :void 1)
+              (kiln-c:objc-send enc "setCullMode:" :void 0)
+              (%make-gpass :pool pool :drawable drawable :commands commands :encoder enc :view g
+                           :format (kiln-c:objc-send tex "pixelFormat" :u64))))))))
+
+(defun %d-use (pass p)
+  (let ((st (%pipeline-state p (gpass-format pass))))
+    (when st (kiln-c:objc-send (gpass-encoder pass) "setRenderPipelineState:" :void st) 1)))
+
+(defun %d-bind (pass buffer index stage)
+  (let ((e (gpass-encoder pass)) (b (gbuffer-buffer buffer)))
+    (unless (= stage 1) (kiln-c:objc-send e "setVertexBuffer:offset:atIndex:" :void b 0 index))
+    (unless (= stage 0) (kiln-c:objc-send e "setFragmentBuffer:offset:atIndex:" :void b 0 index))
+    1))
+
+(defun %primitive (n) (svref #(3 4 1 0) (min n 3)))          ; triangle, triangle strip, line, point
+
+(defun %d-draw (pass primitive start count)
+  (kiln-c:objc-send (gpass-encoder pass) "drawPrimitives:vertexStart:vertexCount:" :void (%primitive primitive) start count)
+  1)
+
+(defun %d-depth (pass mode)
+  (kiln-c:objc-send (gpass-encoder pass) "setDepthStencilState:" :void (svref *metal* (+ 2 mode))) 1)
+
+(defun %d-cull (pass mode)
+  (kiln-c:objc-send (gpass-encoder pass) "setCullMode:" :void (svref #(0 2 1) (min mode 2))) 1)   ; none back front
+
+(defun %d-constants (pass data index stage)
+  (let ((n (%bytes data)) (e (gpass-encoder pass)))
+    (when (<= n 4096)
+      (unless (= stage 1) (kiln-c:objc-send e "setVertexBytes:length:atIndex:" :void data n index))
+      (unless (= stage 0) (kiln-c:objc-send e "setFragmentBytes:length:atIndex:" :void data n index))
+      1)))
+
+(defun %d-texture (rgba w h)
+  (when (and (plusp w) (plusp h))
+    (kiln-c:with-autorelease-pool ()
+      (let* ((td (kiln-c:objc-send (kiln-c:objc-class "MTLTextureDescriptor")
+                                   "texture2DDescriptorWithPixelFormat:width:height:mipmapped:" :pointer +rgba8+ w h 1))
+             (tex (progn (kiln-c:objc-send td "setUsage:" :void 1)       ; shader read
+                         (kiln-c:objc-send (%device) "newTextureWithDescriptor:" :pointer td)))
+             (region (kiln-c:c-alloc 48)))
+        (unless (zerop tex)
+          (kiln-c:c-set region 24 w) (kiln-c:c-set region 32 h) (kiln-c:c-set region 40 1)   ; origin 0 0 0, size w h 1
+          ;; an MTLRegion, 48 bytes, goes by its address (AAPCS64: a struct over 16 bytes)
+          (kiln-c:objc-send tex "replaceRegion:mipmapLevel:withBytes:bytesPerRow:" :void region 0 rgba (* 4 w))
+          ;; the smaller levels, made by the GPU: a textured floor seen at a slant does not shimmer
+          (let* ((cb (kiln-c:objc-send (svref *metal* 1) "commandBuffer" :pointer))
+                 (blit (kiln-c:objc-send cb "blitCommandEncoder" :pointer)))
+            (kiln-c:objc-send blit "generateMipmapsForTexture:" :void tex)
+            (kiln-c:objc-send blit "endEncoding" :void)
+            (kiln-c:objc-send cb "commit" :void)))
+        (kiln-c:c-free region)
+        (and (plusp tex) tex)))))
+
+(defun %d-bind-texture (pass tex index stage)
+  (let ((e (gpass-encoder pass)) (sampler (svref *metal* 5)))
+    (unless (= stage 1)
+      (kiln-c:objc-send e "setVertexTexture:atIndex:" :void tex index)
+      (kiln-c:objc-send e "setVertexSamplerState:atIndex:" :void sampler index))
+    (unless (= stage 0)
+      (kiln-c:objc-send e "setFragmentTexture:atIndex:" :void tex index)
+      (kiln-c:objc-send e "setFragmentSamplerState:atIndex:" :void sampler index))
+    1))
+
+(defun %d-draw-indexed (pass primitive indices count first)
+  (when (<= (* 2 (+ first count)) (gbuffer-length indices))
+    (kiln-c:objc-send (gpass-encoder pass) "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:" :void
+                      (%primitive primitive) count 0 (gbuffer-buffer indices) (* 2 first))   ; 16-bit indices
+    1))
+
+(defun %d-pass-end (pass)
+  (let ((g (gpass-view pass)) (commands (gpass-commands pass)) (printing nil))
+    (kiln-c:objc-send (gpass-encoder pass) "endEncoding" :void)
+    ;; A FRAME TO PRINT: copied out of the drawable before it is presented, printed once the GPU has done
+    (when (and (gview-print g) (= (gpass-format pass) +bgra8+))
+      (setf (gview-print g) nil)
+      (let* ((tex (kiln-c:objc-send (gpass-drawable pass) "texture" :pointer))
+             (w (kiln-c:objc-send tex "width" :u64)) (h (kiln-c:objc-send tex "height" :u64))
+             (buffer (kiln-c:objc-send (%device) "newBufferWithLength:options:" :pointer (* w h 4) 0))
+             (blit (kiln-c:objc-send commands "blitCommandEncoder" :pointer))
+             (origin (kiln-c:c-alloc 24)) (size (kiln-c:c-alloc 24)))
+        (kiln-c:c-set size 0 w) (kiln-c:c-set size 8 h) (kiln-c:c-set size 16 1)
+        (kiln-c:objc-send blit "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"
+                          :void tex 0 0 origin size buffer 0 (* w 4) (* w h 4))
+        (kiln-c:objc-send blit "endEncoding" :void)
+        (kiln-c:c-free origin) (kiln-c:c-free size)
+        (setf printing (list buffer w h))))
+    (kiln-c:objc-send commands "presentDrawable:" :void (gpass-drawable pass))
+    (kiln-c:objc-send commands "commit" :void)
+    (when printing
+      (kiln-c:objc-send commands "waitUntilCompleted" :void)
+      (apply #'%print-frame printing))
+    (kiln-c:c-call "objc_autoreleasePoolPop" :void (gpass-pool pass))
+    1))
+
+(defun %print-frame (buffer w h)
+  "The frame in BUFFER (BGRA, W x H) to the system's print panel, fitted to the page."
+  (kiln-c:with-autorelease-pool ()
+    (let* ((data (kiln-c:c-call "CFDataCreate" :pointer 0 (kiln-c:objc-send buffer "contents" :pointer) (* w h 4)))
+           (provider (kiln-c:c-call "CGDataProviderCreateWithCFData" :pointer data))
+           (space (kiln-c:c-call "CGColorSpaceCreateDeviceRGB" :pointer))
+           ;; noneSkipFirst | byteOrder32Little; the last two (interpolate, intent) packed as C packs them on the stack
+           (image (kiln-c:c-call "CGImageCreate" :pointer w h 8 32 (* w 4) space (logior 6 8192) provider 0 1)))
+      (if (%mac-p)
+          (let* ((ns (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "NSImage") "alloc" :pointer)
+                                       "initWithCGImage:size:" :pointer image (float w 1d0) (float h 1d0)))
+                 (iv (kiln-c:objc-send-main (kiln-c:objc-send-main (kiln-c:objc-class "NSImageView") "alloc" :pointer)
+                                            "initWithFrame:" :pointer 0d0 0d0 (float w 1d0) (float h 1d0)))
+                 (info (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "NSPrintInfo") "sharedPrintInfo" :pointer)
+                                         "copy" :pointer)))
+            (kiln-c:objc-send-main iv "setImage:" :void ns)
+            (kiln-c:objc-send-main iv "setImageScaling:" :void 3)                ; proportionally up or down
+            (kiln-c:objc-send info "setHorizontalPagination:" :void 1)          ; fit
+            (kiln-c:objc-send info "setVerticalPagination:" :void 1)
+            (kiln-c:objc-send info "setOrientation:" :void (if (> w h) 1 0))
+            (kiln-c:objc-send info "setHorizontallyCentered:" :void 1)
+            (kiln-c:objc-send info "setVerticallyCentered:" :void 1)
+            (let ((op (kiln-c:objc-send-main (kiln-c:objc-class "NSPrintOperation") "printOperationWithView:printInfo:" :retained iv info))
+                  (window (kiln-c:objc-send-main (%root) "window" :pointer)))
+              (kiln-c:objc-send-main op "setJobTitle:" :void (kiln-c:objc-string "Picture"))
+              (if (zerop window)
+                  (kiln-c:objc-send-main op "runOperation" :bool)
+                  (kiln-c:objc-send-main op "runOperationModalForWindow:delegate:didRunSelector:contextInfo:" :void window 0 0 0))))
+          (unless (zerop (kiln-c:objc-class "UIPrintInteractionController"))   ; a TV does not print
+            (let ((controller (kiln-c:objc-send-main (kiln-c:objc-class "UIPrintInteractionController") "sharedPrintController" :pointer))
+                  (info (kiln-c:objc-send (kiln-c:objc-class "UIPrintInfo") "printInfo" :pointer)))
+              (kiln-c:objc-send info "setJobName:" :void (kiln-c:objc-string "Picture"))
+              (kiln-c:objc-send info "setOutputType:" :void 1)                   ; photo
+              (kiln-c:objc-send-main controller "setPrintInfo:" :void info)
+              (kiln-c:objc-send-main controller "setPrintingItem:" :void
+                                     (kiln-c:objc-send (kiln-c:objc-class "UIImage") "imageWithCGImage:" :pointer image))
+              (kiln-c:objc-send-main controller "presentAnimated:completionHandler:" :bool 1 0))))
+      (kiln-c:c-call "CGImageRelease" :void image) (kiln-c:c-call "CGColorSpaceRelease" :void space)
+      (kiln-c:c-call "CGDataProviderRelease" :void provider) (kiln-c:c-call "CFRelease" :void data)
+      (kiln-c:objc-release buffer))))
+
+(defun %tv-hdr-criteria ()
+  "A TV's HDR mode as a video player asks for one: 4K HEVC HDR10 (PQ, BT.2020) at the screen's rate."
+  (let* ((key (lambda (n) (kiln-c:c-variable n)))
+         (keys (mapcar key '("kCMFormatDescriptionExtension_ColorPrimaries" "kCMFormatDescriptionExtension_TransferFunction"
+                             "kCMFormatDescriptionExtension_YCbCrMatrix")))
+         (vals (mapcar key '("kCMFormatDescriptionColorPrimaries_ITU_R_2020" "kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ"
+                             "kCMFormatDescriptionYCbCrMatrix_ITU_R_2020")))
+         (kp (kiln-c:c-alloc 24)) (vp (kiln-c:c-alloc 24)) (out (kiln-c:c-alloc 8)))
+    (loop for k in keys for v in vals for i from 0 do (kiln-c:c-set kp (* 8 i) k) (kiln-c:c-set vp (* 8 i) v))
+    (kiln-c:c-library "/System/Library/Frameworks/CoreMedia.framework/CoreMedia")
+    (let ((ext (kiln-c:c-call "CFDictionaryCreate" :pointer 0 kp vp 3
+                              (kiln-c:c-symbol "kCFTypeDictionaryKeyCallBacks") (kiln-c:c-symbol "kCFTypeDictionaryValueCallBacks"))))
+      (prog1 (when (zerop (kiln-c:c-call "CMVideoFormatDescriptionCreate" :s32 0 #x68766331 3840 2160 ext out))
+               (let ((fmt (kiln-c:c-ref out))
+                     (rate (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "UIScreen") "mainScreen" :pointer)
+                                             "maximumFramesPerSecond" :s64)))
+                 (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "AVDisplayCriteria") "alloc" :pointer)
+                                   "initWithRefreshRate:formatDescription:" :pointer (float rate 1.0) fmt)))
+        (kiln-c:c-call "CFRelease" :void ext)
+        (kiln-c:c-free kp) (kiln-c:c-free vp) (kiln-c:c-free out)))))
+
+(defun %tv-p () (and (not (%mac-p)) (plusp (kiln-c:objc-class "AVDisplayManager"))
+                     (= 2 (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "UIDevice") "currentDevice" :pointer)
+                                            "userInterfaceIdiom" :s64))))
+
+(defun %d-hdr (g on)
+  (let ((layer (gview-layer g)))
+    (kiln-c:with-autorelease-pool ()
+      (kiln-c:objc-send-main layer "setPixelFormat:" :void (if on +rgba16f+ +bgra8+))
+      (let ((space (if on (kiln-c:c-call "CGColorSpaceCreateWithName" :pointer (kiln-c:c-variable "kCGColorSpaceExtendedSRGB")) 0)))
+        (kiln-c:objc-send-main layer "setColorspace:" :void space)
+        (unless (zerop space) (kiln-c:c-call "CGColorSpaceRelease" :void space)))
+      ;; extended range, untone-mapped: preferredDynamicRange where there is one (the only way on a TV), else the
+      ;; older switch
+      (if (kiln-c:objc-send layer "respondsToSelector:" :bool (kiln-c:objc-sel "setPreferredDynamicRange:"))
+          (kiln-c:objc-send-main layer "setPreferredDynamicRange:" :void
+                                 (kiln-c:c-variable (if on "CADynamicRangeHigh" "CADynamicRangeStandard")))
+          (unless (%tv-p) (kiln-c:objc-send-main layer "setWantsExtendedDynamicRangeContent:" :void (if on 1 0))))
+      (when (%tv-p)
+        (let* ((window (kiln-c:objc-send-main (gview-view g) "window" :pointer))
+               (manager (if (zerop window) 0 (kiln-c:objc-send-main window "avDisplayManager" :pointer))))
+          (unless (zerop manager)
+            (kiln-c:objc-send-main manager "setPreferredDisplayCriteria:" :void (if on (or (%tv-hdr-criteria) 0) 0))))))
+    (setf (gview-fitted g) nil)                                 ; a pipeline follows the format; the layer is refit
+    (if on 1 0)))
+
+(defun %d-headroom ()
+  (let ((h (if (%mac-p)
+               (kiln-c:objc-send-main (kiln-c:objc-send-main (kiln-c:objc-class "NSScreen") "mainScreen" :pointer)
+                                      "maximumExtendedDynamicRangeColorComponentValue" :double)
+               (kiln-c:objc-send-main (kiln-c:objc-send-main (kiln-c:objc-class "UIScreen") "mainScreen" :pointer)
+                                      "currentEDRHeadroom" :double))))
+    ;; A TV SAYS NEXT TO NOTHING (1.2 measured in an HDR10 mode while 4x white showed plainly brighter): where it can
+    ;; show HDR at all, 4x
+    (when (and (%tv-p) (kiln-c:c-library "/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+               (kiln-c:objc-send (kiln-c:objc-class "AVPlayer") "eligibleForHDRPlayback" :bool))
+      (setf h (max h 4d0)))
+    (max 1d0 h)))
+
+(defun %d-free (buffer)
+  (when (plusp (gbuffer-length buffer))
+    (kiln-c:objc-release (gbuffer-buffer buffer))
+    (setf (gbuffer-length buffer) 0)))
+)   ; #+kiln-c
+
+(defun %bytes (data)
+  "DATA's length in bytes: a single-float vector's lanes are 4 bytes, a byte vector's 1."
+  (if (eq (array-element-type data) 'single-float) (* 4 (length data)) (length data)))
+
 (defun %call (name &rest args) (apply #'kiln-swift:swift-call name args))
 
 (defun %data (data)
@@ -53,10 +475,10 @@
 
 (defun gpu-language ()
   "The shading language this platform's GPU takes: :MSL (Metal), :HLSL (Direct3D) or :WGSL (WebGPU)."
-  (case (ignore-errors (%call "gpu_language")) (1 :hlsl) (2 :wgsl) (t :msl)))
+  (if (%darwin-p) :msl (case (ignore-errors (%call "gpu_language")) (1 :hlsl) (2 :wgsl) (t :msl))))
 
 (defun gpu-view (x y w h)
-  (%call "gpu_view_new" x y w h))
+  (if (%darwin-p) (%d-view x y w h) (%call "gpu_view_new" x y w h)))
 
 ;;; HIGH DYNAMIC RANGE: WebGPU's configure({format: 'rgba16float', toneMapping: {mode: 'extended'}}).  The view
 ;;; draws half floats in extended sRGB: what a shader wrote before looks the same, and past 1.0 is brighter than
@@ -65,52 +487,65 @@
 
 (defun gpu-view-hdr (view &optional (on t))
   "VIEW in extended range (ON) or back to 8 bits; true if it is HDR now, NIL where the host has no HDR."
-  (handler-case (plusp (%call "gpu_view_hdr" view (if on 1 0)))
+  (handler-case (plusp (if (%darwin-p) (%d-hdr view on) (%call "gpu_view_hdr" view (if on 1 0))))
     (error () nil)))
 
 (defun gpu-headroom ()
   "How many times SDR white the screen can show now: 1.0 on an SDR screen, or a TV not yet in an HDR mode."
-  (handler-case (/ (%call "gpu_headroom") 1000.0)
+  (handler-case (if (%darwin-p) (float (%d-headroom) 1.0) (/ (%call "gpu_headroom") 1000.0))
     (error () 1.0)))
 
 (defun gpu-shader (source)
   "A shader module compiled from SOURCE, or NIL (the log says why)."
-  (let* ((b (kiln-swift::%octets source))
-         (h (%call "gpu_shader_new" (kiln-swift::%addr b) (length b))))
-    (and (plusp h) h)))
+  (if (%darwin-p)
+      (%d-shader source)
+      (let* ((b (kiln-swift::%octets source))
+             (h (%call "gpu_shader_new" (kiln-swift::%addr b) (length b))))
+        (and (plusp h) h))))
 
 (defun gpu-pipeline (shader vertex-fn fragment-fn)
   "A render pipeline: SHADER's VERTEX-FN and FRAGMENT-FN, drawing over what is there (alpha blended)."
-  (let* ((v (kiln-swift::%octets vertex-fn))
-         (f (kiln-swift::%octets fragment-fn))
-         (h (%call "gpu_pipeline_new" shader (kiln-swift::%addr v) (length v) (kiln-swift::%addr f) (length f))))
-    (and (plusp h) h)))
+  (if (%darwin-p)
+      (and shader (%d-pipeline shader vertex-fn fragment-fn))
+      (let* ((v (kiln-swift::%octets vertex-fn))
+             (f (kiln-swift::%octets fragment-fn))
+             (h (%call "gpu_pipeline_new" shader (kiln-swift::%addr v) (length v) (kiln-swift::%addr f) (length f))))
+        (and (plusp h) h))))
 
 (defun gpu-buffer (data)
   "A buffer holding a copy of DATA, or of SIZE zero bytes when DATA is an integer."
-  (let ((h (if (integerp data)
-               (%call "gpu_buffer_new" 0 data)
-               (multiple-value-bind (a n) (%data data) (%call "gpu_buffer_new" a n)))))
-    (and (plusp h) h)))
+  (if (%darwin-p)
+      (%d-buffer data)
+      (let ((h (if (integerp data)
+                   (%call "gpu_buffer_new" 0 data)
+                   (multiple-value-bind (a n) (%data data) (%call "gpu_buffer_new" a n)))))
+        (and (plusp h) h))))
 
 (defun gpu-free (buffer)
   "BUFFER (GPU-BUFFER's or GPU-INDICES's) given back: drawn from no more.  A frame still drawing from it keeps it
    until it is done.  NIL is let be."
-  (when buffer (ignore-errors (%call "gpu_buffer_free" buffer)))   ; (a host from before it: kept, as before)
+  (when buffer
+    (if (%darwin-p)
+        (%d-free buffer)
+        (ignore-errors (%call "gpu_buffer_free" buffer))))   ; (a host from before it: kept, as before)
   nil)
 
 (defun gpu-write (buffer data &optional (offset 0))
-  (multiple-value-bind (a n) (%data data)
-    (%call "gpu_buffer_write" buffer offset a n)))
+  (if (%darwin-p)
+      (%d-write buffer data offset)
+      (multiple-value-bind (a n) (%data data)
+        (%call "gpu_buffer_write" buffer offset a n))))
 
 (defun gpu-pass-begin (view &key (clear 0))
   "This frame's render pass on VIEW, cleared to the colour CLEAR (#xRRGGBB); NIL when the view is gone."
-  (let ((h (%call "gpu_pass_begin" view clear)))
-    (and (plusp h) h)))
+  (if (%darwin-p)
+      (%d-pass-begin view clear)
+      (let ((h (%call "gpu_pass_begin" view clear)))
+        (and (plusp h) h))))
 
 (defun gpu-pass-end (pass)
   "Submit PASS: the GPU draws it and the view shows it."
-  (%call "gpu_pass_end" pass))
+  (if (%darwin-p) (%d-pass-end pass) (%call "gpu_pass_end" pass)))
 
 (defmacro with-gpu-pass ((pass view &key (clear 0)) &body body)
   "Record BODY into a render pass on VIEW and submit it.  NIL, doing nothing, when the view is gone."
@@ -119,14 +554,17 @@
        (unwind-protect (progn ,@body) (gpu-pass-end ,pass))
        t)))
 
-(defun gpu-use (pass pipeline) (%call "gpu_set_pipeline" pass pipeline))
+(defun gpu-use (pass pipeline)
+  (if (%darwin-p) (%d-use pass pipeline) (%call "gpu_set_pipeline" pass pipeline)))
 
 (defun gpu-bind (pass buffer index &key (stage :vertex))
   "BUFFER at INDEX for the vertex function, the fragment function, or :BOTH."
-  (%call "gpu_set_buffer" pass buffer index (ecase stage (:vertex 0) (:fragment 1) (:both 2))))
+  (let ((st (ecase stage (:vertex 0) (:fragment 1) (:both 2))))
+    (if (%darwin-p) (%d-bind pass buffer index st) (%call "gpu_set_buffer" pass buffer index st))))
 
 (defun gpu-draw (pass count &key (start 0) (primitive :triangles))
-  (%call "gpu_draw" pass (ecase primitive (:triangles 0) (:triangle-strip 1) (:lines 2) (:points 3)) start count))
+  (let ((p (ecase primitive (:triangles 0) (:triangle-strip 1) (:lines 2) (:points 3))))
+    (if (%darwin-p) (%d-draw pass p start count) (%call "gpu_draw" pass p start count))))
 
 ;;; ---- 3D ------------------------------------------------------------------------------------------------------
 
@@ -134,31 +572,41 @@
 
 (defun gpu-view-size (view)
   "VIEW's drawable size in pixels: (values width height), 0 0 before it is on the screen."
-  (let ((s (%call "gpu_view_size" view)))
-    (values (floor s 65536) (mod s 65536))))
+  (if (%darwin-p)
+      (%d-view-size view)
+      (let ((s (%call "gpu_view_size" view)))
+        (values (floor s 65536) (mod s 65536)))))
 
 (defun gpu-depth (pass mode)
-  (%call "gpu_set_depth" pass (ecase mode (:none 0) (:test-and-write 1) (:test 2))))
+  (let ((m (ecase mode (:none 0) (:test-and-write 1) (:test 2))))
+    (if (%darwin-p) (%d-depth pass m) (%call "gpu_set_depth" pass m))))
 
 (defun gpu-cull (pass mode)
-  (%call "gpu_set_cull" pass (ecase mode (:none 0) (:back 1) (:front 2))))
+  (let ((m (ecase mode (:none 0) (:back 1) (:front 2))))
+    (if (%darwin-p) (%d-cull pass m) (%call "gpu_set_cull" pass m))))
 
 (defun gpu-constants (pass data index &key (stage :both))
   "DATA (a single-float vector, at most 4 KB) as constants at INDEX for the draws that follow: copied now, so the
    next draw's may differ (a model matrix each)."
-  (multiple-value-bind (a n) (%data data)
-    (%call "gpu_set_bytes" pass a n index (%stage stage))))
+  (if (%darwin-p)
+      (%d-constants pass data index (%stage stage))
+      (multiple-value-bind (a n) (%data data)
+        (%call "gpu_set_bytes" pass a n index (%stage stage)))))
 
 (defun gpu-texture (rgba width height)
   "An RGBA8 texture of WIDTH x HEIGHT pixels from RGBA (an (unsigned-byte 8) vector, 4 bytes a pixel), with its
    smaller levels made; NIL if it cannot be."
   (assert (>= (length rgba) (* 4 width height)))
-  (let ((h (%call "gpu_texture_new" (kiln-swift::%addr rgba) width height)))
-    (and (plusp h) h)))
+  (if (%darwin-p)
+      (%d-texture (coerce rgba '(simple-array (unsigned-byte 8) (*))) width height)
+      (let ((h (%call "gpu_texture_new" (kiln-swift::%addr rgba) width height)))
+        (and (plusp h) h))))
 
 (defun gpu-bind-texture (pass texture index &key (stage :fragment))
   "TEXTURE at INDEX, and the sampler (linear, mipmapped, repeating) at the same index."
-  (%call "gpu_set_texture" pass texture index (%stage stage)))
+  (if (%darwin-p)
+      (%d-bind-texture pass texture index (%stage stage))
+      (%call "gpu_set_texture" pass texture index (%stage stage))))
 
 (defun gpu-indices (indices)
   "An index buffer of INDICES (a list or vector of integers below 65536), as 16-bit indices."
@@ -171,9 +619,11 @@
 
 (defun gpu-draw-indexed (pass indices count &key (first 0) (primitive :triangles))
   "Draw COUNT of the 16-bit INDICES (a GPU-INDICES buffer) from FIRST."
-  (%call "gpu_draw_indexed" pass (ecase primitive (:triangles 0) (:triangle-strip 1) (:lines 2) (:points 3))
-         indices count first 0))
+  (let ((p (ecase primitive (:triangles 0) (:triangle-strip 1) (:lines 2) (:points 3))))
+    (if (%darwin-p)
+        (%d-draw-indexed pass p indices count first)
+        (%call "gpu_draw_indexed" pass p indices count first 0))))
 
 (defun gpu-print (view)
   "VIEW's next frame, copied out of the GPU, to the system's print panel."
-  (%call "gpu_view_print" view))
+  (if (%darwin-p) (progn (setf (gview-print view) t) 1) (%call "gpu_view_print" view)))
