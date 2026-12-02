@@ -63,13 +63,26 @@
       (setf w (+ w (ash (aref f (+ off i)) (* 8 i)))))))
 
 (defun swift-call (name &rest args)
-  "Call the Swift function NAME with ARGS (at most six words); the word it returns."
+  "Call the Swift function NAME with ARGS (at most six words); the word it returns.  An argument that is an octet
+   vector is passed as the address of its bytes.
+
+   PASS THE VECTOR, NOT (%ADDR VECTOR), for anything Swift reads or writes.  An address taken before the call is
+   stale if the call's own allocation (its frame, below) sets off a collection that moves the vector, and Swift then
+   writes into whatever is there now.  Here the addresses are taken after the last allocation before the call, so
+   nothing can move in between.  (Found on a decoding worker, whose 16 MB heap is collected every few hundred
+   pictures: video stopped at the first collection, every time, and at 720p the heap was wrecked.)"
   (when (> (length args) 6) (error "swift-call: at most six arguments, not ~D" (length args)))
   (let ((f (make-array *frame-bytes* :element-type '(unsigned-byte 8) :initial-element 0)))
     (loop for c across name for i from *name-at*
           do (setf (aref f i) (logand (char-code c) #xff)))
     (%put-word f 0 (length args))
-    (loop for a in args for i from 0 do (%put-word f (+ 8 (* 8 i)) (or a 0)))
+    ;; FROM HERE TO THE CALL, NOTHING ALLOCATES: the vectors' addresses hold until Swift has returned
+    (loop for a in args for i from 0
+          do (%put-word f (+ 8 (* 8 i))
+                        (typecase a
+                          (null 0)
+                          ((simple-array (unsigned-byte 8) (*)) (%addr a))
+                          (t a))))
     (let ((rc (cl-user::%kiln-sys 1060 (%addr f) 0 0)))
       (when (< rc 0) (error "swift-call: no Swift function named ~A" name))
       (%get-word f 64))))
