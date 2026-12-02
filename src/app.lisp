@@ -849,6 +849,23 @@
                      (%kiln-set-places lib)
                      (funcall (find-symbol "LIBRARY-OPEN" "WARP-MEDIA") lib dir))))))))
 
+(defun %kiln-open-with (what desk)
+  "A file or folder opened with the app (Files' Open In, a share sheet's Copy To), or a modus:// link: Media comes
+   forward, a folder is opened in it, and a file's folder is opened there and the file played if Media plays it.
+   The phone's half of what the Mac's desk does (kiln's boot/mac-desk.lisp)."
+  (format t "~&kiln: opened ~A~%" what)
+  (let* ((sym (find-symbol "*MEDIA-LIBRARY*" "GLASS.DESK"))
+         (lib (and sym (boundp sym) (symbol-value sym))))
+    (when (and lib (plusp (length what)) (char= (char what 0) #\/))
+      (when (fboundp '%kiln-actions-app) (%kiln-desk-open desk "Media"))
+      (let ((dir (uiop:directory-exists-p what)))
+        (cond (dir (funcall (find-symbol "LIBRARY-OPEN" "WARP-MEDIA") lib dir))
+              ((probe-file what)
+               (funcall (find-symbol "LIBRARY-OPEN" "WARP-MEDIA") lib (directory-namestring what))
+               (when (funcall (find-symbol "PLAYABLE-P" "WARP-MEDIA") what)
+                 (funcall (find-symbol "PLAY-PATH" "WARP-MEDIA")
+                          (funcall (find-symbol "LIBRARY-PLAYER" "WARP-MEDIA") lib) (probe-file what)))))))))
+
 (defun %kiln-media-dir (bundle)
   "Where Media plays from: Documents/media/, which the Files app shows as On My iPhone > the app >
    media, and where the + picker puts what it brings in (iCloud Drive and the rest); the bundle's
@@ -1143,6 +1160,12 @@
     ;; KILN_AUTOPLAY=FILE: play one of the films at launch (devicectl / simctl pass it), as :AUTOPLAY does
     (let ((a (modus-int::%cli-getenv "KILN_AUTOPLAY")))
       (when (and a (> (length a) 0) (not autoplay)) (setq autoplay a)))
+    ;; WHAT IS OPENED WITH THE APP (an OPENED event from the host), to Media -- unless the host's own desk already
+    ;; listens for it, as the Mac's does
+    (let ((on (find-symbol "ON-EVENT" "KILN-SWIFT")) (handlers (find-symbol "*HANDLERS*" "KILN-SWIFT")))
+      (when (and media on handlers (boundp handlers)
+                 (not (gethash (list :opened 0) (symbol-value handlers))))
+        (funcall on :opened 0 (lambda (what h) (declare (ignore h)) (%kiln-open-with what desk)))))
     (when (and media autoplay)
       (let ((path (concatenate 'string dir "media/" autoplay)))
         (if (probe-file path)

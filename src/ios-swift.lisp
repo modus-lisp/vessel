@@ -552,14 +552,29 @@
 (defun on-tap (handle fn)
   (on-event :tap handle fn))
 
+(defun %next-opened ()
+  "The oldest file or link opened with the app, from the host itself (pseudo-syscall 1009: a file's path, or a link
+   as it is), or NIL.  A host without the call (the Mac's, whose OPENED events come from its Swift) answers ENOSYS."
+  (let ((n (cl-user::%kiln-sys 1009 0 0 0)))
+    (when (plusp n)
+      (let ((b (make-array n :element-type '(unsigned-byte 8) :initial-element 0)))
+        (when (= n (cl-user::%kiln-sys 1009 (%addr b) n 0))     ; nothing allocates between the address and the call
+          (seal:utf8-decode b))))))
+
+(defun %deliver (kind handle value)
+  (let ((fn (gethash (list kind handle) *handlers*)))
+    (when fn
+      (handler-case (funcall fn value handle)
+        (serious-condition (e)
+          (format t "~&event handler ~A ~A: ~A~%" kind handle e))))))
+
 (defun swift-pump ()
-  "Each frame: the native events, delivered (a few at a time, so a frame is never long)."
+  "Each frame: the native events, delivered (a few at a time, so a frame is never long), and what was opened with the
+   app, as an OPENED event (handle 0) the way the Mac's Swift sends it."
   (loop repeat 16
         do (let ((event (%next-event)))
              (unless event (return))
              (destructuring-bind (kind handle &optional value) event
-               (let ((fn (gethash (list kind handle) *handlers*)))
-                 (when fn
-                   (handler-case (funcall fn value handle)
-                     (serious-condition (e)
-                       (format t "~&event handler ~A ~A: ~A~%" kind handle e)))))))))
+               (%deliver kind handle value))))
+  (let ((what (%next-opened)))
+    (when what (%deliver :opened 0 what))))
