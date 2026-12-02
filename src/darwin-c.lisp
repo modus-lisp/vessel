@@ -267,13 +267,20 @@
   (multiple-value-bind (sync queue c-call) (%main-words)
     (when (zerop c-call) (error "c: this host has no MODUS_C_CALL"))
     (multiple-value-bind (r vectors) (%record fn return args)
-      (let ((outer (make-array +record-bytes+ :element-type '(unsigned-byte 8) :initial-element 0)))
-        (%put-word outer 0 sync) (%put-word outer 8 queue) (%put-word outer 24 c-call)
-        ;; FROM HERE TO THE CALL, NOTHING ALLOCATES
-        (%addresses r vectors)
-        (%put-word outer 16 (%addr r))
-        (modus-int::syscall6 1041 (%addr outer) 0 0 0 0 0)
-        (%result r return)))))
+      (let ((outer (make-array +record-bytes+ :element-type '(unsigned-byte 8) :initial-element 0))
+            (place (if (consp return) (c-alloc 128) 0)))        ; (:struct-doubles n): returned in memory, here
+        (unwind-protect
+             (progn
+               (%put-word outer 0 sync) (%put-word outer 8 queue) (%put-word outer 24 c-call)
+               (unless (zerop place) (%put-word r 208 place))
+               ;; FROM HERE TO THE CALL, NOTHING ALLOCATES
+               (%addresses r vectors)
+               (%put-word outer 16 (%addr r))
+               (modus-int::syscall6 1041 (%addr outer) 0 0 0 0 0)
+               (if (consp return)
+                   (loop for i below (second return) collect (%bits-double (c-ref place (* 8 i))))
+                   (%result r return)))
+          (unless (zerop place) (c-free place)))))))
 
 (defun %same-process ()
   "Note where dlsym is: a cell found in another process (a saved world, started) no longer matches."
@@ -521,8 +528,19 @@
 
 ;;; ------------------------------------------------------------------ the app's views
 
+(defvar *root-view* (make-array 2 :initial-element 0) "UI-ROOT-VIEW's answer and the process it was found in")
+
 (defun ui-root-view ()
-  "The view the UI's components go into: the Mac's window view, the phone's key window's root view."
+  "The view the UI's components go into: the Mac's window view, the phone's key window's root view.  Kept for the
+   process (it is the app's for its life): finding it is six calls on the main thread."
+  (let ((here (svref *process* 0)) (cell *root-view*))
+    (if (and (plusp here) (plusp (svref cell 0)) (= (svref cell 1) here))
+        (svref cell 0)
+        (let ((root (%find-root-view)))
+          (when (and (plusp here) (plusp root)) (setf (svref cell 1) here (svref cell 0) root))
+          root))))
+
+(defun %find-root-view ()
   (if (zerop (objc-class "UIApplication"))
       (c-call "modus_mac_root_view" :pointer)
       ;; each answer RETAINED where it was given: the main queue lets its autoreleased objects go block by block

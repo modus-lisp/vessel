@@ -103,13 +103,24 @@
 
 (defun %view (h) (first (gethash h *views*)))
 (defun %kind (h) (second (gethash h *views*)))
+(defvar *alerts* (make-hash-table) "an alert's handle: its UIAlertController (retained)")
+(defvar *alert-actions* (make-hash-table) "a UIAlertAction: (alert-handle . index)")
+(defvar *alert-block* (make-array 1 :initial-element 0) "every alert button's handler, recording which was tapped")
+(defvar *alert-reader* (kiln-c:make-ring-reader))
+
+(defun %mint ()
+  "A new handle, for something that is not a view (an alert)."
+  (let ((h (svref *next* 0))) (setf (svref *next* 0) (1+ h)) h))
+
 (defun %mine-p (h) (and (integerp h) (>= h +first-handle+)))
 
 (defun %target ()
   (when (zerop (svref *target* 0))
     (let ((cls (kiln-c:objc-define-recorder-class
                 "ModusUITarget" nil
-                (mapcar (lambda (s) (cons s "v@:@")) '("tap:" "switch:" "slider:" "select:" "step:" "text:")))))
+                (append (mapcar (lambda (s) (cons s "v@:@")) '("tap:" "switch:" "slider:" "select:" "step:" "text:"
+                                                                "page:" "date:" "textViewDidChange:"))
+                        '(("tabBar:didSelectItem:" . "v@:@@") ("searchBar:textDidChange:" . "v@:@@"))))))
       (setf (svref *target* 0) (kiln-c:objc-recorder cls 256))
       (kiln-swift:add-poller '%poll)))
   (svref *target* 0))
@@ -134,8 +145,19 @@
                 ((string= name "slider:") (deliver :slider (float (kiln-c:objc-send sender "value" :float) 1d0)))
                 ((string= name "select:") (deliver :select (kiln-c:objc-send sender "selectedSegmentIndex" :s64)))
                 ((string= name "step:") (deliver :step (kiln-c:objc-send sender "value" :double)))
-                ((string= name "text:") (deliver :text)))))
+                ((or (string= name "text:") (string= name "textViewDidChange:") (string= name "searchBar:textDidChange:"))
+                 (deliver :text))
+                ((string= name "page:") (deliver :page (kiln-c:objc-send sender "currentPage" :s64)))
+                ((string= name "date:")
+                 (let ((date (kiln-c:objc-send sender "date" :pointer)))
+                   (deliver :date (kiln-c:objc-send date "timeIntervalSince1970" :double))))
+                ((string= name "tabBar:didSelectItem:") (deliver :select (kiln-c:objc-send (fourth call) "tag" :s64))))))
       (kiln-c:objc-release-recorded call)))
+  ;; an alert's buttons: one block for all of them, x1 the UIAlertAction tapped
+  (unless (zerop (svref *alert-block* 0))
+    (dolist (call (kiln-c:c-ring-take (kiln-c:c-block-ring (svref *alert-block* 0)) *alert-reader*))
+      (let ((where (gethash (second call) *alert-actions*)))
+        (when where (kiln-swift::%deliver :alert (car where) (cdr where))))))
   nil)
 
 ;;; ---- the components -----------------------------------------------------------------------------------------------
@@ -311,7 +333,7 @@
         (with-objects ((s (%string (%text p n))))
           (case (%kind h)
             (:button (main v "setTitle:forState:" :void s 0))
-            ((:label :text-field) (main v "setText:" :void s))))
+            ((:label :text-field :text-view :search) (main v "setText:" :void s))))
         0)))
 
 (defui "ui_set_value" (h value)
@@ -323,13 +345,17 @@
           (:spinner (main v (if (zerop value) "stopAnimating" "startAnimating") :void))
           (:switch (main v "setOn:" :void (if (zerop value) 0 1)))
           (:slider (main v "setValue:" :void (float value 1.0)))
-          (:stepper (main v "setValue:" :void (float value 1d0))))
+          (:stepper (main v "setValue:" :void (float value 1d0)))
+          (:page (main v "setCurrentPage:" :void value))
+          (:date (with-objects ((date (main (kiln-c:objc-class "NSDate") "dateWithTimeIntervalSince1970:" :retained
+                                            (float value 1d0))))
+                   (main v "setDate:" :void date))))
         0)))
 
 (defui "ui_text_value" (h buf cap)
   (if (not (%mine-p h))
       (funcall *swift-call* "ui_text_value" h buf cap)
-      (let* ((s (if (member (%kind h) '(:label :text-field))
+      (let* ((s (if (member (%kind h) '(:label :text-field :text-view :search))
                     (let ((ns (main (%view h) "text" :retained)))
                       (prog1 (if (zerop ns) "" (kiln-c:c-string (kiln-c:objc-send ns "UTF8String" :pointer)))
                         (kiln-c:objc-release ns)))
@@ -341,6 +367,129 @@
 (defui "ui_set_frame" (h x y w hh)
   (let ((v (or (and (%mine-p h) (%view h)) (%gpu-view h))))
     (if v (progn (%frame v x y w hh) 0) (funcall *swift-call* "ui_set_frame" h x y w hh))))
+
+(defun %dark (v) (main v "setOverrideUserInterfaceStyle:" :void 2))          ; UIUserInterfaceStyleDark
+
+(defun %gray (white) (main (kiln-c:objc-class "UIColor") "colorWithWhite:alpha:" :retained (float white 1d0) 1d0))
+
+(defui "ui_text_view_new" (p n x y w h)
+  (let ((v (%new "UITextView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+    (with-objects ((s (%string (%text p n))) (white (%white)) (back (%gray 0.12))
+                   (font (main (kiln-c:objc-class "UIFont") "systemFontOfSize:" :retained 18d0)))
+      (main v "setText:" :void s)
+      (main v "setFont:" :void font)
+      (main v "setTextColor:" :void white)
+      (main v "setBackgroundColor:" :void back))
+    (main (main v "layer" :pointer) "setCornerRadius:" :void 8d0)
+    (main v "setDelegate:" :void (%target))                                   ; textViewDidChange: -> :text
+    (%adopt v :text-view)))
+
+(defui "ui_page_new" (pages current x y)
+  (let ((v (%new "UIPageControl")))
+    (main v "setNumberOfPages:" :void pages)
+    (main v "setCurrentPage:" :void current)
+    (with-objects ((dim (%gray 0.35)) (white (%white)))
+      (main v "setPageIndicatorTintColor:" :void dim)
+      (main v "setCurrentPageIndicatorTintColor:" :void white))
+    (%frame v x y 0 0)
+    (main v "sizeToFit" :void)
+    (%on v "page:" +value-changed+)
+    (%adopt v :page)))
+
+(defui "ui_date_new" (seconds x y)
+  (if (%tv-p)
+      0                                                                       ; a TV has none: no view, nothing shown
+      (let ((v (%new "UIDatePicker")))
+        (main v "setDatePickerMode:" :void 1)                                  ; date
+        (main v "setPreferredDatePickerStyle:" :void 1)                        ; compact
+        (%dark v)
+        (with-objects ((date (main (kiln-c:objc-class "NSDate") "dateWithTimeIntervalSince1970:" :retained
+                                   (float seconds 1d0))))
+          (main v "setDate:" :void date))
+        (%frame v x y 0 0)
+        (main v "sizeToFit" :void)
+        (%on v "date:" +value-changed+)
+        (%adopt v :date))))
+
+(defui "ui_tab_bar_new" (p n x y w h)
+  (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+         (v (%new "UITabBar" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0)))
+         (items (main (kiln-c:objc-class "NSMutableArray") "array" :retained)))
+    (loop for title in titles for i from 0
+          do (with-objects ((s (%string title)))
+               (with-objects ((item (%new "UITabBarItem" "initWithTitle:image:tag:" s 0 i)))
+                 (main items "addObject:" :void item))))
+    (main v "setItems:" :void items)
+    (kiln-c:objc-release items)
+    (when titles
+      (with-objects ((all (main v "items" :retained)))
+        (main v "setSelectedItem:" :void (main all "firstObject" :pointer))))
+    (with-objects ((white (%white)) (back (%gray 0.12)) (light (%gray (/ 2d0 3))))   ; lightGray is white 2/3
+      (main v "setTintColor:" :void white)
+      (main v "setBarTintColor:" :void back)
+      (main v "setUnselectedItemTintColor:" :void light))
+    (main v "setDelegate:" :void (%target))                                   ; tabBar:didSelectItem: -> :select
+    (%adopt v :tab-bar)))
+
+(defui "ui_search_bar_new" (p n x y w h)
+  (if (%tv-p)
+      0
+      (let ((v (%new "UISearchBar" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+        (with-objects ((s (%string (%text p n))) (white (%white)))
+          (main v "setPlaceholder:" :void s)
+          (main v "setTintColor:" :void white)
+          (main (main v "searchTextField" :pointer) "setTextColor:" :void white))
+        (main v "setSearchBarStyle:" :void 2)                                   ; minimal
+        (main v "setDelegate:" :void (%target))                                 ; searchBar:textDidChange: -> :text
+        (%adopt v :search))))
+
+;;; Alerts: a UIAlertController, not a view -- its handle only here (*ALERTS*); each button's handler one shared block
+;;; that records the UIAlertAction tapped, read by %POLL into (:alert alert-handle index).
+
+(defui "ui_alert_new" (tp tn mp mn sheet)
+  (with-objects ((title (%string (%text tp tn))) (message (%string (%text mp mn))))
+    (let ((alert (main (kiln-c:objc-class "UIAlertController") "alertControllerWithTitle:message:preferredStyle:"
+                       :retained title message (if (zerop sheet) 1 0)))   ; UIAlertControllerStyleAlert 1, ActionSheet 0
+          (h (%mint)))
+      (setf (gethash h *alerts*) alert)
+      h)))
+
+(defun %alert-block ()
+  (when (zerop (svref *alert-block* 0))
+    (setf (svref *alert-block* 0) (kiln-c:c-block 64))
+    (%target))                                                                 ; and %POLL running, which reads it
+  (svref *alert-block* 0))
+
+(defui "ui_alert_action" (h p n)
+  (let ((alert (gethash h *alerts*)))
+    (if (null alert)
+        (funcall *swift-call* "ui_alert_action" h p n)
+        (with-objects ((title (%string (%text p n))) (actions (main alert "actions" :retained)))
+          (let ((index (main actions "count" :u64))
+                (action (main (kiln-c:objc-class "UIAlertAction") "actionWithTitle:style:handler:" :retained
+                              title 0 (%alert-block))))                       ; UIAlertActionStyleDefault
+            (setf (gethash action *alert-actions*) (cons h index))
+            (main alert "addAction:" :void action)
+            (kiln-c:objc-release action)                                       ; the alert holds it; the key stays valid
+            0)))))
+
+(defui "ui_alert_present" (h)
+  (let ((alert (gethash h *alerts*)) (root (kiln-c:ui-root-view)))
+    (cond ((null alert) (funcall *swift-call* "ui_alert_present" h))
+          ((zerop root) 0)
+          (t (with-objects ((window (main root "window" :retained)))
+               (let ((controller (if (zerop window) 0 (main window "rootViewController" :pointer))))
+                 (if (zerop controller)
+                     0
+                     (let ((popover (main alert "popoverPresentationController" :pointer)))
+                       ;; an action sheet on an iPad is a popover: anchored mid-screen, without an arrow
+                       (unless (zerop popover)
+                         (multiple-value-bind (bx by bw bh) (main root "bounds" :doubles)       ; a CGRect: d0..d3
+                           (main popover "setSourceView:" :void root)
+                           (main popover "setSourceRect:" :void (+ bx (/ bw 2)) (+ by (/ bh 2)) 1d0 1d0)
+                           (main popover "setPermittedArrowDirections:" :void 0)))
+                       (main controller "presentViewController:animated:completion:" :void alert 1 0)
+                       1))))))))
 
 (defui "ui_remove" (h)
   (cond
