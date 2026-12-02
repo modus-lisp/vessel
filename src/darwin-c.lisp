@@ -13,7 +13,13 @@
 ;;;; octet vector (passed as the address of its first byte), (VECTOR . OFFSET) (the address of its byte OFFSET),
 ;;;; or a DOUBLE-FLOAT / SINGLE-FLOAT (a floating-point register).  Up to eight of each kind go in registers, in order; integers past the eighth go on the stack.
 ;;;; RETURN is :VOID, :POINTER / :U64, :S64, :S32 (an OSStatus), :U32, :U8 (a Boolean), :BOOL (true or false),
-;;;; or :DOUBLE.
+;;;; :DOUBLE, or a struct: :DOUBLES (up to four doubles -- a CGRect, a CLLocationCoordinate2D -- as four values) or
+;;;; :PAIR (up to 16 bytes of integers, as two values).
+;;;;
+;;;;   (c-call-main ...)                              the same, made on the main thread (UIKit, AppKit)
+;;;;   (objc-class "CLLocationManager")  (objc-sel "startUpdatingLocation")
+;;;;   (objc-send obj "setDesiredAccuracy:" :void 100d0)   a message: objc_msgSend, by C-CALL
+;;;;   (objc-send-main ...)  (with-autorelease-pool () ...)
 ;;;;
 ;;;; AN OCTET VECTOR'S ADDRESS HOLDS FOR THE CALL.  It is taken after the call's own record is made, and nothing
 ;;;; allocates from there to the call, and a thread inside a C call reaches no safepoint, so no collection moves
@@ -35,12 +41,13 @@
 
 (defpackage #:kiln-c
   (:use #:cl)
-  (:export #:c-library #:c-symbol #:c-call #:c-alloc #:c-free #:c-ref #:c-set #:c-ref-u32 #:c-ref-u8
-           #:c-copy-out #:c-copy-in #:c-string #:c-variable))
+  (:export #:c-library #:c-symbol #:c-call #:c-call-main #:c-alloc #:c-free #:c-ref #:c-set #:c-ref-u32 #:c-ref-u8
+           #:c-copy-out #:c-copy-in #:c-string #:c-variable
+           #:objc-class #:objc-sel #:objc-send #:objc-send-main #:objc-string #:with-autorelease-pool))
 
 (in-package #:kiln-c)
 
-(defconstant +record-bytes+ 224)
+(defconstant +record-bytes+ 256)
 
 (defun %addr (array)
   (+ (modus-int::%gc-word-of array (modus-int::%conv-addr #x100050A0)) 7))
@@ -112,7 +119,9 @@
 
 ;;; ------------------------------------------------------------------ the call
 
-(defun %call (fn return args)
+(defun %record (fn return args)
+  "A C-CALL record for FN with ARGS: (values record vectors), VECTORS the octet-vector arguments still to be given
+   their addresses, as (offset . vector-or-(vector . offset))."
   (unless (and (integerp fn) (plusp fn)) (error "c: no function to call (~s)" fn))
   (let ((r (make-array +record-bytes+ :element-type '(unsigned-byte 8) :initial-element 0))
         (xi 0) (di 0) (si 0) (vectors '()))
@@ -134,33 +143,87 @@
            (cond ((< xi 8) (%put-word r (+ 8 (* 8 xi)) w) (incf xi))
                  ((< si 8) (%put-word r (+ 136 (* 8 si)) w) (incf si))
                  (t (error "c: more than sixteen integer arguments")))))))
-    (when (eq return :double) (%put-word r 200 1))
+    (when (member return '(:double :doubles)) (%put-word r 200 1))
+    (values r vectors)))
+
+(defun %addresses (r vectors)
+  "Give R's octet-vector arguments their addresses.  Allocates nothing: call it last before the call."
+  (dolist (v vectors)
+    (let ((a (cdr v)))
+      (%put-word r (car v) (if (consp a) (+ (%addr (car a)) (cdr a)) (%addr a))))))
+
+(defun %result (r return)
+  (let ((w (%get-word r (if (eq return :double) 216 208))))   ; x0, or d0
+    (ecase return
+      (:void nil)
+      ((:pointer :u64) w)
+      (:s64 (if (logbitp 63 w) (- w (ash 1 64)) w))
+      (:s32 (let ((v (ldb (byte 32 0) w))) (if (logbitp 31 v) (- v (ash 1 32)) v)))
+      (:u32 (ldb (byte 32 0) w))
+      (:u8 (ldb (byte 8 0) w))
+      (:bool (/= 0 (ldb (byte 8 0) w)))
+      (:double (%bits-double w))
+      (:doubles (values (%bits-double (%get-word r 216)) (%bits-double (%get-word r 224))
+                        (%bits-double (%get-word r 232)) (%bits-double (%get-word r 240))))
+      (:pair (values w (%get-word r 248))))))
+
+(defun %call (fn return args)
+  (multiple-value-bind (r vectors) (%record fn return args)
     ;; FROM HERE TO THE CALL, NOTHING ALLOCATES: the vectors' addresses hold until C returns
-    (dolist (v vectors)
-      (let ((a (cdr v)))
-        (%put-word r (car v) (if (consp a) (+ (%addr (car a)) (cdr a)) (%addr a)))))
+    (%addresses r vectors)
     (modus-int::syscall6 1041 (%addr r) 0 0 0 0 0)
-    (let ((w (%get-word r (if (eq return :double) 216 208))))   ; x0, or d0
-      (ecase return
-        (:void nil)
-        ((:pointer :u64) w)
-        (:s64 (if (logbitp 63 w) (- w (ash 1 64)) w))
-        (:s32 (let ((v (ldb (byte 32 0) w))) (if (logbitp 31 v) (- v (ash 1 32)) v)))
-        (:u32 (ldb (byte 32 0) w))
-        (:u8 (ldb (byte 8 0) w))
-        (:bool (/= 0 (ldb (byte 8 0) w)))
-        (:double (%bits-double w))))))
+    (%result r return)))
 
 (defun %call-named (name cell return args)
   (let ((fn (%address name cell)))
     (when (zerop fn) (error "c: no C function named ~a" name))
     (%call fn return args)))
 
+(defun %call-named-main (name cell return args)
+  (let ((fn (%address name cell)))
+    (when (zerop fn) (error "c: no C function named ~a" name))
+    (%call-main fn return args)))
+
 (defmacro c-call (fn return &rest args)
   "Call the C function FN (a literal name, or an address) with ARGS; its result as RETURN says."
   (if (stringp fn)
       `(%call-named ,fn ,(make-array 2 :initial-element 0) ,return (list ,@args))
       `(%call ,fn ,return (list ,@args))))
+
+(defmacro c-call-main (fn return &rest args)
+  "C-CALL on the main thread (dispatch_sync_f), this one waiting."
+  (if (stringp fn)
+      `(%call-named-main ,fn ,(make-array 2 :initial-element 0) ,return (list ,@args))
+      `(%call-main ,fn ,return (list ,@args))))
+
+;;; ON THE MAIN THREAD.  The host's MODUS_C_CALL is C-CALL as a void (*)(void *); dispatch_sync_f runs it with the
+;;; record on the main queue while this thread waits inside that C call -- which reaches no safepoint, so the
+;;; records and the vectors stay where they are.  For what must happen there: UIKit and AppKit, an object whose
+;;; callbacks come on the thread that made it (a CLLocationManager).  On the main thread already, it is a plain call.
+
+(defvar *main* (make-array 3 :initial-element 0) "dispatch_sync_f, the main queue, MODUS_C_CALL: (fixnums)")
+
+(defun %main-words ()
+  (unless (and (plusp (svref *main* 2)) (= (svref *main* 0) (%lookup "dispatch_sync_f")))
+    (setf (svref *main* 0) (%lookup "dispatch_sync_f")
+          (svref *main* 1) (%lookup "_dispatch_main_q")    ; dispatch_get_main_queue() is its address
+          (svref *main* 2) (%lookup "modus_c_call")))
+  (values (svref *main* 0) (svref *main* 1) (svref *main* 2)))
+
+(defun %call-main (fn return args)
+  ;; already there (the CLI's image runs on the process's main thread): dispatch_sync onto the queue it is on traps
+  (when (= 1 (c-call "pthread_main_np" :s32))
+    (return-from %call-main (%call fn return args)))
+  (multiple-value-bind (sync queue c-call) (%main-words)
+    (when (zerop c-call) (error "c: this host has no MODUS_C_CALL"))
+    (multiple-value-bind (r vectors) (%record fn return args)
+      (let ((outer (make-array +record-bytes+ :element-type '(unsigned-byte 8) :initial-element 0)))
+        (%put-word outer 0 sync) (%put-word outer 8 queue) (%put-word outer 24 c-call)
+        ;; FROM HERE TO THE CALL, NOTHING ALLOCATES
+        (%addresses r vectors)
+        (%put-word outer 16 (%addr r))
+        (modus-int::syscall6 1041 (%addr outer) 0 0 0 0 0)
+        (%result r return)))))
 
 (defun %same-process ()
   "Note where dlsym is: a cell found in another process (a saved world, started) no longer matches."
@@ -223,3 +286,29 @@
            (b (make-array n :element-type '(unsigned-byte 8))))
       (c-copy-out p b)
       (seal:utf8-decode b))))
+
+;;; ------------------------------------------------------------------ Objective-C, by C-CALL
+
+(defun objc-class (name) "The class NAME, or 0." (c-call "objc_getClass" :pointer (%octets name)))
+(defun objc-sel (name) "The selector NAME (\"setDesiredAccuracy:\")." (c-call "sel_registerName" :pointer (%octets name)))
+
+(defmacro objc-send (object selector return &rest args)
+  "Send OBJECT the message SELECTOR (a string) with ARGS: objc_msgSend called as the method's own C function, which
+   on arm64 is what it is.  Its result as RETURN says (a C-CALL return kind)."
+  `(c-call "objc_msgSend" ,return ,object (objc-sel ,selector) ,@args))
+
+(defmacro objc-send-main (object selector return &rest args)
+  "OBJC-SEND on the main thread."
+  `(c-call-main "objc_msgSend" ,return ,object (objc-sel ,selector) ,@args))
+
+(defun objc-string (text)
+  "An NSString of TEXT, autoreleased: inside WITH-AUTORELEASE-POOL it goes at the pool's end; retain it to keep it."
+  (objc-send (objc-class "NSString") "stringWithUTF8String:" :pointer (%octets text)))
+
+(defmacro with-autorelease-pool (() &body body)
+  "BODY inside an autorelease pool: what it gets back autoreleased (most getters' objects) lives until the end, and
+   goes then -- off the main thread there is no pool otherwise, and such objects are never freed."
+  (let ((pool (gensym "POOL")))
+    `(let ((,pool (c-call "objc_autoreleasePoolPush" :pointer)))
+       (unwind-protect (progn ,@body)
+         (c-call "objc_autoreleasePoolPop" :void ,pool)))))

@@ -34,7 +34,7 @@
            #:ui-input-keys #:ui-gauge #:ui-crown #:ui-screen-height #:ui-screen-width
            #:ui-stack #:ui-scroll #:ui-image #:ui-add #:ui-list #:ui-list-set-data
            #:ui-set-text #:ui-set-value #:ui-text-value #:ui-set-frame #:ui-remove #:ui-tap #:ui-resign
-           #:on-event #:on-tap #:swift-pump))
+           #:on-event #:on-tap #:swift-pump #:add-poller))
 
 (in-package #:kiln-swift)
 
@@ -568,6 +568,15 @@
         (serious-condition (e)
           (format t "~&event handler ~A ~A: ~A~%" kind handle e))))))
 
+(defvar *pollers* '()
+  "Functions SWIFT-PUMP calls each frame, on the UI's thread, until each answers true -- for what a platform
+   tells by a state to look at rather than an event (a permission answered, say).")
+
+(defun add-poller (fn)
+  "Call FN each frame from SWIFT-PUMP until it returns true.  From the UI's thread."
+  (setf *pollers* (append *pollers* (list fn)))
+  (pushnew 'swift-pump cl-user::*kiln-frame-hooks*))
+
 (defun swift-pump ()
   "Each frame: the native events, delivered (a few at a time, so a frame is never long), and what was opened with the
    app, as an OPENED event (handle 0) the way the Mac's Swift sends it."
@@ -577,4 +586,9 @@
              (destructuring-bind (kind handle &optional value) event
                (%deliver kind handle value))))
   (let ((what (%next-opened)))
-    (when what (%deliver :opened 0 what))))
+    (when what (%deliver :opened 0 what)))
+  (when *pollers*
+    (setf *pollers* (remove-if (lambda (fn)
+                                 (handler-case (funcall fn)
+                                   (serious-condition (e) (format t "~&poller: ~A~%" e) t)))
+                               *pollers*))))

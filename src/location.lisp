@@ -1,5 +1,6 @@
-;;;; location.lisp -- where the device is, from Lisp, on the Mac and the phone.  The Swift side is modus's
-;;;; host/ios/swift/Location.swift (location_*).  Ask (saying first what for), start, then read the latest fix.
+;;;; location.lisp -- where the device is, from Lisp, on the Mac and the phone: CoreLocation called from here
+;;;; (darwin-c.lisp), and win-host.lisp's location_* on Windows.  Ask (saying first what for), start, then read the
+;;;; latest fix.
 ;;;;
 ;;;;   (location-permission)            :not-asked :allowed :refused
 ;;;;   (location-ask fn)                the system's question (once); FN gets T or NIL as answered
@@ -15,25 +16,78 @@
 
 (in-package #:kiln-location)
 
+;;; ON APPLE'S SYSTEMS, CoreLocation from here (darwin-c.lisp: C-CALL and objc_msgSend): a CLLocationManager made on
+;;; the main thread, its state read when asked -- the latest fix is its LOCATION, the answer to the question its
+;;; AUTHORIZATIONSTATUS -- so no delegate and no native code.  Elsewhere (Windows: win-host.lisp answers the same
+;;; names) the host's location_* calls, by SWIFT-CALL, as before.
+
+(defun %darwin-p ()
+  (let ((sym (find-symbol "C-SYMBOL" "KILN-C"))) (and sym (funcall sym "objc_msgSend") t)))
+
+(defvar *manager* (make-array 1 :initial-element 0) "the CLLocationManager (retained): an address")
+
+(defun %manager ()
+  (if (plusp (svref *manager* 0))
+      (svref *manager* 0)
+      (progn
+        (kiln-c:c-library "/System/Library/Frameworks/CoreLocation.framework/CoreLocation")
+        (let ((m (kiln-c:objc-send-main (kiln-c:objc-send (kiln-c:objc-class "CLLocationManager") "alloc" :pointer)
+                                        "init" :pointer)))
+          (kiln-c:objc-send-main m "setDesiredAccuracy:" :void 100d0)   ; kCLLocationAccuracyHundredMeters
+          (setf (svref *manager* 0) m)))))
+
+(defun %darwin-permission ()
+  ;; CLAuthorizationStatus: 0 not determined, 1 restricted, 2 denied, 3 always, 4 when in use
+  (let ((st (kiln-c:objc-send (%manager) "authorizationStatus" :s32)))
+    (cond ((= st 0) 0)
+          ((member st '(1 2)) 2)
+          ((kiln-c:objc-send (kiln-c:objc-class "CLLocationManager") "locationServicesEnabled" :bool) 1)
+          (t 2))))
+
 (defun %call (name &rest args) (apply #'kiln-swift:swift-call name args))
 
 (defun location-permission ()
-  (case (%call "location_permission") (0 :not-asked) (1 :allowed) (t :refused)))
+  (case (if (%darwin-p) (%darwin-permission) (%call "location_permission")) (0 :not-asked) (1 :allowed) (t :refused)))
 
 (defun location-ask (fn)
   "Ask the system for the device's location; FN gets T if allowed, NIL if not."
-  (kiln-swift:on-event :locationask 0 (lambda (ok h) (declare (ignore h)) (funcall fn (eql ok 1))))
-  (%call "location_ask"))
+  (if (not (%darwin-p))
+      (progn
+        (kiln-swift:on-event :locationask 0 (lambda (ok h) (declare (ignore h)) (funcall fn (eql ok 1))))
+        (%call "location_ask"))
+      (let ((now (%darwin-permission)))
+        (if (/= now 0)
+            (funcall fn (= now 1))                  ; answered before: say so at once
+            (progn
+              ;; a Mac asks once, for always; a phone for while in use
+              (kiln-c:objc-send-main (%manager) (if (zerop (kiln-c:objc-class "UIApplication"))
+                                                    "requestAlwaysAuthorization"
+                                                    "requestWhenInUseAuthorization")
+                                     :void)
+              (kiln-swift:add-poller (lambda ()
+                                       (let ((p (%darwin-permission)))
+                                         (when (/= p 0) (funcall fn (= p 1)) t)))))))))
 
-(defun location-start () (%call "location_start"))
-(defun location-stop () (%call "location_stop"))
+(defun location-start ()
+  (if (%darwin-p) (kiln-c:objc-send-main (%manager) "startUpdatingLocation" :void) (%call "location_start")))
+
+(defun location-stop ()
+  (if (%darwin-p) (kiln-c:objc-send-main (%manager) "stopUpdatingLocation" :void) (%call "location_stop")))
 
 (defvar *fix* (make-array 4 :element-type 'single-float :initial-element 0.0))
 
 (defun location ()
   "The latest fix: (values latitude longitude accuracy altitude) -- degrees, then metres -- or NIL if none yet."
-  (when (eql 1 (%call "location_get" (kiln-swift::%addr *fix*)))
-    (values (aref *fix* 0) (aref *fix* 1) (aref *fix* 2) (aref *fix* 3))))
+  (if (%darwin-p)
+      (kiln-c:with-autorelease-pool ()
+        (let ((fix (kiln-c:objc-send (%manager) "location" :pointer)))
+          (unless (zerop fix)
+            (multiple-value-bind (lat lon) (kiln-c:objc-send fix "coordinate" :doubles)
+              (values (float lat 1.0) (float lon 1.0)
+                      (float (kiln-c:objc-send fix "horizontalAccuracy" :double) 1.0)
+                      (float (kiln-c:objc-send fix "altitude" :double) 1.0))))))
+      (when (eql 1 (%call "location_get" (kiln-swift::%addr *fix*)))
+        (values (aref *fix* 0) (aref *fix* 1) (aref *fix* 2) (aref *fix* 3)))))
 
 (defun sun-position (latitude longitude &optional (universal-time (get-universal-time)))
   "Where the sun is seen from LATITUDE LONGITUDE (degrees, east positive) at UNIVERSAL-TIME: (values elevation

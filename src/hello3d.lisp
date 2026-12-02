@@ -1064,6 +1064,8 @@ float4 line_fragment(LineOut i) : SV_Target {
                  (and v (plusp (length v)) (ignore-errors (let ((*read-eval* nil)) (float (read-from-string v) 1.0))))))
   (let ((g (start :touch touch)) (last (get-internal-real-time)))
     (format t "~&hello3d: running~%")
+    ;; HELLO3D_SUN=1: the light from the sun at once, as the Mac's menu item asks for it (for trying a build)
+    (let ((v (modus-int::%cli-getenv "HELLO3D_SUN"))) (when (and v (plusp (length v))) (light-from-sun g)))
     (loop
       (%sys 1008 34 0 0)                                ; the screen's next refresh
       (loop for e = (%sys 1004 0 0 0) until (zerop e) do (handle-event g e))
