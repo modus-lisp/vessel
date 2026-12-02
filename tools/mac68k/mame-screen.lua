@@ -10,9 +10,18 @@
 --   MAC_SECONDS  emulated-time limit (600)         MAC_SNAP    screenshot at the end
 --   REGION       the runtime-data region (#x2B0000 on classicos)
 --   FAKESCREEN   ScrnBase to poke at boot (the Quadra's visible VRAM gives SysError 51).
---                Use RAM the image never touches: 0x600000 on an 8 MB Quadra.  NOT
---                0xF9101000: the console then draws over RAM from 0x101000 and breaks
---                any image whose static heap reaches past 1 MB.
+--                Use RAM the image never touches: 0x600000 for the Classic-OS map on a
+--                Quadra; NOT on the 8 MB :FLOPPY map, whose young heap is there -- use
+--                0x7E8000 with SCREENROW=80.  NOT 0xF9101000: the console then draws
+--                over RAM from 0x101000 and breaks any image whose static heap reaches
+--                past 1 MB.
+--   SCREENROW    ScreenRow ($106) to poke with it.  The Quadra 950 boots in 8-bit colour,
+--                1024-byte rows: its console is 480 KB, past the end of an 8 MB machine
+--                from 0x7E8000.  80 keeps the drawing in 38 KB (garbled pixels; the
+--                transcript reads the console's text buffer, not the screen).
+--   FLOP2        a floppy image to insert when the first drive's disk leaves it -- the
+--                two-disk sets' swap (kernel/scripts/mac68k-disk2.s ejects disk 1 and
+--                asks for disk 2); mame-run.sh's FLOP1 mode
 --   MAC_SAMPLES  + TBL, CNT (scripts' mkidx.py): a call-stack sampler for each form,
 --                from Return to the prompt: "PHASE PC A5 OWNER(A5) OWNER(RET)..."
 --   MAC_LOADS    with MAC_SAMPLES: "PHASE STREAM" per stream the pager loads
@@ -27,6 +36,31 @@ local limit = tonumber(os.getenv("MAC_SECONDS") or "600")
 local state, t0, phase = "boot", 0, 0
 local tq, qx, qy = 0, -1, -1
 local lastpcl = -1
+
+-- FLOP2: insert disk 2 into the first floppy drive as soon as disk 1 leaves it
+if os.getenv("FLOP2") then
+  local co = coroutine.create(function()
+    local drive
+    for _, img in pairs(manager.machine.images) do
+      local b = tostring(img.brief_instance_name)
+      if b == "flop1" or b == "flop" then drive = img end
+    end
+    if not drive then return end
+    local seen = false
+    while true do
+      emu.wait(0.25)
+      if drive.exists then seen = true
+      elseif seen then
+        local err = drive:load(os.getenv("FLOP2"))
+        out:write(string.format("[%.1f s: disk 2 in: %s]\n", manager.machine.time:as_double(),
+                                tostring(err or "ok")))
+        out:flush()
+        return
+      end
+    end
+  end)
+  coroutine.resume(co)
+end
 
 local function u32(a) return mem:read_u32(R + a) end
 local function line(y)
@@ -81,6 +115,7 @@ end
 emu.register_frame_done(function()
   local t = manager.machine.time:as_double()
   if os.getenv("FAKESCREEN") and t > 8.5 and t < 11 then mem:write_u32(0x824, tonumber(os.getenv("FAKESCREEN"))) end
+  if os.getenv("SCREENROW") and t > 8.5 and t < 11 then mem:write_u16(0x106, tonumber(os.getenv("SCREENROW"))) end
   if os.getenv("PCLOG") and t > tonumber(os.getenv("PCLOG")) and math.floor(t * 20) ~= lastpcl then
     lastpcl = math.floor(t * 20)
     out:write(string.format("[pc %.2f PC=%X SR=%X A7=%X A5=%X D0=%X A0=%X A1=%X]\n", t, cpu.state["PC"].value,
