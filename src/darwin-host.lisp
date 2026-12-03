@@ -40,7 +40,7 @@
 ;;; ---- the state, and the events the image reads (1004): modus-ui.m's words ----------------------------------------
 
 (defstruct (screen (:conc-name s%-)) (w 0) (h 0) (cap 0) (scale 2) (safe (list 0 0 0 0)) surface base stride view layer
-  window controller (events (make-array 512 :initial-element 0)) (head 0) (tail 0) (fingers (make-array 10 :initial-element 0))
+  window controller (edit-menu 0) (events (make-array 512 :initial-element 0)) (head 0) (tail 0) (fingers (make-array 10 :initial-element 0))
   (opened '()) ready)
 
 (defvar *screen* (make-screen))
@@ -106,6 +106,42 @@
   (let ((text (%lisp-text ns)))
     (loop for ch across text do (%push-key (%keysym (char-code ch))))))
 
+;; PASTE: the clipboard's text goes in as keys, as typing would (a newline is Return, a tab Tab) -- Cmd-V on a hardware
+;; keyboard, the system's own paste, and the menu a two-finger press brings up (one finger stays the pointer)
+(defun %tv-p ()
+  (= 2 (kiln-c:objc-send (kiln-c:objc-send (%cls "UIDevice") "currentDevice" :pointer) "userInterfaceIdiom" :s64)))
+
+(defun %pasteboard () (m (%cls "UIPasteboard") "generalPasteboard" :pointer))
+
+(defun %paste ()
+  (with-objects ((text (m (%pasteboard) "string" :retained)))
+    (unless (zerop text) (%insert text))))
+
+(defun %key-commands ()
+  "Cmd-V, an array (autoreleased, as UIKit asks for it)."
+  (with-objects ((v (%ns "v")))
+    (let* ((cmd (m (%cls "UIKeyCommand") "keyCommandWithInput:modifierFlags:action:" :pointer
+                   v (ash 1 20) (kiln-c:objc-sel "paste:")))           ; UIKeyModifierCommand
+           (array (m (%cls "NSArray") "arrayWithObject:" :pointer cmd)))
+      array)))
+
+(defun %two-finger-press (self g)
+  (when (= 1 (kiln-c:objc-send g "state" :s64))                       ; began
+    (multiple-value-bind (x y) (m g "locationInView:" :doubles self)
+      (let ((interaction (s%-edit-menu *screen*)))
+        (unless (zerop interaction)
+          (m interaction "presentEditMenuWithConfiguration:" :void
+             (m (%cls "UIEditMenuConfiguration") "configurationWithIdentifier:sourcePoint:" :pointer 0 x y)))))))
+
+(defun %edit-menu ()
+  "The edit menu's one item, Paste (autoreleased), or nil when there is nothing to paste."
+  (if (not (m (%pasteboard) "hasStrings" :bool))
+      0
+      (with-objects ((title (%ns "Paste")))
+        (let ((paste (m (%cls "UIAction") "actionWithTitle:image:identifier:handler:" :pointer title 0 0
+                        (kiln-c:c-closure-block (lambda (xs ds) (declare (ignore xs ds)) (%paste) 0) :once t))))
+          (m (%cls "UIMenu") "menuWithChildren:" :pointer (m (%cls "NSArray") "arrayWithObject:" :pointer paste))))))
+
 (defun %view-class ()
   (kiln-c:objc-define-class
    "ModusLispView" "UIView"
@@ -128,9 +164,20 @@
                  (lambda (xs ds) (declare (ignore ds)) (%presses (first xs) "pressesBegan:withEvent:" (third xs) (fourth xs) 8) 0))
            (list "pressesEnded:withEvent:" "v@:@@"
                  (lambda (xs ds) (declare (ignore ds)) (%presses (first xs) "pressesEnded:withEvent:" (third xs) (fourth xs) 9) 0))
+           (list "paste:" "v@:@" (lambda (xs ds) (declare (ignore xs ds)) (%paste) 0))
+           (list "canPerformAction:withSender:" "B@::@"
+                 (lambda (xs ds) (declare (ignore ds))
+                   (if (= (third xs) (kiln-c:objc-sel "paste:"))
+                       (m (%pasteboard) "hasStrings" :bool)
+                       (kiln-c:objc-send-super (first xs) (%view-class) "canPerformAction:withSender:" :bool
+                                               (third xs) (fourth xs)))))
+           (list "keyCommands" "@@:" (lambda (xs ds) (declare (ignore xs ds)) (%key-commands)))
+           (list "twoFingerPress:" "v@:@" (lambda (xs ds) (declare (ignore ds)) (%two-finger-press (first xs) (third xs)) 0))
+           (list "editMenuInteraction:menuForConfiguration:suggestedActions:" "@@:@@@"
+                 (lambda (xs ds) (declare (ignore xs ds)) (%edit-menu)))
            (list "pressesCancelled:withEvent:" "v@:@@"
                  (lambda (xs ds) (declare (ignore ds)) (%presses (first xs) "pressesCancelled:withEvent:" (third xs) (fourth xs) 9) 0))))
-   '("UIKeyInput")))
+   '("UIKeyInput" "UIEditMenuInteractionDelegate")))
 
 (defun %note-safe-area (view)
   (let ((scale (s%-scale *screen*)))
@@ -250,6 +297,14 @@
                      (view (m (m (%cls "ModusLispView") "alloc" :pointer) "initWithFrame:" :pointer 0d0 0d0 bw bh))
                      (layer (m view "layer" :pointer)))
                 (m view "setMultipleTouchEnabled:" :void 1)
+                (unless (%tv-p)                       ; a TV has no clipboard and no edit menu
+                  (with-objects ((press (m (m (%cls "UILongPressGestureRecognizer") "alloc" :pointer)
+                                           "initWithTarget:action:" :pointer view (kiln-c:objc-sel "twoFingerPress:")))
+                                 (menu (m (m (%cls "UIEditMenuInteraction") "alloc" :pointer) "initWithDelegate:" :pointer view)))
+                    (m press "setNumberOfTouchesRequired:" :void 2)
+                    (m view "addGestureRecognizer:" :void press)
+                    (m view "addInteraction:" :void menu)
+                    (setf (s%-edit-menu s) (kiln-c:objc-retain menu))))
                 (with-objects ((black (m (%cls "UIColor") "blackColor" :retained)))
                   (m view "setBackgroundColor:" :void black))
                 (m layer "setMagnificationFilter:" :void (kiln-c:c-variable "kCAFilterNearest"))
