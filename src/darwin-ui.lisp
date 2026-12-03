@@ -90,15 +90,20 @@
   "BODY with retained objects bound, released after."
   `(let ,bindings (unwind-protect (progn ,@body) (mapc #'kiln-c:objc-release (list ,@(mapcar #'first bindings))))))
 
-(defun %adopt (view kind &optional extra)
-  "VIEW (retained) into the app's root view: its handle."
-  (let ((h (svref *next* 0)) (root (kiln-c:ui-root-view)))
+(defun %register (view kind &optional extra)
+  "VIEW (retained) given a handle, not put anywhere (a zoom's content, inside its scroll view): the handle."
+  (let ((h (svref *next* 0)))
     (setf (svref *next* 0) (1+ h)
           (gethash h *views*) (list view kind extra)
           (gethash view *handles*) h)
-    (unless (zerop root) (main root "addSubview:" :void view))
     ;; known to Swift's side too, while it answers the calls not here yet (a gesture on this view, say)
     (funcall *swift-call* "ui_adopt_pointer" h view)
+    h))
+
+(defun %adopt (view kind &optional extra)
+  "VIEW (retained) into the app's root view: its handle."
+  (let ((h (%register view kind extra)) (root (kiln-c:ui-root-view)))
+    (unless (zerop root) (main root "addSubview:" :void view))
     h))
 
 (defun %view (h) (first (gethash h *views*)))
@@ -124,8 +129,9 @@
                 "ModusUITarget" nil
                 (append (mapcar (lambda (s) (cons s "v@:@")) '("tap:" "switch:" "slider:" "select:" "step:" "text:"
                                                                 "page:" "date:" "textViewDidChange:" "item:"
-                                                                "gesture:"))
-                        '(("tabBar:didSelectItem:" . "v@:@@") ("searchBar:textDidChange:" . "v@:@@"))))))
+                                                                "gesture:" "refresh:" "tile:" "color:" "key:"))
+                        '(("tabBar:didSelectItem:" . "v@:@@") ("searchBar:textDidChange:" . "v@:@@")
+                          ("animationDidStop:finished:" . "v@:@c"))))))
       (setf (svref *target* 0) (kiln-c:objc-recorder cls 256))
       (kiln-swift:add-poller '%poll)))
   (svref *target* 0))
@@ -153,11 +159,22 @@
                 ((string= name "step:") (deliver :step (kiln-c:objc-send sender "value" :double)))
                 ((or (string= name "text:") (string= name "textViewDidChange:") (string= name "searchBar:textDidChange:"))
                  (deliver :text))
+                ((string= name "refresh:") (deliver :refresh))
+                ((string= name "color:") (deliver :color (%rgb-of (kiln-c:objc-send sender "selectedColor" :pointer))))
                 ((string= name "page:") (deliver :page (kiln-c:objc-send sender "currentPage" :s64)))
                 ((string= name "date:")
                  (let ((date (kiln-c:objc-send sender "date" :pointer)))
                    (deliver :date (kiln-c:objc-send date "timeIntervalSince1970" :double))))
                 ((string= name "tabBar:didSelectItem:") (deliver :select (kiln-c:objc-send (fourth call) "tag" :s64))))))
+      (when (string= name "animationDidStop:finished:")                ; a fade's end: its handle in the animation
+        (with-objects ((key (%string "modusHandle")))
+          (let ((number (kiln-c:objc-send sender "valueForKey:" :pointer key)))
+            (unless (zerop number) (kiln-swift::%deliver :fade (kiln-c:objc-send number "integerValue" :s64) nil)))))
+      (let ((key (gethash sender *input-keys*)))                     ; an input view's key: its title into the field
+        (when (and key (string= name "key:"))
+          (with-objects ((s (%string (cdr key)))) (main (car key) "insertText:" :void s))))
+      (let ((tile (gethash sender *tiles*)))                         ; a grid's tile: (:select grid index)
+        (when (and tile (string= name "tile:")) (kiln-swift::%deliver :select (car tile) (cdr tile))))
       (let ((item (gethash sender *bar-items*)))                    ; a toolbar's button: (:select toolbar index)
         (when (and item (string= name "item:")) (kiln-swift::%deliver :select (car item) (cdr item))))
       (when (and (gethash sender *gestures*) (string= name "gesture:")) (pushnew sender fired))
@@ -165,6 +182,8 @@
   ;; each recognizer that fired since the last frame, once, by the state it is in now
   (dolist (r (nreverse fired)) (%gesture r)))
   (%poll-sources)
+  (%poll-menus)
+  (%poll-shares)
   ;; an alert's buttons: one block for all of them, x1 the UIAlertAction tapped
   (unless (zerop (svref *alert-block* 0))
     (dolist (call (kiln-c:c-ring-take (kiln-c:c-block-ring (svref *alert-block* 0)) *alert-reader*))
@@ -361,6 +380,10 @@
           (:stepper (main v "setValue:" :void (float value 1d0)))
           (:page (main v "setCurrentPage:" :void value))
           (:picker (main v "selectRow:inComponent:animated:" :void value 0 0))
+          (:color-well (with-objects ((c (%color value))) (main v "setSelectedColor:" :void c)))
+          (:list (let ((control (main v "refreshControl" :pointer)))
+                   (unless (zerop control)
+                     (main control (if (zerop value) "endRefreshing" "beginRefreshing") :void))))
           (:date (with-objects ((date (main (kiln-c:objc-class "NSDate") "dateWithTimeIntervalSince1970:" :retained
                                             (float value 1d0))))
                    (main v "setDate:" :void date))))
@@ -518,7 +541,30 @@
    '(("numberOfComponentsInPickerView:" "q@:@" :answer)
      ("pickerView:numberOfRowsInComponent:" "q@:@q" :answer)
      ("pickerView:titleForRow:forComponent:" "@@:@qq" :answer)
-     ("pickerView:didSelectRow:inComponent:" . "v@:@qq"))))
+     ("pickerView:didSelectRow:inComponent:" . "v@:@qq")
+     ("numberOfSectionsInTableView:" "q@:@" :answer)
+     ("tableView:numberOfRowsInSection:" "q@:@q" :answer)
+     ("tableView:titleForHeaderInSection:" "@@:@q" :answer)
+     ("tableView:cellForRowAtIndexPath:" "@@:@@" :answer)
+     ("tableView:trailingSwipeActionsConfigurationForRowAtIndexPath:" "@@:@@" :answer)
+     ("tableView:didSelectRowAtIndexPath:" . "v@:@@")
+     ("tableView:commitEditingStyle:forRowAtIndexPath:" . "v@:@q@")
+     ("contextMenuInteraction:configurationForMenuAtLocation:" "@@:@{CGPoint=dd}" :answer)
+     ("editMenuInteraction:menuForConfiguration:suggestedActions:" "@@:@@@" :answer)
+     ("viewForZoomingInScrollView:" "@@:@" :answer)
+     ("scrollViewDidEndZooming:withView:atScale:" . "v@:@@d")
+     ("scrollViewDidEndDecelerating:" . "v@:@")
+     ("dateSelection:didSelectDate:" . "v@:@@")
+     ("keyboardShow:" . "v@:@")
+     ("keyboardHide:" . "v@:@")
+     ("presentationControllerDidDismiss:" . "v@:@")
+     ("navigationBar:didPopItem:" . "v@:@@")
+     ("tabBarController:didSelectViewController:" . "v@:@@")
+     ("pageViewController:viewControllerBeforeViewController:" "@@:@@" :answer)
+     ("pageViewController:viewControllerAfterViewController:" "@@:@@" :answer)
+     ("pageViewController:didFinishAnimating:previousViewControllers:transitionCompleted:" . "v@:@B@B")
+     ("colorPickerViewController:didSelectColor:continuously:" . "v@:@@B")
+     ("fontPickerViewControllerDidPickFont:" . "v@:@"))))
 
 (defun %strings (titles)
   "TITLES as NSStrings (retained) in a C array: (values array count)."
@@ -530,8 +576,43 @@
   (dolist (src (svref *sources* 0))
     (destructuring-bind (o reader h . nil) src
       (dolist (call (kiln-c:c-ring-take (kiln-c:objc-recorder-ring o) reader))
-        (kiln-swift::%deliver :select h (fourth call))                    ; didSelectRow: x3 the row
-        (kiln-c:objc-release-recorded call)))))
+        (let ((name (kiln-c:c-string (kiln-c:c-call "sel_getName" :pointer (second call)))))
+          (cond ((string= name "pickerView:didSelectRow:inComponent:")
+                 (kiln-swift::%deliver :select h (fourth call)))            ; x3 the row
+                ((string= name "tableView:didSelectRowAtIndexPath:")
+                 (%list-selected h (third call) (fourth call)))
+                ((string= name "tableView:commitEditingStyle:forRowAtIndexPath:")
+                 (when (= (fourth call) 1) (%list-delete h (fifth call))))    ; UITableViewCellEditingStyleDelete
+                ((and (string= name "scrollViewDidEndZooming:withView:atScale:") (eq (%kind h) :zoom))   ; scale read
+                 (kiln-swift::%deliver :zoom h (round (* 100 (kiln-c:objc-send (third call) "zoomScale" :double)))))
+                ((and (string= name "scrollViewDidEndDecelerating:") (eq (%kind h) :paging))   ; a list scrolls too
+                 (let ((width (third (multiple-value-list (kiln-c:objc-send (third call) "bounds" :doubles)))))
+                   (when (plusp width)
+                     (kiln-swift::%deliver :page h (round (kiln-c:objc-send (third call) "contentOffset" :doubles) width)))))
+                ((string= name "dateSelection:didSelectDate:")
+                 (unless (zerop (fourth call))
+                   (let ((date (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "NSCalendar") "currentCalendar" :pointer)
+                                                 "dateFromComponents:" :pointer (fourth call))))
+                     (unless (zerop date)
+                       (kiln-swift::%deliver :date h (kiln-c:objc-send date "timeIntervalSince1970" :double))))))
+                ((string= name "presentationControllerDidDismiss:") (kiln-swift::%deliver :dismiss h nil))
+                ((string= name "navigationBar:didPopItem:") (kiln-swift::%deliver :pop h nil))
+                ((string= name "tabBarController:didSelectViewController:")
+                 (kiln-swift::%deliver :select h (kiln-c:objc-send (third call) "selectedIndex" :s64)))
+                ((string= name "pageViewController:didFinishAnimating:previousViewControllers:transitionCompleted:")
+                 (unless (zerop (logand (sixth call) 1))                       ; transitionCompleted
+                   (let* ((shown (kiln-c:objc-send (kiln-c:objc-send (third call) "viewControllers" :pointer) "firstObject" :pointer))
+                          (i (position shown (gethash h *pages*))))
+                     (when i (kiln-swift::%deliver :page h i)))))
+                ((string= name "colorPickerViewController:didSelectColor:continuously:")
+                 (kiln-swift::%deliver :color h (%rgb-of (fourth call))))
+                ((string= name "fontPickerViewControllerDidPickFont:")
+                 (kiln-swift::%deliver :font h nil)
+                 (main (third call) "dismissViewControllerAnimated:completion:" :void 1 0))
+                ((string= name "keyboardShow:") (%keyboard h (third call) t))         ; x2 the notification
+                ((string= name "keyboardHide:") (%keyboard h (third call) nil))))
+        (kiln-c:objc-release-recorded call))))
+  (%poll-row-actions))
 
 (defui "ui_picker_new" (p n x y w h)
   (if (%tv-p)
@@ -550,6 +631,927 @@
               (%target)                                                    ; %POLL running, which reads the sources
               (push (list* o (kiln-c:make-ring-reader) handle array) (svref *sources* 0))
               handle))))))
+
+;;; Lists: a UITableView whose source answers from cells made ahead, one per row (a table takes a cell it did not
+;;; dequeue), found by index path (C-SECTIONS); runs of rows with the same :SECTION are its sections, titled by it.
+;;; A row keeps its place in all the rows: (:select list index), (:delete list index), as Swift's.
+
+(defstruct (lstate (:constructor %make-lstate)) source (rows '()) (groups '()) (mem '()) (objects '())
+  (config 0) (actions '()))
+
+(defvar *lists* (make-hash-table) "a list's handle: its LSTATE")
+
+(defun %rows-of (term)
+  "ROWS as Swift read them: (index title subtitle section) each, from a list of plists."
+  (loop for item in (if (listp term) term '()) for index from 0
+        collect (let ((title "") (subtitle nil) (section nil))
+                  (loop for (k v) on (if (listp item) item '()) by #'cddr
+                        when (and (symbolp k) (stringp v))
+                          do (let ((key (symbol-name k)))
+                               (cond ((string= key "TITLE") (setf title v))
+                                     ((string= key "SUBTITLE") (setf subtitle v))
+                                     ((string= key "SECTION") (setf section v)))))
+                  (list index title subtitle section))))
+
+(defun %groups-of (rows)
+  "Runs of ROWS with the same section: (section . rows) each, in order."
+  (let ((groups '()))
+    (dolist (row rows (nreverse (mapcar (lambda (g) (cons (car g) (reverse (cdr g)))) groups)))
+      (if (and groups (equal (car (first groups)) (fourth row)))
+          (push row (cdr (first groups)))
+          (push (list (fourth row) row) groups)))))
+
+(defun %cell (row)
+  (let ((c (%new "UITableViewCell" "initWithStyle:reuseIdentifier:" 3 0)))   ; subtitle
+    (with-objects ((white (%white)) (light (%gray (/ 2d0 3))) (clear (main (kiln-c:objc-class "UIColor") "clearColor" :retained))
+                   (title (%string (second row))))
+      (let ((label (main c "textLabel" :pointer)))
+        (main label "setText:" :void title)
+        (main label "setTextColor:" :void white))
+      (when (third row)
+        (with-objects ((sub (%string (third row))))
+          (let ((detail (main c "detailTextLabel" :pointer)))
+            (main detail "setText:" :void sub)
+            (main detail "setTextColor:" :void light))))
+      (main c "setBackgroundColor:" :void clear))
+    c))
+
+(defun %list-load (h rows)
+  "The list H shows ROWS: cells, headers and counts made, the source's answers put in -- with the table not asking
+   while they change (its data source off, then back and reloaded) -- and the old ones let go."
+  (let* ((l (gethash h *lists*)) (o (lstate-source l)) (table (%view h))
+         (groups (%groups-of rows)) (n (length groups))
+         (cells (mapcar (lambda (g) (mapcar #'%cell (cdr g))) groups))
+         (headers (mapcar (lambda (g) (if (car g) (%string (car g)) 0)) groups))
+         (counts (kiln-c:c-alloc (* 8 (max 1 n)))) (titles (kiln-c:c-alloc (* 8 (max 1 n))))
+         (old-mem (lstate-mem l)) (old-objects (lstate-objects l)))
+    (loop for g in groups for i from 0
+          do (kiln-c:c-set counts (* 8 i) (length (cdr g))))
+    (loop for header in headers for i from 0 do (kiln-c:c-set titles (* 8 i) header))
+    (multiple-value-bind (place total) (kiln-c:c-sections cells)
+      (main table "setDataSource:" :void 0)
+      (kiln-c:objc-recorder-answer o "numberOfSectionsInTableView:" n)
+      (kiln-c:objc-recorder-answer o "tableView:numberOfRowsInSection:" counts :index-arg 3 :count n)
+      (kiln-c:objc-recorder-answer o "tableView:titleForHeaderInSection:" titles :index-arg 3 :count n)
+      (kiln-c:objc-recorder-answer o "tableView:cellForRowAtIndexPath:" place :index-path-arg 3 :count total)
+      (main table "setDataSource:" :void o)
+      (main table "reloadData" :void)
+      (setf (lstate-rows l) rows (lstate-groups l) groups
+            (lstate-mem l) (list counts titles place)
+            (lstate-objects l) (append (reduce #'append cells) (remove 0 headers))))
+    (mapc #'kiln-c:c-free old-mem)
+    (mapc #'kiln-c:objc-release old-objects)))
+
+(defun %row-at (h ip)
+  "The row (index title subtitle section) at the index path IP of the list H."
+  (let* ((l (gethash h *lists*))
+         (section (kiln-c:objc-send ip "indexAtPosition:" :u64 0)) (row (kiln-c:objc-send ip "indexAtPosition:" :u64 1))
+         (group (and l (nth section (lstate-groups l)))))
+    (and group (nth row (cdr group)))))
+
+(defun %list-selected (h table ip)
+  (let ((row (%row-at h ip)))
+    (main table "deselectRowAtIndexPath:animated:" :void ip 1)
+    (when row (kiln-swift::%deliver :select h (first row)))))
+
+(defun %list-delete (h ip)
+  (let ((row (%row-at h ip)) (l (gethash h *lists*)))
+    (when (and row l)
+      (%list-load h (remove row (lstate-rows l)))
+      (kiln-swift::%deliver :delete h (first row)))))
+
+(defui "ui_list_new" (x y w h)
+  (let ((o (kiln-c:objc-recorder (%source-class) 64 :answers 6))
+        (v (%new "UITableView" "initWithFrame:style:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0) 0)))
+    (with-objects ((clear (main (kiln-c:objc-class "UIColor") "clearColor" :retained)))
+      (main v "setBackgroundColor:" :void clear))
+    (kiln-c:objc-recorder-answer o "numberOfSectionsInTableView:" 0)
+    (main v "setDataSource:" :void o)                                    ; both weak: O kept in *SOURCES*
+    (main v "setDelegate:" :void o)
+    (let ((handle (%adopt v :list)))
+      (%target)
+      (setf (gethash handle *lists*) (%make-lstate :source o))
+      (push (list o (kiln-c:make-ring-reader) handle) (svref *sources* 0))
+      handle)))
+
+(defui "ui_list_set_data" (h p n)
+  (if (not (gethash h *lists*))
+      (funcall *swift-call* "ui_list_set_data" h p n)
+      (progn (%list-load h (%rows-of (%term p n))) 0)))
+
+(defui "ui_list_editing" (h on)
+  (if (not (gethash h *lists*))
+      (funcall *swift-call* "ui_list_editing" h on)
+      (progn (main (%view h) "setEditing:animated:" :void (if (zerop on) 0 1) 0) 0)))
+
+;;; A row's swipe actions: one configuration for all the rows, its actions' handler one block per list, recording the
+;;; action tapped and the completion handler UIKit gives it (copied), called once read.
+
+(defvar *row-actions* (make-hash-table) "a UIContextualAction: (list-handle . index)")
+(defvar *row-blocks* (make-array 1 :initial-element nil) "each list's actions block, a cell")
+(defvar *row-reader* (make-hash-table) "a block: its ring reader")
+
+(defun %poll-row-actions ()
+  (dolist (b (svref *row-blocks* 0))
+    (dolist (call (kiln-c:c-ring-take (kiln-c:c-block-ring b) (gethash b *row-reader*)))
+      (let ((where (gethash (second call) *row-actions*)) (done (fourth call)))
+        (when where (kiln-swift::%deliver :rowaction (car where) (cdr where)))
+        (unless (zerop done)                                                ; done(YES), on the main thread
+          (kiln-c::%call-main (kiln-c:c-ref done 16) :void (list done 1))
+          (kiln-c:c-block-release done))))))
+
+(defui "ui_list_actions" (h p n)
+  (let ((l (gethash h *lists*)))
+    (cond ((not l) (funcall *swift-call* "ui_list_actions" h p n))
+          ((%tv-p) 1)                                                      ; a TV's lists have no swipe actions
+          (t (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+                    (b (kiln-c:c-block 32 :blocks '(3)))                    ; x3 the completion handler
+                    (actions (main (kiln-c:objc-class "NSMutableArray") "array" :retained)))
+               (setf (gethash b *row-reader*) (kiln-c:make-ring-reader))
+               (push b (svref *row-blocks* 0))
+               (loop for title in titles for i from 0
+                     do (with-objects ((s (%string title)))
+                          (let ((a (main (kiln-c:objc-class "UIContextualAction") "contextualActionWithStyle:title:handler:"
+                                         :retained 0 s b)))
+                            (setf (gethash a *row-actions*) (cons h i))
+                            (main actions "addObject:" :void a)
+                            (kiln-c:objc-release a))))                     ; the configuration keeps it
+               (let ((config (main (kiln-c:objc-class "UISwipeActionsConfiguration") "configurationWithActions:"
+                                   :retained actions)))
+                 (kiln-c:objc-release actions)
+                 (kiln-c:objc-recorder-answer (lstate-source l)
+                                              "tableView:trailingSwipeActionsConfigurationForRowAtIndexPath:"
+                                              (if titles config 0))
+                 (kiln-c:objc-release (lstate-config l))
+                 (setf (lstate-config l) config))
+               1)))))
+
+(defui "ui_refresh_on" (h)
+  (if (not (gethash h *lists*))
+      (funcall *swift-call* "ui_refresh_on" h)
+      (let ((control (%new "UIRefreshControl")))
+        (with-objects ((white (%white))) (main control "setTintColor:" :void white))
+        (%on control "refresh:" +value-changed+)
+        (setf (gethash control *handles*) h)                                ; its action names the list
+        (main (%view h) "setRefreshControl:" :void control)
+        (kiln-c:objc-release control)
+        1)))
+
+(defui "ui_send_refresh" (h)
+  (if (not (gethash h *lists*))
+      (funcall *swift-call* "ui_send_refresh" h)
+      (let ((control (main (%view h) "refreshControl" :pointer)))
+        (unless (zerop control) (main control "sendActionsForControlEvents:" :void +value-changed+))
+        0)))
+
+;;; Grids and collections: a UICollectionView takes only cells it dequeued itself, which cannot be made ahead -- so
+;;; these are laid out here instead, a scroll view of tiles (buttons: a tap is a target action) at the places Swift's
+;;; layouts put them.  A grid: 100 x 60 tiles, 8 apart at least, the slack shared between columns (a flow layout).  A
+;;; collection: per section a 28-point header, then three columns of 60-point tiles, inset 4 8 16 8 (Swift's
+;;; compositional layout).
+
+(defvar *tiles* (make-hash-table) "a tile: (grid-handle . index)")
+
+(defun %tile (parent title x y w h owner index)
+  (let ((b (main (kiln-c:objc-class "UIButton") "buttonWithType:" :retained 0)))    ; custom
+    (%frame b x y w h)
+    (with-objects ((s (%string title)) (white (%white)) (back (%gray 0.2)))
+      (main b "setTitle:forState:" :void s 0)
+      (main b "setTitleColor:forState:" :void white 0)
+      (main b "setBackgroundColor:" :void back))
+    (%on b "tile:" +touch-up-inside+)
+    (setf (gethash b *tiles*) (cons owner index))
+    (main parent "addSubview:" :void b)
+    (kiln-c:objc-release b)))                                              ; the scroll view keeps it
+
+(defun %scroller (x y w h)
+  (let ((v (%new "UIScrollView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+    (main v "setAlwaysBounceVertical:" :void 1)
+    v))
+
+(defui "ui_grid_new" (p n x y w h)
+  (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+         (v (%scroller x y w h)) (handle (%adopt v :grid))
+         (columns (max 1 (floor (+ w 8) 108)))
+         (gap (if (> columns 1) (/ (- w (* 100 columns)) (1- columns)) 0)))
+    (loop for title in titles for i from 0
+          do (multiple-value-bind (row column) (floor i columns)
+               (%tile v title (* column (+ 100 gap)) (* row 68) 100 60 handle i)))
+    (main v "setContentSize:" :void (float w 1d0) (float (max 0 (- (* 68 (ceiling (length titles) columns)) 8)) 1d0))
+    handle))
+
+(defui "ui_collection_new" (p n x y w h)
+  (let* ((v (%scroller x y w h)) (handle (%adopt v :collection))
+         (tile-w (/ (- w 16 16) 3d0)) (top 0d0))
+    (dolist (group (%groups-of (%rows-of (%term p n))))
+      (let ((header (%new "UILabel" "initWithFrame:" 8d0 top (- w 16d0) 28d0)))
+        (with-objects ((s (%string (or (car group) ""))) (light (%gray (/ 2d0 3)))
+                       (font (main (kiln-c:objc-class "UIFont") "boldSystemFontOfSize:" :retained 14d0)))
+          (main header "setText:" :void s)
+          (main header "setTextColor:" :void light)
+          (main header "setFont:" :void font))
+        (main v "addSubview:" :void header)
+        (kiln-c:objc-release header))
+      (incf top 32d0)                                                      ; the header, then the top inset
+      (loop for row in (cdr group) for i from 0
+            do (multiple-value-bind (r c) (floor i 3)
+                 (%tile v (second row) (+ 8 (* c (+ tile-w 8))) (+ top (* r 68)) tile-w 60 handle (first row))))
+      (incf top (+ (- (* 68 (ceiling (length (cdr group)) 3)) 8) 16)))   ; the rows, then the bottom inset
+    (main v "setContentSize:" :void (float w 1d0) top)
+    handle))
+
+;;; Batch 4: the device's own (haptics, announcements, the screen's size), labels styled, a shape, a colour well, a
+;;; menu button.
+
+(defun %rgb-of (color)
+  "COLOR (a UIColor) as 0xRRGGBB."
+  (if (zerop color)
+      0
+      (let ((out (kiln-c:c-alloc 32)))
+        (unwind-protect
+             (progn (kiln-c:objc-send color "getRed:green:blue:alpha:" :bool out (+ out 8) (+ out 16) (+ out 24))
+                    (flet ((byte-at (i) (max 0 (min 255 (floor (* 255 (kiln-c::%bits-double (kiln-c:c-ref out (* 8 i)))))))))
+                      (logior (ash (byte-at 0) 16) (ash (byte-at 1) 8) (byte-at 2))))
+          (kiln-c:c-free out)))))
+
+(defui "ui_haptic" (style)
+  (unless (%tv-p)                                                         ; a TV has none
+    (let ((g (%new "UIImpactFeedbackGenerator" "initWithStyle:" (case style (0 0) (1 1) (t 2)))))   ; light medium heavy
+      (main g "impactOccurred" :void)
+      (kiln-c:objc-release g)))
+  0)
+
+(defui "ui_announce" (p n)
+  (with-objects ((s (%string (%text p n))))
+    (kiln-c:c-call-main "UIAccessibilityPostNotification" :void              ; the notification a uint32_t
+                        (ldb (byte 32 0) (kiln-c:c-ref (kiln-c:c-symbol "UIAccessibilityAnnouncementNotification"))) s))
+  0)
+
+(defui "ui_set_accessibility" (h p n)
+  (let ((v (%swift-view h)))
+    (unless (or (null v) (zerop v))
+      (with-objects ((s (%string (%text p n)))) (main v "setAccessibilityLabel:" :void s)))
+    0))
+
+(defun %root-bounds ()
+  (let ((root (kiln-c:ui-root-view)))
+    (if (zerop root) (values 0d0 0d0 0d0 0d0) (main root "bounds" :doubles))))
+
+(defui "ui_screen_width" () (multiple-value-bind (x y w) (%root-bounds) (declare (ignore x y)) (floor w)))
+(defui "ui_screen_height" () (multiple-value-bind (x y w h) (%root-bounds) (declare (ignore x y w)) (floor h)))
+(defui "ui_safe_area_top" ()
+  (let ((root (kiln-c:ui-root-view)))
+    (if (zerop root) 0 (floor (main root "safeAreaInsets" :doubles)))))   ; UIEdgeInsets: top first
+
+(defui "ui_attributed_label_new" (p n x y w h)
+  (let ((v (%new "UILabel" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+    (with-objects ((s (%string (%text p n)))
+                   (teal (main (kiln-c:objc-class "UIColor") "systemTealColor" :retained))
+                   (one (main (kiln-c:objc-class "NSNumber") "numberWithInteger:" :retained 1))   ; underlined, single
+                   (attrs (main (kiln-c:objc-class "NSMutableDictionary") "dictionary" :retained)))
+      (main attrs "setObject:forKey:" :void one (kiln-c:c-variable "NSUnderlineStyleAttributeName"))
+      (main attrs "setObject:forKey:" :void teal (kiln-c:c-variable "NSForegroundColorAttributeName"))
+      (with-objects ((styled (%new "NSMutableAttributedString" "initWithString:" s)))
+        (main styled "addAttributes:range:" :void attrs 0 (main s "length" :u64))   ; an NSRange: two words
+        (main v "setAttributedText:" :void styled)))
+    (main v "setNumberOfLines:" :void 0)
+    (%adopt v :label)))
+
+(defui "ui_dynamic_label_new" (p n x y w h)
+  (let ((v (%new "UILabel" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+    (with-objects ((s (%string (%text p n))) (white (%white))
+                   (font (main (kiln-c:objc-class "UIFont") "preferredFontForTextStyle:" :retained
+                               (kiln-c:c-variable "UIFontTextStyleTitle1"))))
+      (main v "setText:" :void s)
+      (main v "setFont:" :void font)
+      (main v "setTextColor:" :void white))
+    (main v "setAdjustsFontForContentSizeCategory:" :void 1)
+    (%adopt v :label)))
+
+(defui "ui_unavailable_new" (p n x y w h)
+  (with-objects ((config (main (kiln-c:objc-class "UIContentUnavailableConfiguration") "emptyConfiguration" :retained))
+                 (s (%string (%text p n))) (more (%string "Nothing here yet."))
+                 (tray (with-objects ((name (%string "tray")))
+                         (main (kiln-c:objc-class "UIImage") "systemImageNamed:" :retained name))))
+    (main config "setImage:" :void tray)
+    (main config "setText:" :void s)
+    (main config "setSecondaryText:" :void more)
+    (let ((v (%new "UIContentUnavailableView" "initWithConfiguration:" config)))
+      (%frame v x y w h)
+      (%dark v)
+      (%adopt v :unavailable))))
+
+(defui "ui_shape_new" (kind x y w h rgb)
+  (let ((v (%new "UIView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0)))
+        (shape (main (kiln-c:objc-class "CAShapeLayer") "layer" :retained))
+        (path (if (zerop kind)
+                  (main (kiln-c:objc-class "UIBezierPath") "bezierPathWithOvalInRect:" :retained
+                        0d0 0d0 (float w 1d0) (float h 1d0))
+                  (main (kiln-c:objc-class "UIBezierPath") "bezierPathWithRoundedRect:cornerRadius:" :retained
+                        0d0 0d0 (float w 1d0) (float h 1d0) 16d0))))
+    (with-objects ((fill (%color rgb)) (clear (main (kiln-c:objc-class "UIColor") "clearColor" :retained)))
+      (main v "setBackgroundColor:" :void clear)
+      (main shape "setPath:" :void (main path "CGPath" :pointer))
+      (main shape "setFillColor:" :void (main fill "CGColor" :pointer)))
+    (main (main v "layer" :pointer) "addSublayer:" :void shape)
+    (kiln-c:objc-release path) (kiln-c:objc-release shape)
+    (%adopt v :shape)))
+
+(defui "ui_color_well_new" (rgb x y w h)
+  (if (%tv-p)
+      0
+      (let ((v (%new "UIColorWell" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+        (with-objects ((c (%color rgb))) (main v "setSelectedColor:" :void c))
+        (%on v "color:" +value-changed+)
+        (%adopt v :color-well))))
+
+;;; A menu button's choices: UIActions whose handler is one block for all menus, recording the action chosen.
+(defvar *menu-actions* (make-hash-table :test 'equal)
+  "a menu's UIAction, by its identifier (\"modus.N\": a menu copies its children, so not the object): (event handle . index)")
+(defvar *menu-next* (make-array 1 :initial-element 0))
+(defvar *menu-block* (make-array 1 :initial-element 0))
+(defvar *menu-reader* (kiln-c:make-ring-reader))
+
+(defun %menu-block ()
+  (when (zerop (svref *menu-block* 0))
+    (setf (svref *menu-block* 0) (kiln-c:c-block 64))
+    (%target))
+  (svref *menu-block* 0))
+
+(defun %poll-menus ()
+  (unless (zerop (svref *menu-block* 0))
+    (dolist (call (kiln-c:c-ring-take (kiln-c:c-block-ring (svref *menu-block* 0)) *menu-reader*))
+      (let* ((id (kiln-c:objc-send (second call) "identifier" :pointer))
+             (where (and (plusp id) (gethash (kiln-c:c-string (kiln-c:objc-send id "UTF8String" :pointer)) *menu-actions*))))
+        (when where (kiln-swift::%deliver (first where) (second where) (cddr where)))))))   ; index NIL: none
+
+(defun %action (title event owner index)
+  "A UIAction (retained) titled TITLE: choosing it is an (EVENT OWNER INDEX) event (INDEX NIL: (EVENT OWNER))."
+  (let ((id (format nil "modus.~d" (incf (svref *menu-next* 0)))))
+    (setf (gethash id *menu-actions*) (list* event owner index))
+    (with-objects ((s (%string title)) (ids (%string id)))
+      (main (kiln-c:objc-class "UIAction") "actionWithTitle:image:identifier:handler:" :retained s 0 ids (%menu-block)))))
+
+(defun %menu (titles owner &optional (event :menu))
+  "A UIMenu (retained) of TITLES, a choice an (EVENT OWNER index) event."
+  (let ((children (main (kiln-c:objc-class "NSMutableArray") "array" :retained)))
+    (loop for title in titles for i from 0
+          do (let ((id (format nil "modus.~d" (incf (svref *menu-next* 0)))))
+               (with-objects ((s (%string title)) (ids (%string id)))
+               (let ((a (main (kiln-c:objc-class "UIAction") "actionWithTitle:image:identifier:handler:" :retained
+                              s 0 ids (%menu-block))))
+                 (setf (gethash id *menu-actions*) (list* event owner i))
+                 (main children "addObject:" :void a)
+                 (kiln-c:objc-release a)))))
+    (with-objects ((empty (%string "")))
+      (prog1 (main (kiln-c:objc-class "UIMenu") "menuWithTitle:children:" :retained empty children)
+        (kiln-c:objc-release children)))))
+
+(defui "ui_menu_button_new" (p n x y w h)
+  (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+         (v (main (kiln-c:objc-class "UIButton") "buttonWithType:" :retained 1)))
+    (%frame v x y w h)
+    (with-objects ((s (%string "options"))) (main v "setTitle:forState:" :void s 0))
+    (main v "setShowsMenuAsPrimaryAction:" :void 1)
+    (let ((handle (%adopt v :menu-button)))
+      (with-objects ((menu (%menu titles handle))) (main v "setMenu:" :void menu))
+      handle)))
+
+;;; Batch 5: menus on a view, animations, motion.
+
+(defvar *view-sources* (make-hash-table) "a view's menu source, kept with what it answers")
+
+(defun %menu-source (h answers)
+  "A source object for the view H (kept: an interaction's delegate is weak), with room for ANSWERS answers."
+  (let ((o (kiln-c:objc-recorder (%source-class) 4 :answers answers)))
+    (push o (gethash h *view-sources*))
+    o))
+
+(defui "ui_context_menu_on" (h p n)
+  (let ((v (%swift-view h)))
+    (if (or (null v) (zerop v))
+        0
+        (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+               (menu (%menu titles h :context))
+               (o (%menu-source h 1))
+               (config (main (kiln-c:objc-class "UIContextMenuConfiguration")
+                             "configurationWithIdentifier:previewProvider:actionProvider:" :retained
+                             0 0 (kiln-c:c-constant-block menu))))           ; the menu, each time it is asked
+          (push menu (gethash h *view-sources*)) (push config (gethash h *view-sources*))
+          (kiln-c:objc-recorder-answer o "contextMenuInteraction:configurationForMenuAtLocation:" config)
+          (main v "setUserInteractionEnabled:" :void 1)
+          (with-objects ((i (%new "UIContextMenuInteraction" "initWithDelegate:" o)))
+            (main v "addInteraction:" :void i))
+          1))))
+
+(defui "ui_edit_menu_on" (h p n)
+  (let ((v (%swift-view h)))
+    (if (or (null v) (zerop v) (%tv-p))
+        0
+        (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+               (menu (%menu titles h :edit))
+               (o (%menu-source h 1))
+               (interaction (%new "UIEditMenuInteraction" "initWithDelegate:" o)))
+          (push menu (gethash h *view-sources*)) (push interaction (gethash h *view-sources*))
+          (kiln-c:objc-recorder-answer o "editMenuInteraction:menuForConfiguration:suggestedActions:" menu)
+          (main v "addInteraction:" :void interaction)
+          ;; a long press presents it, where the finger is (%GESTURE, :edit-menu)
+          (let ((r (%recognize h :edit-menu "UILongPressGestureRecognizer" '() interaction v)))
+            (unless (eql r 0) (kiln-c:objc-release r)))
+          1))))
+
+(defun %number (x) (main (kiln-c:objc-class "NSNumber") "numberWithDouble:" :retained (float x 1d0)))
+
+(defui "ui_fade_to" (h percent ms)
+  (let ((v (%swift-view h)))
+    (if (or (null v) (zerop v))
+        0
+        (let ((to (/ (min percent 100) 100d0))
+              (anim (main (kiln-c:objc-class "CABasicAnimation") "animationWithKeyPath:" :retained
+                          (kiln-c:objc-string "opacity"))))
+          (with-objects ((from (%number (main v "alpha" :double))) (target (%number to))
+                         (key (%string "modusHandle")) (handle (main (kiln-c:objc-class "NSNumber") "numberWithInteger:" :retained h))
+                         (name (%string "modus-fade")))
+            (main anim "setFromValue:" :void from)
+            (main anim "setToValue:" :void target)
+            (main anim "setDuration:" :void (/ ms 1000d0))
+            (main anim "setValue:forKey:" :void handle key)                  ; kept through CA's copy
+            (main anim "setDelegate:" :void (%target))                      ; animationDidStop:finished: -> :fade
+            (main v "setAlpha:" :void to)                                    ; the value it ends at
+            (main (main v "layer" :pointer) "addAnimation:forKey:" :void anim name))
+          (kiln-c:objc-release anim)
+          0))))
+
+(defui "ui_animate_to" (h x y w hh ms)
+  (let ((v (%swift-view h)))
+    (if (or (null v) (zerop v))
+        0
+        (let ((layer (main v "layer" :pointer)))
+          (multiple-value-bind (cx cy) (main layer "position" :doubles)
+            (multiple-value-bind (bx by bw bh) (main layer "bounds" :doubles)
+              (%frame v x y w hh)                                            ; where it ends; then from where it was
+              (flet ((from (path value)
+                       (let ((anim (main (kiln-c:objc-class "CABasicAnimation") "animationWithKeyPath:" :retained
+                                         (kiln-c:objc-string path))))
+                         (main anim "setFromValue:" :void value)
+                         (main anim "setDuration:" :void (/ ms 1000d0))
+                         (main layer "addAnimation:forKey:" :void anim (kiln-c:objc-string (format nil "modus-~a" path)))
+                         (kiln-c:objc-release anim))))
+                (with-objects ((p (main (kiln-c:objc-class "NSValue") "valueWithCGPoint:" :retained cx cy))
+                               (b (main (kiln-c:objc-class "NSValue") "valueWithCGRect:" :retained bx by bw bh)))
+                  (from "position" p)
+                  (from "bounds" b)))))
+          0))))
+
+(defui "ui_parallax_on" (h amount)
+  (let ((v (%swift-view h)))
+    (if (or (null v) (zerop v))
+        0
+        (progn
+          (loop for (path type) in '(("center.x" 0) ("center.y" 1))           ; tilt along horizontal, vertical
+                do (with-objects ((k (%string path)) (lo (main (kiln-c:objc-class "NSNumber") "numberWithInteger:" :retained (- amount)))
+                                  (hi (main (kiln-c:objc-class "NSNumber") "numberWithInteger:" :retained amount)))
+                     (with-objects ((e (%new "UIInterpolatingMotionEffect" "initWithKeyPath:type:" k type)))
+                       (main e "setMinimumRelativeValue:" :void lo)
+                       (main e "setMaximumRelativeValue:" :void hi)
+                       (main v "addMotionEffect:" :void e))))
+          1))))
+
+(defvar *animators* (make-hash-table) "a view's UIDynamicAnimator, kept while it runs")
+
+(defui "ui_gravity_drop" (h)
+  (let* ((v (%swift-view h)) (container (if (or (null v) (zerop v)) 0 (main v "superview" :pointer))))
+    (if (zerop container)
+        0
+        (let ((animator (%new "UIDynamicAnimator" "initWithReferenceView:" container)))
+          (with-objects ((items (main (kiln-c:objc-class "NSArray") "arrayWithObject:" :retained v)))
+            (with-objects ((g (%new "UIGravityBehavior" "initWithItems:" items))
+                           (c (%new "UICollisionBehavior" "initWithItems:" items)))
+              (main c "setTranslatesReferenceBoundsIntoBoundary:" :void 1)
+              (main animator "addBehavior:" :void g)
+              (main animator "addBehavior:" :void c)))
+          (let ((old (gethash h *animators*))) (when old (kiln-c:objc-release old)))
+          (setf (gethash h *animators*) animator)
+          1))))
+
+;;; Batch 6: zoom, paging, drawn images, the keyboard, the calendar, and the rest.
+
+(defun %source-for (h answers)
+  "A source object for the view H, read each frame by %POLL-SOURCES (its recorded calls under H)."
+  (let ((o (kiln-c:objc-recorder (%source-class) 16 :answers answers)))
+    (%target)
+    (push (list o (kiln-c:make-ring-reader) h) (svref *sources* 0))
+    o))
+
+(defvar *zoom-contents* (make-hash-table) "a zoom scroll view's handle: its content's handle")
+
+(defui "ui_zoom_scroll_new" (x y w h)
+  (let ((v (%scroller x y w h))
+        (content (%new "UIView" "initWithFrame:" 0d0 0d0 (float w 1d0) (float h 1d0))))
+    (main v "setAlwaysBounceVertical:" :void 0)
+    (with-objects ((gray (%gray 0.2))) (main content "setBackgroundColor:" :void gray))
+    (main v "addSubview:" :void content)
+    (main v "setContentSize:" :void (float w 1d0) (float h 1d0))
+    (main v "setMinimumZoomScale:" :void 1d0)
+    (main v "setMaximumZoomScale:" :void 4d0)
+    (let* ((handle (%adopt v :zoom)) (o (%source-for handle 1)))
+      (kiln-c:objc-recorder-answer o "viewForZoomingInScrollView:" content)
+      (main v "setDelegate:" :void o)
+      (setf (gethash handle *zoom-contents*) (%register content :view))
+      handle)))
+
+(defui "ui_zoom_content" (h)
+  (or (gethash h *zoom-contents*) (funcall *swift-call* "ui_zoom_content" h)))
+
+(defui "ui_paging_new" (pages x y w h)
+  (let ((v (%new "UIScrollView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+    (main v "setPagingEnabled:" :void 1)
+    (main v "setShowsHorizontalScrollIndicator:" :void 0)
+    (main v "setContentSize:" :void (float (* w pages) 1d0) (float h 1d0))
+    (let* ((handle (%adopt v :paging)) (o (%source-for handle 0)))
+      (main v "setDelegate:" :void o)                                    ; scrollViewDidEndDecelerating: -> :page
+      handle)))
+
+(defun %shape-image (kind rgb size)
+  "A UIImage (retained) of a shape SIZE points square: an oval (KIND 0) or a rounded square -- drawn on this thread,
+   in an image context of its own (UIKit's drawing is safe off the main thread)."
+  (let ((s (float size 1d0)))
+    (kiln-c:c-call "UIGraphicsBeginImageContextWithOptions" :void s s 0 0d0)   ; size, not opaque, the screen's scale
+    (unwind-protect
+         (with-objects ((fill (%color rgb))
+                        (path (if (zerop kind)
+                                  (kiln-c:objc-send (kiln-c:objc-class "UIBezierPath") "bezierPathWithOvalInRect:" :retained 0d0 0d0 s s)
+                                  (kiln-c:objc-send (kiln-c:objc-class "UIBezierPath") "bezierPathWithRoundedRect:cornerRadius:"
+                                                    :retained 0d0 0d0 s s (/ s 4)))))
+           (kiln-c:objc-send fill "setFill" :void)
+           (kiln-c:objc-send path "fill" :void)
+           (kiln-c:objc-retain (kiln-c:c-call "UIGraphicsGetImageFromCurrentImageContext" :pointer)))
+      (kiln-c:c-call "UIGraphicsEndImageContext" :void))))
+
+(defun %image-view (image x y size)
+  (let ((v (%new "UIImageView" "initWithImage:" image)))
+    (%frame v x y size size)
+    (%adopt v :image)))
+
+(defui "ui_drawn_image_new" (kind rgb size x y)
+  (with-objects ((image (%shape-image kind rgb size))) (%image-view image x y size)))
+
+(defui "ui_file_image_new" (kind rgb size x y)
+  ;; the shape saved as a PNG in the app's temporary folder, then shown from the file
+  (let ((path (format nil "~astorybook-shape.png"
+                      (kiln-c:c-string (kiln-c:objc-send (kiln-c:c-call "NSTemporaryDirectory" :pointer) "UTF8String" :pointer)))))
+    (with-objects ((image (%shape-image kind rgb size)) (file (%string path)))
+      (let ((png (kiln-c:c-call "UIImagePNGRepresentation" :pointer image)))
+        (unless (zerop png) (kiln-c:objc-send png "writeToFile:atomically:" :bool file 1)))
+      (with-objects ((loaded (kiln-c:objc-send (kiln-c:objc-class "UIImage") "imageWithContentsOfFile:" :retained file)))
+        (%image-view loaded x y size)))))
+
+(defui "ui_resign" ()
+  (let ((root (kiln-c:ui-root-view)))
+    (unless (zerop root) (main root "endEditing:" :bool 1))
+    (main (main (kiln-c:objc-class "UIApplication") "sharedApplication" :pointer)
+          "sendAction:to:from:forEvent:" :bool (kiln-c:objc-sel "resignFirstResponder") 0 0 0)
+    0))
+
+(defui "ui_pixelate" (h k)
+  (let ((v (%swift-view h)))
+    (if (or (null v) (zerop v))
+        0
+        (let ((layer (main v "layer" :pointer)) (nearest (kiln-c:c-variable "kCAFilterNearest")))
+          (main layer "setShouldRasterize:" :void 1)
+          (main layer "setRasterizationScale:" :void (/ 10d0 (max k 10)))
+          (main layer "setMagnificationFilter:" :void nearest)
+          (main layer "setMinificationFilter:" :void nearest)
+          1))))
+
+(defui "app_quit" () (kiln-c:c-call "exit" :void 0))
+
+;;; The keyboard: a view lifted clear of it as it comes up, back as it goes -- the notifications to a source object
+;;; of the view's own, its frame then moved (as UI-ANIMATE-TO moves one, in a quarter second).
+
+(defvar *keyboard-originals* (make-hash-table) "a view's frame before the keyboard lifted it")
+
+(defun %keyboard (h note showing)
+  (let ((v (%swift-view h)))
+    (unless (or (null v) (zerop v))
+      (if showing
+          (let* ((info (kiln-c:objc-send note "userInfo" :pointer))
+                 (value (if (zerop info) 0 (kiln-c:objc-send info "objectForKey:" :pointer
+                                                             (kiln-c:c-variable "UIKeyboardFrameEndUserInfoKey"))))
+                 (top (if (zerop value) 1d6 (second (multiple-value-list (kiln-c:objc-send value "CGRectValue" :doubles)))))
+                 (original (or (gethash h *keyboard-originals*)
+                               (setf (gethash h *keyboard-originals*) (multiple-value-list (main v "frame" :doubles))))))
+            (destructuring-bind (x y w hh) original
+              (let ((lift (max 0d0 (- (+ y hh) top -16))))
+                (funcall (gethash "ui_animate_to" *calls*) h (round x) (round (- y lift)) (round w) (round hh) 250))))
+          (let ((original (gethash h *keyboard-originals*)))
+            (when original
+              (destructuring-bind (x y w hh) original
+                (funcall (gethash "ui_animate_to" *calls*) h (round x) (round y) (round w) (round hh) 250))
+              (remhash h *keyboard-originals*)))))))
+
+(defui "ui_keyboard_avoid_on" (h)
+  (let ((v (%swift-view h)))
+    (if (or (null v) (zerop v))
+        0
+        (let ((o (%source-for h 0))
+              (center (kiln-c:objc-send (kiln-c:objc-class "NSNotificationCenter") "defaultCenter" :pointer)))
+          (push o (gethash h *view-sources*))
+          (main center "addObserver:selector:name:object:" :void o (kiln-c:objc-sel "keyboardShow:")
+                (kiln-c:c-variable "UIKeyboardWillShowNotification") 0)
+          (main center "addObserver:selector:name:object:" :void o (kiln-c:objc-sel "keyboardHide:")
+                (kiln-c:c-variable "UIKeyboardWillHideNotification") 0)
+          1))))
+
+(defui "ui_keyboard_post" (height)
+  (multiple-value-bind (rx ry width screen) (%root-bounds)
+    (declare (ignore rx ry))
+    (when (zerop width) (setf width 402d0 screen 874d0))
+    (with-objects ((frame (main (kiln-c:objc-class "NSValue") "valueWithCGRect:" :retained
+                                0d0 (- screen height) width (float height 1d0)))
+                   (duration (%number 0.25))
+                   (info (main (kiln-c:objc-class "NSMutableDictionary") "dictionary" :retained)))
+      (main info "setObject:forKey:" :void frame (kiln-c:c-variable "UIKeyboardFrameEndUserInfoKey"))
+      (main info "setObject:forKey:" :void duration (kiln-c:c-variable "UIKeyboardAnimationDurationUserInfoKey"))
+      (main (kiln-c:objc-send (kiln-c:objc-class "NSNotificationCenter") "defaultCenter" :pointer)
+            "postNotificationName:object:userInfo:" :void
+            (kiln-c:c-variable (if (plusp height) "UIKeyboardWillShowNotification" "UIKeyboardWillHideNotification"))
+            0 info))
+    1))
+
+(defui "ui_calendar_new" (seconds x y w h)
+  (if (%tv-p)
+      0
+      (let ((v (%new "UICalendarView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+        (%dark v)
+        (with-objects ((date (main (kiln-c:objc-class "NSDate") "dateWithTimeIntervalSince1970:" :retained (float seconds 1d0))))
+          (let ((parts (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "NSCalendar") "currentCalendar" :pointer)
+                                         "components:fromDate:" :retained 28 date)))   ; year, month, day
+            (main v "setVisibleDateComponents:" :void parts)
+            (kiln-c:objc-release parts)))
+        (let* ((handle (%adopt v :calendar)) (o (%source-for handle 0)))
+          (push o (gethash handle *view-sources*))
+          (with-objects ((selection (%new "UICalendarSelectionSingleDate" "initWithDelegate:" o)))
+            (main v "setSelectionBehavior:" :void selection))                ; dateSelection:didSelectDate: -> :date
+          handle))))
+
+;;; Batch 7: view controllers.  A controller's handle is its view's (registered, as a view: UI-ADD puts things in
+;;; it), and *CONTROLLERS* holds the controller (retained) by it -- a navigation, tab or page controller's own handle
+;;; is minted, its pages' views registered each.
+
+(defvar *controllers* (make-hash-table) "a controller's handle: the UIViewController (retained)")
+(defvar *contents* (make-hash-table) "a navigation, tab or page controller's handle: its pages' view handles")
+(defvar *pages* (make-hash-table) "a page view controller's handle: its pages' controllers, in order")
+
+(defun %root-controller ()
+  (let ((root (kiln-c:ui-root-view)))
+    (if (zerop root)
+        0
+        (with-objects ((window (main root "window" :retained)))
+          (if (zerop window) 0 (main window "rootViewController" :pointer))))))
+
+(defun %page-controller ()
+  "A plain controller (retained), its view the storybook's panel gray: (values controller view-handle)."
+  (let ((vc (%new "UIViewController")))
+    (with-objects ((gray (%gray 0.12))) (main (main vc "view" :pointer) "setBackgroundColor:" :void gray))
+    (values vc (%register (kiln-c:objc-retain (main vc "view" :pointer)) :view))))
+
+(defun %white-titles (bar)
+  (with-objects ((white (%white)) (attrs (main (kiln-c:objc-class "NSMutableDictionary") "dictionary" :retained)))
+    (main attrs "setObject:forKey:" :void white (kiln-c:c-variable "NSForegroundColorAttributeName"))
+    (main bar "setBarStyle:" :void 1)                                        ; black
+    (main bar "setTintColor:" :void white)
+    (main bar "setTitleTextAttributes:" :void attrs)))
+
+(defun %present (vc)
+  (let ((root (%root-controller)))
+    (if (zerop root) 0 (progn (main root "presentViewController:animated:completion:" :void vc 1 0) 1))))
+
+(defui "ui_modal_new" ()
+  (multiple-value-bind (vc h) (%page-controller)
+    (setf (gethash h *controllers*) vc)
+    h))
+
+(defui "ui_modal_present" (h large)
+  (let ((vc (gethash h *controllers*)))
+    (if (not vc)
+        (funcall *swift-call* "ui_modal_present" h large)
+        (progn
+          (main vc "setModalPresentationStyle:" :void 1)                    ; page sheet
+          (let ((sheet (main vc "sheetPresentationController" :pointer)))
+            (unless (zerop sheet)
+              (with-objects ((detent (main (kiln-c:objc-class "UISheetPresentationControllerDetent")
+                                           (if (zerop large) "mediumDetent" "largeDetent") :retained)))
+                (with-objects ((detents (main (kiln-c:objc-class "NSArray") "arrayWithObject:" :retained detent)))
+                  (main sheet "setDetents:" :void detents)))))
+          (prog1 (%present vc)
+            (let ((pc (main vc "presentationController" :pointer)))
+              (unless (zerop pc) (main pc "setDelegate:" :void (%source-for h 0)))))))))   ; a swipe down: :dismiss
+
+(defui "ui_modal_dismiss" (h)
+  (let ((vc (gethash h *controllers*)))
+    (if (not vc)
+        (funcall *swift-call* "ui_modal_dismiss" h)
+        (progn (main vc "dismissViewControllerAnimated:completion:" :void 1 0) 0))))
+
+(defui "ui_nav_bar_new" (x y w h)
+  (let ((v (%new "UINavigationBar" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+    (%white-titles v)
+    (let ((handle (%adopt v :nav-bar)))
+      (main v "setDelegate:" :void (%source-for handle 0))                  ; navigationBar:didPopItem: -> :pop
+      handle)))
+
+(defui "ui_nav_push" (h tp tn rp rn)
+  (if (not (eq (%kind h) :nav-bar))
+      (funcall *swift-call* "ui_nav_push" h tp tn rp rn)
+      (let ((right (%text rp rn)))
+        (with-objects ((title (%string (%text tp tn))))
+          (with-objects ((item (%new "UINavigationItem" "initWithTitle:" title)))
+            (when (plusp (length right))
+              (with-objects ((action (%action right :navtap h nil)))
+                (with-objects ((button (%new "UIBarButtonItem" "initWithPrimaryAction:" action)))
+                  (main item "setRightBarButtonItem:" :void button))))
+            (main (%view h) "pushNavigationItem:animated:" :void item 0)))
+        0)))
+
+(defui "ui_nav_pop" (h)
+  (if (not (eq (%kind h) :nav-bar))
+      (funcall *swift-call* "ui_nav_pop" h)
+      (progn (main (%view h) "popNavigationItemAnimated:" :pointer 0) 0)))
+
+(defui "ui_nav_controller_new" ()
+  (multiple-value-bind (root content) (%page-controller)
+    (with-objects ((start (%string "start"))) (main root "setTitle:" :void start))
+    (let ((nav (%new "UINavigationController" "initWithRootViewController:" root)) (h (%mint)))
+      (kiln-c:objc-release root)                                              ; the navigation controller keeps it
+      (%white-titles (main nav "navigationBar" :pointer))
+      (setf (gethash h *controllers*) nav (gethash h *contents*) (list content))
+      h)))
+
+(defui "ui_nav_root" (h) (or (first (gethash h *contents*)) (funcall *swift-call* "ui_nav_root" h)))
+
+(defui "ui_nav_push_view" (h p n)
+  (let ((nav (gethash h *controllers*)))
+    (if (not (and nav (gethash h *contents*)))
+        (funcall *swift-call* "ui_nav_push_view" h p n)
+        (multiple-value-bind (vc content) (%page-controller)
+          (with-objects ((title (%string (%text p n))) (back (%string "back")))
+            (main vc "setTitle:" :void title)
+            (main (main vc "navigationItem" :pointer) "setBackButtonTitle:" :void back))
+          (setf (gethash h *contents*) (append (gethash h *contents*) (list content)))
+          (main nav "pushViewController:animated:" :void vc 0)
+          (kiln-c:objc-release vc)
+          content))))
+
+(defui "ui_tab_controller_new" (p n)
+  (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+         (tabs (%new "UITabBarController")) (h (%mint))
+         (controllers (main (kiln-c:objc-class "NSMutableArray") "array" :retained)) (contents '()))
+    (loop for title in titles for i from 0
+          do (multiple-value-bind (vc content) (%page-controller)
+               (with-objects ((s (%string title)))
+                 (with-objects ((item (%new "UITabBarItem" "initWithTitle:image:tag:" s 0 i)))
+                   (main vc "setTabBarItem:" :void item)))
+               (main controllers "addObject:" :void vc)
+               (kiln-c:objc-release vc)
+               (push content contents)))
+    (main tabs "setViewControllers:" :void controllers)
+    (kiln-c:objc-release controllers)
+    (setf (gethash h *controllers*) tabs (gethash h *contents*) (nreverse contents))
+    (main tabs "setDelegate:" :void (%source-for h 0))                       ; didSelectViewController: -> :select
+    h))
+
+(defui "ui_tab_content" (h i) (or (nth i (gethash h *contents*)) (funcall *swift-call* "ui_tab_content" h i)))
+
+(defui "ui_page_controller_new" (count)
+  (let ((pager (%new "UIPageViewController" "initWithTransitionStyle:navigationOrientation:options:" 1 0 0))  ; scroll
+        (h (%mint)) (pages '()) (contents '()))
+    (dotimes (i count)
+      (multiple-value-bind (vc content) (%page-controller) (push vc pages) (push content contents)))
+    (setf pages (nreverse pages) contents (nreverse contents))
+    (let ((o (%source-for h 2)))
+      ;; before and after: each page's neighbour, by the page (kind 3) -- the pages kept here, retained
+      (multiple-value-bind (before nb) (kiln-c:c-pairs (loop for (a b) on pages while b collect (cons b a)))
+        (kiln-c:objc-recorder-answer o "pageViewController:viewControllerBeforeViewController:" before :key-arg 3 :count nb))
+      (multiple-value-bind (after na) (kiln-c:c-pairs (loop for (a b) on pages while b collect (cons a b)))
+        (kiln-c:objc-recorder-answer o "pageViewController:viewControllerAfterViewController:" after :key-arg 3 :count na))
+      (main pager "setDataSource:" :void o)
+      (main pager "setDelegate:" :void o))
+    (when pages
+      (with-objects ((first (main (kiln-c:objc-class "NSArray") "arrayWithObject:" :retained (first pages))))
+        (main pager "setViewControllers:direction:animated:completion:" :void first 0 0 0)))
+    (setf (gethash h *controllers*) pager (gethash h *contents*) contents (gethash h *pages*) pages)
+    h))
+
+(defui "ui_page_content" (h i) (or (nth i (gethash h *contents*)) (funcall *swift-call* "ui_page_content" h i)))
+
+(defui "ui_popover_present" (h source)
+  (let ((vc (gethash h *controllers*)) (anchor (%swift-view source)))
+    (if (not vc)
+        (funcall *swift-call* "ui_popover_present" h source)
+        (if (or (null anchor) (zerop anchor))
+            0
+            (progn
+              (main vc "setModalPresentationStyle:" :void 7)                    ; popover
+              (let ((pop (main vc "popoverPresentationController" :pointer)))
+                (unless (zerop pop)
+                  (main pop "setSourceView:" :void anchor)
+                  (multiple-value-bind (bx by bw bh) (main anchor "bounds" :doubles)
+                    (main pop "setSourceRect:" :void bx by bw bh))))
+              (%present vc))))))
+
+(defui "ui_split_present" (primary secondary)
+  (let ((p (gethash primary *controllers*)) (s (gethash secondary *controllers*)))
+    (if (not (and p s))
+        (funcall *swift-call* "ui_split_present" primary secondary)
+        (let ((split (%new "UISplitViewController" "initWithStyle:" 2)) (h (%mint)))   ; double column
+          (main split "setViewController:forColumn:" :void p 0)
+          (main split "setViewController:forColumn:" :void s 1)
+          (setf (gethash h *controllers*) split)
+          (%present split)
+          h))))
+
+;;; Batch 8: the system's pickers and share sheet, and a field's own keys.
+
+(defun %center-popover (vc)
+  "VC, an action sheet or share sheet: on an iPad a popover, which must be anchored -- the screen's middle."
+  (let ((pop (main vc "popoverPresentationController" :pointer)) (root (kiln-c:ui-root-view)))
+    (unless (or (zerop pop) (zerop root))
+      (multiple-value-bind (bx by bw bh) (main root "bounds" :doubles)
+        (main pop "setSourceView:" :void root)
+        (main pop "setSourceRect:" :void (+ bx (/ bw 2)) (+ by (/ bh 2)) 1d0 1d0)
+        (main pop "setPermittedArrowDirections:" :void 0)))))
+
+(defun %present-new (vc)
+  "VC (retained) presented, and let go: what presents it keeps it."
+  (prog1 (%present vc) (kiln-c:objc-release vc)))
+
+(defui "ui_document_picker_show" ()
+  (with-objects ((type (%string "public.text")))
+    (with-objects ((types (main (kiln-c:objc-class "NSArray") "arrayWithObject:" :retained type)))
+      (%present-new (%new "UIDocumentPickerViewController" "initWithDocumentTypes:inMode:" types 1)))))   ; open
+
+(defui "ui_image_picker_show" ()
+  (let ((picker (%new "UIImagePickerController")))
+    (main picker "setSourceType:" :void
+          (if (kiln-c:objc-send (kiln-c:objc-class "UIImagePickerController") "isSourceTypeAvailable:" :bool 0) 0 2))
+    (%present-new picker)))                                                     ; the library, else saved photos
+
+(defun %picker (class)
+  (let ((picker (%new class)) (h (%mint)))
+    (main picker "setDelegate:" :void (%source-for h 0))                       ; weak: the source kept in *SOURCES*
+    (%present-new picker)
+    h))
+
+(defui "ui_color_picker_show" () (%picker "UIColorPickerViewController"))   ; didSelectColor: -> (:color h rgb)
+(defui "ui_font_picker_show" () (%picker "UIFontPickerViewController"))     ; didPickFont: -> (:font h), dismissed
+
+(defvar *shares* (make-array 1 :initial-element nil) "each share sheet's (block reader handle), a cell")
+
+(defun %poll-shares ()
+  (dolist (share (svref *shares* 0))
+    (destructuring-bind (b reader h) share
+      (dolist (call (kiln-c:c-ring-take (kiln-c:c-block-ring b) reader))  ; (block type completed items error)
+        (kiln-swift::%deliver :share h (if (zerop (logand (third call) 1)) 0 1))))))
+
+(defui "ui_share_present" (p n)
+  (with-objects ((s (%string (%text p n))))
+    (with-objects ((items (main (kiln-c:objc-class "NSArray") "arrayWithObject:" :retained s)))
+      (let ((sheet (%new "UIActivityViewController" "initWithActivityItems:applicationActivities:" items 0))
+            (h (%mint)) (b (kiln-c:c-block 4)))
+        (push (list b (kiln-c:make-ring-reader) h) (svref *shares* 0))
+        (%target)
+        (main sheet "setCompletionWithItemsHandler:" :void b)
+        (%center-popover sheet)
+        (%present-new sheet)
+        h))))
+
+(defvar *input-keys* (make-hash-table) "an input view's key: (field . title)")
+
+(defui "ui_input_keys_on" (h p n)
+  (if (not (eq (%kind h) :text-field))
+      (funcall *swift-call* "ui_input_keys_on" h p n)
+      (let* ((field (%view h))
+             (titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
+             (width (multiple-value-bind (x y w) (%root-bounds) (declare (ignore x y)) (if (plusp w) w 402d0)))
+             (input (%new "UIInputView" "initWithFrame:inputViewStyle:" 0d0 0d0 width 60d0 1))   ; keyboard
+             (row (%new "UIStackView" "initWithFrame:" 8d0 8d0 (- width 16d0) 44d0)))
+        (main row "setAutoresizingMask:" :void 18)                             ; flexible width and height
+        (main row "setDistribution:" :void 1)                                  ; fill equally
+        (main row "setSpacing:" :void 8d0)
+        (dolist (title titles)
+          (let ((key (main (kiln-c:objc-class "UIButton") "buttonWithType:" :retained 1)))
+            (with-objects ((s (%string title))) (main key "setTitle:forState:" :void s 0))
+            (%on key "key:" +touch-up-inside+)
+            (setf (gethash key *input-keys*) (cons field title))
+            (main row "addArrangedSubview:" :void key)
+            (kiln-c:objc-release key)))
+        (main input "addSubview:" :void row)
+        (kiln-c:objc-release row)
+        (main field "setInputView:" :void input)
+        (kiln-c:objc-release input)
+        (main field "reloadInputViews" :void)
+        1)))
 
 ;;; Batch 3: symbol buttons, toolbar, blur; and gestures on any view, Lisp's or Swift's.
 
@@ -632,6 +1634,13 @@
                     (progn (deliver :pan (if (zerop x) (fifth g) x))     ; reset to 0 after it ended: the last seen
                            (setf (fourth g) nil (fifth g) 0d0)))))
         (:edge (unless moving (deliver :edge)))
+        (:edit-menu (when (and moving (not (fourth g)))
+                      (setf (fourth g) t)
+                      (multiple-value-bind (px py) (kiln-c:objc-send r "locationInView:" :doubles (kiln-c:objc-send r "view" :pointer))
+                        (let ((config (kiln-c:objc-send (kiln-c:objc-class "UIEditMenuConfiguration")
+                                                        "configurationWithIdentifier:sourcePoint:" :pointer 0 px py)))
+                          (kiln-c:objc-send-main (third g) "presentEditMenuWithConfiguration:" :void config))))
+                    (unless moving (setf (fourth g) nil)))
         (:tap (deliver :tap))
         (:swipe (deliver :swipe (third g)))))))
 

@@ -61,7 +61,7 @@
            #:objc-retain #:objc-release
            #:c-block #:c-block-ring #:c-constant-block #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
            #:ui-root-view #:forget-process
-           #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-recorder-answer
+           #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-recorder-answer #:c-sections #:c-pairs
            #:objc-release-recorded))
 
 (in-package #:kiln-c)
@@ -208,10 +208,12 @@
         ;; FROM HERE TO THE CALL, NOTHING ALLOCATES: the vectors' addresses hold until C returns
         (%addresses r vectors)
         (modus-int::syscall6 1041 (%addr r) 0 0 0 0 0)
-        (let ((v (%result r return)))
-          ;; here nothing drains between this call and the next: retained now, as the main thread's host does
-          (when (and (eq return :retained) (plusp v)) (%call (%lookup "objc_retain") :pointer (list v)))
-          v))))
+        (if (eq return :retained)
+            (let ((v (%result r return)))
+              ;; here nothing drains between this call and the next: retained now, as the main thread's host does
+              (when (plusp v) (%call (%lookup "objc_retain") :pointer (list v)))
+              v)
+            (%result r return)))))                       ; every value: :DOUBLES (a CGRect) is four, :PAIR two
 
 (defun %call-big (fn return args)
   "RETURN (:STRUCT-DOUBLES N): a struct of N doubles returned in memory (more than four: a CMRotationMatrix's
@@ -499,17 +501,40 @@
 (defun %answers (o)
   (let ((ring (objc-recorder-ring o))) (+ ring (%ring-bytes (c-ref ring 24)))))
 
-(defun objc-recorder-answer (o selector value &key index-arg (count 0))
+(defun c-sections (sections)
+  "SECTIONS, a list of lists of words (a table's cells, section by section), laid out in C memory as an answering
+   method's kind-2 VALUE wants it: the sections' count, each one's offset, then the words.  (values place count)."
+  (let* ((n (length sections)) (total (reduce #'+ sections :key #'length))
+         (p (c-alloc (* 8 (+ 1 n (max 1 total))))))
+    (c-set p 0 n)
+    (let ((offset 0) (w (+ 1 n)))
+      (loop for section in sections for i from 1
+            do (c-set p (* 8 i) offset)
+               (dolist (word section) (c-set p (* 8 w) word) (incf w))
+               (incf offset (length section))))
+    (values p total)))
+
+(defun c-pairs (pairs)
+  "PAIRS, a list of (key . answer) words, laid out in C memory as an answering method's kind-3 VALUE wants it.
+   (values place count)."
+  (let ((p (c-alloc (* 16 (max 1 (length pairs))))))
+    (loop for (key . answer) in pairs for i from 0
+          do (c-set p (* 16 i) key) (c-set p (+ 8 (* 16 i)) answer))
+    (values p (length pairs))))
+
+(defun objc-recorder-answer (o selector value &key index-arg index-path-arg key-arg (count 0))
   "What O's answering method SELECTOR answers from now on: VALUE (a word -- an object, an integer); or, with
    INDEX-ARG k, the word at x_k of VALUE, an array of COUNT words in C memory (0 past its end) -- a row's title from
-   its index.  O must have been made with room for it (OBJC-RECORDER's ANSWERS).  Set an entry before anything can
-   ask for it: the table is read on whatever thread asks."
+   its index; or, with INDEX-PATH-ARG k, x_k an NSIndexPath, the word for its section and row in VALUE as C-SECTIONS
+   lays it out (COUNT words) -- a table's cell; or, with KEY-ARG k, the answer paired with x_k in VALUE as C-PAIRS
+   lays it out (COUNT pairs) -- the page after this one.  O must have been made with room for it (OBJC-RECORDER's ANSWERS).
+   Set an entry before anything can ask for it: the table is read on whatever thread asks."
   (let* ((table (%answers o)) (n (c-ref table 0)) (sel (objc-sel selector))
          (i (or (loop for i below n when (= (c-ref table (+ 8 (* 32 i))) sel) return i) n))
          (e (+ table 8 (* 32 i))))
-    (c-set e 24 (if index-arg (logior (ash index-arg 32) count) 0))
+    (c-set e 24 (let ((k (or index-arg index-path-arg key-arg))) (if k (logior (ash k 32) count) 0)))
     (c-set e 16 value)
-    (c-set e 8 (if index-arg 1 0))
+    (c-set e 8 (cond (key-arg 3) (index-path-arg 2) (index-arg 1) (t 0)))
     (c-set e 0 sel)
     (when (= i n) (c-set table 0 (1+ n)))
     o))
