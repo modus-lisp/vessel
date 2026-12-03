@@ -62,6 +62,7 @@
            #:c-block #:c-block-ring #:c-constant-block #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
            #:ui-root-view #:forget-process
            #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-recorder-answer #:c-sections #:c-pairs
+           #:c-callback #:objc-callback-method #:c-callback-block #:serve-callbacks #:wait-frame-serving
            #:objc-release-recorded))
 
 (in-package #:kiln-c)
@@ -263,10 +264,133 @@
           (svref *main* 2) (%lookup "modus_c_call")))
   (values (svref *main* 0) (svref *main* 1) (svref *main* 2)))
 
+(defvar *mailbox* (make-array 2 :initial-element 0) "whether the host has the mailbox (1 or -1), and in which process")
+
+(defun %mailbox-p ()
+  (let ((here (svref *process* 0)) (cell *mailbox*))
+    (if (and (plusp here) (/= 0 (svref cell 0)) (= (svref cell 1) here))
+        (plusp (svref cell 0))
+        (let ((yes (plusp (%lookup "modus_main_sync"))))
+          (when (plusp here) (setf (svref cell 1) here (svref cell 0) (if yes 1 -1)))
+          yes))))
+
+(defun %call-posted (fn return args)
+  "FN on the main thread by the mailbox: posted, then waited for -- answering, meanwhile, any callback the call makes
+   (a delegate asked, a view laid out).  This thread runs on while it waits, so a collection may move what it holds:
+   the record and every vector it points into are copied into C memory first, and back after."
+  (multiple-value-bind (r vectors) (%record fn return args)
+    (let ((rec (c-alloc +record-bytes+)) (done (c-alloc 8))
+          (place (if (consp return) (c-alloc 128) 0)) (copies '()))
+      (unwind-protect
+           (progn
+             (dolist (v vectors)
+               (let* ((a (cdr v)) (vec (if (consp a) (car a) a)) (start (if (consp a) (cdr a) 0))
+                      (n (- (length vec) start)) (m (c-alloc (max 1 n))))
+                 (when (plusp n) (c-copy-in vec m :start start))
+                 (push (list m vec start n) copies)
+                 (%put-word r (car v) m)))
+             (unless (zerop place) (%put-word r 208 place))
+             (c-copy-in r rec)
+             (c-set done 0 0)
+             (modus-int::syscall6 1043 rec done 0 0 0 0)
+             (loop (let ((w (modus-int::syscall6 1044 done 1000 (if (%ui-thread-p) 1 0) 0 0 0)))
+                     (cond ((zerop w) (return))
+                           ((plusp w) (%serve w)))))
+             (c-copy-out rec r)
+             (dolist (c copies)
+               (destructuring-bind (m vec start n) c
+                 (when (plusp n) (c-copy-out m vec :start start :end (+ start n)))))
+             (if (consp return)
+                 (loop for i below (second return) collect (%bits-double (c-ref place (* 8 i))))
+                 (%result r return)))
+        (c-free rec) (c-free done)
+        (unless (zerop place) (c-free place))
+        (dolist (c copies) (c-free (first c)))))))
+
+;;; CALLBACKS: Lisp asked, synchronously, by C (modus's mailbox, 1043-1045).  A handler is a function of the call's
+;;; x0..x7 and d0..d3 (two lists); what it returns is the answer -- an integer (an object, a count, NIL 0, T 1) in x0,
+;;; or a float in d0.  It runs on this thread, the image's, while the caller waits: keep it short, and never wait on
+;;; the caller.
+
+(defvar *callbacks* (make-array 1 :initial-element nil) "the handlers, by number: a vector in a cell")
+(defvar *ui-thread* (make-array 1 :initial-element 0)
+  "the thread that answers callbacks (pthread_self): the one the frame loop runs on, which says so as it waits")
+
+(defun %ui-thread-p ()
+  (let ((ui (svref *ui-thread* 0))) (and (plusp ui) (= ui (c-call "pthread_self" :pointer)))))
+
+(defun c-callback (fn)
+  "FN's number as a handler, for the host to ask."
+  (let ((v (svref *callbacks* 0)))
+    (unless v (setf v (make-array 16 :adjustable t :fill-pointer 1 :initial-element nil) (svref *callbacks* 0) v))
+    (vector-push-extend fn v)
+    (1- (fill-pointer v))))
+
+(defun %serve (cb)
+  "Answer the callback CB (the host's record of it): its handler run, its answer written into it, the caller woken."
+  (let* ((h (c-ref cb 0)) (v (svref *callbacks* 0)) (fn (and v (< 0 h (fill-pointer v)) (aref v h)))
+         (xs (loop for i below 8 collect (c-ref cb (+ 8 (* 8 i)))))
+         (ds (loop for i below 4 collect (%bits-double (c-ref cb (+ 72 (* 8 i))))))
+         (answer (if fn
+                     (handler-case (funcall fn xs ds)
+                       (serious-condition (e) (format t "~&callback ~a: ~a~%" h e) 0))
+                     0)))
+    (typecase answer
+      (float (c-set cb 104 0) (c-set cb 112 (%double-bits (float answer 1d0))))
+      (t (c-set cb 104 (cond ((null answer) 0) ((eq answer t) 1)
+                             ((integerp answer) (ldb (byte 64 0) answer)) (t 0)))
+         (c-set cb 112 0)))
+    (modus-int::syscall6 1045 cb 0 0 0 0 0)))
+
+(defun serve-callbacks ()
+  "Answer every callback waiting now (from the frame loop, say), without waiting for one."
+  (when (%mailbox-p)
+    (setf (svref *ui-thread* 0) (c-call "pthread_self" :pointer))   ; this is the thread that answers
+    (loop (let ((w (modus-int::syscall6 1044 0 0 1 0 0 0)))
+            (if (plusp w) (%serve w) (return))))))
+
+(defun objc-callback-method (class selector encoding fn &key override)
+  "CLASS's SELECTOR (of type ENCODING) answered by FN, synchronously: (FN xs ds) with xs (self selector arg ...).  A
+   float return (\"d...\") is answered in d0.  OVERRIDE: replace the method CLASS inherits (a view's layoutSubviews --
+   FN calls the superclass's itself, by objc_msgSendSuper, if it wants it)."
+  (let* ((sel (objc-sel selector)) (h (c-callback fn))
+         (imp (c-symbol (if (member (char encoding 0) '(#\d #\f)) "modus_callback_method_d" "modus_callback_method"))))
+    (when (zerop imp) (error "c: this host has no MODUS_CALLBACK_METHOD"))
+    (when (char= (char encoding 0) #\f) (error "c: a float (not double) return is not answered: ~a" selector))
+    (if override
+        (c-call "class_replaceMethod" :pointer class sel imp (%octets encoding))
+        (c-call "class_addMethod" :bool class sel imp (%octets encoding)))
+    (c-call "modus_callback_register" :u64 class sel h)
+    h))
+
+(defun c-callback-block (fn)
+  "A block whose call is answered by FN, synchronously: (FN xs ds), xs (the block arg ...).  Global, in C memory."
+  (let ((b (c-alloc (+ 32 8 16))) (h (c-callback fn)))
+    (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
+    (c-set b 8 (ash 1 28))
+    (c-set b 16 (c-symbol "modus_callback_block"))
+    (c-set b 24 (+ b 40))
+    (c-set b 32 h)
+    (c-set b 40 0) (c-set b 48 32)
+    b))
+
+(defun wait-frame-serving ()
+  "Wait for the display's next refresh (pseudo-syscall 1008), answering callbacks as they come: the main thread is
+   waiting in each, and a frame's wait must not keep it waiting."
+  (setf (svref *ui-thread* 0) (c-call "pthread_self" :pointer))   ; the frame loop's thread answers callbacks, from now
+  (loop (let ((r (modus-int::syscall6 1008 34 0 0 0 0 0)))
+          (if (= r 2) (serve-callbacks) (return r)))))
+
+(defvar cl-user::*kiln-vsync-wait* nil)
+(setf cl-user::*kiln-vsync-wait* 'wait-frame-serving)   ; the app's frame loop (app.lisp) waits by it
+
 (defun %call-main (fn return args)
   ;; already there (the CLI's image runs on the process's main thread): dispatch_sync onto the queue it is on traps
   (when (= 1 (c-call "pthread_main_np" :s32))
     (return-from %call-main (%call fn return args)))
+  ;; the mailbox, where the host has it: a callback during the call is answered
+  (when (%mailbox-p)
+    (return-from %call-main (%call-posted fn return args)))
   (multiple-value-bind (sync queue c-call) (%main-words)
     (when (zerop c-call) (error "c: this host has no MODUS_C_CALL"))
     (multiple-value-bind (r vectors) (%record fn return args)
@@ -295,7 +419,7 @@
   "Before a world is saved: every address, selector and class kept so far is this process's, and the saved world
    starts in another, maybe before anything calls C-LIBRARY (which would notice) -- so each is looked up again at
    its first use there."
-  (setf (svref *process* 0) 0))
+  (setf (svref *process* 0) 0 (svref *ui-thread* 0) 0))
 
 (defun c-library (path)
   "Load the library or framework at PATH (dlopen, RTLD_NOW): its symbols are found from then on.  True if it

@@ -1572,6 +1572,53 @@
         (main field "reloadInputViews" :void)
         1)))
 
+;;; A live data source: a table asking Lisp, synchronously, for each cell as it scrolls into view (modus's mailbox,
+;;; KILN-C:OBJC-CALLBACK-METHOD) -- a cell dequeued from the table there and then, which no table made ahead can do.
+;;; The storybook's "live" story.
+
+(defun %live-class ()
+  (let ((existing (kiln-c:objc-class "ModusLiveSource")))
+    (if (plusp existing)
+        existing
+        (let ((cls (kiln-c:c-call "objc_allocateClassPair" :pointer (kiln-c:objc-class "NSObject")
+                                  (kiln-c::%octets "ModusLiveSource") 0)))
+          (kiln-c:c-call "objc_registerClassPair" :void cls)
+          (kiln-c:objc-callback-method cls "tableView:numberOfRowsInSection:" "q@:@q"
+                                       (lambda (xs ds) (declare (ignore xs ds)) 40))
+          (kiln-c:objc-callback-method cls "tableView:heightForRowAtIndexPath:" "d@:@@"
+                                       (lambda (xs ds) (declare (ignore ds))
+                                         (if (evenp (kiln-c:objc-send (fourth xs) "indexAtPosition:" :u64 1)) 44d0 60d0)))
+          (kiln-c:objc-callback-method
+           cls "tableView:cellForRowAtIndexPath:" "@@:@@"
+           (lambda (xs ds)
+             (declare (ignore ds))
+             (let* ((table (third xs)) (ip (fourth xs))
+                    (row (kiln-c:objc-send ip "indexAtPosition:" :u64 1))
+                    (cell (main table "dequeueReusableCellWithIdentifier:forIndexPath:" :pointer
+                                (kiln-c:objc-string "live") ip)))
+               (with-objects ((s (%string (format nil "live ~d" (1+ row)))) (white (%white))
+                              (clear (main (kiln-c:objc-class "UIColor") "clearColor" :retained)))
+                 (let ((label (main cell "textLabel" :pointer)))
+                   (main label "setText:" :void s)
+                   (main label "setTextColor:" :void white))
+                 (main cell "setBackgroundColor:" :void clear))
+               cell)))
+          cls))))
+
+(defun story-live (x y w h)
+  "A list of 40 rows whose cells Lisp makes as the table asks for them: its handle."
+  (%live-class)                                                         ; the class first: its source is one
+  (let ((v (%new "UITableView" "initWithFrame:style:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0) 0))
+        (o (%new "ModusLiveSource")))
+    (main v "registerClass:forCellReuseIdentifier:" :void (kiln-c:objc-class "UITableViewCell") (kiln-c:objc-string "live"))
+    (with-objects ((clear (main (kiln-c:objc-class "UIColor") "clearColor" :retained)))
+      (main v "setBackgroundColor:" :void clear))
+    (let ((handle (%adopt v :live)))
+      (push o (gethash handle *view-sources*))                         ; kept: a table's source is weak
+      (main v "setDataSource:" :void o)
+      (main v "setDelegate:" :void o)
+      handle)))
+
 ;;; Batch 3: symbol buttons, toolbar, blur; and gestures on any view, Lisp's or Swift's.
 
 (defui "ui_symbol_button_new" (p n x y w h)

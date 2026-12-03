@@ -744,7 +744,10 @@
   (list (cons "nalert" '%story-native-alert)
         (cons "form" '%story-native-form)
         (cons "invoice" '%story-native-invoice)
-        (cons "look" '%story-native-preview)))
+        (cons "look" '%story-native-preview)
+        (cons "live" (lambda ()
+                       (let ((f (find-symbol "STORY-LIVE" "KILN-UI")))
+                         (list (if f (funcall f 24 200 350 560) (kiln-swift:ui-label "no live tables here" 24 200 350 30))))))))
 
 ;;; ---- now playing and the media keys -------------------------------------------------------------------------
 

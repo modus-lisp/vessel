@@ -58,6 +58,10 @@
 ;;; then keeps these stats from launch and also sends every line over TCP to HOST:PORT -- a phone
 ;;; installed over the air, with no cable for its console, reports to a listener on the Mac
 ;;; (`nc -lk PORT').  Unset (the default), nothing is sent and the stats follow KILN_AUDIO_STATS.
+(defvar *kiln-vsync-wait* nil
+  "A function to wait for the display's refresh in place of pseudo-syscall 1008 alone -- darwin-c.lisp's, which answers
+   the callbacks that come meanwhile (the main thread waits in each).")
+
 (defvar *kiln-stats-sink* (let ((s (modus-int::%cli-getenv "KILN_STATS_SINK"))) (and s (plusp (length s)) s)))
 (defvar *kiln-stats-stream* nil "The sink's connection, once made.")
 (defvar *kiln-stats-retry* 0 "When (internal real time) to try the sink again after a failed connect.")
@@ -1271,7 +1275,7 @@
               ;; 16 ms sleep overslept to ~22 (45 frames a second) and drifted against the display:
               ;; a drag stuttered.  Elsewhere the sleep stays.
               (if vsync
-                  (%kiln-timed (:wait) (%kiln-sys 1008 34 0 0))
+                  (%kiln-timed (:wait) (if *kiln-vsync-wait* (funcall *kiln-vsync-wait*) (%kiln-sys 1008 34 0 0)))
                   (let ((left (- 16 (floor (- (get-internal-real-time) t0) 1000))))
                     (when (> left 1)
                       (if (fboundp '%kiln-frame-wait) (funcall '%kiln-frame-wait left) (modus-int::%sleep-ms left))))))
