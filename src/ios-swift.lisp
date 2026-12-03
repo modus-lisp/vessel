@@ -563,6 +563,10 @@
 (defun %next-opened ()
   "The oldest file or link opened with the app, from the host itself (pseudo-syscall 1009: a file's path, or a link
    as it is), or NIL.  A host without the call (the Mac's, whose OPENED events come from its Swift) answers ENOSYS."
+  (let ((lisp (and (boundp 'cl-user::*kiln-host-opened*) cl-user::*kiln-host-opened*
+                   (funcall cl-user::*kiln-host-opened*))))
+    (when (and lisp (not (eq lisp :pass)))                    ; the image's own host (darwin-host.lisp)
+      (return-from %next-opened (and (plusp (length lisp)) lisp))))
   (let ((n (cl-user::%kiln-sys 1009 0 0 0)))
     (when (plusp n)
       (let ((b (make-array n :element-type '(unsigned-byte 8) :initial-element 0)))
