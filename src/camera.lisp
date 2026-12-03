@@ -1,8 +1,9 @@
 ;;;; camera.lisp -- the camera, from Lisp: a live preview, the frames themselves, a photo, a video.  On the phone it is
 ;;;; made here, from AVFoundation by C (darwin-c.lisp): the capture session's delegate is a recorder, whose calls --
 ;;;; a frame, a photo, a recording begun or ended -- are taken each frame, the latest frame kept and the rest let go,
-;;;; so the capture queue never waits for Lisp.  On the Mac (its preview is a view of its Swift window's) it is still
-;;;; modus's Camera.swift (cam_*), through SWIFT-CALL.
+;;;; so the capture queue never waits for Lisp.  On the Mac it is made here too where the image makes its window (the
+;;;; host built with no Apple tool: vessel's mac-host.lisp, the preview an AppKit view of mac-ui.lisp's); elsewhere on
+;;;; the Mac it is still modus's Camera.swift (cam_*), through SWIFT-CALL.
 ;;;;
 ;;;;   (camera-names)                    -> ("FaceTime HD Camera" ...)
 ;;;;   (camera-open &optional index)     -> cam; then a :camera event, value 1 (allowed) or 0 -- the first open asks
@@ -94,8 +95,13 @@
 ;;; ---- made here (the phone) ------------------------------------------------------------------------------------
 
 (defun %here-p ()
-  "The camera made from Lisp: where Lisp calls C and UIKit is there to show its preview."
-  (and (find-package "KILN-C") (plusp (funcall (find-symbol "OBJC-CLASS" "KILN-C") "UIView"))))
+  "The camera made from Lisp: where Lisp calls C and UIKit is there to show its preview -- or AppKit, in the window
+   the image made (mac-host.lisp's)."
+  (and (find-package "KILN-C")
+       (or (plusp (funcall (find-symbol "OBJC-CLASS" "KILN-C") "UIView"))
+           (let ((mac (find-symbol "ACTIVE-P" "KILN-MAC-UI"))) (and mac (funcall mac))))))
+
+(defun %mac-p () (zerop (funcall (find-symbol "OBJC-CLASS" "KILN-C") "UIView")))
 
 #+kiln-c
 (progn
@@ -129,11 +135,15 @@
      ("captureOutput:didFinishRecordingToOutputFileAtURL:fromConnections:error:" . "v@:@@@@"))))
 
 (defun %devices ()
-  "The cameras (AVCaptureDevices, the session's own): wide, ultra-wide, telephoto."
+  "The cameras (AVCaptureDevices, the session's own): wide, ultra-wide, telephoto -- a Mac's built in, plugged in,
+   or a phone nearby (Continuity Camera)."
   (%delegate-class)
   (with-objects ((types (let ((a (%main (%cls "NSMutableArray") "array" :retained)))
-                          (dolist (v '("AVCaptureDeviceTypeBuiltInWideAngleCamera" "AVCaptureDeviceTypeBuiltInUltraWideCamera"
-                                       "AVCaptureDeviceTypeBuiltInTelephotoCamera"))
+                          (dolist (v (if (%mac-p)
+                                         '("AVCaptureDeviceTypeBuiltInWideAngleCamera" "AVCaptureDeviceTypeExternal"
+                                           "AVCaptureDeviceTypeContinuityCamera")
+                                         '("AVCaptureDeviceTypeBuiltInWideAngleCamera" "AVCaptureDeviceTypeBuiltInUltraWideCamera"
+                                           "AVCaptureDeviceTypeBuiltInTelephotoCamera")))
                             (let ((c (kiln-c:c-variable v))) (unless (zerop c) (%main a "addObject:" :void c))))
                           a)))
     (let ((discovery (%main (%cls "AVCaptureDeviceDiscoverySession") "discoverySessionWithDeviceTypes:mediaType:position:"
@@ -264,15 +274,25 @@
 
 (defun %camera-preview (cam x y w h)
   (let ((c (gethash cam *cams*)))
-    (if (null c)
-        0
+    (cond
+      ((null c) 0)
+      ((%mac-p)
+       ;; a layer-hosting view: the preview layer is its layer (Camera.swift's CameraPreview on a Mac)
+       (let ((v (%new "NSView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0)))
+             (layer (%main (%cls "AVCaptureVideoPreviewLayer") "layerWithSession:" :retained (cam%-session c))))
+         (%main layer "setVideoGravity:" :void (kiln-c:c-variable "AVLayerVideoGravityResizeAspectFill"))
+         (%main v "setLayer:" :void layer)
+         (%main v "setWantsLayer:" :void 1)
+         (kiln-c:objc-release layer)
+         (funcall (find-symbol "%ADOPT" "KILN-MAC-UI") v :camera)))
+      (t
         (let ((v (%new "UIView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0)))
               (layer (%main (%cls "AVCaptureVideoPreviewLayer") "layerWithSession:" :retained (cam%-session c))))
           (%main layer "setVideoGravity:" :void (kiln-c:c-variable "AVLayerVideoGravityResizeAspectFill"))
           (%main layer "setFrame:" :void 0d0 0d0 (float w 1d0) (float h 1d0))
           (%main (%main v "layer" :pointer) "addSublayer:" :void layer)
           (kiln-c:objc-release layer)
-          (funcall (find-symbol "%ADOPT" "KILN-UI") v :view)))))
+          (funcall (find-symbol "%ADOPT" "KILN-UI") v :view))))))
 
 (defun %camera-frame (cam)
   (let ((c (gethash cam *cams*)))
