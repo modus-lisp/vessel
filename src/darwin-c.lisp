@@ -62,7 +62,7 @@
            #:c-block #:c-block-ring #:c-constant-block #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
            #:ui-root-view #:forget-process
            #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-recorder-answer #:c-sections #:c-pairs
-           #:c-callback #:objc-callback-method #:c-callback-block #:serve-callbacks #:wait-frame-serving
+           #:c-callback #:objc-callback-method #:c-callback-block #:objc-define-class #:objc-send-super #:c-closure-block #:c-closure-free #:serve-callbacks #:wait-frame-serving
            #:objc-release-recorded))
 
 (in-package #:kiln-c)
@@ -309,8 +309,8 @@
 
 ;;; CALLBACKS: Lisp asked, synchronously, by C (modus's mailbox, 1043-1045).  A handler is a function of the call's
 ;;; x0..x7 and d0..d3 (two lists); what it returns is the answer -- an integer (an object, a count, NIL 0, T 1) in x0,
-;;; or a float in d0.  It runs on this thread, the image's, while the caller waits: keep it short, and never wait on
-;;; the caller.
+;;; a float in d0, or a list of up to four in d0..d3 (a struct of doubles: a CGSize, a CGRect).  It runs on this
+;;; thread, the image's, while the caller waits: keep it short, and never wait on the caller.
 
 (defvar *callbacks* (make-array 1 :initial-element nil) "the handlers, by number: a vector in a cell")
 (defvar *ui-thread* (make-array 1 :initial-element 0)
@@ -319,11 +319,14 @@
 (defun %ui-thread-p ()
   (let ((ui (svref *ui-thread* 0))) (and (plusp ui) (= ui (c-call "pthread_self" :pointer)))))
 
-(defun c-callback (fn)
-  "FN's number as a handler, for the host to ask."
+(defvar *callback-names* (make-hash-table) "a handler's number: what it answers (a selector), for its errors")
+
+(defun c-callback (fn &optional name)
+  "FN's number as a handler, for the host to ask.  NAME (a selector, say) is what its errors are reported under."
   (let ((v (svref *callbacks* 0)))
     (unless v (setf v (make-array 16 :adjustable t :fill-pointer 1 :initial-element nil) (svref *callbacks* 0) v))
     (vector-push-extend fn v)
+    (when name (setf (gethash (1- (fill-pointer v)) *callback-names*) name))
     (1- (fill-pointer v))))
 
 (defun %serve (cb)
@@ -333,10 +336,13 @@
          (ds (loop for i below 4 collect (%bits-double (c-ref cb (+ 72 (* 8 i))))))
          (answer (if fn
                      (handler-case (funcall fn xs ds)
-                       (serious-condition (e) (format t "~&callback ~a: ~a~%" h e) 0))
+                       (serious-condition (e) (format t "~&callback ~a~@[ (~a)~]: ~a~%" h (gethash h *callback-names*) e) 0))
                      0)))
     (typecase answer
       (float (c-set cb 104 0) (c-set cb 112 (%double-bits (float answer 1d0))))
+      ((cons real)                                           ; a struct of up to four doubles: a CGSize, a CGRect
+       (c-set cb 104 0)
+       (loop for v in answer for i below 4 do (c-set cb (+ 112 (* 8 i)) (%double-bits (float v 1d0)))))
       (t (c-set cb 104 (cond ((null answer) 0) ((eq answer t) 1)
                              ((integerp answer) (ldb (byte 64 0) answer)) (t 0)))
          (c-set cb 112 0)))
@@ -351,10 +357,11 @@
 
 (defun objc-callback-method (class selector encoding fn &key override)
   "CLASS's SELECTOR (of type ENCODING) answered by FN, synchronously: (FN xs ds) with xs (self selector arg ...).  A
-   float return (\"d...\") is answered in d0.  OVERRIDE: replace the method CLASS inherits (a view's layoutSubviews --
-   FN calls the superclass's itself, by objc_msgSendSuper, if it wants it)."
-  (let* ((sel (objc-sel selector)) (h (c-callback fn))
-         (imp (c-symbol (if (member (char encoding 0) '(#\d #\f)) "modus_callback_method_d" "modus_callback_method"))))
+   float return (\"d...\") is answered in d0; a struct of up to four doubles (\"{CGSize=dd}...\"), a list, in d0..d3.
+   OVERRIDE: replace the method CLASS inherits (a view's layoutSubviews -- FN calls the superclass's itself, by
+   OBJC-SEND-SUPER, if it wants it)."
+  (let* ((sel (objc-sel selector)) (h (c-callback fn selector))
+         (imp (c-symbol (if (member (char encoding 0) '(#\d #\f #\{)) "modus_callback_method_d" "modus_callback_method"))))
     (when (zerop imp) (error "c: this host has no MODUS_CALLBACK_METHOD"))
     (when (char= (char encoding 0) #\f) (error "c: a float (not double) return is not answered: ~a" selector))
     (if override
@@ -362,6 +369,40 @@
         (c-call "class_addMethod" :bool class sel imp (%octets encoding)))
     (c-call "modus_callback_register" :u64 class sel h)
     h))
+
+;;; A CLASS OF LISP'S: a subclass whose methods -- overrides, delegate methods, a data source's questions -- are
+;;; answered by Lisp functions (OBJC-CALLBACK-METHOD), each method's handler given xs (self selector arg ...).
+
+(defun objc-define-class (name superclass methods &optional protocols)
+  "The class NAME (made once per process), a subclass of SUPERCLASS, conforming to PROTOCOLS (names), whose METHODS
+   -- (selector encoding fn) each -- are answered by FN (OBJC-CALLBACK-METHOD).  A method SUPERCLASS has is
+   overridden; FN may call the superclass's own (OBJC-SEND-SUPER)."
+  (let ((existing (objc-class name)))
+    (if (plusp existing)
+        existing
+        (let ((cls (c-call "objc_allocateClassPair" :pointer (objc-class superclass) (%octets name) 0)))
+          (when (zerop cls) (error "c: no class ~a made (is ~a a class?)" name superclass))
+          (dolist (p protocols)
+            (let ((proto (c-call "objc_getProtocol" :pointer (%octets p))))
+              (unless (zerop proto) (c-call "class_addProtocol" :bool cls proto))))
+          (dolist (m methods)
+            (destructuring-bind (selector encoding fn) m
+              (objc-callback-method cls selector encoding fn)))
+          (c-call "objc_registerClassPair" :void cls)
+          cls))))
+
+(defun %send-super (object class selector return args)
+  (let ((sup (c-alloc 16)))
+    (unwind-protect
+         (progn (c-set sup 0 object)
+                (c-set sup 8 (c-call "class_getSuperclass" :pointer class))
+                (%call-main (c-symbol "objc_msgSendSuper") return (list* sup (objc-sel selector) args)))
+      (c-free sup))))
+
+(defmacro objc-send-super (object class selector return &rest args)
+  "OBJECT sent SELECTOR as CLASS's superclass answers it (objc_msgSendSuper), on the main thread: what an override
+   of CLASS's does to keep what it overrides -- [super layoutSubviews]."
+  `(%send-super ,object ,class ,selector ,return (list ,@args)))
 
 (defun c-callback-block (fn)
   "A block whose call is answered by FN, synchronously: (FN xs ds), xs (the block arg ...).  Global, in C memory."
@@ -373,6 +414,47 @@
     (c-set b 32 h)
     (c-set b 40 0) (c-set b 48 32)
     b))
+
+;;; CLOSURES AS BLOCKS: a block per use (an animation's completion, a menu's provider) without a handler apiece --
+;;; one handler answers them all, finding the function by the key the block carries after its handler.  A block
+;;; called ONCE goes back to a pool when it has been, for the next to use; another lives until C-CLOSURE-FREE.
+
+(defvar *closures* (make-hash-table) "a closure block's key: (fn . once)")
+(defvar *closure-state* (make-array 3 :initial-element nil) "the dispatching handler's number, the free blocks, the next key")
+
+(defun %closure-dispatch (xs ds)
+  (let* ((block (first xs)) (key (c-ref block 56)) (entry (gethash key *closures*)))
+    (when entry
+      (when (cdr entry) (c-closure-free block))
+      (funcall (car entry) xs ds))))
+
+(defun c-closure-block (fn &key once)
+  "A block whose calls FN answers, synchronously, as C-CALLBACK-BLOCK's do: (FN xs ds), xs (the block arg ...).
+   ONCE: called once (a completion), then recycled; otherwise kept until C-CLOSURE-FREE."
+  (let ((st *closure-state*))
+    (unless (svref st 0) (setf (svref st 0) (c-callback #'%closure-dispatch) (svref st 2) 1))
+    (let ((b (or (pop (svref st 1))
+                 (let ((b (c-alloc 64)))
+                   (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
+                   (c-set b 8 (ash 1 28))                                     ; BLOCK_IS_GLOBAL
+                   (c-set b 16 (c-symbol "modus_callback_block"))
+                   (c-set b 24 (+ b 40))                                      ; its descriptor
+                   (c-set b 32 (svref st 0))                                  ; the dispatching handler
+                   (c-set b 40 0) (c-set b 48 64)
+                   b)))
+          (key (svref st 2)))
+      (setf (svref st 2) (1+ key))
+      (c-set b 56 key)
+      (setf (gethash key *closures*) (cons fn once))
+      b)))
+
+(defun c-closure-free (block)
+  "BLOCK (C-CLOSURE-BLOCK's) no longer called: its function let go, the block kept for the next."
+  (let ((key (c-ref block 56)))
+    (when (remhash key *closures*)
+      (c-set block 56 0)
+      (push block (svref *closure-state* 1))))
+  nil)
 
 (defun wait-frame-serving ()
   "Wait for the display's next refresh (pseudo-syscall 1008), answering callbacks as they come: the main thread is
@@ -419,7 +501,10 @@
   "Before a world is saved: every address, selector and class kept so far is this process's, and the saved world
    starts in another, maybe before anything calls C-LIBRARY (which would notice) -- so each is looked up again at
    its first use there."
-  (setf (svref *process* 0) 0 (svref *ui-thread* 0) 0))
+  (setf (svref *process* 0) 0 (svref *ui-thread* 0) 0)
+  ;; closure blocks are C memory, which a saved world does not carry
+  (clrhash *closures*)
+  (setf (svref *closure-state* 0) nil (svref *closure-state* 1) nil (svref *closure-state* 2) nil))
 
 (defun c-library (path)
   "Load the library or framework at PATH (dlopen, RTLD_NOW): its symbols are found from then on.  True if it

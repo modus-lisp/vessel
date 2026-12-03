@@ -1315,11 +1315,12 @@
 (defvar *pages* (make-hash-table) "a page view controller's handle: its pages' controllers, in order")
 
 (defun %root-controller ()
-  (let ((root (kiln-c:ui-root-view)))
-    (if (zerop root)
-        0
-        (with-objects ((window (main root "window" :retained)))
-          (if (zerop window) 0 (main window "rootViewController" :pointer))))))
+  "The window's root controller -- found by the desk's view, or, once an app has made a navigation controller the
+   window's root (darwin-nav.lisp), by the window's scene."
+  (let* ((root (kiln-c:ui-root-view))
+         (window (if (zerop root) 0 (main root "window" :pointer))))
+    (when (and (zerop window) (fboundp '%key-window)) (setf window (funcall '%key-window)))
+    (if (zerop window) 0 (main window "rootViewController" :pointer))))
 
 (defun %page-controller ()
   "A plain controller (retained), its view the storybook's panel gray: (values controller view-handle)."
@@ -1494,7 +1495,9 @@
 
 (defun %center-popover (vc)
   "VC, an action sheet or share sheet: on an iPad a popover, which must be anchored -- the screen's middle."
-  (let ((pop (main vc "popoverPresentationController" :pointer)) (root (kiln-c:ui-root-view)))
+  (let* ((pop (main vc "popoverPresentationController" :pointer))
+         (host (%presenter))
+         (root (if (zerop host) (kiln-c:ui-root-view) (main host "view" :pointer))))   ; the desk's, or an app's screen
     (unless (or (zerop pop) (zerop root))
       (multiple-value-bind (bx by bw bh) (main root "bounds" :doubles)
         (main pop "setSourceView:" :void root)
