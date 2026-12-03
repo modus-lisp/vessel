@@ -209,6 +209,7 @@
 (defvar *reader* (kiln-c:make-ring-reader))
 (defvar *actions* (make-hash-table)
   "a sender's address -> (lambda (sender)): what its action delivers, called as the frame reads it")
+(defvar *later* '() "functions to run at the next poll, oldest first")
 (defvar *pollers* '() "(lambda ()) each frame, after the actions: the data sources, the blocks (other files add theirs)")
 
 (defun %target ()
@@ -247,6 +248,8 @@
                  (%list-selected (kiln-c:objc-send sender "object" :pointer))))
         (serious-condition (e) (format t "~&mac-ui: ~a: ~a~%" name e)))
       (kiln-c:objc-release-recorded call)))
+  (loop while *later*
+        do (let ((fn (pop *later*))) (handler-case (funcall fn) (serious-condition (e) (format t "~&mac-ui: ~a~%" e)))))
   (dolist (p *pollers*) (handler-case (funcall p) (serious-condition (e) (format t "~&mac-ui poller: ~a~%" e))))
   nil)
 
@@ -425,9 +428,9 @@
     (%dots-show handle)
     (%recognize handle "NSClickGestureRecognizer"
                 (lambda (r)
-                  (let ((x (kiln-c:objc-send-main r "locationInView:" :doubles v)))
-                    (let ((i (floor x 16)))
-                      (when (< -1 i pages)
+                  (let ((i (floor (kiln-c:objc-send r "locationInView:" :doubles v) 16)))
+                    (when (and (= 3 (%state r)) (< -1 i pages))
+                      (lambda ()
                         (setf (second (%extra handle)) i)
                         (%dots-show handle)
                         (%deliver :page handle i))))))
@@ -451,26 +454,56 @@
 
 ;;; ---- gestures ------------------------------------------------------------------------------------------------------
 
-(defun %recognize (h class fn &key (view (%view h)) setup)
-  "A recognizer of CLASS on H's VIEW, its action ours: FN of the recognizer when it fires.  SETUP, of the recognizer,
-   before it is added."
-  (if (or (null view) (zerop view))
-      0
-      (let ((r (%new class "initWithTarget:action:" (%target) (kiln-c:objc-sel "gesture:"))))
-        (setf (gethash r *actions*) fn)
-        (when setup (funcall setup r))
-        (main view "addGestureRecognizer:" :void r)
-        (%keep h r)
-        1)))
 
-(defun %state (r) (kiln-c:objc-send r "state" :s64))               ; 1 began, 2 changed, 3 ended
+;;; GESTURES WHOSE STATE MATTERS (a drag's end, its travel): read as AppKit sends the action -- by the time a recorded
+;;; action is read, a frame later, the recognizer has gone back to "possible" and its translation with it.  A gesture's
+;;; action comes from AppKit's event loop, never its layout, so a Lisp method may answer it: FN, of the recognizer,
+;;; reads what it needs there and then, and returns a function to run at the frame's poll (or NIL).
+
+(defvar *gesture-fns* (make-hash-table) "a recognizer of ours -> (lambda (r)), called as its action comes")
+(defvar *gesture-target* (make-array 1 :initial-element 0))
+
+(defun %gesture-target ()
+  (when (zerop (svref *gesture-target* 0))
+    (let ((cls (kiln-c:objc-define-class
+                "ModusMacUi2Gesture" "NSObject"
+                (list (list "gesture:" "v@:@"
+                            (lambda (xs ds) (declare (ignore ds))
+                              (let* ((r (third xs)) (fn (gethash r *gesture-fns*)))
+                                (when fn
+                                  (let ((then (funcall fn r)))
+                                    (when (functionp then) (setf *later* (append *later* (list then)))))))
+                              0))))))
+      (setf (svref *gesture-target* 0) (main (main cls "alloc" :pointer) "init" :pointer))
+      (%target)))
+  (svref *gesture-target* 0))
+
+(defun %recognize-now (h class fn &key (view (%view h)) setup)
+  "A recognizer of CLASS on VIEW (H's), FN of it called as its action comes (on this thread, AppKit waiting): the
+   recognizer (kept with H)."
+  (let ((r (%new class "initWithTarget:action:" (%gesture-target) (kiln-c:objc-sel "gesture:"))))
+    (setf (gethash r *gesture-fns*) fn)
+    (when setup (funcall setup r))
+    (main view "addGestureRecognizer:" :void r)
+    (%keep h r)
+    r))
+
+(defun %gesture-state (r) (kiln-c:objc-send r "state" :s64))       ; as the action comes: AppKit is waiting
+(defun %gesture-x (r selector view) (nth-value 0 (kiln-c:objc-send r selector :doubles view)))
+
+(defun %recognize (h class fn &key (view (%view h)) setup)
+  "A recognizer of CLASS on H's VIEW: FN of it, called as its action comes, returns what to run at the frame's poll
+   (or NIL).  1, or 0 with no view."
+  (if (or (null view) (zerop view)) 0 (progn (%recognize-now h class fn :view view :setup setup) 1)))
+
+(defun %state (r) (%gesture-state r))                              ; 1 began, 2 changed, 3 ended
 
 (defui "ui_long_press_on" (h ms)
-  (%recognize h "NSPressGestureRecognizer" (lambda (r) (when (= 1 (%state r)) (%deliver :longpress h)))
+  (%recognize h "NSPressGestureRecognizer" (lambda (r) (when (= 1 (%state r)) (lambda () (%deliver :longpress h))))
               :setup (lambda (r) (main r "setMinimumPressDuration:" :void (/ ms 1000d0)))))
 
 (defui "ui_tap_on" (h)
-  (%recognize h "NSClickGestureRecognizer" (lambda (r) (when (= 3 (%state r)) (%deliver :tap h)))))
+  (%recognize h "NSClickGestureRecognizer" (lambda (r) (when (= 3 (%state r)) (lambda () (%deliver :tap h))))))
 
 (defun %pan (h want)
   "A pan: its horizontal travel when it ends (:pan h dx), or -- WANT a direction, 0 left 1 right 2 up 3 down -- a
@@ -479,13 +512,13 @@
               (lambda (r)
                 (when (= 3 (%state r))
                   (let ((view (kiln-c:objc-send r "view" :pointer)))
-                    (multiple-value-bind (tx ty) (kiln-c:objc-send-main r "translationInView:" :doubles view)
+                    (multiple-value-bind (tx ty) (kiln-c:objc-send r "translationInView:" :doubles view)
                       (if (null want)
-                          (%deliver :pan h tx)
-                          (let* ((down (if (kiln-c:objc-send-main view "isFlipped" :bool) ty (- ty)))
+                          (lambda () (%deliver :pan h tx))
+                          (let* ((down (if (kiln-c:objc-send view "isFlipped" :bool) ty (- ty)))
                                  (dir (if (>= (abs tx) (abs down)) (if (minusp tx) 0 1) (if (minusp down) 2 3))))
                             (when (and (= dir want) (>= (max (abs tx) (abs down)) 40))
-                              (%deliver :swipe h dir))))))))))
+                              (lambda () (%deliver :swipe h dir)))))))))))
 
 (defui "ui_pan_on" (h) (%pan h nil))
 (defui "ui_swipe_on" (h dir) (%pan h dir))
@@ -538,6 +571,7 @@
   (kiln-c:objc-define-recorder-class
    "ModusMacListSource" nil
    '(("numberOfRowsInTableView:" "q@:@" :answer)
+     ("tableView:objectValueForTableColumn:row:" "@@:@@q" :answer)   ; nil: AppKit wants it said, view-based or not
      ("tableView:viewForTableColumn:row:" "@@:@@q" :answer)
      ("tableView:isGroupRow:" "B@:@q" :answer)
      ("tableView:shouldSelectRow:" "B@:@q" :answer)
@@ -623,6 +657,7 @@
     (main table "setDataSource:" :void 0)
     (main table "setDelegate:" :void 0)
     (kiln-c:objc-recorder-answer o "numberOfRowsInTableView:" n)
+    (kiln-c:objc-recorder-answer o "tableView:objectValueForTableColumn:row:" 0)
     (kiln-c:objc-recorder-answer o "tableView:viewForTableColumn:row:" cells :index-arg 4 :count n)
     (kiln-c:objc-recorder-answer o "tableView:isGroupRow:" groups :index-arg 3 :count n)
     (kiln-c:objc-recorder-answer o "tableView:shouldSelectRow:" selectable :index-arg 3 :count n)
@@ -655,7 +690,7 @@
   (let* ((scroll (%new-frame "NSScrollView" x y w h))
          (table (%new "NSTableView"))
          (column (with-objects ((id (%string "row"))) (%new "NSTableColumn" "initWithIdentifier:" id)))
-         (o (kiln-c:objc-recorder (%source-class) 16 :answers 6)))
+         (o (kiln-c:objc-recorder (%source-class) 16 :answers 7)))
     (main scroll "setHasVerticalScroller:" :void 1)
     (main scroll "setDrawsBackground:" :void 0)
     (main column "setWidth:" :void (%d w))
