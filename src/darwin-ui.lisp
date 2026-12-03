@@ -1,13 +1,16 @@
-;;;; darwin-ui.lisp -- the phone's native components made from Lisp: UIKit views by objc_msgSend (darwin-c.lisp), in
-;;;; place of modus's host/ios/swift/ModusSwift.swift, a component at a time.  The calls keep their names
-;;;; ("ui_label_new" ...): kiln-swift's SWIFT-CALL looks here first, and what is not here yet goes to Swift as before
-;;;; -- as win-host.lisp answers the same names on Windows.  Load it after ios-swift.lisp and darwin-c.lisp.
+;;;; darwin-ui.lisp -- the native components (UIKit: a phone, a tablet, a TV) made from Lisp: views by objc_msgSend
+;;;; (darwin-c.lisp), in place of what was modus's host/ios/swift/ModusSwift.swift, which keeps the bridge alone now.
+;;;; The calls keep their names ("ui_label_new" ...): kiln-swift's SWIFT-CALL looks here first -- as win-host.lisp
+;;;; answers the same names on Windows.  Load it after ios-swift.lisp and darwin-c.lisp.
 ;;;;
 ;;;; HANDLES.  A view made here is named by a handle from 1,000,000 up, so it is never one of Swift's (which count from
-;;;; 1).  The generic calls -- ui_add, ui_set_text, ui_set_value, ui_text_value, ui_set_frame, ui_remove, ui_send_tap,
-;;;; ui_label_style, ui_view_border -- answer for a handle of either kind: one of these here, one of Swift's there.
-;;;; A view of each kind put into the other is reached through ui_view_pointer, Swift's; and each view made here is
-;;;; known to Swift's side too (ui_adopt_pointer), so the calls still there (a gesture, an animation) find it.
+;;;; 1: the views the other Swift files still make, a camera's preview).  The calls on any view -- ui_add,
+;;;; ui_set_frame, ui_remove, and the rest -- take a handle of either kind: Swift's view is reached through
+;;;; ui_view_pointer, and ui_forget lets Swift's table go of one taken off the screen.
+;;;;
+;;;; DATA SOURCES.  UIKit asks a picker, a table, a page controller as it draws, at once, on the main thread; the image
+;;;; is not there to be asked.  So their sources answer from tables put in ahead (modus's MODUS_ANSWER_METHOD: a word,
+;;;; a word by index, by index path, or by key), and record the rest.
 ;;;;
 ;;;; EVENTS.  A control's action goes to one object of a class made here, whose methods the host records (modus's
 ;;;; MODUS_RECORD_METHOD), one selector per kind; each frame (kiln-swift's pump) they are read and given to the
@@ -42,10 +45,9 @@
            ,@body)))
 
 (defun %uikit-p ()
-  "Components from here: where UIKit is (the phone), unless KILN_SWIFT_UI=1 asks for Swift's (a comparison, or a way
-   round one of these that misbehaves)."
-  (and (plusp (kiln-c:objc-class "UIApplication"))
-       (not (equal (modus-int::%cli-getenv "KILN_SWIFT_UI") "1"))))
+  "Components from here: where UIKit is (a phone, a tablet, a TV) -- Swift's are gone (modus's ModusSwift.swift keeps
+   the bridge alone)."
+  (plusp (kiln-c:objc-class "UIApplication")))
 (defun %tv-p ()
   (= 2 (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "UIDevice") "currentDevice" :pointer)
                          "userInterfaceIdiom" :s64)))          ; UIUserInterfaceIdiomTV
@@ -96,8 +98,6 @@
     (setf (svref *next* 0) (1+ h)
           (gethash h *views*) (list view kind extra)
           (gethash view *handles*) h)
-    ;; known to Swift's side too, while it answers the calls not here yet (a gesture on this view, say)
-    (funcall *swift-call* "ui_adopt_pointer" h view)
     h))
 
 (defun %adopt (view kind &optional extra)
@@ -339,16 +339,19 @@
   (let ((type (find-symbol "GVIEW" "KILN-GPU")))
     (and type (typep h type) (funcall (find-symbol "GVIEW-VIEW" "KILN-GPU") h))))
 
+(defun %swift (name &rest args)
+  "Swift's NAME, for a handle Swift made (a camera's preview) -- 0 where Swift has no such call any more."
+  (handler-case (apply *swift-call* name args) (error () 0)))
+
 (defun %swift-view (h)
   (cond ((%mine-p h) (%view h))
         ((%gpu-view h))
-        (t (funcall *swift-call* "ui_view_pointer" h))))
+        (t (%swift "ui_view_pointer" h))))
 
 (defui "ui_add" (parent child)
   ;; a parent of Swift's: Swift's own adding, which knows its kinds (a blur's content view, a scroll's stack) and
   ;; knows a child of ours (ui_adopt_pointer)
-  (if (and (not (%mine-p parent)) (not (%gpu-view child)))
-      (funcall *swift-call* "ui_add" parent child)
+  (progn
       (let ((p (%swift-view parent)) (c (%swift-view child)))
         (unless (or (zerop p) (zerop c))
           (case (and (%mine-p parent) (%kind parent))
@@ -360,7 +363,7 @@
 
 (defui "ui_set_text" (h p n)
   (if (not (%mine-p h))
-      (funcall *swift-call* "ui_set_text" h p n)
+      (%swift "ui_set_text" h p n)
       (let ((v (%view h)))
         (with-objects ((s (%string (%text p n))))
           (case (%kind h)
@@ -370,7 +373,7 @@
 
 (defui "ui_set_value" (h value)
   (if (not (%mine-p h))
-      (funcall *swift-call* "ui_set_value" h value)
+      (%swift "ui_set_value" h value)
       (let ((v (%view h)))
         (case (%kind h)
           (:progress (main v "setProgress:" :void (/ (min value 100) 100.0)))
@@ -391,7 +394,7 @@
 
 (defui "ui_text_value" (h buf cap)
   (if (not (%mine-p h))
-      (funcall *swift-call* "ui_text_value" h buf cap)
+      (%swift "ui_text_value" h buf cap)
       (let* ((s (if (member (%kind h) '(:label :text-field :text-view :search))
                     (let ((ns (main (%view h) "text" :retained)))
                       (prog1 (if (zerop ns) "" (kiln-c:c-string (kiln-c:objc-send ns "UTF8String" :pointer)))
@@ -402,8 +405,9 @@
         (length bytes))))
 
 (defui "ui_set_frame" (h x y w hh)
-  (let ((v (or (and (%mine-p h) (%view h)) (%gpu-view h))))
-    (if v (progn (%frame v x y w hh) 0) (funcall *swift-call* "ui_set_frame" h x y w hh))))
+  (let ((v (%swift-view h)))                          ; Lisp's, a GPU view, or Swift's (a camera's preview)
+    (unless (or (null v) (zerop v)) (%frame v x y w hh))
+    0))
 
 (defun %dark (v) (main v "setOverrideUserInterfaceStyle:" :void 2))          ; UIUserInterfaceStyleDark
 
@@ -500,7 +504,7 @@
 (defui "ui_alert_action" (h p n)
   (let ((alert (gethash h *alerts*)))
     (if (null alert)
-        (funcall *swift-call* "ui_alert_action" h p n)
+        (%swift "ui_alert_action" h p n)
         (with-objects ((title (%string (%text p n))) (actions (main alert "actions" :retained)))
           (let ((index (main actions "count" :u64))
                 (action (main (kiln-c:objc-class "UIAlertAction") "actionWithTitle:style:handler:" :retained
@@ -512,7 +516,7 @@
 
 (defui "ui_alert_present" (h)
   (let ((alert (gethash h *alerts*)) (root (kiln-c:ui-root-view)))
-    (cond ((null alert) (funcall *swift-call* "ui_alert_present" h))
+    (cond ((null alert) (%swift "ui_alert_present" h))
           ((zerop root) 0)
           (t (with-objects ((window (main root "window" :retained)))
                (let ((controller (if (zerop window) 0 (main window "rootViewController" :pointer))))
@@ -736,12 +740,12 @@
 
 (defui "ui_list_set_data" (h p n)
   (if (not (gethash h *lists*))
-      (funcall *swift-call* "ui_list_set_data" h p n)
+      (%swift "ui_list_set_data" h p n)
       (progn (%list-load h (%rows-of (%term p n))) 0)))
 
 (defui "ui_list_editing" (h on)
   (if (not (gethash h *lists*))
-      (funcall *swift-call* "ui_list_editing" h on)
+      (%swift "ui_list_editing" h on)
       (progn (main (%view h) "setEditing:animated:" :void (if (zerop on) 0 1) 0) 0)))
 
 ;;; A row's swipe actions: one configuration for all the rows, its actions' handler one block per list, recording the
@@ -762,7 +766,7 @@
 
 (defui "ui_list_actions" (h p n)
   (let ((l (gethash h *lists*)))
-    (cond ((not l) (funcall *swift-call* "ui_list_actions" h p n))
+    (cond ((not l) (%swift "ui_list_actions" h p n))
           ((%tv-p) 1)                                                      ; a TV's lists have no swipe actions
           (t (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
                     (b (kiln-c:c-block 32 :blocks '(3)))                    ; x3 the completion handler
@@ -788,7 +792,7 @@
 
 (defui "ui_refresh_on" (h)
   (if (not (gethash h *lists*))
-      (funcall *swift-call* "ui_refresh_on" h)
+      (%swift "ui_refresh_on" h)
       (let ((control (%new "UIRefreshControl")))
         (with-objects ((white (%white))) (main control "setTintColor:" :void white))
         (%on control "refresh:" +value-changed+)
@@ -799,7 +803,7 @@
 
 (defui "ui_send_refresh" (h)
   (if (not (gethash h *lists*))
-      (funcall *swift-call* "ui_send_refresh" h)
+      (%swift "ui_send_refresh" h)
       (let ((control (main (%view h) "refreshControl" :pointer)))
         (unless (zerop control) (main control "sendActionsForControlEvents:" :void +value-changed+))
         0)))
@@ -1161,7 +1165,7 @@
       handle)))
 
 (defui "ui_zoom_content" (h)
-  (or (gethash h *zoom-contents*) (funcall *swift-call* "ui_zoom_content" h)))
+  (or (gethash h *zoom-contents*) (%swift "ui_zoom_content" h)))
 
 (defui "ui_paging_new" (pages x y w h)
   (let ((v (%new "UIScrollView" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
@@ -1335,7 +1339,7 @@
 (defui "ui_modal_present" (h large)
   (let ((vc (gethash h *controllers*)))
     (if (not vc)
-        (funcall *swift-call* "ui_modal_present" h large)
+        (%swift "ui_modal_present" h large)
         (progn
           (main vc "setModalPresentationStyle:" :void 1)                    ; page sheet
           (let ((sheet (main vc "sheetPresentationController" :pointer)))
@@ -1351,7 +1355,7 @@
 (defui "ui_modal_dismiss" (h)
   (let ((vc (gethash h *controllers*)))
     (if (not vc)
-        (funcall *swift-call* "ui_modal_dismiss" h)
+        (%swift "ui_modal_dismiss" h)
         (progn (main vc "dismissViewControllerAnimated:completion:" :void 1 0) 0))))
 
 (defui "ui_nav_bar_new" (x y w h)
@@ -1363,7 +1367,7 @@
 
 (defui "ui_nav_push" (h tp tn rp rn)
   (if (not (eq (%kind h) :nav-bar))
-      (funcall *swift-call* "ui_nav_push" h tp tn rp rn)
+      (%swift "ui_nav_push" h tp tn rp rn)
       (let ((right (%text rp rn)))
         (with-objects ((title (%string (%text tp tn))))
           (with-objects ((item (%new "UINavigationItem" "initWithTitle:" title)))
@@ -1376,7 +1380,7 @@
 
 (defui "ui_nav_pop" (h)
   (if (not (eq (%kind h) :nav-bar))
-      (funcall *swift-call* "ui_nav_pop" h)
+      (%swift "ui_nav_pop" h)
       (progn (main (%view h) "popNavigationItemAnimated:" :pointer 0) 0)))
 
 (defui "ui_nav_controller_new" ()
@@ -1388,12 +1392,12 @@
       (setf (gethash h *controllers*) nav (gethash h *contents*) (list content))
       h)))
 
-(defui "ui_nav_root" (h) (or (first (gethash h *contents*)) (funcall *swift-call* "ui_nav_root" h)))
+(defui "ui_nav_root" (h) (or (first (gethash h *contents*)) (%swift "ui_nav_root" h)))
 
 (defui "ui_nav_push_view" (h p n)
   (let ((nav (gethash h *controllers*)))
     (if (not (and nav (gethash h *contents*)))
-        (funcall *swift-call* "ui_nav_push_view" h p n)
+        (%swift "ui_nav_push_view" h p n)
         (multiple-value-bind (vc content) (%page-controller)
           (with-objects ((title (%string (%text p n))) (back (%string "back")))
             (main vc "setTitle:" :void title)
@@ -1421,7 +1425,7 @@
     (main tabs "setDelegate:" :void (%source-for h 0))                       ; didSelectViewController: -> :select
     h))
 
-(defui "ui_tab_content" (h i) (or (nth i (gethash h *contents*)) (funcall *swift-call* "ui_tab_content" h i)))
+(defui "ui_tab_content" (h i) (or (nth i (gethash h *contents*)) (%swift "ui_tab_content" h i)))
 
 (defui "ui_page_controller_new" (count)
   (let ((pager (%new "UIPageViewController" "initWithTransitionStyle:navigationOrientation:options:" 1 0 0))  ; scroll
@@ -1443,12 +1447,12 @@
     (setf (gethash h *controllers*) pager (gethash h *contents*) contents (gethash h *pages*) pages)
     h))
 
-(defui "ui_page_content" (h i) (or (nth i (gethash h *contents*)) (funcall *swift-call* "ui_page_content" h i)))
+(defui "ui_page_content" (h i) (or (nth i (gethash h *contents*)) (%swift "ui_page_content" h i)))
 
 (defui "ui_popover_present" (h source)
   (let ((vc (gethash h *controllers*)) (anchor (%swift-view source)))
     (if (not vc)
-        (funcall *swift-call* "ui_popover_present" h source)
+        (%swift "ui_popover_present" h source)
         (if (or (null anchor) (zerop anchor))
             0
             (progn
@@ -1463,7 +1467,7 @@
 (defui "ui_split_present" (primary secondary)
   (let ((p (gethash primary *controllers*)) (s (gethash secondary *controllers*)))
     (if (not (and p s))
-        (funcall *swift-call* "ui_split_present" primary secondary)
+        (%swift "ui_split_present" primary secondary)
         (let ((split (%new "UISplitViewController" "initWithStyle:" 2)) (h (%mint)))   ; double column
           (main split "setViewController:forColumn:" :void p 0)
           (main split "setViewController:forColumn:" :void s 1)
@@ -1530,7 +1534,7 @@
 
 (defui "ui_input_keys_on" (h p n)
   (if (not (eq (%kind h) :text-field))
-      (funcall *swift-call* "ui_input_keys_on" h p n)
+      (%swift "ui_input_keys_on" h p n)
       (let* ((field (%view h))
              (titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
              (width (multiple-value-bind (x y w) (%root-bounds) (declare (ignore x y)) (if (plusp w) w 402d0)))
@@ -1567,7 +1571,7 @@
 
 (defui "ui_symbol_button_set" (h on)
   (if (not (%mine-p h))
-      (funcall *swift-call* "ui_symbol_button_set" h on)
+      (%swift "ui_symbol_button_set" h on)
       (let ((v (%view h)))
         (if (not (eq (%kind h) :symbol-button))
             0
@@ -1682,24 +1686,26 @@
     ((%gpu-view h)                                  ; a GPU view: off the screen, its layer and depth let go
      (funcall (find-symbol "%D-REMOVE" "KILN-GPU") h)
      0)
-    ((not (%mine-p h))
-      (funcall *swift-call* "ui_remove" h))
+    ((not (%mine-p h))                              ; Swift's (a camera's preview): off the screen, and forgotten there
+     (let ((v (%swift-view h)))
+       (unless (or (null v) (zerop v)) (main v "removeFromSuperview" :void))
+       (%swift "ui_forget" h)
+       0))
     (t
       (let ((v (%view h)))
         (when v
           (main v "removeFromSuperview" :void)
           (remhash v *handles*) (remhash h *views*)
-          (funcall *swift-call* "ui_remove" h)                ; Swift's side forgets it too
           (kiln-c:objc-release v))
         0))))
 
 (defui "ui_send_tap" (h)
   (if (%mine-p h) (progn (main (%view h) "sendActionsForControlEvents:" :void +touch-up-inside+) 0)
-      (funcall *swift-call* "ui_send_tap" h)))
+      (%swift "ui_send_tap" h)))
 
 (defui "ui_label_style" (h size rgb weight align)
   (if (not (and (%mine-p h) (eq (%kind h) :label) (< weight 10)))      ; pixel text (weight 10 up): Swift's still
-      (if (%mine-p h) 0 (funcall *swift-call* "ui_label_style" h size rgb weight align))
+      (if (%mine-p h) 0 (%swift "ui_label_style" h size rgb weight align))
       (let ((v (%view h)) (s (float (max size 1) 1d0)))
         (with-objects ((font (if (= weight 4)
                                  (main (kiln-c:objc-class "UIFont") "monospacedDigitSystemFontOfSize:weight:" :retained s 0.4d0)
@@ -1712,7 +1718,7 @@
 
 (defui "ui_view_border" (h width rgb radius)
   (if (not (%mine-p h))
-      (funcall *swift-call* "ui_view_border" h width rgb radius)
+      (%swift "ui_view_border" h width rgb radius)
       (let ((layer (main (%view h) "layer" :pointer)))
         (main layer "setBorderWidth:" :void (float width 1d0))
         (with-objects ((c (%color rgb))) (main layer "setBorderColor:" :void (main c "CGColor" :pointer)))
