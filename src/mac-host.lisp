@@ -199,6 +199,7 @@
                  (%push-pointer 3 x y))))
       (:move (cond ((s%-locked s) (%push-motion (e event "deltaX" :double) (e event "deltaY" :double)))
                    ((zerop (s%-buttons s))
+                    (unless (zerop (s%-cursor s)) (m (%cursor) "set" :void))    ; the shape the image asked for
                     (multiple-value-bind (x y) (%pixel view event) (%push-pointer 5 x y))))))))
 
 (defun %button (view event bit down)
@@ -238,7 +239,6 @@
       (setf (s%-cursor s) kind)
       (let ((view (s%-view s)))
         (when view
-          (m (m view "window" :pointer) "invalidateCursorRectsForView:" :void view)
           (unless (s%-locked s)                  ; and now, if the pointer is over the window already
             (multiple-value-bind (wx wy) (m (m view "window" :pointer) "mouseLocationOutsideOfEventStream" :doubles)
               (multiple-value-bind (x y) (m view "convertPoint:fromView:" :doubles wx wy 0)
@@ -264,20 +264,40 @@
   "A method handler: SELF and the event (its first argument)."
   `(lambda (xs ds) (declare (ignore ds)) (let ((,self (first xs)) (,event (third xs))) (declare (ignorable ,self ,event)) ,@body) 0))
 
+;;; CONSTANT ANSWERS WITH NO LISP.  AppKit asks a view whether it is flipped (and the like) constantly, from inside its
+;;; layout and display; a Lisp method there has the main thread wait for the image, and run the image's queued calls
+;;; as it waits -- which change the layout under the layout being done (seen: a corrupted heap, in NSISEngine).  So
+;;; these are answered by methods that answer YES (NSObject's +accessInstanceVariablesDirectly) or NO (-isProxy)
+;;; whatever they are sent to.  Lisp methods are kept for events, which AppKit sends from its event loop.
+(defun %yes-imp ()
+  (kiln-c:c-call "method_getImplementation" :pointer
+                 (kiln-c:c-call "class_getClassMethod" :pointer (%cls "NSObject")
+                                (kiln-c:objc-sel "accessInstanceVariablesDirectly"))))
+
+(defun %no-imp ()
+  (kiln-c:c-call "method_getImplementation" :pointer
+                 (kiln-c:c-call "class_getInstanceMethod" :pointer (%cls "NSObject") (kiln-c:objc-sel "isProxy"))))
+
+(defun constant-methods (class answers)
+  "CLASS's methods ANSWERS -- (selector encoding yes) each -- answering YES (YES true) or NO, with no Lisp."
+  (loop for (selector encoding yes) in answers
+        do (kiln-c:c-call "class_addMethod" :bool class (kiln-c:objc-sel selector) (if yes (%yes-imp) (%no-imp))
+                          (kiln-c::%octets encoding)))
+  class)
+
 (defun %view-class ()
+  (or (let ((c (%cls "ModusLispMacView"))) (and (plusp c) c))
+      (constant-methods
+       (%view-class-methods)
+       '(("isFlipped" "B@:" t)                                       ; y grows down, as the framebuffer does
+         ("acceptsFirstResponder" "B@:" t)
+         ("acceptsFirstMouse:" "B@:@" t)                             ; the first click on a window not key counts too
+         ("wantsUpdateLayer" "B@:" nil)))))
+
+(defun %view-class-methods ()
   (kiln-c:objc-define-class
    "ModusLispMacView" "NSView"
-   (list (list "isFlipped" "B@:" (%const t))                         ; y grows down, as the framebuffer does
-         (list "acceptsFirstResponder" "B@:" (%const t))
-         (list "acceptsFirstMouse:" "B@:@" (%const t))               ; the first click on a window not key counts too
-         (list "wantsUpdateLayer" "B@:" (%const nil))
-         (list "resetCursorRects" "v@:"
-               (lambda (xs ds) (declare (ignore ds))
-                 (let ((v (first xs)))
-                   (multiple-value-bind (x y w h) (e v "bounds" :doubles)
-                     (e v "addCursorRect:cursor:" :void x y w h (%cursor))))
-                 0))
-         (list "mouseDown:" "v@:@" (%on (v ev) (%mouse v ev :down)))
+   (list (list "mouseDown:" "v@:@" (%on (v ev) (%mouse v ev :down)))
          (list "mouseDragged:" "v@:@" (%on (v ev) (%mouse v ev :drag)))
          (list "mouseUp:" "v@:@" (%on (v ev) (%mouse v ev :up)))
          (list "mouseMoved:" "v@:@" (%on (v ev) (%mouse v ev :move)))
