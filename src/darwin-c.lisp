@@ -803,7 +803,11 @@
 
 (defun %find-root-view ()
   (if (zerop (objc-class "UIApplication"))
-      (c-call "modus_mac_root_view" :pointer)
+      ;; the Mac's window view: the image's own where it made the window (mac-host.lisp), else the host's
+      (let ((mine (find-symbol "ROOT-VIEW" "KILN-HOST")))
+        (if (and mine (fboundp mine) (plusp (funcall mine)))
+            (funcall mine)
+            (c-call "modus_mac_root_view" :pointer)))
       ;; each answer RETAINED where it was given: the main queue lets its autoreleased objects go block by block
       (let* ((app (objc-send-main (objc-class "UIApplication") "sharedApplication" :pointer))
              (scenes (objc-send-main app "connectedScenes" :retained))
