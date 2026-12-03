@@ -532,11 +532,19 @@
 
 ;;; The events.  Each is a term: (:TAP h), (:SWITCH h on), (:SLIDER h value), (:TEXT h), (:SELECT h index).
 
+(defvar *swift-events* (make-array 1 :initial-element :unknown)
+  "Whether the host has a Swift event queue (ui_events_next): an app built without Swift has none, and its events
+   are all Lisp's own.")
+
 (defun %next-event ()
   "The oldest event from the native side, as its term: (kind handle [value]), or NIL when there is none."
+  (when (eq (svref *swift-events* 0) :unknown)
+    (setf (svref *swift-events* 0)
+          (handler-case (progn (swift-call "ui_events_next" (make-array 1 :element-type '(unsigned-byte 8)) 0) t)
+            (error () nil))))
   (let* ((cap 1024)
          (buf (make-array cap :element-type '(unsigned-byte 8) :initial-element 0))
-         (n (swift-call "ui_events_next" buf cap)))
+         (n (if (svref *swift-events* 0) (swift-call "ui_events_next" buf cap) 0)))
     (when (> n 0)
       ;; the decoder reads from the event's bytes: point its cursor (the one it reads, the world's) at them
       (setf (cl-user::mem-ref (cl-user::decode-ptr-addr) :u64) (%addr buf))

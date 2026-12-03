@@ -785,18 +785,17 @@
     (and call (fboundp call) (ignore-errors (apply call name args)))))
 
 (defun %kiln-swift-text (name text &rest more)
-  "Call NAME with TEXT's UTF-8 bytes (address, length) then MORE."
-  (let ((addr (find-symbol "%ADDR" "KILN-SWIFT")) (octets (find-symbol "%OCTETS" "KILN-SWIFT")))
-    (when (and addr octets)
+  "Call NAME with TEXT's UTF-8 bytes (the vector, which the call addresses itself, and its length) then MORE."
+  (let ((octets (find-symbol "%OCTETS" "KILN-SWIFT")))
+    (when octets
       (let ((b (funcall octets text)))
-        (apply #'%kiln-swift name (funcall addr b) (length b) more)))))
+        (apply #'%kiln-swift name b (length b) more)))))
 
 (defun %kiln-documents-dir ()
   "The app's Documents folder, ending in /, which the Files app shows as On My iPhone > the app
    (Info.plist's UIFileSharingEnabled): or NIL without the Swift side."
-  (let* ((addr (find-symbol "%ADDR" "KILN-SWIFT"))
-         (buf (make-array 1024 :element-type '(unsigned-byte 8) :initial-element 0))
-         (n (and addr (%kiln-swift "files_documents" (funcall addr buf) 1024))))
+  (let* ((buf (make-array 1024 :element-type '(unsigned-byte 8) :initial-element 0))
+         (n (and (find-package "KILN-SWIFT") (%kiln-swift "files_documents" buf 1024))))
     (when (and n (< 0 n 1024))
       (let ((s (map 'string #'code-char (subseq buf 0 n))))
         (if (char= (char s (1- (length s))) #\/) s (concatenate 'string s "/"))))))
@@ -882,10 +881,10 @@
                (marker (concatenate 'string root ".kiln-seeded")))
           (ignore-errors (ensure-directories-exist root))
           (unless (probe-file marker)
-            (let ((addr (find-symbol "%ADDR" "KILN-SWIFT")) (octets (find-symbol "%OCTETS" "KILN-SWIFT")))
+            (let ((octets (find-symbol "%OCTETS" "KILN-SWIFT")))
               (let ((src (funcall octets (concatenate 'string bundle "media")))
                     (dst (funcall octets (concatenate 'string root "Samples"))))
-                (%kiln-swift "files_copy" (funcall addr src) (length src) (funcall addr dst) (length dst))))
+                (%kiln-swift "files_copy" src (length src) dst (length dst))))
             (ignore-errors (with-open-file (o marker :direction :output :if-exists :supersede)
                              (write-line "seeded" o))))
           root))))

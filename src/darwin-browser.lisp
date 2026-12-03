@@ -567,6 +567,7 @@
       b)))
 
 (defun %make-browser ()
+  (%frameworks)                                                         ; Quick Look's
   (%browser-class) (%browser-screen-class)
   (let ((screen (%new "ModusBrowserScreen" "initWithNibName:bundle:" 0 0)))
     (multiple-value-bind (sh vc) (%make-screen "" screen)
