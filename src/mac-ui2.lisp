@@ -255,7 +255,7 @@
 
 (defui "ui_nav_controller_new" ()
   (let* ((stack (%dark-view 440 380)) (h (%content stack :nav))
-         (bar (funcall (gethash "ui_nav_bar_new" kiln-host::*calls*) 0 0 440 44))
+         (bar (funcall (gethash "ui_nav_bar_new" kiln-mac-host::*calls*) 0 0 440 44))
          (root (%dark-view 0 0)) (rh (%register root :view)))
     (main stack "addSubview:" :void (%view bar))                      ; off the window, into the stack
     (main (%view bar) "setAutoresizingMask:" :void 2)                  ; as wide as it
@@ -373,7 +373,7 @@
 (defun %shape-cgimage (kind rgb size)
   "A CGImage (+1) of a shape SIZE points square at the screen's scale: an oval (KIND 0) or a rounded square (corners a
    quarter of it), filled in RGB -- drawn here, in a bitmap of its own, not by a handler AppKit calls as it draws."
-  (let* ((scale (max 1 (kiln-host::s%-scale kiln-host::*screen*)))
+  (let* ((scale (max 1 (kiln-mac-host::s%-scale kiln-mac-host::*screen*)))
          (px (max 1 (round (* size scale))))
          (s (%d px))
          (space (kiln-c:c-call "CGColorSpaceCreateWithName" :pointer (kiln-c:c-variable "kCGColorSpaceSRGB")))
@@ -514,7 +514,7 @@
                (let ((event (second xs)))
                  (unless (zerop event)
                    (multiple-value-bind (x y) (kiln-c:objc-send event "locationInWindow" :doubles)
-                     (when (= (kiln-c:objc-send event "window" :pointer) (kiln-host::s%-window kiln-host::*screen*))
+                     (when (= (kiln-c:objc-send event "window" :pointer) (kiln-mac-host::s%-window kiln-mac-host::*screen*))
                        (setf (svref *pointer* 0) (cons x y)))))
                  event))))))
 
@@ -702,7 +702,7 @@
              (lambda (xs ds) (declare (ignore ds))
                (let ((event (second xs)))
                  (unless (or (zerop event)
-                             (/= (kiln-c:objc-send event "window" :pointer) (kiln-host::s%-window kiln-host::*screen*)))
+                             (/= (kiln-c:objc-send event "window" :pointer) (kiln-mac-host::s%-window kiln-mac-host::*screen*)))
                    (let ((type (kiln-c:objc-send event "type" :u64))
                          (x (nth-value 0 (kiln-c:objc-send event "locationInWindow" :doubles))))
                      (case type
@@ -812,12 +812,12 @@
 ;;; PRINTING: the window's picture -- the desk's framebuffer, as last shown -- to the print panel, fitted to the page.
 (defun %snapshot ()
   "The framebuffer as a CGImage (+1), or 0."
-  (let ((s kiln-host::*screen*))
-    (if (not (and (kiln-host::s%-ready s) (kiln-host::s%-base s)))
+  (let ((s kiln-mac-host::*screen*))
+    (if (not (and (kiln-mac-host::s%-ready s) (kiln-mac-host::s%-base s)))
         0
         (let* ((space (kiln-c:c-call "CGColorSpaceCreateWithName" :pointer (kiln-c:c-variable "kCGColorSpaceSRGB")))
-               (ctx (kiln-c:c-call "CGBitmapContextCreate" :pointer (kiln-host::s%-base s) (kiln-host::s%-w s)
-                                   (kiln-host::s%-h s) 8 (* 4 (kiln-host::s%-stride s)) space
+               (ctx (kiln-c:c-call "CGBitmapContextCreate" :pointer (kiln-mac-host::s%-base s) (kiln-mac-host::s%-w s)
+                                   (kiln-mac-host::s%-h s) 8 (* 4 (kiln-mac-host::s%-stride s)) space
                                    (logior 6 8192))))                  ; BGRA: no alpha, first; 32-bit little
           (kiln-c:c-call "CGColorSpaceRelease" :void space)
           (if (zerop ctx)

@@ -16,11 +16,11 @@
 ;;;; Not here yet: the native components over the desk (ui_*, app_*: modus's ModusSwiftMac.swift, NativeMac.swift),
 ;;;; more windows (window_new) and glass panels, which hold them, and printing the window.
 
-(defpackage #:kiln-host
+(defpackage #:kiln-mac-host
   (:use #:cl)
   (:export #:active-p #:take-opened #:copy-text #:root-view))
 
-(in-package #:kiln-host)
+(in-package #:kiln-mac-host)
 
 #+kiln-c
 (progn
@@ -30,10 +30,14 @@
 (defvar *probe* (make-array 2 :initial-element 0) "whether this host is the Lisp-built one, and in which process")
 
 (defun active-p ()
-  "True where the host is modus's toolchain-free one (it answers 1050): the window is this file's to make."
+  "True where the host is modus's toolchain-free one (it answers 1050) on a Mac (AppKit, not UIKit): the window is
+   this file's to make.  (The phone's is darwin-host.lisp's; a world for both loads both.)"
   (let ((here (kiln-c::%lookup "dlsym")) (cell *probe*))
     (unless (= (svref cell 1) here)
-      (setf (svref cell 0) (if (>= (%raw 1050) 0) 1 -1) (svref cell 1) here))
+      (setf (svref cell 0) (if (and (zerop (kiln-c:objc-class "UIApplication")) (plusp (kiln-c:objc-class "NSApplication"))
+                                    (>= (%raw 1050) 0))
+                               1 -1)
+            (svref cell 1) here))
     (plusp (svref cell 0))))
 
 (defmacro with-objects ((&rest bindings) &body body)
@@ -771,9 +775,20 @@
 (defvar cl-user::*kiln-host-opened* nil)
 (defvar cl-user::*kiln-host-copy* nil)
 ;; ios.lisp's %KILN-SYS and its friends ask here first (they answer for themselves where this host is not the one)
-(setf cl-user::*kiln-host-sys* (lambda (n a b c d) (if (active-p) (%answer n a b c d) :pass))
-      cl-user::*kiln-host-opened* (lambda () (if (active-p) (or (take-opened) "") :pass))
-      cl-user::*kiln-host-copy* (lambda (text) (if (active-p) (copy-text text) :pass)))
+;; ...and where this host is not the one, whoever was asked before (the phone's darwin-host.lisp, in a world for both)
+(defvar *before* (list cl-user::*kiln-host-sys* cl-user::*kiln-host-opened* cl-user::*kiln-host-copy*))
+(setf cl-user::*kiln-host-sys* (lambda (n a b c d)
+                                 (cond ((active-p) (%answer n a b c d))
+                                       ((first *before*) (funcall (first *before*) n a b c d))
+                                       (t :pass)))
+      cl-user::*kiln-host-opened* (lambda ()
+                                    (cond ((active-p) (or (take-opened) ""))
+                                          ((second *before*) (funcall (second *before*)))
+                                          (t :pass)))
+      cl-user::*kiln-host-copy* (lambda (text)
+                                  (cond ((active-p) (copy-text text))
+                                        ((third *before*) (funcall (third *before*) text))
+                                        (t :pass))))
 
 ;; kiln-swift's SWIFT-CALL looks here first, where this host is the one: the Mac's own calls answered here
 (defvar *swift-call* nil)

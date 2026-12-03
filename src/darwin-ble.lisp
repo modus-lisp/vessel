@@ -298,7 +298,7 @@
   (let ((r (svref *radio* 0))) (when r (%radio-stop r)) 1))
 
 ;; into the components' tables that are loaded: the phone's, the Mac's
-(dolist (pkg '("KILN-UI" "KILN-HOST"))
+(dolist (pkg '("KILN-UI" "KILN-MAC-HOST"))
   (let ((sym (and (find-package pkg) (find-symbol "*CALLS*" pkg))))
     (when (and sym (boundp sym))
       (maphash (lambda (name fn) (setf (gethash name (symbol-value sym)) fn)) *calls*))))

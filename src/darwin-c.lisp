@@ -168,7 +168,9 @@
                     (integer a)
                     ((or (simple-array (unsigned-byte 8) (*)) (simple-array single-float (*))
                          (simple-array (unsigned-byte 32) (*))
-                         (cons (simple-array (unsigned-byte 8) (*)) integer))
+                         (cons (or (simple-array (unsigned-byte 8) (*)) (simple-array single-float (*))
+                                   (simple-array (unsigned-byte 32) (*)))
+                               integer))
                      (push (cons (if (< xi 8) (+ 8 (* 8 xi)) (+ 136 (* 8 si))) a) vectors)
                      0)
                     (t (error "c: an argument C cannot take: ~s" a)))))
@@ -283,10 +285,13 @@
           (place (if (consp return) (c-alloc 128) 0)) (copies '()))
       (unwind-protect
            (progn
+             ;; in bytes: a vector of (unsigned-byte 32) or single-floats has four to an element (a START given
+             ;; with a vector is in bytes, as %ADDRESSES adds it)
              (dolist (v vectors)
                (let* ((a (cdr v)) (vec (if (consp a) (car a) a)) (start (if (consp a) (cdr a) 0))
-                      (n (- (length vec) start)) (m (c-alloc (max 1 n))))
-                 (when (plusp n) (c-copy-in vec m :start start))
+                      (size (if (typep vec '(simple-array (unsigned-byte 8) (*))) 1 4))
+                      (n (- (* size (length vec)) start)) (m (c-alloc (max 1 n))))
+                 (when (plusp n) (c-copy-in vec m :start start :end (+ start n)))
                  (push (list m vec start n) copies)
                  (%put-word r (car v) m)))
              (unless (zerop place) (%put-word r 208 place))
@@ -545,7 +550,8 @@
   (let ((a (c-symbol name))) (and a (c-ref a))))
 
 (defun c-copy-out (src vector &key (start 0) (end (length vector)))
-  "Copy bytes from C's memory at SRC into the octet VECTOR, from START below END (memcpy)."
+  "Copy bytes from C's memory at SRC into the octet VECTOR, from START below END (memcpy).  (A vector of four-byte
+   elements is copied too, START and END then in bytes.)"
   (when (> end start) (c-call "memcpy" :pointer (cons vector start) src (- end start)))
   vector)
 
@@ -804,7 +810,7 @@
 (defun %find-root-view ()
   (if (zerop (objc-class "UIApplication"))
       ;; the Mac's window view: the image's own where it made the window (mac-host.lisp), else the host's
-      (let ((mine (find-symbol "ROOT-VIEW" "KILN-HOST")))
+      (let ((mine (find-symbol "ROOT-VIEW" "KILN-MAC-HOST")))
         (if (and mine (fboundp mine) (plusp (funcall mine)))
             (funcall mine)
             (c-call "modus_mac_root_view" :pointer)))

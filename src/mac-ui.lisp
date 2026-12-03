@@ -26,12 +26,12 @@
 #+kiln-c
 (progn
 
-(defun active-p () (kiln-host:active-p))
+(defun active-p () (kiln-mac-host:active-p))
 
 (defmacro defui (name args &body body)
   "NAME's function here (mac-host.lisp's table, which SWIFT-CALL asks first): ARGS as SWIFT-CALL passes them (missing
    ones 0)."
-  `(setf (gethash ,name kiln-host::*calls*)
+  `(setf (gethash ,name kiln-mac-host::*calls*)
          (lambda (&optional ,@(loop for a in args collect `(,a 0)) &rest more)
            (declare (ignore more) (ignorable ,@args))
            ,@body)))
@@ -146,7 +146,7 @@
 
 (defun %flip (class)
   "CLASS (one of ours) answering isFlipped YES with no Lisp: AppKit asks it constantly, from inside its layout."
-  (kiln-host::constant-methods class '(("isFlipped" "B@:" t))))
+  (kiln-mac-host::constant-methods class '(("isFlipped" "B@:" t))))
 
 (defun %flipped-class (&optional (name "ModusLispFlippedView") (super "NSView"))
   (let ((existing (%cls name)))
@@ -188,7 +188,7 @@
           (gethash view *handles*) h)
     h))
 
-(defun %root () (kiln-host:root-view))
+(defun %root () (kiln-mac-host:root-view))
 
 (defun %adopt (view kind &optional extra)
   "VIEW (retained) into the window's view, dark unless it says otherwise: its handle."
@@ -197,7 +197,12 @@
     (unless (zerop root) (main root "addSubview:" :void view))
     h))
 
-(defun %view (h) (first (gethash h *views*)))
+(defun %gpu-view (h)
+  "H's NSView when H is a GPU view (gpu.lisp's, a Lisp object -- a UI handle all the same), else NIL."
+  (let ((type (find-symbol "GVIEW" "KILN-GPU")))
+    (and type (typep h type) (funcall (find-symbol "GVIEW-VIEW" "KILN-GPU") h))))
+
+(defun %view (h) (or (first (gethash h *views*)) (%gpu-view h)))
 (defun %kind (h) (second (gethash h *views*)))
 (defun %extra (h) (third (gethash h *views*)))
 (defun %keep (h object) (push object (gethash h *kept*)) object)
@@ -1115,7 +1120,7 @@
   "V drawn coarse, its text's pixels SIZE/24 points across."
   (main v "setWantsLayer:" :void 1)
   (let ((layer (main v "layer" :pointer))
-        (pixel (max (/ 1d0 (max 1 (kiln-host::s%-scale kiln-host::*screen*))) (/ size 24d0))))
+        (pixel (max (/ 1d0 (max 1 (kiln-mac-host::s%-scale kiln-mac-host::*screen*))) (/ size 24d0))))
     (main layer "setShouldRasterize:" :void 1)
     (main layer "setRasterizationScale:" :void (/ 1d0 pixel))
     (main layer "setMagnificationFilter:" :void (kiln-c:c-variable "kCAFilterNearest"))
@@ -1174,6 +1179,11 @@
       1)))
 
 (defui "ui_remove" (h)
+  (if (%gpu-view h)                                 ; a GPU view: off the screen, its layer and depth let go
+      (progn (funcall (find-symbol "%D-REMOVE" "KILN-GPU") h) 0)
+      (%remove h)))
+
+(defun %remove (h)
   (let ((v (%view h)))
     (when v
       (main v "removeFromSuperview" :void)
