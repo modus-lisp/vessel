@@ -576,12 +576,17 @@
     (loop for title in titles for i from 0 do (kiln-c:c-set a (* 8 i) (%string title)))
     (values a (length titles))))
 
+(defvar *source-handlers* (make-hash-table :test 'equal)
+  "a recorded selector not handled below: (lambda (handle call)), set by the files that make other sources")
+
 (defun %poll-sources ()
   (dolist (src (svref *sources* 0))
     (destructuring-bind (o reader h . nil) src
       (dolist (call (kiln-c:c-ring-take (kiln-c:objc-recorder-ring o) reader))
         (let ((name (kiln-c:c-string (kiln-c:c-call "sel_getName" :pointer (second call)))))
-          (cond ((string= name "pickerView:didSelectRow:inComponent:")
+          (cond ((gethash name *source-handlers*)                         ; another file's, first: it may take a selector
+                 (funcall (gethash name *source-handlers*) h call))          ; below for its own sources (a form's rows)
+                ((string= name "pickerView:didSelectRow:inComponent:")
                  (kiln-swift::%deliver :select h (fourth call)))            ; x3 the row
                 ((string= name "tableView:didSelectRowAtIndexPath:")
                  (%list-selected h (third call) (fourth call)))
@@ -987,10 +992,12 @@
     (dolist (call (kiln-c:c-ring-take (kiln-c:c-block-ring (svref *menu-block* 0)) *menu-reader*))
       (let* ((id (kiln-c:objc-send (second call) "identifier" :pointer))
              (where (and (plusp id) (gethash (kiln-c:c-string (kiln-c:objc-send id "UTF8String" :pointer)) *menu-actions*))))
-        (when where (kiln-swift::%deliver (first where) (second where) (cddr where)))))))   ; index NIL: none
+        (cond ((functionp (first where)) (funcall (first where)))           ; a step of ours, not an event
+              (where (kiln-swift::%deliver (first where) (second where) (cddr where))))))))
 
 (defun %action (title event owner index)
-  "A UIAction (retained) titled TITLE: choosing it is an (EVENT OWNER INDEX) event (INDEX NIL: (EVENT OWNER))."
+  "A UIAction (retained) titled TITLE: choosing it is an (EVENT OWNER INDEX) event (INDEX NIL: (EVENT OWNER)); or,
+   EVENT a function, calls it."
   (let ((id (format nil "modus.~d" (incf (svref *menu-next* 0)))))
     (setf (gethash id *menu-actions*) (list* event owner index))
     (with-objects ((s (%string title)) (ids (%string id)))
@@ -1140,9 +1147,9 @@
 
 ;;; Batch 6: zoom, paging, drawn images, the keyboard, the calendar, and the rest.
 
-(defun %source-for (h answers)
-  "A source object for the view H, read each frame by %POLL-SOURCES (its recorded calls under H)."
-  (let ((o (kiln-c:objc-recorder (%source-class) 16 :answers answers)))
+(defun %source-for (h answers &optional (class (%source-class)))
+  "A source object (of CLASS) for the handle H, read each frame by %POLL-SOURCES (its recorded calls under H)."
+  (let ((o (kiln-c:objc-recorder class 16 :answers answers)))
     (%target)
     (push (list o (kiln-c:make-ring-reader) h) (svref *sources* 0))
     o))
@@ -1327,9 +1334,17 @@
     (main bar "setTintColor:" :void white)
     (main bar "setTitleTextAttributes:" :void attrs)))
 
+(defun %presenter ()
+  "The controller to present from: the root's, or the one it presents, and so on up -- not one going away."
+  (let ((top (%root-controller)))
+    (loop until (zerop top)
+          do (let ((next (main top "presentedViewController" :pointer)))
+               (if (or (zerop next) (main next "isBeingDismissed" :bool)) (return) (setf top next))))
+    top))
+
 (defun %present (vc)
-  (let ((root (%root-controller)))
-    (if (zerop root) 0 (progn (main root "presentViewController:animated:completion:" :void vc 1 0) 1))))
+  (let ((host (%presenter)))
+    (if (zerop host) 0 (progn (main host "presentViewController:animated:completion:" :void vc 1 0) 1))))
 
 (defui "ui_modal_new" ()
   (multiple-value-bind (vc h) (%page-controller)

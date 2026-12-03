@@ -587,8 +587,12 @@
                (%deliver kind handle value))))
   (let ((what (%next-opened)))
     (when what (%deliver :opened 0 what)))
-  (when *pollers*
-    (setf *pollers* (remove-if (lambda (fn)
-                                 (handler-case (funcall fn)
-                                   (serious-condition (e) (format t "~&poller: ~A~%" e) t)))
-                               *pollers*))))
+  ;; the ones that answered true taken out of the list as it is NOW: a poller may add one (an event it delivers opens
+  ;; something that polls), and the list from before would lose it
+  (let ((finished '()))
+    (dolist (fn *pollers*)
+      (when (handler-case (funcall fn)
+              (serious-condition (e) (format t "~&poller: ~A~%" e) t))
+        (push fn finished)))
+    (when finished
+      (setf *pollers* (remove-if (lambda (fn) (member fn finished)) *pollers*)))))

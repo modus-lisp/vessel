@@ -663,6 +663,89 @@
   (list (cons "mic" '%story-microphone)
         (cons "playing" '%story-playing)))
 
+;;; ---- the app-grade components (ios-native.lisp): an alert with a field, a form, an invoice, Quick Look ----------
+;;; Called by name: this file is read before ios-native.lisp.
+
+(defun %native (name &rest args) (apply (find-symbol name "KILN-NATIVE") args))
+
+(defun %story-native-alert ()
+  "An alert with a field, its text there already: OK is (:alert alert (0 text))."
+  (let* ((readout (kiln-swift:ui-label "answer: none" 24 200 350 30))
+         (ask (kiln-swift:ui-button "ask" 24 240 100 36)))
+    (kiln-swift:on-tap ask
+                       (lambda (value h)
+                         (declare (ignore value h))
+                         (let ((a (%native "APP-ALERT" "Your name" "")))
+                           (%native "APP-ALERT-FIELD" a "name" :text "Ada")
+                           (%native "APP-ALERT-ACTION" a "OK")
+                           (%native "APP-ALERT-ACTION" a "Cancel" :style :cancel)
+                           (kiln-swift:on-event :alert a
+                                                (lambda (v h)
+                                                  (declare (ignore h))
+                                                  (kiln-swift:ui-set-text readout (format nil "answer: ~{~a~^ ~}" v))))
+                           (%native "APP-ALERT-SHOW" a))))
+    (list readout ask)))
+
+(defun %story-native-form ()
+  "A form: a field, a number, a switch, a choice, a button and a note; Save is (:form form (1 value ...))."
+  (let* ((readout (kiln-swift:ui-label "form: none" 24 200 350 30))
+         (edit (kiln-swift:ui-button "edit" 24 240 100 36))
+         (checked nil))
+    (kiln-swift:on-tap edit
+                       (lambda (value h)
+                         (declare (ignore value h))
+                         (let ((f (%native "APP-FORM" "Server" :save "Save")))
+                           (%native "APP-FORM-FIELD" f "Host" "example.org")
+                           (%native "APP-FORM-FIELD" f "Port" "443" :kind :number)
+                           (%native "APP-FORM-FIELD" f "TLS" "1" :kind :switch)
+                           (%native "APP-FORM-FIELD" f "Mode" "1" :kind :choice :choices '("plain" "fast" "safe"))
+                           (let ((check (%native "APP-FORM-BUTTON" f "Check")))
+                             (kiln-swift:on-tap check (lambda (value h) (declare (ignore value h)) (setf checked t))))
+                           (%native "APP-FORM-NOTE" f "A note under the form.")
+                           (kiln-swift:on-event :form f
+                                                (lambda (v h)
+                                                  (declare (ignore h))
+                                                  (kiln-swift:ui-set-text readout (format nil "form: ~{~a~^ ~}~:[~; checked~]" v checked))))
+                           (%native "APP-FORM-SHOW" f))))
+    (list readout edit)))
+
+(defun %story-native-invoice ()
+  "A Lightning invoice's sheet: its QR code, Copy, Open in Wallet; Done is (:invoice invoice)."
+  (let* ((readout (kiln-swift:ui-label "invoice: none" 24 200 350 30))
+         (pay (kiln-swift:ui-button "pay" 24 240 100 36)))
+    (kiln-swift:on-tap pay
+                       (lambda (value h)
+                         (declare (ignore value h))
+                         (let ((inv (%native "APP-INVOICE" "Top Up" "5,000 sats"
+                                             "lnbc50u1p3storybookexampleinvoicexyzqqqqqqqqqqqqqqqqqqqqqqqqqqqq")))
+                           (%native "APP-INVOICE-STATUS" inv "Waiting for the storybook...")
+                           (kiln-swift:on-event :invoice inv
+                                                (lambda (v h) (declare (ignore v h))
+                                                  (kiln-swift:ui-set-text readout "invoice: closed"))))))
+    (list readout pay)))
+
+(defun %story-native-preview ()
+  "Quick Look, for a text file written in Documents; closing it is (:previewed handle)."
+  (let* ((readout (kiln-swift:ui-label "previewed: no" 24 200 350 30))
+         (look (kiln-swift:ui-button "open note" 24 240 140 36)))
+    (kiln-swift:on-tap look
+                       (lambda (value h)
+                         (declare (ignore value h))
+                         (let ((path (format nil "~a/storybook-note.txt" (%native "APP-DOCUMENTS"))))
+                           (with-open-file (o path :direction :output :if-exists :supersede)
+                             (write-string "A note from the storybook." o))
+                           (let ((p (%native "APP-PREVIEW" path)))
+                             (kiln-swift:on-event :previewed p
+                                                  (lambda (v h) (declare (ignore v h))
+                                                    (kiln-swift:ui-set-text readout "previewed: yes")))))))
+    (list readout look)))
+
+(defparameter *stories-10*
+  (list (cons "nalert" '%story-native-alert)
+        (cons "form" '%story-native-form)
+        (cons "invoice" '%story-native-invoice)
+        (cons "look" '%story-native-preview)))
+
 ;;; ---- now playing and the media keys -------------------------------------------------------------------------
 
 (defparameter *pretend-album* '("First Light" "Long Division" "The Quiet Car")
@@ -1220,7 +1303,7 @@ float4 spin_fragment(V i) : SV_Target { return i.colour; }
         (cons "navctl" #'%story-navctl)))
 
 (defparameter *pages* (list *stories* *stories-2* *stories-3* *stories-4* *stories-5* *stories-6* *stories-7* *stories-8*
-                            *stories-9*))
+                            *stories-9* *stories-10*))
 
 ;;; ---- the storybook ------------------------------------------------------------------------------
 
