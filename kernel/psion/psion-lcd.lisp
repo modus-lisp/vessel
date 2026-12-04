@@ -71,14 +71,17 @@
                 (* 29 (logand rgb 255)))
              -12)))
 
-(defun psion-lcd-blit (fb x0 y0)
-  "FB's pixels onto the LCD with their top left at X0 (even), Y0.  Fixnum shifts and masks only, and
-   the last colour's shade kept: a dial is long runs of a few colours, so most pixels skip the
-   arithmetic (the shading was 41% of a station-clock frame without it)."
+(defun psion-lcd-blit (fb x0 y0 &optional (bx0 0) (by0 0) bx1 by1)
+  "FB's pixels onto the LCD with their top left at X0 (even), Y0 -- all of them, or the box
+   BX0 BY0 BX1 BY1 (inclusive) of FB, widened to whole bytes (two pixels).  Fixnum shifts and masks
+   only, and the last colour's shade kept: a dial is long runs of a few colours."
   (let* ((w (psfb-fb-width fb)) (h (psfb-fb-height fb)) (px (psfb-fb-pixels fb))
          (row (ash +psion-lcd-w+ -1))
+         (bx0 (logand (max 0 bx0) -2))
+         (bx1 (min (1- w) (logior (or bx1 (1- w)) 1)))
+         (by0 (max 0 by0)) (by1 (min (1- h) (or by1 (1- h))))
          (lc -1) (ls 0))
-    (declare (fixnum w h row lc ls) (type (simple-array (unsigned-byte 32) (*)) px))
+    (declare (fixnum w h row bx0 bx1 by0 by1 lc ls) (type (simple-array (unsigned-byte 32) (*)) px))
     (macrolet ((shade (c)
                  `(let ((cc ,c))
                     (declare (fixnum cc))
@@ -89,16 +92,16 @@
                                                (* 150 (logand (ash cc -8) 255))
                                                (* 29 (logand cc 255)))
                                             -12)))))))
-      (dotimes (y h)
-        (let ((dst (+ +psion-fb+ 32 (* (+ y y0) row) (ash x0 -1)))
-              (src (* y w)))
-          (declare (fixnum dst src))
-          (do ((x 0 (+ x 2))) ((>= x w))
-            (declare (fixnum x))
-            (let* ((lo (shade (aref px (+ src x))))
-                   (hi (shade (aref px (+ src x 1)))))
-              (declare (fixnum lo hi))
-              (setf (mem-ref (+ dst (ash x -1)) :u8) (logior lo (ash hi 4))))))))
+      (loop for y fixnum from by0 to by1
+            do (let ((dst (+ +psion-fb+ 32 (* (+ y y0) row) (ash x0 -1)))
+                     (src (* y w)))
+                 (declare (fixnum dst src))
+                 (do ((x bx0 (+ x 2))) ((> x bx1))
+                   (declare (fixnum x))
+                   (let* ((lo (shade (aref px (+ src x))))
+                          (hi (shade (aref px (+ src x 1)))))
+                     (declare (fixnum lo hi))
+                     (setf (mem-ref (+ dst (ash x -1)) :u8) (logior lo (ash hi 4))))))))
     fb))
 
 (defun psion-station-clock (&key (size 240) (zone 0) frames)
@@ -110,12 +113,15 @@
   (let ((fb (psfb-make size size 0))
         (x0 (* 2 (floor (- +psion-lcd-w+ size) 4)))
         (y0 (floor (- +psion-lcd-h+ size) 2))
-        (n 0))
-    (multiple-value-bind (a b dirty) (station-clock-app fb :zone zone)
+        (n 0) (boxes '()))
+    (multiple-value-bind (a b dirty)
+        (station-clock-app fb :zone zone :damage (lambda (bx0 by0 bx1 by1) (push (list bx0 by0 bx1 by1) boxes)))
       (declare (ignore a b))
       (loop
+        (setf boxes '())
         (when (funcall dirty)
-          (psion-lcd-blit fb x0 y0)
+          ;; only what the frame changed: the boxes the hands left and the ones they are in now
+          (dolist (b boxes) (psion-lcd-blit fb x0 y0 (first b) (second b) (third b) (fourth b)))
           (incf n)
           (when (zerop (mod n 10)) (format t "~&clock: ~D frames~%" n))
           (when (and frames (>= n frames)) (return n)))))))
