@@ -219,6 +219,25 @@
                      (setf (mem-ref (+ dst (ash x -1)) :u8) (logior lo (ash hi 4))))))))
     fb))
 
+(defun psion-blit-selftest (&optional (x0 3) (y0 5) (x1 200) (y1 230))
+  "The native blit against the Lisp one: a 240 x 240 framebuffer of a fixed pattern, its box X0 Y0
+   X1 Y1 blitted each way onto a cleared LCD, the LCD's bytes compared.  (values DIFFERING-BYTES
+   CHECKSUM); 0 is a pass."
+  (let* ((fb (psfb-make 240 240 0)) (p (psfb-fb-pixels fb))
+         (n (* (ash +psion-lcd-w+ -1) +psion-lcd-h+))
+         (saved (make-array n :element-type '(unsigned-byte 8))) (bad 0) (sum 0))
+    (dotimes (i (* 240 240)) (setf (aref p i) (* (logand (+ i (ash i -3) (* 7 (ash i -8))) 255) 65793)))
+    (psion-lcd-init)
+    (let ((*psion-lisp-blit* t)) (psion-lcd-blit fb 200 0 x0 y0 x1 y1))
+    (dotimes (i n) (setf (aref saved i) (mem-ref (+ +psion-fb+ 32 i) :u8)))
+    (psion-lcd-init)
+    (let ((*psion-lisp-blit* nil)) (psion-lcd-blit fb 200 0 x0 y0 x1 y1))
+    (dotimes (i n)
+      (let ((b (mem-ref (+ +psion-fb+ 32 i) :u8)))
+        (unless (= b (aref saved i)) (incf bad))
+        (setf sum (logand (+ (* sum 31) b) #xFFFFFF))))
+    (values bad sum)))
+
 (defun psion-station-clock (&key (size 240) (zone 0) frames)
   "glass's railway station clock on the Psion's LCD, SIZE pixels square in the middle, in ZONE
    (hours west of Greenwich).  Runs for FRAMES redraws, or for ever.  Prints the frame count every
