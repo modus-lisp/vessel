@@ -71,10 +71,122 @@
                 (* 29 (logand rgb 255)))
              -12)))
 
+;;; --- the native blit ------------------------------------------------------------------------------
+;;; As the T420 desk's %T4-COPY: a Lisp loop is ~100 instructions a pixel on this 10-MIPS machine (an
+;;; AREF, the shading, a MEM-REF store, each with its checks), and this routine is ~12 -- and with
+;;; the last colour's shade kept, 6 for a pixel like the last.  ROWS x COLS byte pairs of glass's
+;;; pixel vector (tagged words: value << 1) to the LCD's 4-bit bytes, the even pixel in the low
+;;; nibble, 15 - (77R + 150G + 29B) >> 12 as %PSION-SHADE.  Its arguments are a block at
+;;; +PSION-BLIT-BLOCK+ (in the LCD's megabyte, past the frame buffer) --
+;;;   +0 the first source pixel's address  +4 the first destination byte  +8 COLS (byte pairs)
+;;;   +12 ROWS  +16 the source's row stride in bytes  +20 the LCD's pitch
+;;; and the code is written next to it, called as the function at that address (ARM: BIC #3, MOV
+;;; LR, PC; BX -- the ARM710T has BX): it saves r4-r11 and LR (r9/r10 are the allocation pointer
+;;; and limit) and answers fixnum 0.  Hand-assembled; checked under Unicorn on 40 random rectangles
+;;; (bytes against this file's shading, registers, stack, result).
+(defconstant +psion-blit-block+ #x0E040000)
+(defconstant +psion-blit-code-va+ #x0E040100)
+(defparameter *psion-blit-code*
+  ;; little-endian bytes, a word a line (bytes: every one a fixnum on this 30-bit image)
+  '(
+    #xF0 #x4F #x2D #xE9   ; push {r4-r11, lr}
+    #xF8 #xC0 #x9F #xE5   ; ldr r12, =B (patched)
+    #x3F #x00 #x9C #xE8   ; ldm r12, {r0-r5}: src dst cols rows sstride dpitch
+    #x00 #xA0 #xE0 #xE3   ; mvn r10, #0: no last colour
+    #x00 #xB0 #xA0 #xE3   ; mov r11, #0
+    #x00 #x00 #x53 #xE3   ; cmp r3, #0
+    #x36 #x00 #x00 #x0A   ; beq done
+    #x00 #x60 #xA0 #xE1   ; mov r6, r0
+    #x01 #x70 #xA0 #xE1   ; mov r7, r1
+    #x02 #x80 #xA0 #xE1   ; mov r8, r2
+    #x04 #x90 #x96 #xE4   ; ldr r9, [r6], #4
+    #x0A #x00 #x59 #xE1   ; cmp r9, r10
+    #x0B #x20 #xA0 #x01   ; moveq r2, r11
+    #x0F #x00 #x00 #x0A   ; beq s1
+    #x09 #xA0 #xA0 #xE1   ; mov r10, r9
+    #xA9 #x58 #xA0 #xE1   ; mov r5, r9, lsr #17
+    #xFF #x50 #x05 #xE2   ; and r5, r5, #255
+    #x4D #xC0 #xA0 #xE3   ; mov r12, #77
+    #x95 #x0C #x0E #xE0   ; mul lr, r5, r12
+    #xA9 #x54 #xA0 #xE1   ; mov r5, r9, lsr #9
+    #xFF #x50 #x05 #xE2   ; and r5, r5, #255
+    #x96 #xC0 #xA0 #xE3   ; mov r12, #150
+    #x95 #xEC #x2E #xE0   ; mla lr, r5, r12, lr
+    #xA9 #x50 #xA0 #xE1   ; mov r5, r9, lsr #1
+    #xFF #x50 #x05 #xE2   ; and r5, r5, #255
+    #x1D #xC0 #xA0 #xE3   ; mov r12, #29
+    #x95 #xEC #x2E #xE0   ; mla lr, r5, r12, lr
+    #x2E #xE6 #xA0 #xE1   ; mov lr, lr, lsr #12
+    #x0F #xB0 #x6E #xE2   ; rsb r11, lr, #15
+    #x0B #x20 #xA0 #xE1   ; mov r2, r11
+    #x04 #x90 #x96 #xE4   ; ldr r9, [r6], #4
+    #x0A #x00 #x59 #xE1   ; cmp r9, r10
+    #x0B #x40 #xA0 #x01   ; moveq r4, r11
+    #x0F #x00 #x00 #x0A   ; beq s2
+    #x09 #xA0 #xA0 #xE1   ; mov r10, r9
+    #xA9 #x58 #xA0 #xE1   ; mov r5, r9, lsr #17
+    #xFF #x50 #x05 #xE2   ; and r5, r5, #255
+    #x4D #xC0 #xA0 #xE3   ; mov r12, #77
+    #x95 #x0C #x0E #xE0   ; mul lr, r5, r12
+    #xA9 #x54 #xA0 #xE1   ; mov r5, r9, lsr #9
+    #xFF #x50 #x05 #xE2   ; and r5, r5, #255
+    #x96 #xC0 #xA0 #xE3   ; mov r12, #150
+    #x95 #xEC #x2E #xE0   ; mla lr, r5, r12, lr
+    #xA9 #x50 #xA0 #xE1   ; mov r5, r9, lsr #1
+    #xFF #x50 #x05 #xE2   ; and r5, r5, #255
+    #x1D #xC0 #xA0 #xE3   ; mov r12, #29
+    #x95 #xEC #x2E #xE0   ; mla lr, r5, r12, lr
+    #x2E #xE6 #xA0 #xE1   ; mov lr, lr, lsr #12
+    #x0F #xB0 #x6E #xE2   ; rsb r11, lr, #15
+    #x0B #x40 #xA0 #xE1   ; mov r4, r11
+    #x04 #x22 #x82 #xE1   ; orr r2, r2, r4, lsl #4
+    #x01 #x20 #xC7 #xE4   ; strb r2, [r7], #1
+    #x01 #x80 #x58 #xE2   ; subs r8, r8, #1
+    #xD3 #xFF #xFF #x1A   ; bne col
+    #x24 #xC0 #x9F #xE5   ; ldr r12, =B (patched)
+    #x08 #x20 #x9C #xE5   ; ldr r2, [r12, #8]: cols again
+    #x10 #x40 #x9C #xE5   ; ldr r4, [r12, #16]
+    #x04 #x00 #x80 #xE0   ; add r0, r0, r4
+    #x14 #x40 #x9C #xE5   ; ldr r4, [r12, #20]
+    #x04 #x10 #x81 #xE0   ; add r1, r1, r4
+    #x01 #x30 #x43 #xE2   ; sub r3, r3, #1
+    #xC6 #xFF #xFF #xEA   ; b row
+    #xF0 #x4F #xBD #xE8   ; pop {r4-r11, lr}
+    #x00 #x00 #xA0 #xE3   ; mov r0, #0: fixnum 0
+    #x0E #xF0 #xA0 #xE1   ; mov pc, lr
+    #x00 #x00 #x04 #x0E   ; .word B
+    ))
+(defvar *psion-blit* nil "The routine as a function, once written; NIL before.")
+
+(defun %psion-blit-fn ()
+  (or *psion-blit*
+      (let ((a +psion-blit-code-va+))
+        (dolist (b *psion-blit-code*)
+          (setf (mem-ref a :u8) b)
+          (setq a (+ a 1)))
+        (setf *psion-blit* (%word->val (logior +psion-blit-code-va+ 3))))))
+
+(defun %psion-blit-native (px w x0 y0 bx0 by0 cols rows)
+  "COLS byte pairs x ROWS of PX (row length W) from (BX0,BY0) to the LCD at (X0+BX0, Y0+BY0).
+   Nothing between taking PX's address and the call allocates, so it cannot move."
+  (let ((f (%psion-blit-fn)))
+    (setf (mem-ref +psion-blit-block+ :u32) (+ (- (%val->word px) 5) (* 4 (+ (* by0 w) bx0)))
+          (mem-ref (+ +psion-blit-block+ 4) :u32)
+          (+ +psion-fb+ 32 (* (+ by0 y0) (ash +psion-lcd-w+ -1)) (ash (+ x0 bx0) -1))
+          (mem-ref (+ +psion-blit-block+ 8) :u32) cols
+          (mem-ref (+ +psion-blit-block+ 12) :u32) rows
+          (mem-ref (+ +psion-blit-block+ 16) :u32) (* 4 w)
+          (mem-ref (+ +psion-blit-block+ 20) :u32) (ash +psion-lcd-w+ -1))
+    (funcall f)
+    nil))
+
+(defvar *psion-lisp-blit* nil "True: blit with the Lisp loop below, not the native routine.")
+
 (defun psion-lcd-blit (fb x0 y0 &optional (bx0 0) (by0 0) bx1 by1)
   "FB's pixels onto the LCD with their top left at X0 (even), Y0 -- all of them, or the box
-   BX0 BY0 BX1 BY1 (inclusive) of FB, widened to whole bytes (two pixels).  Fixnum shifts and masks
-   only, and the last colour's shade kept: a dial is long runs of a few colours."
+   BX0 BY0 BX1 BY1 (inclusive) of FB, widened to whole bytes (two pixels).  The native routine
+   (%PSION-BLIT-NATIVE), or with *PSION-LISP-BLIT* the Lisp loop: fixnum shifts and masks only,
+   and the last colour's shade kept -- a dial is long runs of a few colours."
   (let* ((w (psfb-fb-width fb)) (h (psfb-fb-height fb)) (px (psfb-fb-pixels fb))
          (row (ash +psion-lcd-w+ -1))
          (bx0 (logand (max 0 bx0) -2))
@@ -82,6 +194,9 @@
          (by0 (max 0 by0)) (by1 (min (1- h) (or by1 (1- h))))
          (lc -1) (ls 0))
     (declare (fixnum w h row bx0 bx1 by0 by1 lc ls) (type (simple-array (unsigned-byte 32) (*)) px))
+    (when (and (<= bx0 bx1) (<= by0 by1) (not *psion-lisp-blit*))
+      (%psion-blit-native px w x0 y0 bx0 by0 (ash (+ (- bx1 bx0) 1) -1) (+ (- by1 by0) 1))
+      (return-from psion-lcd-blit fb))
     (macrolet ((shade (c)
                  `(let ((cc ,c))
                     (declare (fixnum cc))
