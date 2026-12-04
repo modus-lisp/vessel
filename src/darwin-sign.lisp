@@ -1,4 +1,4 @@
-;;;; darwin-sign.lisp -- a code-signing identity from the keychain, for modus's mvm/macho-sign.lisp: the certificate
+;;;; darwin-sign.lisp -- a code-signing identity from the keychain, for vessel's host/build/macho-sign.lisp: the certificate
 ;;;; chain, the team, the common name, and a function that signs with the identity's private key -- by
 ;;;; Security.framework (SecKeyCreateSignature), so the key never leaves the keychain.  Load after darwin-c.lisp and
 ;;;; macho-sign.lisp.

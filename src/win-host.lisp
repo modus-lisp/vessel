@@ -1,4 +1,4 @@
-;;;; win-host.lisp -- the Windows host: what modus's host/macos and host/ios are on Apple, in Lisp, for modus.exe.
+;;;; win-host.lisp -- the Windows host: what vessel's host/macos and host/ios are on Apple, in Lisp, for modus.exe.
 ;;;;
 ;;;; On a Mac or a phone, vessel's platform files talk to the native host through one function, %KILN-SYS:
 ;;;; pseudo-syscalls 1001-1008 for the window (its size and scale, its events, the frame clock), 1010-1012 for the
@@ -550,7 +550,7 @@
 ;;; ---- the UI thread ----------------------------------------------------------------------------------------------------
 ;;;
 ;;; THE WINDOWS LIVE ON A THREAD OF THEIR OWN, as an AppKit app's live on its main thread while the modus image runs on
-;;; another (modus's host/macos).  Win32 runs a title-bar drag, a resize, an open menu, a message box as a MODAL LOOP
+;;; another (vessel's host/macos).  Win32 runs a title-bar drag, a resize, an open menu, a message box as a MODAL LOOP
 ;;; inside DispatchMessage, on the windows' thread, until the person lets go: when that thread was the app's, every
 ;;; frame and the speaker stopped for as long.  Now that thread is native code, written here, that only pumps messages
 ;;; (GetMessageW / TranslateMessage / DispatchMessageW); the app's thread reads what the window procedures recorded
@@ -2250,7 +2250,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 
 ;;; ---- the speaker -----------------------------------------------------------------------------------------------------
 ;;;
-;;; THE APP KEEPS A RING FED, A NATIVE THREAD KEEPS THE DEVICE FED -- modus's host/macos/modus-audio.c, on WASAPI.
+;;; THE APP KEEPS A RING FED, A NATIVE THREAD KEEPS THE DEVICE FED -- vessel's host/macos/modus-audio.c, on WASAPI.
 ;;; 1011 only copies samples into a ring in native memory; a thread of native code written here (no Lisp) waits on the
 ;;; device's event, asks how much room it has (GetCurrentPadding), and copies that much from the ring (GetBuffer /
 ;;; ReleaseBuffer).  Nothing on the app's thread calls the audio system, so a slow frame or a collection costs the

@@ -1,6 +1,6 @@
 ;;;; motion.lisp -- how the device itself is held, from Lisp: its turn against how it was held when following began
 ;;;; (or was last recentered), as a rotation.  The headphones' turn is SOUND.LISP's SPATIAL-HEAD-ATTITUDE; this is
-;;;; the phone's, beside it: CoreMotion from here (darwin-c.lisp), and on the watch modus's host/watch/Motion.swift.
+;;;; the phone's, beside it: CoreMotion from here (darwin-c.lisp), and on the watch vessel's host/watch/Motion.swift.
 ;;;; A Mac has none: DEVICE-MOTION is NIL there.
 ;;;;
 ;;;;   (device-motion on)                   follow the device (ON) or stop; T if it can be followed here

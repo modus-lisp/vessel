@@ -1,5 +1,5 @@
 ;;;; darwin-ui.lisp -- the native components (UIKit: a phone, a tablet, a TV) made from Lisp: views by objc_msgSend
-;;;; (darwin-c.lisp), in place of what was modus's host/ios/swift/ModusSwift.swift, which keeps the bridge alone now.
+;;;; (darwin-c.lisp), in place of what was the former ModusSwift.swift, which keeps the bridge alone now.
 ;;;; The calls keep their names ("ui_label_new" ...): kiln-swift's SWIFT-CALL looks here first -- as win-host.lisp
 ;;;; answers the same names on Windows.  Load it after ios-swift.lisp and darwin-c.lisp.
 ;;;;

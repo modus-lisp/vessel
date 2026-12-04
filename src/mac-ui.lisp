@@ -1,5 +1,5 @@
 ;;;; mac-ui.lisp -- the native components on a Mac (AppKit), made from Lisp: views by objc_msgSend (darwin-c.lisp), in
-;;;; place of modus's host/macos/swift/ModusSwiftMac.swift, for the Mac host built with no Apple tool (vessel's
+;;;; place of the former ModusSwiftMac.swift, for the Mac host built with no Apple tool (vessel's
 ;;;; mac-host.lisp).  The phone's are darwin-ui.lisp's (UIKit); the calls keep the same names ("ui_label_new" ...), the
 ;;;; same arguments and the same events, so kiln-swift's SWIFT-CALL and the storybook run on either.  mac-host.lisp's
 ;;;; table answers them, ahead of Swift, where that host is the one.

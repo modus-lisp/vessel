@@ -1,5 +1,5 @@
 ;;;; link.lisp -- a phone app and its watch app talking, from Lisp: a term sent from one arrives at the other as an
-;;;; event (WatchConnectivity: from here on the phone, darwin-c.lisp; on the watch modus's host/watch/Link.swift).  Sent only while both apps are running and the
+;;;; event (WatchConnectivity: from here on the phone, darwin-c.lisp; on the watch vessel's host/watch/Link.swift).  Sent only while both apps are running and the
 ;;;; watch is near: a sensor's readings, not a store of record.  The same on the phone and the watch.
 ;;;;
 ;;;;   (link-open)                  start the link: T if this device can have one

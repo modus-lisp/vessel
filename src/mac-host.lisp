@@ -1,6 +1,6 @@
 ;;;; mac-host.lisp -- the Mac's window, its pixels, the mouse, the keys and the menu bar, made by the image itself: what
-;;;; modus's host/macos/modus-ui-mac.m did in Objective-C and host/macos/swift/MacWindow.swift and MacChrome.swift did
-;;;; in Swift, here in Lisp by C-CALL, for the host built with no Apple tool (modus's host/macos/shim-mac.lisp,
+;;;; the former modus-ui-mac.m did in Objective-C and host/macos/swift/MacWindow.swift and MacChrome.swift did
+;;;; in Swift, here in Lisp by C-CALL, for the host built with no Apple tool (vessel's host/macos/shim-mac.lisp,
 ;;;; mvm/build-mac-app.lisp).  That host keeps only what must be native -- AppKit started beside the image, the app's
 ;;;; delegate, the frame clock, the pixel loops, the mailbox -- and this makes the rest.
 ;;;;

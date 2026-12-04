@@ -1,5 +1,5 @@
 ;;;; mac-window.lisp -- the modus window on a Mac, from Lisp: its title, its chrome, its size.  The Swift side is
-;;;; modus's host/macos/swift/MacWindow.swift (window_*), called through ios-swift.lisp's SWIFT-CALL.  The app's
+;;;; the former MacWindow.swift (window_*), called through ios-swift.lisp's SWIFT-CALL.  The app's
 ;;;; NAME -- the Dock's, the menu bar's, the window's first title -- is the app bundle's, set when it is built
 ;;;; (kiln mac build --name=...); these change the window as the app runs.
 ;;;;
@@ -18,7 +18,7 @@
 ;;;;   (window-pointer-shape :ibeam)   the pointer over the window: :arrow :ibeam :hand :open-hand :closed-hand
 ;;;;                                   :crosshair :resize-left-right :resize-up-down :not-allowed
 ;;;;
-;;;; THE MAC'S OWN CHROME (modus's host/macos/swift/MacChrome.swift):
+;;;; THE MAC'S OWN CHROME (the former MacChrome.swift):
 ;;;;   (glass-panel x y w h &key radius tint)   Liquid Glass (macOS 26; frosted before): a UI handle, and what is
 ;;;;                                   added to it (kiln-swift:ui-add) sits inside, placed from its top left
 ;;;;   (glass-button button)           a native button drawn as glass

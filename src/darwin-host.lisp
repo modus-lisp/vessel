@@ -1,5 +1,5 @@
-;;;; darwin-host.lisp -- the iPhone's screen and input, made by the image itself: what modus's host/ios/modus-ui.m did
-;;;; in Objective-C, here in Lisp by C-CALL, for the host built with no Apple tool (modus's host/ios/shim-ios.lisp,
+;;;; darwin-host.lisp -- the iPhone's screen and input, made by the image itself: what vessel's host/ios/modus-ui.m did
+;;;; in Objective-C, here in Lisp by C-CALL, for the host built with no Apple tool (vessel's host/ios/shim-ios.lisp,
 ;;;; mvm/build-ios-app.lisp).  That host keeps only what must be native -- UIKit started beside the image, the scene,
 ;;;; the frame clock, the pixel loops, the mailbox -- and this makes the rest: the window, the view, the screen's
 ;;;; surface, touches and keys, the keyboard's frame, the safe area, a turn of the phone, the pasteboard, files opened

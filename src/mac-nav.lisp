@@ -1,5 +1,5 @@
 ;;;; mac-nav.lisp -- an app that is an ordinary Mac app: ios-native.lisp's "app_*" calls made from Lisp on AppKit, in
-;;;; place of modus's host/macos/swift/NativeMac.swift -- the same names, the same arguments, the same events as the
+;;;; place of the former NativeMac.swift -- the same names, the same arguments, the same events as the
 ;;;; phone's (darwin-nav.lisp and its two siblings), so the apps built on ios-native.lisp run on either.  Here: the
 ;;;; screens and the navigation container (a bar on top -- back, the title between the bar's buttons, the buttons and
 ;;;; menus -- over the screen on top of the stack), a compose bar, the status bar along the bottom, sheets, alerts

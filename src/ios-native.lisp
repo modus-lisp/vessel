@@ -1,4 +1,4 @@
-;;;; ios-native.lisp -- Lisp's side of modus's host/ios/swift/Native.swift: app-grade native components, for an app
+;;;; ios-native.lisp -- Lisp's side of the former Native.swift: app-grade native components, for an app
 ;;;; that is an ordinary iPhone app rather than a window over glass's desk.  Built on ios-swift.lisp's plumbing
 ;;;; (SWIFT-CALL, the event pump, ON-EVENT); its events are listed in Native.swift.
 ;;;;
