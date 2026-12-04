@@ -119,13 +119,18 @@
   (with-objects ((text (m (%pasteboard) "string" :retained)))
     (unless (zerop text) (%insert text))))
 
+(defvar *kept-answers* (make-array 2 :initial-element 0)
+  "what the view's methods last handed UIKit, held here: 0 the key commands (made once), 1 the edit menu (the latest)")
+
 (defun %key-commands ()
-  "Cmd-V, an array (autoreleased, as UIKit asks for it)."
-  (with-objects ((v (%ns "v")))
-    (let* ((cmd (m (%cls "UIKeyCommand") "keyCommandWithInput:modifierFlags:action:" :pointer
-                   v (ash 1 20) (kiln-c:objc-sel "paste:")))           ; UIKeyModifierCommand
-           (array (m (%cls "NSArray") "arrayWithObject:" :pointer cmd)))
-      array)))
+  "Cmd-V, an array -- made once and kept (retained): an answer to UIKit must outlive the call that made it, and one
+   made on the main thread is autoreleased there between one call and the next."
+  (when (zerop (svref *kept-answers* 0))
+    (with-objects ((v (%ns "v")))
+      (with-objects ((cmd (m (%cls "UIKeyCommand") "keyCommandWithInput:modifierFlags:action:" :retained
+                             v (ash 1 20) (kiln-c:objc-sel "paste:"))))         ; UIKeyModifierCommand
+        (setf (svref *kept-answers* 0) (m (%cls "NSArray") "arrayWithObject:" :retained cmd)))))
+  (svref *kept-answers* 0))
 
 (defun %two-finger-press (self g)
   (when (= 1 (kiln-c:objc-send g "state" :s64))                       ; began
@@ -136,13 +141,18 @@
              (m (%cls "UIEditMenuConfiguration") "configurationWithIdentifier:sourcePoint:" :pointer 0 x y)))))))
 
 (defun %edit-menu ()
-  "The edit menu's one item, Paste (autoreleased), or nil when there is nothing to paste."
+  "The edit menu's one item, Paste, or nil (0) when there is nothing to paste.  Held until the next is made, as
+   %KEY-COMMANDS holds its answer."
   (if (not (m (%pasteboard) "hasStrings" :bool))
       0
       (with-objects ((title (%ns "Paste")))
-        (let ((paste (m (%cls "UIAction") "actionWithTitle:image:identifier:handler:" :pointer title 0 0
+        (let ((paste (m (%cls "UIAction") "actionWithTitle:image:identifier:handler:" :retained title 0 0
                         (kiln-c:c-closure-block (lambda (xs ds) (declare (ignore xs ds)) (%paste) 0) :once t))))
-          (m (%cls "UIMenu") "menuWithChildren:" :pointer (m (%cls "NSArray") "arrayWithObject:" :pointer paste))))))
+          (with-objects ((paste paste)
+                         (children (m (%cls "NSArray") "arrayWithObject:" :retained paste)))
+            (let ((menu (m (%cls "UIMenu") "menuWithChildren:" :retained children)))
+              (kiln-c:objc-release (shiftf (svref *kept-answers* 1) menu))
+              menu))))))
 
 (defun %view-class ()
   (kiln-c:objc-define-class
