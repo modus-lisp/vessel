@@ -59,7 +59,7 @@
            #:c-copy-out #:c-copy-in #:c-string #:c-variable
            #:objc-class #:objc-sel #:objc-send #:objc-send-main #:objc-string #:with-autorelease-pool
            #:objc-retain #:objc-release
-           #:c-block #:c-block-ring #:c-constant-block #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
+           #:c-block #:c-block-ring #:c-constant-block #:objc-constant-methods #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
            #:ui-root-view #:forget-process
            #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-recorder-answer #:c-sections #:c-pairs
            #:c-callback #:objc-callback-method #:c-callback-block #:objc-define-class #:objc-send-super #:c-closure-block #:c-closure-free #:serve-callbacks #:wait-frame-serving
@@ -377,6 +377,26 @@
 
 ;;; A CLASS OF LISP'S: a subclass whose methods -- overrides, delegate methods, a data source's questions -- are
 ;;; answered by Lisp functions (OBJC-CALLBACK-METHOD), each method's handler given xs (self selector arg ...).
+
+;;; CONSTANT ANSWERS WITH NO LISP.  AppKit and UIKit ask a view whether it is flipped, focusable, a first responder (and
+;;; the like) constantly, from inside their layout and display; a Lisp method there has the main thread wait for the
+;;; image, and run the image's queued calls as it waits -- which change the layout under the layout being done (seen:
+;;; a corrupted heap, in NSISEngine, on the Mac; a trap on the main thread, on a TV, for canBecomeFocused).  So these
+;;; are answered by methods that answer YES (NSObject's +accessInstanceVariablesDirectly) or NO (-isProxy) whatever
+;;; they are sent to.  Lisp methods are kept for events, which the system sends from its event loop.
+(defun %yes-imp ()
+  (c-call "method_getImplementation" :pointer
+          (c-call "class_getClassMethod" :pointer (objc-class "NSObject") (objc-sel "accessInstanceVariablesDirectly"))))
+
+(defun %no-imp ()
+  (c-call "method_getImplementation" :pointer
+          (c-call "class_getInstanceMethod" :pointer (objc-class "NSObject") (objc-sel "isProxy"))))
+
+(defun objc-constant-methods (class answers)
+  "CLASS's methods ANSWERS -- (selector encoding yes) each, a BOOL's -- answering YES (YES true) or NO, with no Lisp."
+  (loop for (selector encoding yes) in answers
+        do (c-call "class_addMethod" :bool class (objc-sel selector) (if yes (%yes-imp) (%no-imp)) (%octets encoding)))
+  class)
 
 (defun objc-define-class (name superclass methods &optional protocols)
   "The class NAME (made once per process), a subclass of SUPERCLASS, conforming to PROTOCOLS (names), whose METHODS

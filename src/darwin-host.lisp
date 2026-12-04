@@ -82,13 +82,100 @@
   (with-objects ((all (kiln-c:objc-send set "allObjects" :retained)))
     (dotimes (i (kiln-c:objc-send all "count" :u64))
       (let ((touch (kiln-c:objc-send all "objectAtIndex:" :pointer i)))
-        (multiple-value-bind (x y) (m touch "locationInView:" :doubles self)
-          (%push-touch type touch x y))))))
+        (if (= 1 (kiln-c:objc-send touch "type" :s64))           ; UITouchTypeIndirect: a TV remote's touch surface
+            (when (= type 2) (%slide self touch))
+            (multiple-value-bind (x y) (m touch "locationInView:" :doubles self)
+              (%push-touch type touch x y)))))))
+
+;;; ---- THE REMOTE (a TV) ------------------------------------------------------------------------------------------
+;;; A TV's input is presses, not touches: its arrows (the clickpad's edges) are the arrow keys, Back (Menu) is Escape
+;;; and Play/Pause is Space -- what the desk does with a keyboard.  The view is focusable so the presses come to it,
+;;; and Back is the desk's from here on: Home (the TV button) leaves the app.
+;;;
+;;; THE POINTER.  A thumb on the touch surface moves a cursor drawn over the screen, as a laptop's trackpad does: by
+;;; how far it slides, not where it lands, so a short stroke repeated crosses the screen.  Select is its button -- a
+;;; press where it points (type 1), a drag while held (2), a release (3) -- and with nothing held its moves are a
+;;; hover (5), as a mouse's are.  It fades after a few still seconds and comes back where it was.  (modus-ui.m's.)
+
+(defstruct (remote (:conc-name r%-)) (layer 0) (x 0d0) (y 0d0) (down nil) (moves 0))
+(defvar *remote* (make-remote))
+(defparameter *pointer-gain* 1.5d0 "screen points a point of the surface's slide moves")
+
+(defun %remote-keysym (press)
+  (case (kiln-c:objc-send press "type" :s64)           ; UIPressType
+    (0 #xff52) (1 #xff54) (2 #xff51) (3 #xff53)          ; up, down, left, right
+    (5 #xff1b) (6 #x20) (t 0)))                          ; Menu is Escape, Play/Pause Space
+
+(defun %arrow-layer ()
+  "A pointer's arrow, its tip at (0,0), 32 points tall: white, outlined, shadowed, hidden until it moves."
+  (let ((l (m (%cls "CAShapeLayer") "layer" :retained)))
+    (with-objects ((a (m (%cls "UIBezierPath") "bezierPath" :retained)))
+      (m a "moveToPoint:" :void 0d0 0d0)
+      (loop for (x y) in '((0d0 28d0) (7d0 21d0) (12d0 32d0) (17d0 30d0) (12d0 19d0) (21d0 19d0))
+            do (m a "addLineToPoint:" :void x y))
+      (m a "closePath" :void)
+      (m l "setPath:" :void (m a "CGPath" :pointer)))
+    (with-objects ((white (m (%cls "UIColor") "whiteColor" :retained))
+                   (black (m (%cls "UIColor") "blackColor" :retained)))
+      (m l "setFillColor:" :void (m white "CGColor" :pointer))
+      (m l "setStrokeColor:" :void (m black "CGColor" :pointer)))
+    (m l "setLineWidth:" :void 2d0)
+    (m l "setLineJoin:" :void (kiln-c:c-variable "kCALineJoinRound"))
+    (m l "setShadowOpacity:" :void 0.4)
+    (m l "setShadowRadius:" :void 3d0)
+    (m l "setShadowOffset:" :void 1d0 2d0)
+    (m l "setOpacity:" :void 0.0)
+    l))
+
+(defun %show-cursor (view)
+  (let ((r *remote*))
+    (when (zerop (r%-layer r))
+      (multiple-value-bind (bx by bw bh) (m view "bounds" :doubles)
+        (setf (r%-x r) (+ bx (/ bw 2)) (r%-y r) (+ by (/ bh 2))))
+      (setf (r%-layer r) (%arrow-layer))
+      (m (m view "layer" :pointer) "addSublayer:" :void (r%-layer r)))
+    (m (%cls "CATransaction") "begin" :void)
+    (m (%cls "CATransaction") "setDisableActions:" :void 1)
+    (m (r%-layer r) "setPosition:" :void (r%-x r) (r%-y r))
+    (m (%cls "CATransaction") "commit" :void)
+    (m (r%-layer r) "setOpacity:" :void 1.0)          ; implicit: the fade back in is animated
+    (incf (r%-moves r))
+    (m view "performSelector:withObject:afterDelay:" :void (kiln-c:objc-sel "fadeCursor:")
+       (kiln-c:objc-send (%cls "NSNumber") "numberWithLong:" :pointer (r%-moves r)) 4d0)))
+
+(defun %fade-cursor (number)
+  "Four seconds after a move: hidden, unless another move came since or Select is held."
+  (let ((r *remote*))
+    (when (and (= (kiln-c:objc-send number "longValue" :s64) (r%-moves r)) (not (r%-down r)) (plusp (r%-layer r)))
+      (m (r%-layer r) "setOpacity:" :void 0.0))))
+
+(defun %push-pointer (type)
+  (let* ((s *screen*) (r *remote*))
+    (%push (logior (ash type 40) (ash (%clamp (floor (* (r%-y r) (s%-scale s))) (s%-h s)) 20)
+                   (%clamp (floor (* (r%-x r) (s%-scale s))) (s%-w s))))))
+
+(defun %slide (view touch)
+  (let ((r *remote*))
+    (multiple-value-bind (px py) (m touch "locationInView:" :doubles view)
+      (multiple-value-bind (qx qy) (m touch "previousLocationInView:" :doubles view)
+        (multiple-value-bind (bx by bw bh) (m view "bounds" :doubles)
+          (setf (r%-x r) (min (max (+ (r%-x r) (* (- px qx) *pointer-gain*)) bx) (- (+ bx bw) 1))
+                (r%-y r) (min (max (+ (r%-y r) (* (- py qy) *pointer-gain*)) by) (- (+ by bh) 1))))))
+    (%show-cursor view)
+    (%push-pointer (if (r%-down r) 2 5))))
+
+(defun %remote-select (view down)
+  (let ((r *remote*))
+    (unless (eq down (r%-down r))
+      (setf (r%-down r) down)
+      (%show-cursor view)
+      (%push-pointer (if down 1 3)))))
 
 (defun %press-keysym (press)
+  "A hardware keyboard's arrows and Escape (which never reach insertText), or a TV remote's buttons: a keysym, or 0."
   (let ((key (kiln-c:objc-send press "key" :pointer)))
     (if (zerop key)
-        0
+        (if (%tv-p) (%remote-keysym press) 0)
         (case (kiln-c:objc-send key "keyCode" :s64)
           (80 #xff51) (82 #xff52) (79 #xff53) (81 #xff54) (41 #xff1b)   ; UIKeyboardHIDUsage arrows, Escape
           (t 0)))))
@@ -99,7 +186,11 @@
     (with-objects ((all (kiln-c:objc-send set "allObjects" :retained)))
       (dotimes (i (kiln-c:objc-send all "count" :u64))
         (let* ((p (kiln-c:objc-send all "objectAtIndex:" :pointer i)) (ks (%press-keysym p)))
-          (if (plusp ks) (%push-key ks type) (m rest "addObject:" :void p)))))
+          (cond ((and (%tv-p) (zerop (kiln-c:objc-send p "key" :pointer))
+                      (= 4 (kiln-c:objc-send p "type" :s64)))        ; the remote's Select: the pointer's button
+                 (%remote-select self (= type 8)))
+                ((plusp ks) (%push-key ks type))
+                (t (m rest "addObject:" :void p))))))
     (when (plusp (kiln-c:objc-send rest "count" :u64))
       (kiln-c:objc-send-super self (%view-class) sel :void rest event))
     (kiln-c:objc-release rest)))
@@ -110,8 +201,15 @@
 
 ;; PASTE: the clipboard's text goes in as keys, as typing would (a newline is Return, a tab Tab) -- Cmd-V on a hardware
 ;; keyboard, the system's own paste, and the menu a two-finger press brings up (one finger stays the pointer)
+(defvar *tv* (make-array 1 :initial-element nil) "whether this is a TV (:yes / :no once asked)")
+
 (defun %tv-p ()
-  (= 2 (kiln-c:objc-send (kiln-c:objc-send (%cls "UIDevice") "currentDevice" :pointer) "userInterfaceIdiom" :s64)))
+  (let ((cell *tv*))
+    (unless (svref cell 0)
+      (setf (svref cell 0)
+            (if (= 2 (kiln-c:objc-send (kiln-c:objc-send (%cls "UIDevice") "currentDevice" :pointer) "userInterfaceIdiom" :s64))
+                :yes :no)))
+    (eq (svref cell 0) :yes)))
 
 (defun %pasteboard () (m (%cls "UIPasteboard") "generalPasteboard" :pointer))
 
@@ -155,12 +253,19 @@
               menu))))))
 
 (defun %view-class ()
+  (or (let ((c (%cls "ModusLispView"))) (and (plusp c) c))
+      ;; what UIKit asks in its layout and its focus updates, answered with no Lisp (darwin-c.lisp)
+      (kiln-c:objc-constant-methods
+       (%view-class-methods)
+       '(("canBecomeFirstResponder" "B@:" t)
+         ("hasText" "B@:" t)                                      ; so Backspace is always offered
+         ("canBecomeFocused" "B@:" t)))))                         ; a TV's presses come to the focused view
+
+(defun %view-class-methods ()
   (kiln-c:objc-define-class
    "ModusLispView" "UIView"
    (flet ((const (v) (lambda (xs ds) (declare (ignore xs ds)) v)))
-     (list (list "canBecomeFirstResponder" "B@:" (const t))
-           (list "hasText" "B@:" (const t))                       ; so Backspace is always offered
-           (list "insertText:" "v@:@" (lambda (xs ds) (declare (ignore ds)) (%insert (third xs)) 0))
+     (list (list "insertText:" "v@:@" (lambda (xs ds) (declare (ignore ds)) (%insert (third xs)) 0))
            (list "deleteBackward" "v@:" (lambda (xs ds) (declare (ignore xs ds)) (%push-key #xff08) 0))
            ;; the keys as typed: no autocorrection, no capitals, no smart quotes
            (list "autocorrectionType" "q@:" (const 1))
@@ -188,7 +293,8 @@
            (list "editMenuInteraction:menuForConfiguration:suggestedActions:" "@@:@@@"
                  (lambda (xs ds) (declare (ignore xs ds)) (%edit-menu)))
            (list "pressesCancelled:withEvent:" "v@:@@"
-                 (lambda (xs ds) (declare (ignore ds)) (%presses (first xs) "pressesCancelled:withEvent:" (third xs) (fourth xs) 9) 0))))
+                 (lambda (xs ds) (declare (ignore ds)) (%presses (first xs) "pressesCancelled:withEvent:" (third xs) (fourth xs) 9) 0))
+           (list "fadeCursor:" "v@:@" (lambda (xs ds) (declare (ignore ds)) (%fade-cursor (third xs)) 0))))
    '("UIKeyInput" "UIEditMenuInteractionDelegate")))
 
 (defun %note-safe-area (view)
@@ -308,7 +414,7 @@
                      (vc (m (m (%cls "ModusLispController") "alloc" :pointer) "init" :pointer))
                      (view (m (m (%cls "ModusLispView") "alloc" :pointer) "initWithFrame:" :pointer 0d0 0d0 bw bh))
                      (layer (m view "layer" :pointer)))
-                (m view "setMultipleTouchEnabled:" :void 1)
+                (unless (%tv-p) (m view "setMultipleTouchEnabled:" :void 1))   ; a TV's surface is one finger
                 (unless (%tv-p)                       ; a TV has no clipboard and no edit menu
                   (with-objects ((press (m (m (%cls "UILongPressGestureRecognizer") "alloc" :pointer)
                                            "initWithTarget:action:" :pointer view (kiln-c:objc-sel "twoFingerPress:")))
@@ -330,8 +436,9 @@
                 (%raw 1053 w h)
                 (%show-part)
                 (%note-safe-area view)
-                (%keyboard-observer "UIKeyboardWillChangeFrameNotification")
-                (%keyboard-observer "UIKeyboardWillHideNotification")
+                (unless (%tv-p)                       ; a TV's keyboard is a screen of its own
+                  (%keyboard-observer "UIKeyboardWillChangeFrameNotification")
+                  (%keyboard-observer "UIKeyboardWillHideNotification"))
                 ;; THE FRAME CLOCK: the host's ticker, signalled by a display link once a refresh
                 (let ((link (m (%cls "CADisplayLink") "displayLinkWithTarget:selector:" :retained   ; kept: the run loop has it
                                (m (m (%cls "ModusFrameTicker") "alloc" :pointer) "init" :pointer)
@@ -343,10 +450,15 @@
 
 ;;; ---- the calls ---------------------------------------------------------------------------------------------------
 
+(defparameter *tv-density* 2
+  "A TV is read from across a room: its desk is drawn this many times the screen's scale (4 on a 4K TV: one desk pixel,
+   four screen pixels; an 880 x 480 desk), as tvOS's own text is nearly twice a phone's in points.  Pixels -- the
+   screen's size, the safe area, touches and the pointer -- stay pixels; the desk divides them by the same factor.")
+
 (defun %answer (n a b c d)
   (case n
     (1001 (let ((s (ensure-screen)))
-            (case a (0 (s%-w s)) (1 (s%-h s)) (2 (s%-scale s))
+            (case a (0 (s%-w s)) (1 (s%-h s)) (2 (if (%tv-p) (* *tv-density* (s%-scale s)) (s%-scale s)))
               ((3 4 5 6) (nth (- a 3) (s%-safe s))) (t -22))))
     (1004 (let ((s (ensure-screen)))
             (if (= (s%-head s) (s%-tail s))

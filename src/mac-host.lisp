@@ -268,26 +268,8 @@
   "A method handler: SELF and the event (its first argument)."
   `(lambda (xs ds) (declare (ignore ds)) (let ((,self (first xs)) (,event (third xs))) (declare (ignorable ,self ,event)) ,@body) 0))
 
-;;; CONSTANT ANSWERS WITH NO LISP.  AppKit asks a view whether it is flipped (and the like) constantly, from inside its
-;;; layout and display; a Lisp method there has the main thread wait for the image, and run the image's queued calls
-;;; as it waits -- which change the layout under the layout being done (seen: a corrupted heap, in NSISEngine).  So
-;;; these are answered by methods that answer YES (NSObject's +accessInstanceVariablesDirectly) or NO (-isProxy)
-;;; whatever they are sent to.  Lisp methods are kept for events, which AppKit sends from its event loop.
-(defun %yes-imp ()
-  (kiln-c:c-call "method_getImplementation" :pointer
-                 (kiln-c:c-call "class_getClassMethod" :pointer (%cls "NSObject")
-                                (kiln-c:objc-sel "accessInstanceVariablesDirectly"))))
-
-(defun %no-imp ()
-  (kiln-c:c-call "method_getImplementation" :pointer
-                 (kiln-c:c-call "class_getInstanceMethod" :pointer (%cls "NSObject") (kiln-c:objc-sel "isProxy"))))
-
-(defun constant-methods (class answers)
-  "CLASS's methods ANSWERS -- (selector encoding yes) each -- answering YES (YES true) or NO, with no Lisp."
-  (loop for (selector encoding yes) in answers
-        do (kiln-c:c-call "class_addMethod" :bool class (kiln-c:objc-sel selector) (if yes (%yes-imp) (%no-imp))
-                          (kiln-c::%octets encoding)))
-  class)
+;;; CONSTANT ANSWERS WITH NO LISP (darwin-c.lisp's OBJC-CONSTANT-METHODS): AppKit asks them from inside its layout.
+(defun constant-methods (class answers) (kiln-c:objc-constant-methods class answers))
 
 (defun %view-class ()
   (or (let ((c (%cls "ModusLispMacView"))) (and (plusp c) c))
