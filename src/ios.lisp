@@ -62,5 +62,8 @@
 (defun kiln-watch-main ()
   "The watch app: the storybook of the watch's components, over the desk's frame loop (which delivers their
    events).  The desk itself is glass at the phone's size; a watch screen shows its corner."
+  ;; the screen first: on the Lisp host (darwin-host.lisp, on watchOS's UIKit) it is made when first asked for, and
+  ;; a component made before it has no root view to go into
+  (%kiln-sys 1001 0 0 0)
   (funcall (find-symbol "WATCH-STORYBOOK" "KILN-WATCH-STORYBOOK"))
   (kiln-app-main :top 0 :media nil))
