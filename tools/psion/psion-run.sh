@@ -4,7 +4,8 @@
 #   OUT.console   the serial console (UART1, read by Lua taps: MAME does not emulate the UART)
 #   OUT.stamps    each console line with its emulated time
 #   OUT-snap/     a screenshot each time the console prints a line starting "clock:"
-# Env: PSION_MAME  a MAME (0.289+, Lua taps) with the psion drivers, e.g. built with
+# Env: PSION_LINGER  emulated seconds to stay up after the last form (screenshots every 5)
+#      PSION_MAME  a MAME (0.289+, Lua taps) with the psion drivers, e.g. built with
 #                  make SUBTARGET=psion SOURCES=src/mame/psion/psion5mx.cpp USE_QTDEBUG=0
 #      PSION_ROMS  a rompath holding psion5mxp/s5mx_blge_v109.bin (any 128 KB file: quickload
 #                  replaces what boots, so a placeholder serves; MAME warns about its checksum)

@@ -16,7 +16,17 @@ local space = manager.machine.devices[":maincpu"].spaces["program"]
 local function feed()
   if idx > #lines then
     out:write("\n[psion-console: forms done]\n"); out:flush()
-    manager.machine:exit()
+    local linger = tonumber(os.getenv("PSION_LINGER") or "0")
+    if linger <= 0 then manager.machine:exit() return end
+    -- stay up LINGER emulated seconds (the REPL idles: a desk keeps drawing), a screenshot every 5
+    local t_end = manager.machine.time:as_double() + linger
+    local next_shot = manager.machine.time:as_double()
+    psion_linger = emu.register_periodic(function()
+      local t = manager.machine.time:as_double()
+      if t >= next_shot then manager.machine.video:snapshot(); next_shot = t + 5 end
+      if t >= t_end then manager.machine:exit() end
+    end)
+    idx = idx + 1
     return
   end
   local l = lines[idx]; idx = idx + 1
