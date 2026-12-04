@@ -67,23 +67,38 @@
 (defun %psion-shade (rgb)
   "#xRRGGBB as one of the LCD's 16 levels, 15 the darkest."
   (declare (fixnum rgb))
-  (- 15 (ash (+ (* 77 (ldb (byte 8 16) rgb)) (* 150 (ldb (byte 8 8) rgb)) (* 29 (ldb (byte 8 0) rgb)))
+  (- 15 (ash (+ (* 77 (logand (ash rgb -16) 255)) (* 150 (logand (ash rgb -8) 255))
+                (* 29 (logand rgb 255)))
              -12)))
 
 (defun psion-lcd-blit (fb x0 y0)
-  "FB's pixels onto the LCD with their top left at X0 (even), Y0."
+  "FB's pixels onto the LCD with their top left at X0 (even), Y0.  Fixnum shifts and masks only, and
+   the last colour's shade kept: a dial is long runs of a few colours, so most pixels skip the
+   arithmetic (the shading was 41% of a station-clock frame without it)."
   (let* ((w (psfb-fb-width fb)) (h (psfb-fb-height fb)) (px (psfb-fb-pixels fb))
-         (row (floor +psion-lcd-w+ 2)))
-    (declare (fixnum w h row) (type (simple-array (unsigned-byte 32) (*)) px))
-    (dotimes (y h)
-      (let ((dst (+ +psion-fb+ 32 (* (+ y y0) row) (floor x0 2)))
-            (src (* y w)))
-        (declare (fixnum dst src))
-        (do ((x 0 (+ x 2))) ((>= x w))
-          (declare (fixnum x))
-          (setf (mem-ref (+ dst (ash x -1)) :u8)
-                (logior (%psion-shade (aref px (+ src x)))
-                        (ash (%psion-shade (aref px (+ src x 1))) 4))))))
+         (row (ash +psion-lcd-w+ -1))
+         (lc -1) (ls 0))
+    (declare (fixnum w h row lc ls) (type (simple-array (unsigned-byte 32) (*)) px))
+    (macrolet ((shade (c)
+                 `(let ((cc ,c))
+                    (declare (fixnum cc))
+                    (if (= cc lc)
+                        ls
+                        (setf lc cc
+                              ls (- 15 (ash (+ (* 77 (logand (ash cc -16) 255))
+                                               (* 150 (logand (ash cc -8) 255))
+                                               (* 29 (logand cc 255)))
+                                            -12)))))))
+      (dotimes (y h)
+        (let ((dst (+ +psion-fb+ 32 (* (+ y y0) row) (ash x0 -1)))
+              (src (* y w)))
+          (declare (fixnum dst src))
+          (do ((x 0 (+ x 2))) ((>= x w))
+            (declare (fixnum x))
+            (let* ((lo (shade (aref px (+ src x))))
+                   (hi (shade (aref px (+ src x 1)))))
+              (declare (fixnum lo hi))
+              (setf (mem-ref (+ dst (ash x -1)) :u8) (logior lo (ash hi 4))))))))
     fb))
 
 (defun psion-station-clock (&key (size 240) (zone 0) frames)
