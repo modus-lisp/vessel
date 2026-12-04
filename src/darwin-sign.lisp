@@ -31,13 +31,21 @@
 
 (defun %out () (let ((p (kiln-c:c-alloc 8))) (kiln-c:c-set p 0 0) p))
 
-(defun signing-identity (&optional (prefix "Apple Development"))
-  "The keychain's first code-signing identity whose certificate's name starts with PREFIX: (values identity
-   certificate name), retained, or NIL."
+(defun %iso-now ()
+  (multiple-value-bind (s mi h d mo y) (decode-universal-time (get-universal-time) 0)
+    (format nil "~4,'0d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0dZ" y mo d h mi s)))
+
+(defun signing-identity (&optional (prefix "Apple Development") &key certificates)
+  "The keychain's code-signing identity whose certificate's name starts with PREFIX, is valid now and, of those,
+   expires last -- one of CERTIFICATES (DER octet vectors: a provisioning profile's DeveloperCertificates) when they
+   are given: (values identity certificate name), retained, or NIL.  A keychain keeps an expired certificate beside
+   its renewal, under the same name, and a device refuses an app signed with it."
   (%security)
   (kiln-c:with-autorelease-pool ()
     (let ((query (kiln-c:objc-send (kiln-c:objc-class "NSMutableDictionary") "dictionary" :pointer))
-          (out (%out)))
+          (out (%out))
+          (now (%iso-now))
+          (best nil) (best-cert 0) (best-name nil) (best-until ""))
       (flet ((put (k v) (kiln-c:objc-send query "setObject:forKey:" :void (kiln-c:c-variable v) (kiln-c:c-variable k))))
         (put "kSecClass" "kSecClassIdentity")
         (put "kSecMatchLimit" "kSecMatchLimitAll")
@@ -45,21 +53,29 @@
       (unwind-protect
            (when (zerop (kiln-c:c-call "SecItemCopyMatching" :s32 query out))
              (let ((all (kiln-c:c-ref out)))
-               (multiple-value-prog1
-                   (loop for i below (kiln-c:objc-send all "count" :u64)
-                         do (let* ((identity (kiln-c:objc-send all "objectAtIndex:" :pointer i)) (cell (%out)))
-                              (unwind-protect
-                                   (when (zerop (kiln-c:c-call "SecIdentityCopyCertificate" :s32 identity cell))
-                                     (let* ((cert (kiln-c:c-ref cell))
-                                            (summary (kiln-c:c-call "SecCertificateCopySubjectSummary" :pointer cert))
-                                            (name (%text summary)))
-                                       (kiln-c:c-call "CFRelease" :void summary)
-                                       (if (eql 0 (search prefix name))
-                                           (return (values (kiln-c:objc-retain identity) cert name))
-                                           (kiln-c:c-call "CFRelease" :void cert))))
-                                (kiln-c:c-free cell))))
-                 (kiln-c:c-call "CFRelease" :void all))))
-        (kiln-c:c-free out)))))
+               (loop for i below (kiln-c:objc-send all "count" :u64)
+                     do (let* ((identity (kiln-c:objc-send all "objectAtIndex:" :pointer i)) (cell (%out)))
+                          (unwind-protect
+                               (when (zerop (kiln-c:c-call "SecIdentityCopyCertificate" :s32 identity cell))
+                                 (let* ((cert (kiln-c:c-ref cell))
+                                        (summary (kiln-c:c-call "SecCertificateCopySubjectSummary" :pointer cert))
+                                        (name (%text summary))
+                                        (data (kiln-c:c-call "SecCertificateCopyData" :pointer cert))
+                                        (der (prog1 (%data-bytes data) (kiln-c:c-call "CFRelease" :void data))))
+                                   (kiln-c:c-call "CFRelease" :void summary)
+                                   (multiple-value-bind (from until) (modus.macho-sign:certificate-validity der)
+                                     (if (and (eql 0 (search prefix name))
+                                              (string<= from now) (string< now until) (string< best-until until)
+                                              (or (null certificates) (member der certificates :test #'equalp)))
+                                         (progn (when best (kiln-c:c-call "CFRelease" :void best-cert)
+                                                  (kiln-c:objc-release best))
+                                                (setf best (kiln-c:objc-retain identity) best-cert cert
+                                                      best-name name best-until until))
+                                         (kiln-c:c-call "CFRelease" :void cert)))))
+                            (kiln-c:c-free cell))))
+               (kiln-c:c-call "CFRelease" :void all)))
+        (kiln-c:c-free out))
+      (and best (values best best-cert best-name)))))
 
 (defun signing-chain (certificate)
   "CERTIFICATE's chain, as the system builds it: DER octet vectors, the leaf first, the root last."
@@ -104,19 +120,23 @@
                      (prog1 (%data-bytes sig) (kiln-c:c-call "CFRelease" :void sig)))
               (kiln-c:c-free err))))))))
 
-(defun %identity (prefix)
-  "(values chain team common-name signer) for the identity PREFIX names."
-  (multiple-value-bind (identity cert name) (signing-identity prefix)
-    (unless identity (error "sign: no code-signing identity named ~a... in the keychain" prefix))
+(defun %identity (prefix &optional certificates)
+  "(values chain team common-name signer) for the identity PREFIX names (one of CERTIFICATES, when given)."
+  (multiple-value-bind (identity cert name) (signing-identity prefix :certificates certificates)
+    (unless identity
+      (error "sign: no code-signing identity named ~a... in the keychain that is valid now~:[~; and in the profile~]"
+             prefix certificates))
     (let* ((chain (signing-chain cert))
            (subject (modus.macho-sign:certificate-subject (first chain))))
       (values chain (cdr (assoc "2.5.4.11" subject :test #'string=)) (or (cdr (assoc "2.5.4.3" subject :test #'string=)) name)
               (identity-signer identity)))))
 
-(defun sign-app (app &key identifier (identity "Apple Development") (executable "modus") entitlements entitlements-der)
+(defun sign-app (app &key identifier (identity "Apple Development") (executable "modus") entitlements entitlements-der
+                          certificates)
   "APP signed by the keychain's IDENTITY (a name's start), as codesign --force --sign would; ENTITLEMENTS (an XML
-   plist's octets) and ENTITLEMENTS-DER (their DER blob) for a device's app."
-  (multiple-value-bind (chain team cn signer) (%identity identity)
+   plist's octets) and ENTITLEMENTS-DER (their DER blob) for a device's app, and CERTIFICATES (its profile's
+   DeveloperCertificates) to sign with one of."
+  (multiple-value-bind (chain team cn signer) (%identity identity certificates)
     (modus.macho-sign:sign-bundle app :identifier identifier :team team :common-name cn :chain chain :signer signer
                                       :executable executable :entitlements entitlements
                                       :entitlements-der entitlements-der)
