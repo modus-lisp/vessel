@@ -1035,7 +1035,7 @@
       (let ((where (gethash (second call) *row-actions*)) (done (fourth call)))
         (when where (kiln-swift::%deliver :rowaction (car where) (cdr where)))
         (unless (zerop done)                                                ; done(YES), on the main thread
-          (kiln-c::%call-main (kiln-c:c-ref done 16) :void (list done 1))
+          (kiln-c::%call-main (kiln-c:c-block-invoke done) :void (list done 1))
           (kiln-c:c-block-release done))))))
 
 (defui "ui_list_actions" (h p n)
@@ -1147,8 +1147,9 @@
       0
       (let ((out (kiln-c:c-alloc 32)))
         (unwind-protect
-             (progn (kiln-c:objc-send color "getRed:green:blue:alpha:" :bool out (+ out 8) (+ out 16) (+ out 24))
-                    (flet ((byte-at (i) (max 0 (min 255 (floor (* 255 (kiln-c::%bits-double (kiln-c:c-ref out (* 8 i)))))))))
+             (progn (let ((w (kiln-c:c-word)))                                 ; CGFloats: 8 bytes, or a watch's 4
+                      (kiln-c:objc-send color "getRed:green:blue:alpha:" :bool out (+ out w) (+ out (* 2 w)) (+ out (* 3 w))))
+                    (flet ((byte-at (i) (max 0 (min 255 (floor (* 255 (kiln-c:c-ref-cgfloat out i)))))))
                       (logior (ash (byte-at 0) 16) (ash (byte-at 1) 8) (byte-at 2))))
           (kiln-c:c-free out)))))
 
@@ -1162,7 +1163,7 @@
 (defui "ui_announce" (p n)
   (with-objects ((s (%string (%text p n))))
     (kiln-c:c-call-main "UIAccessibilityPostNotification" :void              ; the notification a uint32_t
-                        (ldb (byte 32 0) (kiln-c:c-ref (kiln-c:c-symbol "UIAccessibilityAnnouncementNotification"))) s))
+                        (ldb (byte 32 0) (kiln-c:c-ref-ptr (kiln-c:c-symbol "UIAccessibilityAnnouncementNotification"))) s))
   0)
 
 (defui "ui_set_accessibility" (h p n)
@@ -1456,7 +1457,8 @@
   "A UIImage (retained) of a shape SIZE points square: an oval (KIND 0) or a rounded square -- drawn on this thread,
    in an image context of its own (UIKit's drawing is safe off the main thread)."
   (let ((s (float size 1d0)))
-    (kiln-c:c-call "UIGraphicsBeginImageContextWithOptions" :void s s 0 0d0)   ; size, not opaque, the screen's scale
+    (kiln-c:c-call "UIGraphicsBeginImageContextWithOptions" :void                ; size, not opaque, the screen's scale
+                   (kiln-c:cgfloat s) (kiln-c:cgfloat s) 0 (kiln-c:cgfloat 0))
     (unwind-protect
          (with-objects ((fill (%color rgb))
                         (path (if (zerop kind)
@@ -1718,16 +1720,23 @@
 
 ;; A WATCH'S TABS are vertical pages, as SwiftUI's TabView there is (.verticalPage): a paging scroll view of one page
 ;; per tab, read a frame at a time; the page it settles on is the :select event a tab bar's tap would send
-(defvar *watch-pages* (make-hash-table) "a watch tab view's handle: (scroll-view page-height page count)")
+(defvar *watch-pages* (make-hash-table)
+  "a watch tab view's handle: (scroll-view page-height page count snapping), SNAPPING the frames an animated turn has
+   left before the page is looked at again")
 
 (defun %watch-pages-poll ()
   "Each tab view at rest settles on a page: the next (or the one before) once a drag has gone a quarter of a page that
    way -- UIKit's paging wants half, and SwiftUI's vertical pages turn sooner -- and a new page is a :select."
   (maphash (lambda (h c)
-             (destructuring-bind (scroll height last count) c
+             (destructuring-bind (scroll height last count snapping) c
                (if (null (gethash h *controllers*))
                    (remhash h *watch-pages*)
-                   (unless (or (main scroll "isDragging" :bool) (main scroll "isDecelerating" :bool))
+                   (unless (or (main scroll "isDragging" :bool) (main scroll "isDecelerating" :bool)
+                               ;; a turn animating: its offset is on its way, read mid-way it looks like a drag back
+                               (and (plusp snapping)
+                                    (multiple-value-bind (ox oy) (main scroll "contentOffset" :doubles)
+                                      (declare (ignore ox))
+                                      (and (> (abs (- oy (* last height))) 0.5d0) (setf (fifth c) (1- snapping))))))
                      (multiple-value-bind (ox oy) (main scroll "contentOffset" :doubles)
                        (declare (ignore ox))
                        (let* ((moved (- oy (* last height)))
@@ -1735,8 +1744,10 @@
                                                 (cond ((> moved (/ height 4)) (1+ last))
                                                       ((< moved (- (/ height 4))) (1- last))
                                                       (t last))))))
-                         (when (> (abs (- oy (* page height))) 0.5d0)
-                           (main scroll "setContentOffset:animated:" :void 0d0 (* page height) 1))
+                         (if (> (abs (- oy (* page height))) 0.5d0)
+                             (progn (main scroll "setContentOffset:animated:" :void 0d0 (* page height) 1)
+                                    (setf (fifth c) 15))                       ; half a second at most
+                             (setf (fifth c) 0))                               ; there: a drag is read at once
                          (unless (eql page last)
                            (setf (third c) page)
                            (kiln-swift::%deliver :select h page))))))))
@@ -1760,7 +1771,7 @@
           (push (%register page :view) contents)))
       (main (main vc "view" :pointer) "addSubview:" :void scroll)
       (setf (gethash h *controllers*) vc (gethash h *contents*) (nreverse contents)
-            (gethash h *watch-pages*) (list scroll bh 0 n))
+            (gethash h *watch-pages*) (list scroll bh 0 n 0))
       (%start-poller 1 '%watch-pages-poll)
       h)))
 
