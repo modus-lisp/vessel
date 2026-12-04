@@ -201,15 +201,16 @@
 
 ;; PASTE: the clipboard's text goes in as keys, as typing would (a newline is Return, a tab Tab) -- Cmd-V on a hardware
 ;; keyboard, the system's own paste, and the menu a two-finger press brings up (one finger stays the pointer)
-(defvar *tv* (make-array 1 :initial-element nil) "whether this is a TV (:yes / :no once asked)")
+(defvar *idiom* (make-array 1 :initial-element nil) "UIDevice's userInterfaceIdiom, once asked")
 
-(defun %tv-p ()
-  (let ((cell *tv*))
-    (unless (svref cell 0)
-      (setf (svref cell 0)
-            (if (= 2 (kiln-c:objc-send (kiln-c:objc-send (%cls "UIDevice") "currentDevice" :pointer) "userInterfaceIdiom" :s64))
-                :yes :no)))
-    (eq (svref cell 0) :yes)))
+(defun %idiom ()
+  (let ((cell *idiom*))
+    (or (svref cell 0)
+        (setf (svref cell 0)
+              (kiln-c:objc-send (kiln-c:objc-send (%cls "UIDevice") "currentDevice" :pointer) "userInterfaceIdiom" :s64)))))
+
+(defun %tv-p () (= 2 (%idiom)))
+(defun %watch-p () (= 4 (%idiom)))                     ; watchOS's own UIKit (private there): no edit menu, no keyboard
 
 (defun %pasteboard () (m (%cls "UIPasteboard") "generalPasteboard" :pointer))
 
@@ -415,7 +416,7 @@
                      (view (m (m (%cls "ModusLispView") "alloc" :pointer) "initWithFrame:" :pointer 0d0 0d0 bw bh))
                      (layer (m view "layer" :pointer)))
                 (unless (%tv-p) (m view "setMultipleTouchEnabled:" :void 1))   ; a TV's surface is one finger
-                (unless (%tv-p)                       ; a TV has no clipboard and no edit menu
+                (unless (or (%tv-p) (%watch-p))       ; a TV and a watch have no clipboard and no edit menu
                   (with-objects ((press (m (m (%cls "UILongPressGestureRecognizer") "alloc" :pointer)
                                            "initWithTarget:action:" :pointer view (kiln-c:objc-sel "twoFingerPress:")))
                                  (menu (m (m (%cls "UIEditMenuInteraction") "alloc" :pointer) "initWithDelegate:" :pointer view)))
@@ -436,7 +437,7 @@
                 (%raw 1053 w h)
                 (%show-part)
                 (%note-safe-area view)
-                (unless (%tv-p)                       ; a TV's keyboard is a screen of its own
+                (unless (or (%tv-p) (%watch-p))       ; a TV's keyboard is a screen of its own; a watch has none
                   (%keyboard-observer "UIKeyboardWillChangeFrameNotification")
                   (%keyboard-observer "UIKeyboardWillHideNotification"))
                 ;; THE FRAME CLOCK: the host's ticker, signalled by a display link once a refresh
