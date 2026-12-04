@@ -238,6 +238,16 @@
         (setf sum (logand (+ (* sum 31) b) #xFFFFFF))))
     (values bad sum)))
 
+(defun psion-blit-bench (&optional (n 1000))
+  "Microseconds a call for N native blits from compiled code: (values ONE-BYTE BOX-32 FULL-240)."
+  (let ((fb (psfb-make 240 240 #x808080)) (us '()))
+    (psion-lcd-init)
+    (dolist (box '((0 0 1 0) (0 0 31 31) (0 0 239 239)))
+      (let ((m (if (= (third box) 239) (max 1 (floor n 20)) n)) (t0 (get-internal-real-time)))
+        (dotimes (i m) (psion-lcd-blit fb 200 0 (first box) (second box) (third box) (fourth box)))
+        (push (floor (- (get-internal-real-time) t0) m) us)))
+    (values-list (reverse us))))
+
 (defun psion-station-clock (&key (size 240) (zone 0) frames)
   "glass's railway station clock on the Psion's LCD, SIZE pixels square in the middle, in ZONE
    (hours west of Greenwich).  Runs for FRAMES redraws, or for ever.  Prints the frame count every
