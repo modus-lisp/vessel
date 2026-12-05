@@ -316,7 +316,7 @@
   (nokia-lcd-fill 0 138 +nk-w+ 1 #x4208)
   (setq *nkdesk-clock*
         (third (multiple-value-list
-                (station-clock-app *nkdesk-fb* :zone 0
+                (station-clock-app *nkdesk-fb* :zone 0 :lean t
                                    :damage (lambda (x0 y0 x1 y1)
                                              (push (list x0 y0 x1 y1) *nkdesk-boxes*))))))
   (setq *nkdesk-on* t)
