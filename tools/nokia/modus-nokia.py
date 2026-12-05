@@ -1,0 +1,76 @@
+"""modus-nokia.py ROM FORMS OUT [--psram-mb N] [--emu DIR] [emu.py options]
+
+Boot a Modus ROM (pre-stub + image: tools/psion/psion-rom.lisp IMAGE ROM #x04010000 -) on
+rohit746/nokia105-emu, the Nokia 105 (2022, TA-1423) emulator: UNISOC SC6531E, ARM926EJ-S under
+Unicorn.  The ROM is the phone's flash, run from address 0 (--start flash); no dump of a real phone
+is needed.  Two liberties, both outside the phone's hardware:
+  * PSRAM is N MB (default 32) instead of the phone's 4, so a cold-booting image fits;
+  * a PL011-style console at 0x81004000 (DR +0x00, FR +0x18: RXFE bit 4), which the phone does
+    not have: boot/boot-arm32-cl.lisp's board :nokia105 writes the REPL there.  Its output goes to
+    OUT/console.txt and stdout; FORMS are fed one line each time the REPL prints its "> " prompt,
+    and after the last form's answer the run stops.
+Run with the emulator's venv python, e.g.
+  ~/nokia105-emu/.venv/bin/python -I modus-nokia.py rom.bin forms.txt out --emu ~/nokia105-emu
+"""
+import argparse, pathlib, sys
+
+CONSOLE = 0x81004000
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("rom"); p.add_argument("forms"); p.add_argument("out")
+    p.add_argument("--psram-mb", type=int, default=32)
+    p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
+    a, rest = p.parse_known_args()
+    a.rest = [r for r in rest if r != "--"]
+    out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    dump = out / "dump"; dump.mkdir(exist_ok=True)
+    rom = pathlib.Path(a.rom).read_bytes()
+    (dump / "flash.bin").write_bytes(rom + bytes(-len(rom) % 0x1000))
+    (dump / "bootrom.bin").write_bytes(bytes(4))          # unused: --start flash
+    sys.path.insert(0, a.emu)
+    import emu, options
+    emu.PSRAM_SIZE = a.psram_mb << 20
+    forms = [l.rstrip("\n") for l in open(a.forms) if l.strip()]
+    log = open(out / "console.txt", "w")
+    state = {"q": bytearray(), "i": 0, "tail": b"", "m": None}
+
+    def feed():
+        m = state["m"]
+        if state["i"] >= len(forms):
+            log.write("\n[modus-nokia: forms done]\n"); log.flush()
+            m.stop("forms done")
+            return
+        state["q"] += forms[state["i"]].encode() + b"\n"; state["i"] += 1
+
+    def tx(word):
+        c = word & 0xff
+        sys.stdout.write(chr(c)); sys.stdout.flush()
+        log.write(chr(c)); log.flush()
+        state["tail"] = (state["tail"] + bytes([c]))[-2:]
+        if state["tail"] == b"> " and not state["q"]:
+            feed()
+
+    def rx():
+        return state["q"].pop(0) if state["q"] else 0
+
+    def fr():
+        return 0 if state["q"] else 0x10
+
+    connect = emu.Machine._connect
+    def _connect(self, *devices):
+        connect(self, *devices)
+        state["m"] = self
+        self.read_handlers.update({CONSOLE: rx, CONSOLE + 0x18: fr})
+        self.write_handlers[CONSOLE] = tx
+    emu.Machine._connect = _connect
+
+    args = options.parse_args(["--dump", str(dump), "--start", "flash", "--out", str(out / "emu"),
+                               "--poll-limit", str(10 ** 12), "--max-blocks", str(10 ** 12)] + a.rest)
+    machine = emu.Machine(args)
+    machine.run()
+    print(f"\n[modus-nokia: stopped: {machine.stop_reason}]")
+    return 1 if machine.failed else 0
+
+if __name__ == "__main__":
+    sys.exit(main())

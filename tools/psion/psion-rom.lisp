@@ -1,5 +1,8 @@
-;;;; psion-rom.lisp IMAGE OUT -- a Psion 5mx PRO quickload ROM for MAME's psion5mxp:
+;;;; psion-rom.lisp IMAGE OUT [DEST [CLEAR]] -- a Psion 5mx PRO quickload ROM for MAME's psion5mxp:
 ;;;;   sbcl --script tools/psion/psion-rom.lisp /tmp/modus-psion.bin /tmp/modus-psion-rom.bin
+;;;; DEST (default #xC0010000) and CLEAR (the word zeroed first, default the Psion desk's; "-" none)
+;;;; make the same ROM for another board whose RAM is elsewhere: the Nokia 105's flash
+;;;; (tools/nokia/) is "#x04010000 -".
 ;;;; MAME's quickload maps the file as the ROM at 0 (16 MB window) and resets into it.  At 0, a
 ;;;; pre-stub copies IMAGE (placed at ROM offset #x1000) to RAM #xC0010000 -- where QEMU's -kernel
 ;;;; would have put it, relative to the RAM base -- and jumps there with r0-r2 = 0: no ATAGs, the
@@ -9,18 +12,25 @@
 ;;;; last run would send boot's first characters to panels that do not exist yet.
 
 (defconstant +img-rom+ #x1000)
-(defconstant +dest+ #xC0010000)
-(defconstant +desk-on-pa+ #xC1F41000)
+(defun arg-number (s default)
+  (cond ((null s) default)
+        ((string= s "-") nil)
+        ((and (> (length s) 2) (string-equal (subseq s 0 2) "#x")) (parse-integer s :start 2 :radix 16))
+        ((and (> (length s) 2) (string-equal (subseq s 0 2) "0x")) (parse-integer s :start 2 :radix 16))
+        (t (parse-integer s))))
 
 (defun le32 (w) (loop for i below 4 collect (ldb (byte 8 (* 8 i)) w)))
 
 (let* ((args (cdr sb-ext:*posix-argv*))
+       (+dest+ (arg-number (third args) #xC0010000))
+       (+desk-on-pa+ (arg-number (fourth args) #xC1F41000))
        (img (with-open-file (s (first args) :element-type '(unsigned-byte 8))
               (let ((v (make-array (file-length s) :element-type '(unsigned-byte 8))))
                 (read-sequence v s) v)))
        (len (* 4 (ceiling (length img) 4)))
-       (lits (list +img-rom+ +dest+ (+ +img-rom+ len) +dest+ +desk-on-pa+))
+       (lits (list +img-rom+ +dest+ (+ +img-rom+ len) +dest+ (or +desk-on-pa+ +dest+)))
        ;; (:lit REG K) = LDR REG, [pc, #pool+4K]; (:blo N) = BLO to word N
+       ;; with no CLEAR the zeroed word is DEST's first, which the copy then fills
        (code '((:lit 0 4) #xE3A01000 #xE5801000   ; the desk's on word := 0
                (:lit 0 0) (:lit 1 1) (:lit 3 2)
                #xE4904004              ; loop: LDR r4, [r0], #4
