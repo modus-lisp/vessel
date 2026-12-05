@@ -40,6 +40,9 @@ def main():
                         "each key held until the desk has read it")
     p.add_argument("--pc-sample", metavar="FILE",
                    help="write the PC every 5 emulated ms to FILE (map it with the build's MODUS_SYMMAP)")
+    p.add_argument("--touch-pages", metavar="FILE",
+                   help="record each 4 KB page of the image (VA 0x10000..) executed or read, with the "
+                        "emulated ms of its first touch, into FILE (slow: a Python hook per block)")
     p.add_argument("--linger", type=float, default=0,
                    help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
@@ -101,6 +104,8 @@ def main():
 
     def tx(word):
         state["tx"] = state.get("tx", 0) + 1
+        if state.get("arm"):
+            state.pop("arm")()
         c = word & 0xff
         sys.stdout.write(chr(c)); sys.stdout.flush()
         log.write(chr(c)); log.flush()
@@ -146,6 +151,26 @@ def main():
             pcf.write(f"{uc.reg_read(arm_const.UC_ARM_REG_PC):08x}\n")
             machine.schedule(int(0.005 * BLOCKS_PER_S), sample)
         machine.schedule(int(0.005 * BLOCKS_PER_S), sample)
+    if a.touch_pages:
+        import unicorn
+        img_len = struct.unpack_from("<I", rom, 0x1000 + 4)[0]
+        lo, hi = 0x10000, 0x10000 + img_len
+        touched = {}
+        def on_block(uc_, addr, size, _):
+            pg = addr >> 12
+            if pg not in touched:
+                touched[pg] = machine.nblocks // emu.BLOCKS_PER_MS
+        def on_read(uc_, access, addr, size, value, _):
+            pg = addr >> 12
+            if pg not in touched:
+                touched[pg] = machine.nblocks // emu.BLOCKS_PER_MS
+        def arm():
+            # from the image's first character: by then its MMU is on -- before, the pre-stub's
+            # copy reads the flash at the same addresses, MMU off
+            uc.hook_add(unicorn.UC_HOOK_BLOCK, on_block, begin=lo, end=hi)
+            uc.hook_add(unicorn.UC_HOOK_MEM_READ, on_read, begin=lo, end=hi)
+        state["arm"] = arm
+        state["touched"] = touched
     if a.frames > 0:
         (out / "frames").mkdir(exist_ok=True)
         every = int(a.frames * BLOCKS_PER_S)
@@ -155,6 +180,12 @@ def main():
             machine.schedule(every, shot)
         machine.schedule(every, shot)
     machine.run()
+    if a.touch_pages:
+        with open(a.touch_pages, "w") as f:
+            for pg, ms in sorted(state["touched"].items(), key=lambda t: t[1]):
+                f.write(f"{pg << 12:08x} {ms}\n")
+        print(f"modus-nokia: {len(state['touched'])} image pages touched "
+              f"({len(state['touched']) * 4} KB) -> {a.touch_pages}")
     if a.save_core and machine.stop_reason == "CORE-SAVE":
         import arm_exc
         from unicorn import arm_const as arm
