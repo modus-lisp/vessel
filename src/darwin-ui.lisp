@@ -673,9 +673,12 @@
         (unless (or (zerop p) (zerop c))
           (case (and (%mine-p parent) (%kind parent))
             (:scroll (main (third (gethash parent *views*)) "addArrangedSubview:" :void c))
-            ;; laid out now: else the child, made where it was first put (the root's top left), is moved into place
-            ;; at the next layout -- inside whatever animation is running then, as a flight across the screen
-            (:stack (main p "addArrangedSubview:" :void c) (main p "layoutIfNeeded" :void))
+            ;; laid out now, with UIView's animations off: else the child, made where it was first put, slides into its
+            ;; place in the row (on a watch, inside some animation the system is running as the story is shown)
+            (:stack (let ((uiview (kiln-c:objc-class "UIView")))
+                      (main uiview "setAnimationsEnabled:" :void 0)
+                      (unwind-protect (progn (main p "addArrangedSubview:" :void c) (main p "layoutIfNeeded" :void))
+                        (main uiview "setAnimationsEnabled:" :void 1))))
             (:blur (main (main p "contentView" :pointer) "addSubview:" :void c))
             (t (main p "addSubview:" :void c))))
         0)))

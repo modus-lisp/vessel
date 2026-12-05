@@ -1,7 +1,7 @@
 ;;;; motion.lisp -- how the device itself is held, from Lisp: its turn against how it was held when following began
 ;;;; (or was last recentered), as a rotation.  The headphones' turn is SOUND.LISP's SPATIAL-HEAD-ATTITUDE; this is
-;;;; the phone's, beside it: CoreMotion from here (darwin-c.lisp), and on the watch vessel's host/watch/Motion.swift.
-;;;; A Mac has none: DEVICE-MOTION is NIL there.
+;;;; the phone's and the watch's, beside it: CoreMotion from here (darwin-c.lisp).  A Mac has none: DEVICE-MOTION
+;;;; is NIL there.
 ;;;;
 ;;;;   (device-motion on)                   follow the device (ON) or stop; T if it can be followed here
 ;;;;   (device-attitude)                    a 3x3 rotation, row-major (a vector of nine), from the device's own axes
@@ -19,11 +19,11 @@
 ;;; ON THE PHONE AND THE MAC, CoreMotion from here (darwin-c.lisp): a CMMotionManager whose DEVICEMOTION is read
 ;;; when asked -- no handler, nothing native.  As Motion.swift did: the first half second's reports settle the
 ;;; neutral pose, and the screen's turn in the hand (the interface's orientation) is taken with it.  A Mac reports
-;;; no device motion.  On the watch (its world has no darwin-c.lisp) the host's device_* calls, by SWIFT-CALL.
+;;; no device motion.  Without darwin-c.lisp (a world that has none) the host's device_* calls, by SWIFT-CALL.
 
 (defun %darwin-p ()
-  "True where darwin-c.lisp was loaded first (it pushes :KILN-C): the phone, the Mac, the TV.  Elsewhere -- Windows,
-   the watch -- the code below is not even read."
+  "True where darwin-c.lisp was loaded first (it pushes :KILN-C): the phone, the watch, the Mac, the TV.  Elsewhere
+   -- Windows -- the code below is not even read."
   #+kiln-c t #-kiln-c nil)
 
 #+kiln-c

@@ -4,7 +4,8 @@
 ;;;; The story's name is the title; "prev" and "next" step through them.  kiln/test/watch-sim-ui.sh taps
 ;;;; and reads them.
 ;;;;
-;;;; The same calls as the phone's storybook, and two only the watch has: a gauge and the Digital Crown.
+;;;; The same calls as the phone's storybook, and two only the watch has: a gauge and the Digital Crown; and its
+;;;; motion (motion.lisp).
 
 (defpackage #:kiln-watch-storybook
   (:use #:cl)
@@ -187,12 +188,39 @@
     (list mirror field)))
 
 (defun %story-stack ()
-  (let ((stack (kiln-swift:ui-stack nil 8 *x* (%y 90) *w* (%y 40)))
-        (row (list (kiln-swift:ui-image "sun.max.fill" 0 0 30 30)
-                   (kiln-swift:ui-image "moon.fill" 0 0 30 30)
-                   (kiln-swift:ui-image "cloud.fill" 0 0 30 30))))
+  ;; the images made where the row will be: each is on screen (in the root view) from when it is made until it is
+  ;; added, and a frame drawn between shows it there -- made at 0, 0 the row seemed to fly in from the top
+  (let* ((stack (kiln-swift:ui-stack nil 8 *x* (%y 90) *w* (%y 40)))
+         (row (list (kiln-swift:ui-image "sun.max.fill" *x* (%y 90) 30 30)
+                    (kiln-swift:ui-image "moon.fill" *x* (%y 90) 30 30)
+                    (kiln-swift:ui-image "cloud.fill" *x* (%y 90) 30 30))))
     (dolist (child row) (kiln-swift:ui-add stack child))
     (list* (%readout "a row") stack row)))
+
+;; the watch's tilt (motion.lisp's DEVICE-ATTITUDE: CoreMotion, from Lisp): a dot in a ring, where the axis out of
+;; the screen leans from how the watch was held when the story opened (or "center" was tapped)
+(defun %story-motion ()
+  (let* ((readout (%readout "motion: waiting"))
+         (cx (%x 104)) (cy (%y 116)) (reach (%y 32)) (r (%y 6))
+         (ring (kiln-swift:ui-panel (- cx reach r) (- cy reach r) (* 2 (+ reach r)) (* 2 (+ reach r)) #x2c2c2e))
+         (dot (kiln-swift:ui-panel (- cx r) (- cy r) (* 2 r) (* 2 r) #x30d158))
+         (center (kiln-swift:ui-button "center" *x* (%y 160) *w* (%y 32)))
+         (shown *index*))
+    (%on :tap center (v) (kiln-motion:device-recenter))
+    (if (not (kiln-motion:device-motion t))
+        (kiln-swift:ui-set-text readout "motion: none here")
+        (kiln-swift:add-poller
+         (lambda ()
+           (if (not (and (eql *index* shown) (member dot *story*)))
+               (progn (kiln-motion:device-motion nil) t)               ; the story closed: stop, and stop polling
+               (let ((m (kiln-motion:device-attitude)))
+                 (when m                                              ; the screen's axis out of it, in the level pose's
+                   (let ((tx (max -1.0 (min 1.0 (aref m 2)))) (ty (max -1.0 (min 1.0 (aref m 5)))))
+                     (kiln-swift:ui-set-frame dot (round (- (+ cx (* tx reach)) r)) (round (- (- cy (* ty reach)) r))
+                                              (* 2 r) (* 2 r))
+                     (kiln-swift:ui-set-text readout (format nil "tilt ~,2F ~,2F" tx ty))))
+                 nil)))))
+    (list readout ring dot center)))
 
 ;; quoted symbols, not #': looked up when a story is shown, after these are defined
 (defparameter *stories*
@@ -200,7 +228,8 @@
     ("slider" . %story-slider) ("stepper" . %story-stepper) ("progress" . %story-progress)
     ("gauge" . %story-gauge) ("picker" . %story-picker) ("list" . %story-list) ("crown" . %story-crown)
     ("alert" . %story-alert) ("sheet" . %story-sheet) ("nav" . %story-nav) ("tabs" . %story-tabs)
-    ("date" . %story-date) ("image" . %story-image) ("text" . %story-text) ("stack" . %story-stack)))
+    ("date" . %story-date) ("image" . %story-image) ("text" . %story-text) ("stack" . %story-stack)
+    ("motion" . %story-motion)))
 
 ;;; ---- the book -----------------------------------------------------------------------------------
 
