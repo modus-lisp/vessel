@@ -101,8 +101,21 @@
                (with-open-file (s tf) (list (read s) (read s)))))
        (npages (ceiling (length img) +page+))
        (code-end (+ #x10000 (* npages +page+))))
-  ;; the core: its boot-only code fields (+36 / +40) zeroed, its trailer after it
+  ;; the core: its boot-only code fields (+36 / +40) zeroed; its kind bytes' all-zero gap (between
+  ;; the object run and the cons run: nothing lives there) cut out, where it was in +44 / +48
+  ;; (kind-byte offsets, 4 KB-aligned; the stub maps one zeroed page there); its trailer after it
   (put32 core 36 0) (put32 core 40 0)
+  (let* ((kind-len (u32 core 24)) (kinds-at (- (length core) kind-len))
+         (glo (up (floor (- (u32 core 12) #x10000000) 16) 4096))
+         (ghi (* 4096 (floor (floor (- (u32 core 16) #x10000000) 16) 4096))))
+    (if (and (< glo ghi) (<= ghi kind-len) (every #'zerop (subseq core (+ kinds-at glo) (+ kinds-at ghi))))
+        (progn (setq core (concatenate '(vector (unsigned-byte 8)) (subseq core 0 (+ kinds-at glo))
+                                       (subseq core (+ kinds-at ghi))))
+               (setq core (coerce core '(simple-array (unsigned-byte 8) (*))))
+               (setq core-len (length core))
+               (put32 core 44 glo) (put32 core 48 ghi)
+               (format t "kind bytes: a zero gap of ~D KB cut out (~D..~D)~%" (floor (- ghi glo) 1024) glo ghi))
+        (progn (put32 core 44 kind-len) (put32 core 48 kind-len))))
   (let* ((core+ (concatenate '(vector (unsigned-byte 8)) core
                              (let ((v (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
                                (put32 v 0 #x524F434D) (put32 v 4 h) (put32 v 8 core-len) v)))

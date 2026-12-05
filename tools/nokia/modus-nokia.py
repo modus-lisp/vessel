@@ -54,6 +54,9 @@ def main():
     out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)
     dump = out / "dump"; dump.mkdir(exist_ok=True)
     rom = pathlib.Path(a.rom).read_bytes()
+    if a.psram_mb <= 4 and len(rom) > 4 << 20:
+        raise SystemExit(f"modus-nokia: a {len(rom)}-byte flash is more than the phone's 4 MB "
+                         "(--psram-mb 4 means the real phone: pack it with nokia-pack.lisp)")
     (dump / "flash.bin").write_bytes(rom + bytes(-len(rom) % 0x1000))
     (dump / "bootrom.bin").write_bytes(bytes(4))          # unused: --start flash
     sys.path.insert(0, a.emu)
