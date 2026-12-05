@@ -74,7 +74,9 @@
 (defun %new (class &optional (init "init") &rest args)
   "[[CLASS alloc] INIT args...], made on the main thread (+1)."
   (let ((o (main (kiln-c:objc-class class) "alloc" :pointer)))
-    (kiln-c::%call-main (kiln-c:c-symbol "objc_msgSend") :pointer (list* o (kiln-c:objc-sel init) args))))
+    ;; through %OBJC-SEND, which on a watch makes the CGFloats of initWithFrame: and the like single floats: passed
+    ;; as doubles their low halves -- zero for every whole number -- are what the method reads, and the view is 0 x 0
+    (kiln-c::%objc-send o (kiln-c:objc-sel init) :pointer args t)))
 
 (defun %frame (v x y w h) (main v "setFrame:" :void (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0)))
 
