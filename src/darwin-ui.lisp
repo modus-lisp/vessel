@@ -135,7 +135,8 @@
                 (append (mapcar (lambda (s) (cons s "v@:@")) '("tap:" "switch:" "slider:" "select:" "step:" "text:"
                                                                 "page:" "date:" "textViewDidChange:" "item:"
                                                                 "gesture:" "refresh:" "tile:" "color:" "key:"
-                                                                "watchSwitch:" "watchMinus:" "watchPlus:" "watchAlert:" "watchClose:"))
+                                                                "watchSwitch:" "watchMinus:" "watchPlus:" "watchAlert:" "watchClose:"
+                                                                "watchText:"))
                         '(("tabBar:didSelectItem:" . "v@:@@") ("searchBar:textDidChange:" . "v@:@@")
                           ("animationDidStop:finished:" . "v@:@c"))))))
       (setf (svref *target* 0) (kiln-c:objc-recorder cls 256))
@@ -161,9 +162,8 @@
           (cond ((string= name "tap:") (deliver :tap))
                 ((string= name "switch:") (deliver :switch (if (kiln-c:objc-send sender "isOn" :bool) 1 0)))
                 ((or (string= name "watchMinus:") (string= name "watchPlus:"))
-                 (let ((value (%watch-step h (if (string= name "watchPlus:") 1 -1))))
-                   (deliver (if (eq (%kind h) :watch-slider) :slider :step)
-                            (float value (if (eq (%kind h) :watch-slider) 1.0 1d0)))))
+                 (deliver :step (float (%watch-step h (if (string= name "watchPlus:") 1 -1)) 1d0)))
+                ((string= name "watchText:") (%watch-quickboard h))   ; a watch's text field tapped
                 ((string= name "watchClose:")                    ; a watch's presented screen closed
                  (main (gethash h *controllers*) "dismissViewControllerAnimated:completion:" :void 1 0)
                  (deliver :dismiss))
@@ -278,7 +278,7 @@
 
 (defui "ui_slider_new" (value x y w h)
   (cond ((%tv-p) 0)
-        ((%watch-p) (%watch-steps :watch-slider value x y w h))
+        ((%watch-p) (%watch-slider value x y w h))
         (t (let ((v (%new "UISlider" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
         (main v "setMinimumValue:" :void 0.0)
         (main v "setMaximumValue:" :void 100.0)
@@ -293,7 +293,14 @@
       (main v "setPlaceholder:" :void s)
       (main v "setTextColor:" :void white))
     (%on v "text:" +editing-changed+)
-    (%adopt v :text-field)))
+    (let ((handle (%adopt v :text-field)))
+      (when (%watch-p)                ; a watch edits no text in place: a tap opens its quickboard (%WATCH-QUICKBOARD)
+        (let ((b (%new "UIButton" "initWithFrame:" 0d0 0d0 (float w 1d0) (float h 1d0))))
+          (main b "setAutoresizingMask:" :void 18)                              ; flexible width and height
+          (main v "addSubview:" :void b)
+          (%on b "watchText:" +touch-up-inside+)
+          (setf (gethash b *handles*) handle)))
+      handle)))
 
 (defui "ui_segmented_new" (p n x y w h)
   (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
@@ -382,7 +389,20 @@
     (with-objects ((s (%string (format nil "~a ~d" text value)))) (main label "setText:" :void s))
     (setf (third (gethash h *crowns*)) value)))
 
+(defvar *crown-takers* (make-array 1 :initial-element nil)
+  "views to make the crown's first responder (becomeFirstResponder) once they are in a window: a crown, a slider")
+
+(defun %take-crown (v)
+  (push v (svref *crown-takers* 0))
+  (%start-poller 0 '%crown-poll))
+
 (defun %crown-poll ()
+  ;; watchOS turns the first responder's crown sequencer (PepperUICore's, on a UIScrollView or a PUICSlider): one
+  ;; that is not first responder never sees the crown
+  (when (svref *crown-takers* 0)
+    (setf (svref *crown-takers* 0)
+          (remove-if (lambda (v) (unless (zerop (main v "window" :pointer)) (main v "becomeFirstResponder" :bool) t))
+                     (svref *crown-takers* 0))))
   (maphash (lambda (h c)
              (let ((v (%view h)))
                (if (null v)
@@ -410,12 +430,57 @@
     (let ((handle (%adopt v :crown)))
       (setf (gethash handle *crowns*) (list label (%text p n) nil))
       (%crown-show handle 0)
-      (%start-poller 0 '%crown-poll)
+      (%take-crown v)
       handle)))
 
-;; A WATCH'S SLIDER AND STEPPER, as SwiftUI draws them there: a "-" at one end and a "+" at the other, a slider's bar
-;; between them filled to its value.  A slider steps by 10, a stepper by 1, from 0 to 100; each tap is the :slider or
-;; :step event the phone's would send.  (UIKit's are there, but are dragged and laid out for a phone.)
+;; A WATCH'S SLIDER: PepperUICore's PUICSlider, a UISlider, which is SwiftUI's Slider there: a "-" and a "+" at its
+;; ends, the bar in steps between them, and the crown turns it while it is first responder.  Ten steps of 0 to 100,
+;; each a :slider event, as the phone's.
+(defun %watch-slider (value x y w h)
+  (let ((v (%new "PUICSlider" "initWithSliderStyle:" 0)))
+    (%frame v x y w h)
+    (main v "setMinimumValue:" :void 0.0)
+    (main v "setMaximumValue:" :void 100.0)
+    (main v "setNumberOfSteps:" :void 10)
+    (main v "setValue:" :void (float value 1.0))
+    (%on v "slider:" +value-changed+)
+    (%take-crown v)
+    (%adopt v :slider)))
+
+;; A WATCH'S TEXT: there is no keyboard in a watch's view; a tap on a field presents the system's quickboard
+;; (PepperUICore's PUICQuickboardController: dictation, scribble, the keyboard where there is one), the field's text
+;; its initial text, and what it gives back is the field's text, delivered as a :text event, as typing would be.
+(defvar *quickboards* (make-hash-table) "a text field's handle: its quickboard controller on show")
+
+(defun %quickboard-class ()
+  (kiln-c:objc-define-recorder-class
+   "ModusQuickboardDelegate" nil
+   '(("quickboardController:textInputValueDidChange:" . "v@:@@")
+     ("quickboardControllerTextInputValueCancelled:" . "v@:@"))))
+
+(defun %quickboard-done (h)
+  (let ((qc (gethash h *quickboards*)))
+    (when qc (remhash h *quickboards*) (kiln-c:objc-release qc))))
+
+(defun %watch-quickboard (h)
+  (let ((field (%view h)) (presenter (%presenter)))
+    (unless (or (null field) (zerop presenter) (gethash h *quickboards*))
+      (let ((qc (%new "PUICQuickboardController"))
+            (o (kiln-c:objc-recorder (%quickboard-class) 8)))
+        (with-objects ((context (%new "PUICTextInputContext"))
+                       (text (main field "text" :retained))
+                       (placeholder (main field "placeholder" :retained)))
+          (unless (zerop placeholder) (main context "setPlaceholder:" :void placeholder))
+          (unless (zerop text) (main context "setInitialText:" :void text))
+          (main qc "setTextInputContext:" :void context))
+        (main qc "setDelegate:" :void o)                                  ; weak: O kept in *SOURCES*
+        (push (list o (kiln-c:make-ring-reader) h) (svref *sources* 0))
+        (%target)                                                          ; %POLL running, which reads the sources
+        (setf (gethash h *quickboards*) qc)
+        (main qc "presentFromViewController:completion:" :void presenter 0)))))
+
+;; A WATCH'S STEPPER, as SwiftUI draws it there: a "-" at one end and a "+" at the other.  It steps by 1, from 0 to
+;; 100; each tap is the :step event the phone's would send.  (UIKit's UIStepper is laid out for a phone.)
 (defun %watch-button (title frame-args autoresize)
   (let ((b (apply #'%new "UIButton" "initWithFrame:" frame-args)))
     (with-objects ((s (%string title))
@@ -429,38 +494,19 @@
   (let* ((w (float w 1d0)) (h (float h 1d0))
          (v (%new "UIView" "initWithFrame:" (float x 1d0) (float y 1d0) w h))
          (minus (%watch-button "-" (list 0d0 0d0 36d0 h) 16))                 ; flexible height
-         (plus (%watch-button "+" (list (- w 36d0) 0d0 36d0 h) (logior 1 16))) ; and flexible left margin
-         (fill (when (eq kind :watch-slider) (%new "UIView" "initWithFrame:" 40d0 (- (/ h 2) 3d0) 0d0 6d0)))
-         (track (when (eq kind :watch-slider) (%new "UIView" "initWithFrame:" 40d0 (- (/ h 2) 3d0) (- w 80d0) 6d0))))
-    (when track
-      (with-objects ((gray (main (kiln-c:objc-class "UIColor") "colorWithWhite:alpha:" :retained 1d0 0.25d0))
-                     (green (main (kiln-c:objc-class "UIColor") "systemGreenColor" :retained)))
-        (main track "setBackgroundColor:" :void gray)
-        (main fill "setBackgroundColor:" :void green))
-      (main track "setAutoresizingMask:" :void 2)                         ; flexible width
-      (main v "addSubview:" :void track)
-      (main v "addSubview:" :void fill))
+         (plus (%watch-button "+" (list (- w 36d0) 0d0 36d0 h) (logior 1 16)))) ; and flexible left margin
     (main v "addSubview:" :void minus)
     (main v "addSubview:" :void plus)
     (%on minus "watchMinus:" +touch-up-inside+)
     (%on plus "watchPlus:" +touch-up-inside+)
-    (let ((handle (%adopt v kind (list (vector value) fill track))))
+    (let ((handle (%adopt v kind (list (vector value)))))
       (setf (gethash minus *handles*) handle (gethash plus *handles*) handle)   ; their taps are the control's
-      (%watch-steps-show handle)
       handle)))
 
-(defun %watch-steps-show (h)
-  (destructuring-bind (state fill track) (third (gethash h *views*))
-    (when fill
-      (multiple-value-bind (tx ty tw th) (main track "frame" :doubles)
-        (%frame fill tx ty (* tw (/ (svref state 0) 100d0)) th)))))
-
 (defun %watch-step (h direction)
-  "H's value moved a step in DIRECTION (1 or -1), within 0 to 100, shown: the new value."
+  "H's value moved a step in DIRECTION (1 or -1), within 0 to 100: the new value."
   (let ((state (first (third (gethash h *views*)))))
-    (setf (svref state 0) (max 0 (min 100 (+ (svref state 0) (* direction (if (eq (%kind h) :watch-slider) 10 1))))))
-    (%watch-steps-show h)
-    (svref state 0)))
+    (setf (svref state 0) (max 0 (min 100 (+ (svref state 0) direction))))))
 
 ;; A WATCH'S ALERT: watchOS's UIKit asserts in UIAlertController's presentation, so an alert there is a screen of our
 ;; own over the app -- its title, its message, a button for each action -- and a tap answers (:alert h index) as the
@@ -625,8 +671,7 @@
         (case (%kind h)
           (:progress (main v "setProgress:" :void (/ (min value 100) 100.0)))
           (:gauge (%gauge-set h value))
-          ((:watch-slider :watch-stepper) (setf (svref (first (third (gethash h *views*))) 0) (max 0 (min 100 (round value))))
-                                          (%watch-steps-show h))
+          (:watch-stepper (setf (svref (first (third (gethash h *views*))) 0) (max 0 (min 100 (round value)))))
           (:spinner (main v (if (zerop value) "stopAnimating" "startAnimating") :void))
           (:switch (main v "setOn:" :void (if (zerop value) 0 1)))
           (:watch-switch (setf (svref (second (third (gethash h *views*))) 0) (if (zerop value) 0 1))
@@ -658,7 +703,10 @@
 
 (defui "ui_set_frame" (h x y w hh)
   (let ((v (%swift-view h)))                          ; Lisp's, a GPU view, or Swift's (a camera's preview)
-    (unless (or (null v) (zerop v)) (%frame v x y w hh))
+    (unless (or (null v) (zerop v))
+      (if (and (%mine-p h) (eq (%kind h) :watch-switch))
+          (%frame v x y 51 31)                          ; its own size, as a UISwitch keeps whatever frame it is given
+          (%frame v x y w hh)))
     0))
 
 (defun %dark (v) (main v "setOverrideUserInterfaceStyle:" :void 2))          ; UIUserInterfaceStyleDark
@@ -911,6 +959,20 @@
               (%target)                                                    ; %POLL running, which reads the sources
               (push (list* o (kiln-c:make-ring-reader) handle array) (svref *sources* 0))
               handle))))))
+
+;; a watch's quickboard (%WATCH-QUICKBOARD) answering: its text the field's
+(setf (gethash "quickboardController:textInputValueDidChange:" *source-handlers*)
+      (lambda (h call)
+        (let ((text (fourth call)) (field (%view h)))                     ; an NSString, or an NSAttributedString
+          (when (and field (not (zerop text)))
+            (let ((s (if (kiln-c:objc-send text "isKindOfClass:" :bool (kiln-c:objc-class "NSAttributedString"))
+                         (kiln-c:objc-send text "string" :pointer)
+                         text)))
+              (main field "setText:" :void s)
+              (kiln-swift::%deliver :text h nil))))
+        (%quickboard-done h))
+      (gethash "quickboardControllerTextInputValueCancelled:" *source-handlers*)
+      (lambda (h call) (declare (ignore call)) (%quickboard-done h)))
 
 ;;; Lists: a UITableView whose source answers from cells made ahead, one per row (a table takes a cell it did not
 ;;; dequeue), found by index path (C-SECTIONS); runs of rows with the same :SECTION are its sections, titled by it.
