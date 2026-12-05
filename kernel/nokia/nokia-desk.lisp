@@ -165,25 +165,32 @@
         (unless x (return nil))
         (setf (char d i) x)))))
 
+(defvar *t9-ranks* nil "+T9-COMMON+'s words -> their place.")
+(defvar *t9-names* nil "Every word in the dictionary -> T.")
+
 (defun %t9-rank (name)
-  (let ((p (position name +t9-common+ :test #'string=)))
-    (if p p (+ 1000 (length name)))))
+  (or (gethash name *t9-ranks*) (+ 1000 (length name))))
 
 (defun t9-add-words (names)
-  "NAMES (strings) into the dictionary, kept in rank order; returns the dictionary's size."
+  "NAMES (strings) into the dictionary, kept in rank order; returns the dictionary's size.  Linear
+   but for one sort: hash tables for the duplicates and the ranks, each rank computed once (a
+   quadratic first cut took 50 emulated seconds for COMMON-LISP's 978 names)."
   (let ((new '()))
     (dolist (n names)
-      (let* ((name (string-downcase n)) (d (%t9-digits name)))
-        (when (and d (plusp (length d))
-                   (not (find name *t9-dict* :key #'car :test #'string=))
-                   (not (find name new :key #'car :test #'string=)))
-          (push (cons name d) new))))
+      (let ((name (string-downcase n)))
+        (unless (gethash name *t9-names*)
+          (let ((d (%t9-digits name)))
+            (when (and d (plusp (length d)))
+              (setf (gethash name *t9-names*) t)
+              (push (cons (%t9-rank name) (cons name d)) new))))))
     (when new
-      (setq *t9-dict* (sort (concatenate 'simple-vector *t9-dict* new) #'<
-                            :key (lambda (e) (%t9-rank (car e))))))
+      (let ((all (nconc (map 'list (lambda (e) (cons (%t9-rank (car e)) e)) *t9-dict*) new)))
+        (setq *t9-dict* (map 'simple-vector #'cdr (sort all #'< :key #'car)))))
     (length *t9-dict*)))
 
 (defun t9-init ()
+  (setq *t9-ranks* (make-hash-table :test #'equal) *t9-names* (make-hash-table :test #'equal))
+  (let ((i 0)) (dolist (w +t9-common+) (unless (gethash w *t9-ranks*) (setf (gethash w *t9-ranks*) i)) (incf i)))
   (setq *t9-dict* (vector) *t9-mode* 0 *t9-seq* "" *t9-cands* nil *t9-i* 0 *t9-shown* ""
         *mt-key* nil *mt-i* 0 *mt-word* "")
   (t9-add-words (append +t9-common+ (nkdesk-cl-words))))

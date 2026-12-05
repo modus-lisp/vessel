@@ -37,7 +37,9 @@ def main():
     p.add_argument("--type", metavar="FILE",
                    help="after the forms, lines of keypad key names (0-9 * # up down left right "
                         "lsoft rsoft select call) typed on the phone's keypad, one line a prompt; "
-                        "each key held until the REPL echoes it")
+                        "each key held until the desk has read it")
+    p.add_argument("--pc-sample", metavar="FILE",
+                   help="write the PC every 5 emulated ms to FILE (map it with the build's MODUS_SYMMAP)")
     p.add_argument("--linger", type=float, default=0,
                    help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
@@ -83,11 +85,13 @@ def main():
         def press(k):
             if k >= len(keys):
                 return
-            name = keys[k]; t0, tx0 = m.nblocks, state["tx"]
+            name = keys[k]; t0 = m.nblocks
             m.keypad.press(name)
             def poll():
-                # held until echoed (and at least HOLD), so the desk read it before the next press
-                if state["tx"] > tx0 and m.nblocks >= t0 + hold:
+                # held until the desk has read it -- cleared the controller's latched event -- and
+                # at least HOLD: a key need not echo anything (# changes the mode), and a second
+                # press before the read could take the first one's slot
+                if m.keypad.raw == 0 and m.nblocks >= t0 + hold:
                     m.keypad.release(name)
                     m.schedule(gap, lambda: press(k + 1))
                 else:
@@ -135,6 +139,13 @@ def main():
                  + struct.pack("<2I", 0, 0))
     if a.save_core:
         uc.mem_write(PSRAM + 0x1040, struct.pack("<I", REQUEST))
+    if a.pc_sample:
+        from unicorn import arm_const
+        pcf = open(a.pc_sample, "w")
+        def sample():
+            pcf.write(f"{uc.reg_read(arm_const.UC_ARM_REG_PC):08x}\n")
+            machine.schedule(int(0.005 * BLOCKS_PER_S), sample)
+        machine.schedule(int(0.005 * BLOCKS_PER_S), sample)
     if a.frames > 0:
         (out / "frames").mkdir(exist_ok=True)
         every = int(a.frames * BLOCKS_PER_S)
