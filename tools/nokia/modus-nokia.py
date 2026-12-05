@@ -34,6 +34,10 @@ def main():
                    help="save the panel as OUT/frames/NNNNN.png every so many emulated seconds")
     p.add_argument("--pause", type=float, default=0,
                    help="emulated seconds the REPL idles at each prompt before the next form")
+    p.add_argument("--type", metavar="FILE",
+                   help="after the forms, lines of keypad key names (0-9 * # up down left right "
+                        "lsoft rsoft select call) typed on the phone's keypad, one line a prompt; "
+                        "each key held until the REPL echoes it")
     p.add_argument("--linger", type=float, default=0,
                    help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
@@ -56,6 +60,9 @@ def main():
         m = state["m"]
         if state["i"] > len(forms):
             return
+        if state["i"] == len(forms) and state["typed"] < len(typed):
+            type_line(typed[state["typed"]]); state["typed"] += 1
+            return
         if state["i"] == len(forms):
             log.write("\n[modus-nokia: forms done]\n"); log.flush()
             if a.linger > 0:
@@ -66,7 +73,30 @@ def main():
             return
         state["q"] += forms[state["i"]].encode() + b"\n"; state["i"] += 1
 
+    typed = [l.split() for l in open(a.type)] if a.type else []
+    typed = [l for l in typed if l]
+    state["typed"] = 0
+
+    def type_line(keys):
+        m = state["m"]
+        hold, gap = int(0.15 * BLOCKS_PER_S), int(0.10 * BLOCKS_PER_S)
+        def press(k):
+            if k >= len(keys):
+                return
+            name = keys[k]; t0, tx0 = m.nblocks, state["tx"]
+            m.keypad.press(name)
+            def poll():
+                # held until echoed (and at least HOLD), so the desk read it before the next press
+                if state["tx"] > tx0 and m.nblocks >= t0 + hold:
+                    m.keypad.release(name)
+                    m.schedule(gap, lambda: press(k + 1))
+                else:
+                    m.schedule(int(0.02 * BLOCKS_PER_S), poll)
+            m.schedule(int(0.02 * BLOCKS_PER_S), poll)
+        press(0)
+
     def tx(word):
+        state["tx"] = state.get("tx", 0) + 1
         c = word & 0xff
         sys.stdout.write(chr(c)); sys.stdout.flush()
         log.write(chr(c)); log.flush()
