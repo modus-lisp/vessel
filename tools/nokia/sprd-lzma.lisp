@@ -183,7 +183,8 @@
 ;;; --- command line: measure a file in chunks ---------------------------------------------------------
 
 (let ((args (cdr sb-ext:*posix-argv*)))
-  (when (and args (string= (pathname-name *load-truename*) "sprd-lzma") (>= (length args) 2))
+  ;; run as a script, not loaded as a library (nokia-pack.lisp binds CL-USER::*SPRD-LZMA-LIBRARY*)
+  (when (and args (not (boundp 'cl-user::*sprd-lzma-library*)) (>= (length args) 2))
     (let* ((file (first args)) (chunk (parse-integer (second args)))
            (data (with-open-file (s file :element-type '(unsigned-byte 8))
                    (let ((v (make-array (file-length s) :element-type '(unsigned-byte 8)))) (read-sequence v s) v)))

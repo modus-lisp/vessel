@@ -1,0 +1,146 @@
+;;;; nokia-pack.lisp IMAGE CORE-IMAGE SYMMAP OUT [CACHE-KB [RAM-MB]] -- a PAGED Nokia 105 flash: a
+;;;; Modus image (board nokia105) whose code stays in flash and is paged into RAM on demand.
+;;;;
+;;;;   sbcl --script tools/nokia/nokia-pack.lisp nokia.bin nokia-core.bin nokia.symmap flash.bin 1024 4
+;;;;
+;;;; IMAGE is the build's output, CORE-IMAGE the same with its saved core appended (modus
+;;;; scripts/arm32-core.py's MAKE-CORE, tools/nokia/modus-nokia.py --save-core), SYMMAP the build's
+;;;; MODUS_SYMMAP (its first function says where the boot stub ends).  The flash (at most 4 MB):
+;;;;
+;;;;   #x0000  the pre-stub: ATAGs (RAM-MB at #x04000000) at #x04000100, the head copied to
+;;;;           #x04010000, the core decompressed after it by the SC6531E's LZMA engine, then the head
+;;;;   #x0200  the descriptor boot/boot-arm32-cl.lisp's paged mode reads: "MPAG", H (the head's
+;;;;           bytes: the stub and its pager, to 8 KB), the code's end VA, the index's offset, the page
+;;;;           cache's bytes, the head's offset, the core stream's offset, its length, the core's
+;;;;           bytes raw, the RAM's bytes
+;;;;   #x1000  the head: IMAGE [0, H), its word 1 now H + the core + 16 (what the stub places after
+;;;;           itself), the RAM copy's layout being head, core, trailer -- a core image's own shape
+;;;;   ..      the index: per 8 KB page of IMAGE a u32 offset of its stream, and one more; the head's
+;;;;           pages and the boot-only code's (IMAGE.tail: a core boot never runs it) have none
+;;;;   ..      the streams, Spreadtrum-variant LZMA (sprd-lzma.lisp), each 8 KB raw
+;;;;   ..      the core and its trailer ("MCOR", H, its length, 0), one stream; its header's
+;;;;           boot-only code fields zeroed (that code is not in RAM to give to the heap)
+
+(defvar cl-user::*sprd-lzma-library* t)
+(load (merge-pathnames "sprd-lzma.lisp" *load-truename*))
+
+(defconstant +ram+ #x04000000)
+(defconstant +page+ 8192)
+(defconstant +flash-bytes+ (* 4 1024 1024))
+
+(defun read-octets (path)
+  (with-open-file (s path :element-type '(unsigned-byte 8))
+    (let ((v (make-array (file-length s) :element-type '(unsigned-byte 8)))) (read-sequence v s) v)))
+(defun u32 (v i) (logior (aref v i) (ash (aref v (+ i 1)) 8) (ash (aref v (+ i 2)) 16) (ash (aref v (+ i 3)) 24)))
+(defun put32 (v i x) (dotimes (k 4) (setf (aref v (+ i k)) (ldb (byte 8 (* 8 k)) x))))
+(defun up (x n) (* n (ceiling x n)))
+
+(defun first-function-va (symmap)
+  (with-open-file (s symmap)
+    (loop for line = (read-line s nil) while line
+          unless (char= (char line 0) #\#)
+            minimize (parse-integer line :end (position #\Tab line) :radix 16))))
+
+(defun pre-stub (lits)
+  "The flash's first code: LITS is a list of 32-bit literals, indexed by the :LIT forms below."
+  (let* ((code
+           '((:lit 0 0)                                    ; r0 = the ATAGs
+             #xE3A01005 #xE5801000                         ; ATAG_CORE: 5 words
+             (:lit 1 1) #xE5801004
+             #xE3A01000 #xE5801008 #xE580100C #xE5801010
+             #xE3A01004 #xE5801014                         ; ATAG_MEM: 4 words
+             (:lit 1 2) #xE5801018
+             (:lit 1 3) #xE580101C                         ; its size
+             (:lit 1 4) #xE5801020                         ; its start
+             #xE3A01000 #xE5801024 #xE5801028              ; ATAG_NONE
+             (:lit 1 5) (:lit 2 6) (:lit 3 7) #xE0813003   ; the head: r1 src, r2 dst, r3 end
+             (:label copy)
+             #xE4914004 #xE4824004 #xE1510003 (:b #x3 copy)  ; LDR/STR post, CMP, BLO
+             (:lit 5 8) (:lit 1 13) #xE5851008             ; the engine; its status cleared
+             (:lit 1 9) #xE585100C (:lit 1 10) #xE5851010  ; source, destination (PAs)
+             (:lit 1 11) #xE5851014 (:lit 1 12) #xE5851018 ; their lengths
+             #xE3A01001 #xE5851000                         ; start
+             (:label poll)
+             #xE5951008 #xE1A01C21 #xE211101F (:b #x0 poll) ; done or an error?
+             #xE3510001
+             (:label hang) (:b #x1 hang)                   ; an error: stop here
+             #xE3A00000 #xE3A01000 (:lit 2 0)              ; r0 r1 0, r2 the ATAGs
+             (:lit 15 6)))                                 ; LDR pc, = the head
+         (labels '()) (pc 0))
+    (dolist (c code) (if (and (consp c) (eq (first c) :label)) (push (cons (second c) pc) labels) (incf pc 4)))
+    (let ((pool pc) (words '()) (pc 0))
+      (dolist (c code)
+        (cond ((integerp c) (push c words) (incf pc 4))
+              ((eq (first c) :label))
+              ((eq (first c) :lit)
+               (push (logior #xE59F0000 (ash (second c) 12) (- (+ pool (* 4 (third c))) (+ pc 8))) words)
+               (incf pc 4))
+              (t (push (logior (ash (second c) 28) #x0A000000
+                               (ldb (byte 24 0) (floor (- (cdr (assoc (third c) labels)) (+ pc 8)) 4)))
+                       words)
+                 (incf pc 4))))
+      (let ((all (append (nreverse words) lits))
+            (out (make-array (* 4 (+ (length code) (length lits))) :element-type '(unsigned-byte 8) :fill-pointer 0)))
+        (dolist (w all) (dotimes (k 4) (vector-push (ldb (byte 8 (* 8 k)) w) out)))
+        (subseq out 0 (fill-pointer out))))))
+
+(let* ((args (cdr sb-ext:*posix-argv*))
+       (img (read-octets (first args)))
+       (full (read-octets (second args)))
+       (symmap (third args)) (out (fourth args))
+       (cache (* 1024 (if (fifth args) (parse-integer (fifth args)) 1024)))
+       (ram (* 1024 1024 (if (sixth args) (parse-integer (sixth args)) 4)))
+       (n (length full))
+       (core-off (progn (assert (= (u32 full (- n 16)) #x524F434D) () "~A has no saved core" (second args))
+                        (u32 full (- n 12))))
+       (core-len (u32 full (- n 8)))
+       (core (subseq full core-off (+ core-off core-len)))
+       (stub-end (- (first-function-va symmap) #x10000))
+       (h (up stub-end +page+))
+       (tail (let ((tf (concatenate 'string (first args) ".tail")))
+               (with-open-file (s tf) (list (read s) (read s)))))
+       (npages (ceiling (length img) +page+))
+       (code-end (+ #x10000 (* npages +page+))))
+  ;; the core: its boot-only code fields (+36 / +40) zeroed, its trailer after it
+  (put32 core 36 0) (put32 core 40 0)
+  (let* ((core+ (concatenate '(vector (unsigned-byte 8)) core
+                             (let ((v (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
+                               (put32 v 0 #x524F434D) (put32 v 4 h) (put32 v 8 core-len) v)))
+         (core-z (sprd-lzma:sprd-lzma-compress core+))
+         (head (subseq img 0 h))
+         (streams '()) (index (make-array (1+ npages)))
+         (head-off #x1000)
+         (index-off (up (+ head-off h) 16))
+         (streams-off (+ index-off (* 4 (1+ npages))))
+         (pos streams-off) (absent 0))
+    (put32 head 4 (+ h (length core+)))
+    (dotimes (p npages)
+      (setf (aref index p) pos)
+      (let ((lo (* p +page+)) (va (+ #x10000 (* p +page+))))
+        (if (or (< lo h) (and (>= va (first tail)) (<= (+ va +page+) (second tail))))
+            (incf absent)
+            (let* ((raw (make-array +page+ :element-type '(unsigned-byte 8) :initial-element 0)))
+              (replace raw img :start2 lo :end2 (min (length img) (+ lo +page+)))
+              (let ((z (sprd-lzma:sprd-lzma-compress raw :dict +page+)))
+                (push z streams) (incf pos (length z)))))))
+    (setf (aref index npages) pos)
+    (let* ((core-at (up pos 16)) (total (+ core-at (length core-z))))
+      (when (> total +flash-bytes+)
+        (error "the flash would be ~D bytes: more than the phone's ~D" total +flash-bytes+))
+      (let ((flash (make-array total :element-type '(unsigned-byte 8) :initial-element #xFF)))
+        (replace flash (pre-stub (list (+ +ram+ #x100) #x54410001 #x54410002 ram +ram+
+                                       (+ #x10000000 head-off) (+ +ram+ #x10000) h #x20E00000
+                                       (+ #x10000000 core-at) (+ +ram+ #x10000 h) (length core-z)
+                                       (length core+) #x1F00)))
+        (loop for x in (list #x4741504D h code-end index-off cache head-off core-at (length core-z)
+                             (length core+) ram)
+              for i from 0 do (put32 flash (+ #x200 (* 4 i)) x))
+        (replace flash head :start1 head-off)
+        (dotimes (p (1+ npages)) (put32 flash (+ index-off (* 4 p)) (aref index p)))
+        (let ((at streams-off)) (dolist (z (nreverse streams)) (replace flash z :start1 at) (incf at (length z))))
+        (replace flash core-z :start1 core-at)
+        (with-open-file (o out :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
+          (write-sequence flash o))
+        (format t "~A: ~D bytes of ~D (~,1F%): head ~D, ~D pages of 8 KB (~D absent), streams ~D, core ~D -> ~D; cache ~D KB, RAM ~D MB~%"
+                out total +flash-bytes+ (/ (* 100.0 total) +flash-bytes+) h npages absent
+                (- pos streams-off) (length core+) (length core-z) (floor cache 1024) (floor ram (* 1024 1024)))))))

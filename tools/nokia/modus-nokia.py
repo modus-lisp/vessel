@@ -43,6 +43,9 @@ def main():
     p.add_argument("--touch-pages", metavar="FILE",
                    help="record each 4 KB page of the image (VA 0x10000..) executed or read, with the "
                         "emulated ms of its first touch, into FILE (slow: a Python hook per block)")
+    p.add_argument("--page-trace", metavar="FILE",
+                   help="write the sequence of code pages executed (each change of 4 KB page, as u32 "
+                        "page numbers) to FILE, from the image's first character -- for paging simulations")
     p.add_argument("--linger", type=float, default=0,
                    help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
@@ -106,6 +109,8 @@ def main():
         state["tx"] = state.get("tx", 0) + 1
         if state.get("arm"):
             state.pop("arm")()
+        if state.get("arm_trace"):
+            state.pop("arm_trace")()
         c = word & 0xff
         sys.stdout.write(chr(c)); sys.stdout.flush()
         log.write(chr(c)); log.flush()
@@ -171,6 +176,19 @@ def main():
             uc.hook_add(unicorn.UC_HOOK_MEM_READ, on_read, begin=lo, end=hi)
         state["arm"] = arm
         state["touched"] = touched
+    if a.page_trace:
+        import unicorn
+        from array import array
+        img_len = struct.unpack_from("<I", rom, 0x1000 + 4)[0]
+        trace = array("I"); last = [0]
+        def on_tblock(uc_, addr, size, _):
+            pg = addr >> 12
+            if pg != last[0]:
+                last[0] = pg; trace.append(pg)
+        def arm_trace():
+            uc.hook_add(unicorn.UC_HOOK_BLOCK, on_tblock, begin=0x10000, end=0x10000 + img_len)
+        state["arm_trace"] = arm_trace
+        state["trace"] = trace
     if a.frames > 0:
         (out / "frames").mkdir(exist_ok=True)
         every = int(a.frames * BLOCKS_PER_S)
@@ -180,6 +198,10 @@ def main():
             machine.schedule(every, shot)
         machine.schedule(every, shot)
     machine.run()
+    if a.page_trace:
+        with open(a.page_trace, "wb") as f:
+            state["trace"].tofile(f)
+        print(f"modus-nokia: {len(state['trace'])} page changes -> {a.page_trace}")
     if a.touch_pages:
         with open(a.touch_pages, "w") as f:
             for pg, ms in sorted(state["touched"].items(), key=lambda t: t[1]):
