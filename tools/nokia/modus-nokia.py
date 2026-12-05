@@ -46,6 +46,8 @@ def main():
     p.add_argument("--page-trace", metavar="FILE",
                    help="write the sequence of code pages executed (each change of 4 KB page, as u32 "
                         "page numbers) to FILE, from the image's first character -- for paging simulations")
+    p.add_argument("--block-stats", action="store_true",
+                   help="count every executed block and its bytes (instructions = bytes / 4): slow")
     p.add_argument("--linger", type=float, default=0,
                    help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
@@ -192,6 +194,13 @@ def main():
             uc.hook_add(unicorn.UC_HOOK_BLOCK, on_tblock, begin=0x10000, end=0x10000 + img_len)
         state["arm_trace"] = arm_trace
         state["trace"] = trace
+    if a.block_stats:
+        import unicorn
+        bs = {"n": 0, "bytes": 0}
+        def on_any(uc_, addr, size, _):
+            bs["n"] += 1; bs["bytes"] += size
+        uc.hook_add(unicorn.UC_HOOK_BLOCK, on_any)
+        state["bs"] = bs
     if a.frames > 0:
         (out / "frames").mkdir(exist_ok=True)
         every = int(a.frames * BLOCKS_PER_S)
@@ -201,6 +210,11 @@ def main():
             machine.schedule(every, shot)
         machine.schedule(every, shot)
     machine.run()
+    if a.block_stats:
+        bs = state["bs"]; ms = machine.nblocks / emu.BLOCKS_PER_MS
+        print(f"modus-nokia: {bs['n']} blocks, {bs['bytes'] // 4} instructions "
+              f"({bs['bytes'] / 4 / max(bs['n'], 1):.2f} a block), {ms:.0f} emulated ms: "
+              f"{bs['bytes'] / 4 / (ms * 1000):.1f} MIPS to keep the emulated pace")
     if a.page_trace:
         with open(a.page_trace, "wb") as f:
             state["trace"].tofile(f)
