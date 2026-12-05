@@ -13,10 +13,19 @@
 ;;;; keypad or a byte from the console, and while neither waits runs the desk: a clock frame (its
 ;;;; damage boxes converted to RGB565), the time once a second, then one LCD refresh if anything
 ;;;; changed.  Nothing runs while a form evaluates.
-;;;; THE KEYPAD as a Lisp calculator: digits, * = space, # = ".", left/right soft keys = ( ),
-;;;; up/down/left/right = + - * /, select = Enter, call = backspace.  The controller latches a press
-;;;; in one of four slots (INT_RAW bit n, KEY_STATUS byte n = the matrix index); the desk reads and
-;;;; clears them between frames, so no press is lost to a slow frame.
+;;;; THE KEYPAD types Lisp by T9, its dictionary the image's own symbols (COMMON-LISP's and the
+;;;; ones you define, added at each Enter), lower case.  Key 1 is punctuation and the hyphen, as on
+;;;; a phone: - + * / ' " = < > all spell 1, so MULTIPLE-VALUE-BIND and 1+ are digit strings too.
+;;;;   T9   2-9 a word, its best candidate in the line; * or right: the next, left or down: the one
+;;;;        before; 0 space; call deletes a digit (or a character)
+;;;;   abc  multi-tap, for a name the dictionary lacks: a key again is its next letter, another key
+;;;;        or right takes the letter; 1 cycles the punctuation; 0 space
+;;;;   123  digits; * space; up "."; down "-"
+;;;;   any  # the next mode; left soft key "(", right soft key ")"; select Enter
+;;;; The word being composed is in the REPL's own line: a new candidate is sent as backspaces and
+;;;; letters, which the line editor takes like any typing.  The mode and the candidate count are
+;;;; drawn beside the date.  The controller latches a press in one of four slots (INT_RAW bit n,
+;;;; KEY_STATUS byte n = the matrix index); the desk reads and clears them between frames.
 ;;;; The console is the harness's (vessel tools/nokia/modus-nokia.py, PL011-style at #x81004000:
 ;;;; the phone has none), mapped low beside the SC6531E's millisecond counter.
 ;;;; The build defines NKDESK-FONT-BYTES (95 glyphs x 8 rows, MSB leftmost).
@@ -60,12 +69,12 @@
       (multiple-value-bind (s m h d mo y dow) (decode-universal-time ut 0)
         (nkdesk-text 0 108 (format nil "~A:~A:~A" (%nkdesk-2 h) (%nkdesk-2 m) (%nkdesk-2 s))
                      #xFFFF 0 2)
-        (let ((txt (format nil "~A ~D ~A ~D"
-                           (nth dow '("Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun")) d
-                           (nth (- mo 1) '("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug"
-                                           "Sep" "Oct" "Nov" "Dec"))
-                           y)))
-          (nkdesk-text (* 4 (- 16 (length txt))) 126 txt #xC618 0)))
+        (declare (ignore y))
+        ;; the date at the left, the keypad's mode at the right (NKDESK-MODE-LINE)
+        (nkdesk-text 0 126 (format nil "~A ~D ~A" (nth dow '("Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun")) d
+                                   (nth (- mo 1) '("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug"
+                                                   "Sep" "Oct" "Nov" "Dec")))
+                     #xC618 0))
       t)))
 
 (defun nkdesk-tick ()
@@ -122,14 +131,158 @@
     #x0d #x05 #x07 #x09)
   "The TA-1423's matrix: index column * 5 + row -> fpdoom's key code (the emulator's keypad.py).")
 
-(defun %nkdesk-key-char (code)
-  (cond ((<= #x30 code #x39) code)
-        ((= code #x2a) 32) ((= code #x23) 46)              ; * space, # .
-        ((= code #x08) 40) ((= code #x09) 41)              ; soft keys ( )
-        ((= code #x04) 43) ((= code #x05) 45)              ; up +, down -
-        ((= code #x06) 42) ((= code #x07) 47)              ; left *, right /
-        ((= code #x0d) 10) ((= code #x01) 8)               ; select Enter, call backspace
-        (t nil)))
+;;; --- T9 ---------------------------------------------------------------------------------------------
+
+(defvar *t9-dict* nil "Simple-vector of (NAME . DIGITS), best first.")
+(defvar *t9-mode* 0 "0 T9, 1 abc (multi-tap), 2 123.")
+(defvar *t9-seq* "")     (defvar *t9-cands* nil) (defvar *t9-i* 0)
+(defvar *t9-shown* "")   (defvar *mt-key* nil)   (defvar *mt-i* 0)
+(defvar *t9-learn* nil "True after an Enter: learn CL-USER's new symbols at the next key.")
+
+(defparameter +t9-letters+ "22233344455566677778889999")
+(defparameter +t9-punct+ "-+*/'\"=<>.")
+(defparameter +t9-common+
+  '("defun" "let" "list" "car" "cdr" "cons" "lambda" "format" "print" "length" "mapcar" "setq"
+    "setf" "if" "when" "unless" "loop" "dotimes" "dolist" "expt" "append" "reverse" "nil" "t"
+    "quote" "function" "funcall" "apply" "first" "second" "rest" "nth" "and" "or" "not" "cond"
+    "progn" "let*" "defvar" "defparameter" "sqrt" "max" "min" "abs" "mod" "floor" "round" "string"
+    "char" "make-list" "make-array" "aref" "push" "pop" "sort" "remove" "find" "member" "assoc"
+    "eq" "eql" "equal" "zerop" "1+" "1-" "+" "-" "*" "/" "=" "<" ">" "<=" ">=" "'" "\""
+    "x" "y" "n" "i" "a" "b" "lst")
+  "Ranked first, in this order; then shorter before longer.")
+
+(defun %t9-char-digit (ch)
+  (let ((c (char-downcase ch)))
+    (cond ((char<= #\a c #\z) (char +t9-letters+ (- (char-code c) 97)))
+          ((char<= #\0 c #\9) c)
+          ((find c +t9-punct+) #\1)
+          (t nil))))
+
+(defun %t9-digits (name)
+  (let ((d (make-string (length name))))
+    (dotimes (i (length name) d)
+      (let ((x (%t9-char-digit (char name i))))
+        (unless x (return nil))
+        (setf (char d i) x)))))
+
+(defun %t9-rank (name)
+  (let ((p (position name +t9-common+ :test #'string=)))
+    (if p p (+ 1000 (length name)))))
+
+(defun t9-add-words (names)
+  "NAMES (strings) into the dictionary, kept in rank order; returns the dictionary's size."
+  (let ((new '()))
+    (dolist (n names)
+      (let* ((name (string-downcase n)) (d (%t9-digits name)))
+        (when (and d (plusp (length d))
+                   (not (find name *t9-dict* :key #'car :test #'string=))
+                   (not (find name new :key #'car :test #'string=)))
+          (push (cons name d) new))))
+    (when new
+      (setq *t9-dict* (sort (concatenate 'simple-vector *t9-dict* new) #'<
+                            :key (lambda (e) (%t9-rank (car e))))))
+    (length *t9-dict*)))
+
+(defun t9-init ()
+  (setq *t9-dict* (vector) *t9-mode* 0 *t9-seq* "" *t9-cands* nil *t9-i* 0 *t9-shown* ""
+        *mt-key* nil *mt-i* 0)
+  (let ((names (copy-list +t9-common+)))
+    (do-external-symbols (s "COMMON-LISP") (push (symbol-name s) names))
+    (t9-add-words names)))
+
+(defun t9-learn-user-symbols ()
+  "The symbols CL-USER itself holds (what the REPL has defined) into the dictionary."
+  (let ((pkg (find-package "COMMON-LISP-USER")) (names '()))
+    (do-symbols (s pkg) (when (eq (symbol-package s) pkg) (push (symbol-name s) names)))
+    (t9-add-words names)))
+
+(defun %t9-candidates (seq)
+  "Words spelt by SEQ, best first; failing any, the starts of longer ones."
+  (let ((exact '()) (longer '()) (n (length seq)))
+    (loop for e across *t9-dict*
+          do (let ((d (cdr e)))
+               (cond ((string= d seq) (push (car e) exact))
+                     ((and (> (length d) n) (string= d seq :end1 n))
+                      (let ((pre (subseq (car e) 0 n)))
+                        (unless (member pre longer :test #'string=) (push pre longer)))))))
+    (or (nreverse exact) (nreverse longer))))
+
+(defun %t9-emit (string)
+  (dotimes (i (length string))
+    (setq *nkdesk-queue* (append *nkdesk-queue* (list (char-code (char string i)))))))
+
+(defun %t9-show (new)
+  "The composed word in the line becomes NEW: backspaces over the old one, then NEW."
+  (dotimes (i (length *t9-shown*)) (setq *nkdesk-queue* (append *nkdesk-queue* (list 8))))
+  (%t9-emit new)
+  (setq *t9-shown* new))
+
+(defun %t9-commit ()
+  (setq *t9-seq* "" *t9-cands* nil *t9-i* 0 *t9-shown* "" *mt-key* nil *mt-i* 0))
+
+(defun %t9-show-candidate ()
+  (%t9-show (if *t9-cands* (nth *t9-i* *t9-cands*) *t9-seq*)))
+
+(defun %mt-letters (d)
+  (if (char= d #\1)
+      +t9-punct+
+      (let ((out '()))
+        (dotimes (i 26) (when (char= (char +t9-letters+ i) d) (push (code-char (+ 97 i)) out)))
+        (coerce (nreverse out) 'string))))
+
+(defun nkdesk-key (code)
+  "One key's effect: characters into the REPL's queue, the T9 state, the mode."
+  (when *t9-learn* (setq *t9-learn* nil) (t9-learn-user-symbols))
+  (let ((d (and (<= #x30 code #x39) (code-char code))))
+    (cond
+      ((= code #x08) (%t9-commit) (%t9-emit "("))
+      ((= code #x09) (%t9-commit) (%t9-emit ")"))
+      ((= code #x0d) (%t9-commit) (%t9-emit (string (code-char 10))) (setq *t9-learn* t))
+      ((= code #x23) (%t9-commit) (setq *t9-mode* (mod (+ *t9-mode* 1) 3)))
+      ((= code #x01)                                     ; call: delete
+       (cond ((and (= *t9-mode* 0) (plusp (length *t9-seq*)))
+              (setq *t9-seq* (subseq *t9-seq* 0 (- (length *t9-seq*) 1))
+                    *t9-cands* (and (plusp (length *t9-seq*)) (%t9-candidates *t9-seq*)) *t9-i* 0)
+              (%t9-show (if (plusp (length *t9-seq*)) (or (first *t9-cands*) *t9-seq*) ""))
+              (when (zerop (length *t9-seq*)) (%t9-commit)))
+             (t (%t9-commit) (setq *nkdesk-queue* (append *nkdesk-queue* (list 8))))))
+      ((= *t9-mode* 0)                                   ; T9
+       (cond ((and d (char/= d #\0))
+              (setq *t9-seq* (concatenate 'string *t9-seq* (string d))
+                    *t9-cands* (%t9-candidates *t9-seq*) *t9-i* 0)
+              (%t9-show-candidate))
+             ((eql d #\0) (%t9-commit) (%t9-emit " "))
+             ((and (member code '(#x2a #x07 #x04)) *t9-cands*)       ; * right up: next
+              (setq *t9-i* (mod (+ *t9-i* 1) (length *t9-cands*))) (%t9-show-candidate))
+             ((and (member code '(#x06 #x05)) *t9-cands*)            ; left down: before
+              (setq *t9-i* (mod (- *t9-i* 1) (length *t9-cands*))) (%t9-show-candidate))))
+      ((= *t9-mode* 1)                                   ; abc, multi-tap
+       (cond ((and d (char/= d #\0))
+              (if (eql d *mt-key*)
+                  (let ((letters (%mt-letters d)))
+                    (setq *mt-i* (mod (+ *mt-i* 1) (length letters)))
+                    (%t9-show (string (char letters *mt-i*))))
+                  (progn (setq *t9-shown* "" *mt-key* d *mt-i* 0)
+                         (%t9-show (string (char (%mt-letters d) 0))))))
+             ((eql d #\0) (%t9-commit) (%t9-emit " "))
+             ((member code '(#x07 #x2a)) (%t9-commit))))          ; right *: take the letter
+      (t                                                 ; 123
+       (cond (d (%t9-emit (string d)))
+             ((= code #x2a) (%t9-emit " "))
+             ((= code #x04) (%t9-emit "."))
+             ((= code #x05) (%t9-emit "-"))))))
+  (nkdesk-mode-line))
+
+(defun nkdesk-mode-line ()
+  "Beside the date: the mode, and in T9 which candidate of how many."
+  (let ((txt (case *t9-mode*
+               (0 (if *t9-cands* (format nil "T9 ~D/~D" (+ *t9-i* 1) (length *t9-cands*)) "    T9"))
+               (1 "   abc")
+               (t "   123"))))
+    (nkdesk-text (* 8 (- 16 (max 6 (length txt)))) 126
+                 (concatenate 'string (make-string (max 0 (- 6 (length txt))) :initial-element #\Space) txt)
+                 #xFFE0 0)
+    (setq *nkdesk-dirty* t)))
 
 (defun nkdesk-scan-keys ()
   "Each latched key-down, in slot order, queued as its character; every latched event cleared."
@@ -139,8 +292,8 @@
         (when (logbitp slot raw)
           (let* ((b (mem-ref (+ +nk-kpd+ #x2C slot) :u8))
                  (i (+ (* 5 (logand b 7)) (logand (ash b -4) 7)))
-                 (ch (and (< i 24) (%nkdesk-key-char (nth i +nkdesk-keymap+)))))
-            (when ch (setq *nkdesk-queue* (append *nkdesk-queue* (list ch)))))))
+                 (code (and (< i 24) (nth i +nkdesk-keymap+))))
+            (when (and code (plusp code)) (nkdesk-key code)))))
       (setf (mem-ref (+ +nk-kpd+ #x10) :u16) raw))))
 
 (defun %console-init ()
@@ -159,6 +312,8 @@
                                    :damage (lambda (x0 y0 x1 y1)
                                              (push (list x0 y0 x1 y1) *nkdesk-boxes*))))))
   (setq *nkdesk-on* t)
+  (t9-init)
+  (nkdesk-mode-line)
   (setf (mem-ref +nkdesk-on-addr+ :u16) #x5A5A)
   (nkdesk-tick)
   t)
@@ -175,7 +330,9 @@
   (loop
     (when *nkdesk-on*
       (nkdesk-scan-keys)
-      (when *nkdesk-queue* (return (pop *nkdesk-queue*))))
+      (when *nkdesk-queue*
+        (let ((c (pop *nkdesk-queue*)))
+          (return c))))
     (when (zerop (logand (mem-ref (+ +nk-sys+ #x4018) :u8) #x10))
       (let ((c (mem-ref (+ +nk-sys+ #x4000) :u8)))
         (return (if (= c 13) 10 c))))
