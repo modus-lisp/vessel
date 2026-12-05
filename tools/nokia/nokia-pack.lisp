@@ -1,4 +1,4 @@
-;;;; nokia-pack.lisp IMAGE CORE-IMAGE SYMMAP OUT [CACHE-KB [RAM-MB]] -- a PAGED Nokia 105 flash: a
+;;;; nokia-pack.lisp IMAGE CORE-IMAGE SYMMAP OUT [CACHE-KB [RAM-MB [DEMAND-KB]]] -- a PAGED Nokia 105 flash: a
 ;;;; Modus image (board nokia105) whose code stays in flash and is paged into RAM on demand.
 ;;;;
 ;;;;   sbcl --script tools/nokia/nokia-pack.lisp nokia.bin nokia-core.bin nokia.symmap flash.bin 1024 4
@@ -131,6 +131,7 @@
        (symmap (third args)) (out (fourth args))
        (cache (* 1024 (if (fifth args) (parse-integer (fifth args)) 1024)))
        (ram (* 1024 1024 (if (sixth args) (parse-integer (sixth args)) 4)))
+       (demand (* 1024 (if (seventh args) (parse-integer (seventh args)) 64)))
        (n (length full))
        (core-off (progn (assert (= (u32 full (- n 16)) #x524F434D) () "~A has no saved core" (second args))
                         (u32 full (- n 12))))
@@ -146,6 +147,22 @@
   ;; the object run and the cons run: nothing lives there) cut out, where it was in +44 / +48
   ;; (kind-byte offsets, 4 KB-aligned; the stub maps one zeroed page there); its trailer after it
   (put32 core 36 0) (put32 core 40 0)
+  ;; the LOW BLOCK's all-zero pages cut out too: the header's byte map at +64 (one a page, 1: kept)
+  ;; says which are left; the stub maps the others to its zero page, read-only, and the pager gives
+  ;; a page written there a frame of the demand pool (boot-arm32-cl.lisp DEMAND-ZERO)
+  (let* ((low-len (u32 core 28)) (npg (floor low-len 4096)) (kept '()))
+    (assert (<= (+ 64 npg) 4096))
+    (dotimes (i npg)
+      (let ((pg (subseq core (+ 4096 (* i 4096)) (+ 4096 (* (1+ i) 4096)))))
+        (if (every #'zerop pg)
+            (setf (aref core (+ 64 i)) 0)
+            (progn (setf (aref core (+ 64 i)) 1) (push pg kept)))))
+    (setq core (coerce (concatenate '(vector (unsigned-byte 8)) (subseq core 0 4096)
+                                    (apply #'concatenate '(vector (unsigned-byte 8)) (reverse kept))
+                                    (subseq core (+ 4096 low-len)))
+                       '(simple-array (unsigned-byte 8) (*))))
+    (setq core-len (length core))
+    (format t "low block: ~D of ~D pages kept~%" (length kept) npg))
   (let* ((kind-len (u32 core 24)) (kinds-at (- (length core) kind-len))
          (glo (up (floor (- (u32 core 12) #x10000000) 16) 4096))
          (ghi (* 4096 (floor (floor (- (u32 core 16) #x10000000) 16) 4096))))
@@ -196,7 +213,7 @@
                                        (length core+) #x1F00)))
         (loop for x in (list #x4741504D h code-end index-off cache head-off core-at (length core-z)
                              (length core+) ram cold-at (if cold (length cold) 0)
-                             fns-at (if fns (length fns) 0))
+                             fns-at (if fns (length fns) 0) demand)
               for i from 0 do (put32 flash (+ #x200 (* 4 i)) x))
         (replace flash head :start1 head-off)
         (dotimes (p (1+ npages)) (put32 flash (+ index-off (* 4 p)) (aref index p)))

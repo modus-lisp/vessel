@@ -51,6 +51,10 @@ def main():
     p.add_argument("--hot-order", nargs=2, metavar=("FILE", "SYMMAP"),
                    help="write the functions executed, in the order first entered (from the image's "
                         "first character), one name a line, for the build's MODUS_HOT_ORDER")
+    p.add_argument("--data-pages", action="store_true",
+                   help="at the end, the 4 KB pages of the low block (#x10000000..#x10028000) and the stack "
+                        "(#x0EF00000..#x0F000000) that hold anything non-zero (Unicorn's memory hooks see "
+                        "physical addresses, so this reads through the page tables instead)")
     p.add_argument("--linger", type=float, default=0,
                    help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
@@ -121,6 +125,7 @@ def main():
             state.pop("arm_trace")()
         if state.get("arm_hot"):
             state.pop("arm_hot")()
+
         c = word & 0xff
         sys.stdout.write(chr(c)); sys.stdout.flush()
         log.write(chr(c)); log.flush()
@@ -234,6 +239,19 @@ def main():
             machine.schedule(every, shot)
         machine.schedule(every, shot)
     machine.run()
+    if a.data_pages:
+        import arm_exc
+        def nonzero(lo, hi):
+            out = []
+            for va in range(lo, hi, 0x1000):
+                pa, fault = arm_exc.walk(uc, va)
+                if pa is not None and any(uc.mem_read(pa, 0x1000)):
+                    out.append(va)
+            return out
+        low = nonzero(0x10000000, 0x10028000)
+        st = nonzero(0x0EF00000, 0x0F000000)
+        print(f"modus-nokia: low block pages non-zero {len(low)}: {[hex(v) for v in low]}")
+        print(f"modus-nokia: stack pages non-zero {len(st)} ({len(st) * 4} KB), deepest {hex(st[0]) if st else '-'}")
     if a.hot_order:
         first, syms = state["hot"]
         order = sorted(first, key=first.get)
