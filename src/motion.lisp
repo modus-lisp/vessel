@@ -9,10 +9,12 @@
 ;;;;                                        to the screen's at the neutral pose (x right, y up, z out, as the GPU's,
 ;;;;                                        in the interface's orientation); NIL while nothing is reported
 ;;;;   (device-recenter)                    how it is held now is neutral
+;;;;   (device-heading)                     the compass: degrees clockwise from magnetic north that the device's top
+;;;;                                        points, while following; NIL where there is no magnetometer or no reading
 
 (defpackage #:kiln-motion
   (:use #:cl)
-  (:export #:device-motion #:device-attitude #:device-recenter))
+  (:export #:device-motion #:device-attitude #:device-recenter #:device-heading))
 
 (in-package #:kiln-motion)
 
@@ -69,8 +71,21 @@
           (t (unless (kiln-c:objc-send m "isDeviceMotionActive" :bool)
                (%settle-from-now)
                (kiln-c:objc-send m "setDeviceMotionUpdateInterval:" :void (/ 1d0 60))
-               (kiln-c:objc-send m "startDeviceMotionUpdatesUsingReferenceFrame:" :void 1))   ; x arbitrary, z vertical
+               ;; x toward magnetic north (4) where there is a magnetometer, for DEVICE-HEADING; else arbitrary (1).
+               ;; Either way z is vertical, and the attitude is read against the neutral pose's, so the same
+               (kiln-c:objc-send m "startDeviceMotionUpdatesUsingReferenceFrame:" :void (if (%north-p) 4 1)))
              t))))
+
+(defun %north-p ()
+  "Whether this device's motion can be referred to magnetic north (CMAttitudeReferenceFrameXMagneticNorthZVertical)."
+  (logtest 4 (kiln-c:objc-send (kiln-c:objc-class "CMMotionManager") "availableAttitudeReferenceFrames" :u64)))
+
+(defun %darwin-heading ()
+  (when (%north-p)
+    (let ((h (kiln-c:with-autorelease-pool ()
+               (let ((dm (kiln-c:objc-send (%manager) "deviceMotion" :pointer)))
+                 (if (zerop dm) -1d0 (kiln-c:objc-send dm "heading" :double))))))
+      (and (>= h 0d0) h))))
 
 (defun %darwin-attitude (out)
   (let ((now (kiln-c:with-autorelease-pool ()
@@ -117,6 +132,11 @@
       (%darwin-attitude *rotation*)
       (when (eql 1 (%call "device_attitude" (kiln-swift::%addr *rotation*)))
         *rotation*)))
+
+(defun device-heading ()
+  "The compass, while following (DEVICE-MOTION): degrees clockwise from magnetic north that the device's top points
+   (CoreMotion's heading), or NIL."
+  (and (%darwin-p) (%darwin-heading)))
 
 (defun device-recenter ()
   "How the device is held now is neutral."

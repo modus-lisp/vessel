@@ -68,7 +68,7 @@
   "A steady tone at FREQUENCY (Hz, a whole number, so SECONDS hold whole cycles and it loops cleanly), its
    harmonics at the strengths in TIMBRE."
   (let ((w (/ (* 2 pi frequency) *rate*)))
-    (%sound (* seconds *rate*)
+    (%sound (round (* seconds *rate*))                       ; a frame count, whatever SECONDS is (0.6, 1/2)
             (lambda (i) (loop for a in timbre for k from 1 sum (* a (sin (* k w i))))))))
 
 (defun pluck (frequency &key (seconds 0.25))

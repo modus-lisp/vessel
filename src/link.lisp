@@ -1,5 +1,5 @@
 ;;;; link.lisp -- a phone app and its watch app talking, from Lisp: a term sent from one arrives at the other as an
-;;;; event (WatchConnectivity: from here on the phone, darwin-c.lisp; on the watch vessel's host/watch/Link.swift).  Sent only while both apps are running and the
+;;;; event (WatchConnectivity, from here: darwin-c.lisp, on the phone and the watch).  Sent only while both apps are running and the
 ;;;; watch is near: a sensor's readings, not a store of record.  The same on the phone and the watch.
 ;;;;
 ;;;;   (link-open)                  start the link: T if this device can have one
@@ -15,15 +15,15 @@
 
 (in-package #:kiln-link)
 
-;;; ON THE PHONE, WatchConnectivity from here (darwin-c.lisp): WCSession's calls by objc_msgSend, its delegate an
+;;; ON THE PHONE AND THE WATCH, WatchConnectivity from here (darwin-c.lisp): WCSession's calls by objc_msgSend, its delegate an
 ;;; object of a class made here whose methods the host records, read each frame from swift-pump -- a message's
 ;;; bytes decoded as a term and given to ON-LINK, a change of state to ON-LINK-STATE, a reply handler answered.
-;;; Nothing native.  A Mac has no WCSession: LINK-OPEN is NIL there.  On the watch (its world has no darwin-c.lisp)
-;;; the host's link_* calls, by SWIFT-CALL, as before.
+;;; Nothing native.  A Mac has no WCSession: LINK-OPEN is NIL there.  Without darwin-c.lisp the host's link_*
+;;; calls, by SWIFT-CALL.
 
 (defun %darwin-p ()
-  "True where darwin-c.lisp was loaded first (it pushes :KILN-C): the phone, the Mac, the TV.  Elsewhere -- Windows,
-   the watch -- the code below is not even read."
+  "True where darwin-c.lisp was loaded first (it pushes :KILN-C): the phone, the watch, the Mac, the TV.  Elsewhere
+   -- Windows -- the code below is not even read."
   #+kiln-c t #-kiln-c nil)
 
 #+kiln-c
