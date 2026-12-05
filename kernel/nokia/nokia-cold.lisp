@@ -252,7 +252,15 @@
 (defun %nokia-cold-syms-cut ()
   "At the arm32 freeze, before the names table is dropped: cut the symbols only the tables hold.
    Returns how many records were sent."
-  (let ((cands nil) (tabs nil) (n 0) (g (mem-ref #x10000088 :u64)))
+  (let ((cands nil) (tabs nil) (n 0) (g (mem-ref #x10000088 :u64)) (sv (mem-ref #x10000FB0 :u64)))
+    ;; 0. the static symbol slots (a quoted symbol's, filled at its first use: 0 = empty) let
+    ;; go of the candidates, so one only code literals reached can go too; the slot fills again
+    ;; through %INTERN-SYMBOL-PKG, which finds a survivor or makes a cut one again
+    (when (simple-vector-p sv)
+      (let ((i 0) (len (length sv)))
+        (loop (when (>= i len) (return nil))
+          (when (%cold-sym-cand-p (svref sv i)) (setf (svref sv i) 0))
+          (setq i (+ i 1)))))
     ;; 1. take them out, keeping (word home-hash name table-hash flag) -- no symbol object
     ;; the packages that exist: the package-by-hash table, not LIST-ALL-PACKAGES, which makes
     ;; the deferred ones (the SB-* surfaces) -- a megabyte of core.  A package is there under
