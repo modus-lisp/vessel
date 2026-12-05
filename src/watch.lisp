@@ -23,7 +23,7 @@
   "Functions run each frame (app.lisp's): the components' event pump puts itself here.")
 
 (defvar *kiln-frame-seconds* 1/30
-  "How long a frame of the watch loop sleeps: the events wait at most this long.")
+  "How long a frame of the watch loop sleeps where there is no display refresh to wait for (%WATCH-WAIT).")
 
 (defun %watch-env (name)
   (let ((v (modus-int::%cli-getenv name))) (and v (plusp (length v)) v)))
@@ -57,4 +57,13 @@
               (format t "~&watch: ~D frames in ~D ms, hooks ~D ms (worst ~D)~%" frames (%watch-ms since) busy worst)
               (finish-output)
               (setf frames 0 busy 0 worst 0 since (get-internal-real-time)))))
-        (sleep *kiln-frame-seconds*)))))
+        (%watch-wait)))))
+
+(defun %watch-wait ()
+  "Wait for the next frame, ANSWERING UIKIT'S CALLBACKS meanwhile: the main thread waits in each one (a tap, a scroll,
+   the scene going to the background) until this thread answers, and a watch ends an app whose main thread is kept
+   waiting ten seconds.  darwin-c.lisp's WAIT-FRAME-SERVING (the display's refresh, as the phone's frame loop waits)
+   where it is loaded; else a plain sleep."
+  (let* ((s (find-symbol "*KILN-VSYNC-WAIT*" "CL-USER"))
+         (w (and s (boundp s) (symbol-value s))))
+    (if w (funcall w) (sleep *kiln-frame-seconds*))))
