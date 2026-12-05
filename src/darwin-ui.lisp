@@ -811,6 +811,9 @@
     (loop for title in titles for i from 0
           do (with-objects ((s (%string title)))
                (with-objects ((item (%new "UITabBarItem" "initWithTitle:image:tag:" s 0 i)))
+                 ;; no image: the title up into the middle, where an image and its title would sit -- else it is at
+                 ;; the bottom of the bar (iOS 26's glass one most of all) under an empty space for an image
+                 (main item "setTitlePositionAdjustment:" :void 0d0 -10d0)
                  (main items "addObject:" :void item))))
     (main v "setItems:" :void items)
     (kiln-c:objc-release items)

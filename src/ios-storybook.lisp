@@ -220,7 +220,8 @@
     (list bar readout)))
 
 (defun %story-refresh ()
-  "A list that refreshes when pulled down; the readout counts the refreshes, and the spinner stops at once."
+  "A list that refreshes when pulled down; the readout counts the refreshes, and the spinner stops a second later, as
+   after work done -- the list resting at the spinner's height meanwhile, as a refreshing one does."
   (let* ((refreshes 0)
          (readout (kiln-swift:ui-label "refreshes: 0" 24 200 230 30))
          (pull (kiln-swift:ui-button "pull" 270 196 90 36))
@@ -231,8 +232,14 @@
                          (lambda (value h)
                            (declare (ignore value h))
                            (incf refreshes)
-                           (kiln-swift:ui-set-value table 0)
-                           (kiln-swift:ui-set-text readout (format nil "refreshes: ~D" refreshes))))
+                           (kiln-swift:ui-set-text readout (format nil "refreshes: ~D" refreshes))
+                           ;; stopped at once (in the pull), the list sprang right back with the spinner still there
+                           (let ((until (+ (get-internal-real-time) internal-time-units-per-second)))
+                             (kiln-swift:add-poller
+                              (lambda ()
+                                (when (>= (get-internal-real-time) until)
+                                  (kiln-swift:ui-set-value table 0)
+                                  t))))))
     (kiln-swift:ui-on-refresh table)
     ;; a pull by hand is a drag from the top of the list; this button makes the same pull as a test does
     (kiln-swift:on-tap pull (lambda (value h) (declare (ignore value h)) (kiln-swift:ui-send-refresh table)))
@@ -301,12 +308,16 @@
     (list wheel readout choose)))
 
 (defun %story-blur ()
-  "A blur over a violet panel, with a label in the blur's content."
+  "A blur over a violet panel and the bright squares on it -- sharp above and below the blur, smeared under it (a
+   material's blur washes thin text out to nothing) -- with a label in the blur's content, which is not blurred (its
+   frame is the blur's own coordinates)."
   (let* ((panel (kiln-swift:ui-panel 24 200 350 200 #x8a2be2))
+         (under (loop for x from 44 by 80 for rgb in '(#xffd60a #x32d7ff #x30d158 #xff453a)
+                      collect (kiln-swift:ui-panel x 230 50 140 rgb)))
          (blur (kiln-swift:ui-blur 24 260 350 80))
-         (label (kiln-swift:ui-label "blurred" 40 280 200 30)))
+         (label (kiln-swift:ui-label "blurred" 16 25 200 30)))
     (kiln-swift:ui-add blur label)
-    (list panel blur label)))
+    (append (list panel) under (list blur label))))
 
 (defun %story-pan ()
   "A label to drag across: the readout shows the distance, when the drag ends."
