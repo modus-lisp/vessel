@@ -55,6 +55,8 @@
 ;; a pointer C handed over in a register: on a watch only its low half is the pointer's (AAPCS64's ILP32 leaves the
 ;; rest unspecified), so it is cut there before it is compared or followed
 (defmacro c-ptr (v) (if *ilp32* `(zext32 ,v) v))
+;; mmap's MAP_FAILED, (void *)-1, as c-mmap answers it: 32 bits of ones under ILP32
+(defmacro map-failed () (if *ilp32* #xFFFFFFFF -1))
 
 (defconst page16k #x4000)
 (defconst linux-at-fdcwd -100)
@@ -69,7 +71,7 @@
 (defimport c-lseek "_lseek" :i64)
 (defimport c-fstatat "_fstatat" :i32)
 (defimport c-fstat "_fstat" :i32)
-(defimport c-mmap "_mmap" :long)   ; :long: MAP_FAILED, (void *)-1, stays -1 on a watch (its maps lie below 2 GB)
+(defimport c-mmap "_mmap" :ptr)    ; a pointer, zero-extended: a watch maps above 2 GB (its 64 MB stacks land at 0xC0000000)
 (defimport c-munmap "_munmap" :i32)
 (defimport c-mprotect "_mprotect" :i32)
 (defimport c-mlock "_mlock" :i32)
@@ -356,7 +358,7 @@
       (let ((lo (- (+ p len) #x1000000)))
         (ccall c-munmap lo #x1000000)
         (let ((d (ccall c-mmap lo #x1000000 3 #x1012 -1 0)))     ; RW, PRIVATE|ANON|FIXED
-          (if (= d -1)
+          (if (= d (map-failed))
               (progn (say (addr s-prefix)) (say (addr s-slice)) (say (addr s-nl))
                      (ccall c-mmap lo #x1000000 7 #x1802 -1 0)    ; RWX, PRIVATE|ANON|JIT
                      len)
@@ -376,19 +378,19 @@
         (set-or f #x800)                           ; MAP_JIT
         (when (and (logtest flags #x10) (not noreplace)) (set-or f #x10)))   ; MAP_FIXED
     (let ((p (ccall c-mmap addr len prot f fd off)))
-      (when (and (/= p -1) jit)
+      (when (and (/= p (map-failed)) jit)
         (when (and noreplace (/= p addr)) (ccall c-munmap p len) (return -17))
         (let ((jl (jit-split p len)))
           (note-jit p (+ p jl))
           (jit-wp 1)                               ; running mode: executable
           (return p)))
-      (when (and (= p -1) (logtest prot 4) (logtest prot 2) (= addr 0))
+      (when (and (= p (map-failed)) (logtest prot 4) (logtest prot 2) (= addr 0))
         ;; the runtime's exec-page primitive with no JIT arena only ever holds data
         (when (= (ld64 (addr said-rwx)) 0)
           (st64 (addr said-rwx) 1)
           (say (addr s-prefix)) (say (addr s-rwx)) (say (addr s-nl)))
         (setq p (ccall c-mmap 0 len (logand prot 3) f fd off)))
-      (when (= p -1) (return (neg-errno)))
+      (when (= p (map-failed)) (return (neg-errno)))
       (when (and noreplace (/= p addr)) (ccall c-munmap p len) (return -17))
       p)))
 
@@ -1250,7 +1252,7 @@
       (let* ((stack-size #x4000000)
              (stack (ccall c-mmap 0 stack-size 3 #x1002 -1 0))     ; RW, PRIVATE|ANON
              (envc 0) (total 0) (i 0))
-        (when (= stack -1) (die (addr s-stack) (errno)))
+        (when (= stack (map-failed)) (die (addr s-stack) (errno)))
         (while (ld-ptr (+ envp (* (ptr-bytes) envc))) (setq envc (+ envc 1)))
         (while (< i (+ argc envc))
           (let ((s (if (< i argc) (ld-ptr (+ argv (* (ptr-bytes) i))) (ld-ptr (+ envp (* (ptr-bytes) (- i argc)))))))
@@ -1260,7 +1262,7 @@
                (words (+ 1 argc 1 envc 1 2))
                (sp (logand (- (+ stack stack-size) (logand (+ (* 8 words) 15) -16) 64) -16))
                (k 0) (at strs))
-          (when (= strs -1) (die (addr s-stack) (errno)))
+          (when (= strs (map-failed)) (die (addr s-stack) (errno)))
           (st64 sp argc) (setq k 1)
           (setq i 0)
           (while (< i (+ argc envc))

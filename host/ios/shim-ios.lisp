@@ -18,6 +18,11 @@
 (defstring s-enc-did-finish "c@:@@")
 (defstring s-enc-will-connect "v@:@@@")
 (defstring s-enc-open-urls "v@:@@")
+(defstring s-window "window")
+(defstring s-set-window "setWindow:")
+(defstring s-enc-window "@@:")
+(defstring s-enc-set-window "v@:@")
+(defdata g-app-window 8)                ; the app delegate's window property (UIKit's scenes leave it nil)
 (defstring s-documents-log "/Documents/modus.log")
 (defstring s-home "HOME")
 (defstring s-caches "/Library/Caches")
@@ -45,9 +50,16 @@
 
 (defun scene-open-urls (self cmd scene contexts) (keep-opened contexts) 0)
 
+;; UIApplicationDelegate's window property: a real watch's CarouselUIServices asks the app delegate for it (the
+;; Simulator does not), and an app delegate without it ends the app with "unrecognized selector"
+(defun app-window (self cmd) (ld-ptr (addr g-app-window)))
+(defun app-set-window (self cmd w) (st-ptr (addr g-app-window) w) 0)
+
 (defun make-delegates ()
   (let ((app (make-class (addr s-uiresponder) (addr s-app-delegate))))
     (add-method app (addr s-did-finish) (addr did-finish) (addr s-enc-did-finish))
+    (add-method app (addr s-window) (addr app-window) (addr s-enc-window))
+    (add-method app (addr s-set-window) (addr app-set-window) (addr s-enc-set-window))
     (callptr (ios-fn 4 (addr s-register-class-pair)) app))
   (let ((sc (make-class (addr s-uiresponder) (addr s-scene-delegate))))
     (add-method sc (addr s-will-connect) (addr scene-will-connect) (addr s-enc-will-connect))

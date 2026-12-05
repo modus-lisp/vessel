@@ -456,11 +456,13 @@
           cls))))
 
 (defun %send-super (object class selector return args)
-  (let ((sup (c-alloc 16)))
+  ;; struct objc_super { id receiver; Class super_class; }: two pointers, 4 bytes each on a watch
+  (let ((sup (c-alloc 16)) (sel (objc-sel selector)))
+    (when (%c32-p) (multiple-value-setq (args return) (%narrow object sel return args)))
     (unwind-protect
-         (progn (c-set sup 0 object)
-                (c-set sup 8 (c-call "class_getSuperclass" :pointer class))
-                (%call-main (c-symbol "objc_msgSendSuper") return (list* sup (objc-sel selector) args)))
+         (progn (c-set-ptr sup 0 object)
+                (c-set-ptr sup (c-word) (c-call "class_getSuperclass" :pointer class))
+                (%call-main (c-symbol "objc_msgSendSuper") return (list* sup sel args)))
       (c-free sup))))
 
 (defmacro objc-send-super (object class selector return &rest args)
@@ -670,7 +672,22 @@
 
 (defvar *msg-send* (make-array 2 :initial-element 0) "objc_msgSend's address, and its process")
 
+(defvar *objc-trace* (make-array 2 :initial-element 0)
+  "Whether MODUS_OBJC_TRACE is set (1 yes, 2 no, 0 not yet asked), and the process that said so: each send then
+   says its receiver and selector on stderr before it is made -- the last line before a crash names the call.")
+
+(defun %objc-trace-p ()
+  (let ((cell *objc-trace*) (here (svref *process* 0)))
+    (unless (and (plusp (svref cell 0)) (= (svref cell 1) here))
+      (let ((v (modus-int::%cli-getenv "MODUS_OBJC_TRACE")))
+        (setf (svref cell 0) (if (and v (plusp (length v))) 1 2) (svref cell 1) here)))
+    (= (svref cell 0) 1)))
+
 (defun %objc-send (object sel return args main)
+  (when (%objc-trace-p)
+    (format *error-output* "~&objc~:[~; main~] ~X ~A~%" main object
+            (c-string (c-call "sel_getName" :pointer sel)))
+    (finish-output *error-output*))
   ;; on a watch a CGFloat is a single float: the method's own encoding says which arguments are, and its result
   (when (%c32-p) (multiple-value-setq (args return) (%narrow object sel return args)))
   (if main
