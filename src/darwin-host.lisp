@@ -345,14 +345,23 @@
 (defvar *crown-handler* (make-array 1 :initial-element nil)
   "(lambda (event)): given each of a watch's wheel events (the crown turned) as the system sends it, or NIL -- a cell")
 
+(defvar *wheel-taken* (make-array 1 :initial-element nil) "T once the controller's class takes the wheel")
+
+(defun %take-wheel (class)
+  "CLASS (the root controller's) a first responder, given the crown's wheel events -- on a watch, once.  (UIResponder
+   has a _wheelChangedWithEvent: of its own, which passes the event on: ours replaces it in CLASS.)"
+  (unless (svref *wheel-taken* 0)
+    (setf (svref *wheel-taken* 0) t)
+    (kiln-c:objc-constant-methods class '(("canBecomeFirstResponder" "B@:" t)))
+    (kiln-c:objc-callback-method class "_wheelChangedWithEvent:" "v@:@"
+                                 (lambda (xs ds) (declare (ignore ds))
+                                   (let ((f (svref *crown-handler* 0))) (when f (funcall f (third xs))))
+                                   0))))
+
 (defun %controller-class ()
   (kiln-c:objc-define-class
    "ModusLispController" "UIViewController"
    (list (list "supportedInterfaceOrientations" "Q@:" (lambda (xs ds) (declare (ignore xs ds)) 26))   ; all but upside down
-         (list "_wheelChangedWithEvent:" "v@:@"
-               (lambda (xs ds) (declare (ignore ds))
-                 (let ((f (svref *crown-handler* 0))) (when f (funcall f (third xs))))
-                 0))
          (list "viewSafeAreaInsetsDidChange" "v@:"
                (lambda (xs ds) (declare (ignore ds))
                  (kiln-c:objc-send-super (first xs) (%controller-class) "viewSafeAreaInsetsDidChange" :void)
@@ -444,7 +453,7 @@
                 (m window "setRootViewController:" :void vc)
                 (m window "makeKeyAndVisible" :void)
                 (when (%watch-p)                      ; the crown's turns to the controller (*CROWN-HANDLER*)
-                  (kiln-c:objc-constant-methods (%controller-class) '(("canBecomeFirstResponder" "B@:" t)))
+                  (%take-wheel (%controller-class))   ; a watch's only: a phone's scroll views stopped scrolling with it
                   (m vc "becomeFirstResponder" :bool))
                 (setf (s%-window s) window (s%-controller s) vc (s%-view s) view (s%-layer s) layer)
                 (%raw 1052 surface (s%-base s) (s%-stride s) layer)

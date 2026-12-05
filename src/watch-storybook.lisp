@@ -1,5 +1,5 @@
-;;;; watch-storybook.lisp -- the storybook on the watch: the native components (ios-swift.lisp's, which
-;;;; vessel's host/watch/modus-watch-ui.swift makes in SwiftUI), one story at a time.  Laid out for a 46 mm
+;;;; watch-storybook.lisp -- the storybook on the watch: the native components (ios-swift.lisp's calls, which
+;;;; darwin-ui.lisp makes on watchOS's own UIKit and PepperUICore), one story at a time.  Laid out for a 46 mm
 ;;;; watch's 208 x 248 points and scaled to the screen it opens on (a 44 mm SE is 184 x 224).
 ;;;; The story's name is the title; "prev" and "next" step through them.  kiln/test/watch-sim-ui.sh taps
 ;;;; and reads them.

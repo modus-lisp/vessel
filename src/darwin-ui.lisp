@@ -1,5 +1,5 @@
-;;;; darwin-ui.lisp -- the native components (UIKit: a phone, a tablet, a TV) made from Lisp: views by objc_msgSend
-;;;; (darwin-c.lisp), in place of what was the former ModusSwift.swift, which keeps the bridge alone now.
+;;;; darwin-ui.lisp -- the native components (UIKit: a phone, a tablet, a TV, and a watch's private UIKit) made from
+;;;; Lisp: views by objc_msgSend (darwin-c.lisp), in place of the Swift components there were.
 ;;;; The calls keep their names ("ui_label_new" ...): kiln-swift's SWIFT-CALL looks here first -- as win-host.lisp
 ;;;; answers the same names on Windows.  Load it after ios-swift.lisp and darwin-c.lisp.
 ;;;;
@@ -45,8 +45,7 @@
            ,@body)))
 
 (defun %uikit-p ()
-  "Components from here: where UIKit is (a phone, a tablet, a TV) -- Swift's are gone (modus's ModusSwift.swift keeps
-   the bridge alone)."
+  "Components from here: where UIKit is (a phone, a tablet, a TV, a watch)."
   (plusp (kiln-c:objc-class "UIApplication")))
 (defun %idiom ()
   (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "UIDevice") "currentDevice" :pointer) "userInterfaceIdiom" :s64))
@@ -343,9 +342,9 @@
       (main arc "setStrokeEnd:" :void (/ value 100d0))
       (with-objects ((s (%string (princ-to-string value)))) (main number "setText:" :void s)))))
 
-;; THE WATCH'S DIGITAL CROWN (SwiftUI's digitalCrownRotation, which only Swift can attach): a scroll view, which
-;; watchOS's UIKit scrolls with the crown, with room for 101 steps; read a frame at a time, its offset is a value from
-;; 0 to 100, shown after the label (which stays where it is) and sent as a :crown event when it changes
+;; THE WATCH'S DIGITAL CROWN (SwiftUI's digitalCrownRotation): a scroll view with room for 101 steps, which the crown
+;; scrolls (%CROWN-EVENT: the root controller's wheel events, sent on); read a frame at a time, its offset is a value
+;; from 0 to 100, shown after the label (which stays where it is) and sent as a :crown event when it changes
 (defparameter *crown-step* 8d0 "points of the crown's scroll a step of its value takes")
 (defvar *crowns* (make-hash-table) "a crown's handle: (label text last-value)")
 (defvar *watch-pollers* (make-array 2 :initial-element nil) "whether the crowns' (0) and the pages' (1) poller runs")
