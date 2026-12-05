@@ -135,7 +135,7 @@
                                                                 "page:" "date:" "textViewDidChange:" "item:"
                                                                 "gesture:" "refresh:" "tile:" "color:" "key:"
                                                                 "watchMinus:" "watchPlus:" "watchAlert:" "watchClose:"
-                                                                "watchText:"))
+                                                                "watchText:" "watchBack:"))
                         '(("tabBar:didSelectItem:" . "v@:@@") ("searchBar:textDidChange:" . "v@:@@")
                           ("animationDidStop:finished:" . "v@:@c"))))))
       (setf (svref *target* 0) (kiln-c:objc-recorder cls 256))
@@ -163,6 +163,10 @@
                 ((or (string= name "watchMinus:") (string= name "watchPlus:"))
                  (deliver :step (float (%watch-step h (if (string= name "watchPlus:") 1 -1)) 1d0)))
                 ((string= name "watchText:") (%watch-quickboard h))   ; a watch's text field tapped
+                ((string= name "watchBack:")                      ; a watch's pushed page's Back (ui_nav_push_view)
+                 (main (gethash h *controllers*) "popViewControllerAnimated:" :pointer 1)
+                 (setf (gethash h *contents*) (butlast (gethash h *contents*)))
+                 (deliver :pop))
                 ((string= name "watchClose:")                    ; a watch's presented screen closed
                  (main (gethash h *controllers*) "dismissViewControllerAnimated:completion:" :void 1 0)
                  (deliver :dismiss))
@@ -380,15 +384,27 @@
   "while an event is sent on to a view: :SENT, or :BACK once it came back -- the view's handler declined it, and gave it
    to its next responder, and so up the chain to the controller again")
 
-(defvar *crown-ticker* (make-array 1 :initial-element nil) "a UISelectionFeedbackGenerator, once made (0: none here)")
+(defvar *crown-ticker* (make-array 1 :initial-element nil)
+  "what clicks: (:device . WKInterfaceDevice) a watch's, (:generator . UISelectionFeedbackGenerator) elsewhere, or :none")
 
 (defun %crown-tick ()
-  "The crown's detent felt: the click a step of a crown-turned value gives (SwiftUI's crown and slider give one)."
+  "The crown's detent felt: the click a step of a crown-turned value gives (SwiftUI's crown and slider give one).
+   WatchKit's playHaptic: on a watch -- a UISelectionFeedbackGenerator there clicked only once something else (a
+   PUICSlider) had started the haptics -- else UIKit's generator, prepared."
   (let ((cell *crown-ticker*))
     (unless (svref cell 0)
-      (setf (svref cell 0) (if (zerop (kiln-c:objc-class "UISelectionFeedbackGenerator")) 0
-                               (%new "UISelectionFeedbackGenerator"))))
-    (unless (zerop (svref cell 0)) (main (svref cell 0) "selectionChanged" :void))))
+      (kiln-c:c-library "/System/Library/Frameworks/WatchKit.framework/WatchKit")
+      (setf (svref cell 0)
+            (cond ((plusp (kiln-c:objc-class "WKInterfaceDevice"))
+                   (cons :device (main (kiln-c:objc-class "WKInterfaceDevice") "currentDevice" :retained)))
+                  ((plusp (kiln-c:objc-class "UISelectionFeedbackGenerator"))
+                   (let ((g (%new "UISelectionFeedbackGenerator"))) (main g "prepare" :void) (cons :generator g)))
+                  (t :none))))
+    (let ((ticker (svref cell 0)))
+      (when (consp ticker)
+        (if (eq (car ticker) :device)
+            (main (cdr ticker) "playHaptic:" :void 8)                      ; WKHapticTypeClick
+            (progn (main (cdr ticker) "selectionChanged" :void) (main (cdr ticker) "prepare" :void)))))))
 
 (defun %crown-turn (h v velocity)
   "A wheel event's turn (VELOCITY: -2 or 2 a detent, as a watch's crown sends them) done in Lisp, for a view whose own
@@ -1804,6 +1820,18 @@
           (with-objects ((title (%string (%text p n))) (back (%string "back")))
             (main vc "setTitle:" :void title)
             (main (main vc "navigationItem" :pointer) "setBackButtonTitle:" :void back))
+          (when (%watch-p)
+            ;; a watch's application (PUICApplication) styles its bars' buttons as PepperUICore's, which have no back
+            ;; button ("a visual style that does not support back buttons": an assertion, the app ended) -- so the
+            ;; system's is hidden, and a plain Back pops the page (%POLL's watchBack:)
+            (let ((item (main vc "navigationItem" :pointer)))
+              (main item "setHidesBackButton:" :void 1)
+              (with-objects ((label (%string "Back")))
+                (let ((button (%new "UIBarButtonItem" "initWithTitle:style:target:action:" label 0 (%target)
+                                    (kiln-c:objc-sel "watchBack:"))))
+                  (main item "setLeftBarButtonItem:" :void button)
+                  (setf (gethash button *handles*) h)
+                  (kiln-c:objc-release button)))))
           (setf (gethash h *contents*) (append (gethash h *contents*) (list content)))
           (main nav "pushViewController:animated:" :void vc 0)
           (kiln-c:objc-release vc)
