@@ -135,7 +135,7 @@
                 (append (mapcar (lambda (s) (cons s "v@:@")) '("tap:" "switch:" "slider:" "select:" "step:" "text:"
                                                                 "page:" "date:" "textViewDidChange:" "item:"
                                                                 "gesture:" "refresh:" "tile:" "color:" "key:"
-                                                                "watchSwitch:" "watchMinus:" "watchPlus:" "watchAlert:" "watchClose:"
+                                                                "watchMinus:" "watchPlus:" "watchAlert:" "watchClose:"
                                                                 "watchText:"))
                         '(("tabBar:didSelectItem:" . "v@:@@") ("searchBar:textDidChange:" . "v@:@@")
                           ("animationDidStop:finished:" . "v@:@c"))))))
@@ -167,11 +167,6 @@
                 ((string= name "watchClose:")                    ; a watch's presented screen closed
                  (main (gethash h *controllers*) "dismissViewControllerAnimated:completion:" :void 1 0)
                  (deliver :dismiss))
-                ((string= name "watchSwitch:")
-                 (let ((state (second (third (gethash h *views*)))))
-                   (setf (svref state 0) (- 1 (svref state 0)))
-                   (%watch-switch-show h)
-                   (deliver :switch (svref state 0))))
                 ((string= name "slider:") (deliver :slider (float (kiln-c:objc-send sender "value" :float) 1d0)))
                 ((string= name "select:") (deliver :select (kiln-c:objc-send sender "selectedSegmentIndex" :s64)))
                 ((string= name "step:") (deliver :step (kiln-c:objc-send sender "value" :double)))
@@ -242,35 +237,12 @@
     (declare (ignore fx fy))
     (%frame v x y w h)))
 
-;; A WATCH'S SWITCH: watchOS's UIKit has no UISwitch look ("Nil UISwitch visual element"), so a button drawn as one --
-;; a pill, green when on, its knob at the end it is set to -- that flips when tapped and says so as a :switch event
-(defun %watch-switch-show (h)
-  (destructuring-bind (knob state) (third (gethash h *views*))
-    (let ((v (%view h)) (on (plusp (svref state 0))))
-      (with-objects ((c (if on
-                            (main (kiln-c:objc-class "UIColor") "systemGreenColor" :retained)
-                            (main (kiln-c:objc-class "UIColor") "colorWithWhite:alpha:" :retained 1d0 0.25d0))))
-        (main v "setBackgroundColor:" :void c))
-      (%frame knob (if on 22 2) 2 27 27))))
-
-(defun %watch-switch (on x y)
-  (let ((v (%new "UIButton" "initWithFrame:" (float x 1d0) (float y 1d0) 51d0 31d0))
-        (knob (%new "UIView" "initWithFrame:" 2d0 2d0 27d0 27d0)))
-    (main (main v "layer" :pointer) "setCornerRadius:" :void 15.5d0)
-    (main (main knob "layer" :pointer) "setCornerRadius:" :void 13.5d0)
-    (with-objects ((white (%white))) (main knob "setBackgroundColor:" :void white))
-    (main knob "setUserInteractionEnabled:" :void 0)
-    (main v "addSubview:" :void knob)
-    (%on v "watchSwitch:" +touch-up-inside+)
-    (let ((h (%adopt v :watch-switch (list knob (vector (if (zerop on) 0 1))))))
-      (%watch-switch-show h)
-      h)))
-
+;; A WATCH'S SWITCH: PepperUICore's PUICSwitch, a UISwitch (SwiftUI's Toggle there), 36 x 22; watchOS's UIKit
+;; has no look for a plain UISwitch ("Nil UISwitch visual element")
 (defui "ui_switch_new" (on x y)
   (cond ((%tv-p) 0)
-        ((%watch-p) (%watch-switch on x y))
         (t
-      (let ((v (%new "UISwitch")))
+      (let ((v (%new (if (%watch-p) "PUICSwitch" "UISwitch"))))
         (%at v x y)
         (main v "setOn:" :void (if (zerop on) 0 1))
         (%on v "switch:" +value-changed+)
@@ -389,20 +361,70 @@
     (with-objects ((s (%string (format nil "~a ~d" text value)))) (main label "setText:" :void s))
     (setf (third (gethash h *crowns*)) value)))
 
-(defvar *crown-takers* (make-array 1 :initial-element nil)
-  "views to make the crown's first responder (becomeFirstResponder) once they are in a window: a crown, a slider")
+;; the views that take the crown (a crown's, a slider), by handle, the latest first: the first still in a window is
+;; sent each of the crown's wheel events (KILN-HOST::*CROWN-HANDLER*), to its own PepperUICore handler -- a PUICSlider's
+;; steps its value, a UIScrollView's scrolls it
+(defvar *crown-takers* (make-array 1 :initial-element nil) "handles of the views that take the crown, latest first")
+(defvar *crown-log* nil "T: each crown event said on stdout (a watch's Documents/modus.log)")
 
-(defun %take-crown (v)
-  (push v (svref *crown-takers* 0))
-  (%start-poller 0 '%crown-poll))
+(defun %take-crown (h)
+  (push h (svref *crown-takers* 0))
+  (setf (svref kiln-host::*crown-handler* 0) '%crown-event))
+
+(defun %crown-target ()
+  (setf (svref *crown-takers* 0) (remove-if-not #'%view (svref *crown-takers* 0)))      ; removed ones forgotten
+  (dolist (h (svref *crown-takers* 0))
+    (let ((v (%view h)))
+      (unless (zerop (main v "window" :pointer)) (return (values v h))))))
+
+(defvar *crown-sending* (make-array 1 :initial-element nil)
+  "while an event is sent on to a view: :SENT, or :BACK once it came back -- the view's handler declined it, and gave it
+   to its next responder, and so up the chain to the controller again")
+
+(defvar *crown-ticker* (make-array 1 :initial-element nil) "a UISelectionFeedbackGenerator, once made (0: none here)")
+
+(defun %crown-tick ()
+  "The crown's detent felt: the click a step of a crown-turned value gives (SwiftUI's crown and slider give one)."
+  (let ((cell *crown-ticker*))
+    (unless (svref cell 0)
+      (setf (svref cell 0) (if (zerop (kiln-c:objc-class "UISelectionFeedbackGenerator")) 0
+                               (%new "UISelectionFeedbackGenerator"))))
+    (unless (zerop (svref cell 0)) (main (svref cell 0) "selectionChanged" :void))))
+
+(defun %crown-turn (h v velocity)
+  "A wheel event's turn (VELOCITY: -2 or 2 a detent, as a watch's crown sends them) done in Lisp, for a view whose own
+   handler declines it: a crown's scroll view scrolled, a slider stepped."
+  (case (%kind h)
+    (:crown (multiple-value-bind (ox oy) (main v "contentOffset" :doubles)
+              (multiple-value-bind (cw ch) (main v "contentSize" :doubles)
+                (declare (ignore cw))
+                (multiple-value-bind (bx by bw bh) (main v "bounds" :doubles)
+                  (declare (ignore bx by bw))
+                  (main v "setContentOffset:" :void ox
+                        (max 0d0 (min (- ch bh) (- oy (* velocity (/ *crown-step* 2))))))))))
+    (:slider (let ((value (main v "value" :double)))
+               (main v "setValue:" :void (float (max 0d0 (min 100d0 (- value (* velocity 5)))) 1.0))
+               (unless (= value (main v "value" :double))
+                 (%crown-tick)
+                 (kiln-swift::%deliver :slider h (main v "value" :double)))))))
+
+(defun %crown-event (event)
+  (let ((cell *crown-sending*))
+    (if (svref cell 0)
+        (setf (svref cell 0) :back)                     ; back up the responder chain: declined, done below
+        (multiple-value-bind (v h) (%crown-target)
+          (when *crown-log*
+            (format t "~&crown event ~a velocity ~a~%" (and v (kiln-c:c-string (kiln-c:c-call "object_getClassName" :pointer v)))
+                    (main event "_wheelVelocity" :double))
+            (finish-output))
+          (when v
+            (setf (svref cell 0) :sent)
+            (unwind-protect (main v "_wheelChangedWithEvent:" :void event)
+              (let ((back (eq (svref cell 0) :back)))
+                (setf (svref cell 0) nil)
+                (when (and back h) (%crown-turn h v (main event "_wheelVelocity" :double))))))))))
 
 (defun %crown-poll ()
-  ;; watchOS turns the first responder's crown sequencer (PepperUICore's, on a UIScrollView or a PUICSlider): one
-  ;; that is not first responder never sees the crown
-  (when (svref *crown-takers* 0)
-    (setf (svref *crown-takers* 0)
-          (remove-if (lambda (v) (unless (zerop (main v "window" :pointer)) (main v "becomeFirstResponder" :bool) t))
-                     (svref *crown-takers* 0))))
   (maphash (lambda (h c)
              (let ((v (%view h)))
                (if (null v)
@@ -414,6 +436,7 @@
                      (%frame (first c) 0 oy bw bh))                  ; the label stays in view
                    (let ((value (max 0 (min 100 (round oy *crown-step*)))))
                      (unless (eql value (third c))
+                       (when (third c) (%crown-tick))                 ; a step turned (not the first showing)
                        (%crown-show h value)
                        (kiln-swift::%deliver :crown h (float value 1d0))))))))
            *crowns*))
@@ -425,12 +448,13 @@
     (main v "setContentSize:" :void w (+ h (* 100 *crown-step*)))
     (main v "setShowsVerticalScrollIndicator:" :void 0)
     (main v "addSubview:" :void label)
-    (when (kiln-c:objc-send v "respondsToSelector:" :bool (kiln-c:objc-sel "puic_hookCrownSequencer"))
-      (main v "puic_hookCrownSequencer" :void))
+    (when (kiln-c:objc-send v "respondsToSelector:" :bool (kiln-c:objc-sel "puic_crownInputSequencer"))
+      (main v "puic_crownInputSequencer" :pointer))                  ; made now: its wheel events turn it (%CROWN-EVENT)
     (let ((handle (%adopt v :crown)))
       (setf (gethash handle *crowns*) (list label (%text p n) nil))
       (%crown-show handle 0)
-      (%take-crown v)
+      (%start-poller 0 '%crown-poll)
+      (%take-crown handle)
       handle)))
 
 ;; A WATCH'S SLIDER: PepperUICore's PUICSlider, a UISlider, which is SwiftUI's Slider there: a "-" and a "+" at its
@@ -444,8 +468,9 @@
     (main v "setNumberOfSteps:" :void 10)
     (main v "setValue:" :void (float value 1.0))
     (%on v "slider:" +value-changed+)
-    (%take-crown v)
-    (%adopt v :slider)))
+    (let ((handle (%adopt v :slider)))
+      (%take-crown handle)
+      handle)))
 
 ;; A WATCH'S TEXT: there is no keyboard in a watch's view; a tap on a field presents the system's quickboard
 ;; (PepperUICore's PUICQuickboardController: dictation, scribble, the keyboard where there is one), the field's text
@@ -648,7 +673,9 @@
         (unless (or (zerop p) (zerop c))
           (case (and (%mine-p parent) (%kind parent))
             (:scroll (main (third (gethash parent *views*)) "addArrangedSubview:" :void c))
-            (:stack (main p "addArrangedSubview:" :void c))
+            ;; laid out now: else the child, made where it was first put (the root's top left), is moved into place
+            ;; at the next layout -- inside whatever animation is running then, as a flight across the screen
+            (:stack (main p "addArrangedSubview:" :void c) (main p "layoutIfNeeded" :void))
             (:blur (main (main p "contentView" :pointer) "addSubview:" :void c))
             (t (main p "addSubview:" :void c))))
         0)))
@@ -674,8 +701,6 @@
           (:watch-stepper (setf (svref (first (third (gethash h *views*))) 0) (max 0 (min 100 (round value)))))
           (:spinner (main v (if (zerop value) "stopAnimating" "startAnimating") :void))
           (:switch (main v "setOn:" :void (if (zerop value) 0 1)))
-          (:watch-switch (setf (svref (second (third (gethash h *views*))) 0) (if (zerop value) 0 1))
-                         (%watch-switch-show h))
           (:slider (main v "setValue:" :void (float value 1.0)))
           (:stepper (main v "setValue:" :void (float value 1d0)))
           (:page (main v "setCurrentPage:" :void value))
@@ -704,8 +729,8 @@
 (defui "ui_set_frame" (h x y w hh)
   (let ((v (%swift-view h)))                          ; Lisp's, a GPU view, or Swift's (a camera's preview)
     (unless (or (null v) (zerop v))
-      (if (and (%mine-p h) (eq (%kind h) :watch-switch))
-          (%frame v x y 51 31)                          ; its own size, as a UISwitch keeps whatever frame it is given
+      (if (and (%mine-p h) (eq (%kind h) :switch) (%watch-p))
+          (%frame v x y 36 22)                          ; its own size, as a phone's UISwitch keeps whatever it is given
           (%frame v x y w hh)))
     0))
 

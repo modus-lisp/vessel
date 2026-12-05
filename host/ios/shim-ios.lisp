@@ -5,6 +5,10 @@
 (defstring s-uikit "/System/Library/Frameworks/UIKit.framework/UIKit")
 ;; a watch's scene comes described by CarouselUIServices' classes, which WatchKit's apps load: here the host does
 (defstring s-carousel-ui "/System/Library/PrivateFrameworks/CarouselUIServices.framework/CarouselUIServices")
+(defstring s-pepper-ui "/System/Library/PrivateFrameworks/PepperUICore.framework/PepperUICore")
+;; a watch app's application is PepperUICore's (WatchKit's SPApplication is one): it is what takes the Digital Crown's
+;; events to the first responder -- a plain UIApplication's scroll views cannot take the crown, nor become first responder
+(defstring s-puic-application "PUICApplication")
 (defstring s-ui-application-main "UIApplicationMain")
 (defstring s-uiresponder "UIResponder")
 (defstring s-app-delegate "ModusAppDelegate")
@@ -111,7 +115,9 @@
 ;; UIKit's own frameworks, before the delegates are made
 (defun ui-frameworks ()
   (when (= (ccall c-dlopen (addr s-uikit) 1) 0) (say (addr s-no-ui)) (ccall c-exit 1))
-  (when (= watch 1) (ccall c-dlopen (addr s-carousel-ui) 1)))
+  (when (= watch 1)
+    (ccall c-dlopen (addr s-carousel-ui) 1)
+    (ccall c-dlopen (addr s-pepper-ui) 1)))
 
 (defun main (argc argv envp apple)
   (when (= tv 1)
@@ -122,6 +128,7 @@
     (st64 (addr no-fatal-signals) 1))
   (log-to-documents)
   (launch argc argv envp)
-  (callptr (ios-fn 11 (addr s-ui-application-main)) (ld64 (addr g-argc)) (ld64 (addr g-argv)) 0
-           (callptr (ios-fn 12 (addr s-cfstring-create)) 0 (addr s-app-delegate) #x08000100))
+  (callptr (ios-fn 11 (addr s-ui-application-main)) (ld64 (addr g-argc)) (ld64 (addr g-argv))
+           (if (= watch 1) (cfstr (addr s-puic-application)) 0)
+           (cfstr (addr s-app-delegate)))
   (ccall c-exit 0))

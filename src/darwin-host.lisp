@@ -338,10 +338,21 @@
             0)
           :once t)))))
 
+;; THE DIGITAL CROWN: watchOS sends its turns, as UIKit's wheel events, to the first responder -- which WatchKit's apps
+;; make their root view controller (SPHostingViewController, as the window becomes key), and so do we, on a watch.  An
+;; event is the system's only while it is being sent (read later, it is freed), so the controller's method is
+;; answered synchronously, by *CROWN-HANDLER*.
+(defvar *crown-handler* (make-array 1 :initial-element nil)
+  "(lambda (event)): given each of a watch's wheel events (the crown turned) as the system sends it, or NIL -- a cell")
+
 (defun %controller-class ()
   (kiln-c:objc-define-class
    "ModusLispController" "UIViewController"
    (list (list "supportedInterfaceOrientations" "Q@:" (lambda (xs ds) (declare (ignore xs ds)) 26))   ; all but upside down
+         (list "_wheelChangedWithEvent:" "v@:@"
+               (lambda (xs ds) (declare (ignore ds))
+                 (let ((f (svref *crown-handler* 0))) (when f (funcall f (third xs))))
+                 0))
          (list "viewSafeAreaInsetsDidChange" "v@:"
                (lambda (xs ds) (declare (ignore ds))
                  (kiln-c:objc-send-super (first xs) (%controller-class) "viewSafeAreaInsetsDidChange" :void)
@@ -432,6 +443,9 @@
                 (m vc "setView:" :void view)
                 (m window "setRootViewController:" :void vc)
                 (m window "makeKeyAndVisible" :void)
+                (when (%watch-p)                      ; the crown's turns to the controller (*CROWN-HANDLER*)
+                  (kiln-c:objc-constant-methods (%controller-class) '(("canBecomeFirstResponder" "B@:" t)))
+                  (m vc "becomeFirstResponder" :bool))
                 (setf (s%-window s) window (s%-controller s) vc (s%-view s) view (s%-layer s) layer)
                 (%raw 1052 surface (s%-base s) (s%-stride s) layer)
                 (%raw 1053 w h)
