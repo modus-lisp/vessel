@@ -20,6 +20,8 @@
 ;;;;   ..      the streams, Spreadtrum-variant LZMA (sprd-lzma.lisp), each 8 KB raw
 ;;;;   ..      the core and its trailer ("MCOR", H, its length, 0), one stream; its header's
 ;;;;           boot-only code fields zeroed (that code is not in RAM to give to the heap)
+;;;;   ..      COLD NAMES: IMAGE.cold, when the build wrote it, as is (512-byte pages read in place:
+;;;;           vessel kernel/nokia/nokia-cold.lisp); the descriptor's +#x28 / +#x2C say where
 
 (defvar cl-user::*sprd-lzma-library* t)
 (load (merge-pathnames "sprd-lzma.lisp" *load-truename*))
@@ -137,7 +139,11 @@
               (let ((z (sprd-lzma:sprd-lzma-compress raw :dict +page+)))
                 (push z streams) (incf pos (length z)))))))
     (setf (aref index npages) pos)
-    (let* ((core-at (up pos 16)) (total (+ core-at (length core-z))))
+    (let* ((core-at (up pos 16))
+           (cold (let ((cf (concatenate 'string (first args) ".cold")))
+                   (and (probe-file cf) (read-octets cf))))
+           (cold-at (if cold (up (+ core-at (length core-z)) 512) 0))
+           (total (if cold (+ cold-at (length cold)) (+ core-at (length core-z)))))
       (when (> total +flash-bytes+)
         (error "the flash would be ~D bytes: more than the phone's ~D" total +flash-bytes+))
       (let ((flash (make-array total :element-type '(unsigned-byte 8) :initial-element #xFF)))
@@ -146,14 +152,16 @@
                                        (+ #x10000000 core-at) (+ +ram+ #x10000 h) (length core-z)
                                        (length core+) #x1F00)))
         (loop for x in (list #x4741504D h code-end index-off cache head-off core-at (length core-z)
-                             (length core+) ram)
+                             (length core+) ram cold-at (if cold (length cold) 0))
               for i from 0 do (put32 flash (+ #x200 (* 4 i)) x))
         (replace flash head :start1 head-off)
         (dotimes (p (1+ npages)) (put32 flash (+ index-off (* 4 p)) (aref index p)))
         (let ((at streams-off)) (dolist (z (nreverse streams)) (replace flash z :start1 at) (incf at (length z))))
         (replace flash core-z :start1 core-at)
+        (when cold (replace flash cold :start1 cold-at))
         (with-open-file (o out :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
           (write-sequence flash o))
-        (format t "~A: ~D bytes of ~D (~,1F%): head ~D, ~D pages of 8 KB (~D absent), streams ~D, core ~D -> ~D; cache ~D KB, RAM ~D MB~%"
+        (format t "~A: ~D bytes of ~D (~,1F%): head ~D, ~D pages of 8 KB (~D absent), streams ~D, core ~D -> ~D, cold names ~D; cache ~D KB, RAM ~D MB~%"
                 out total +flash-bytes+ (/ (* 100.0 total) +flash-bytes+) h npages absent
-                (- pos streams-off) (length core+) (length core-z) (floor cache 1024) (floor ram (* 1024 1024)))))))
+                (- pos streams-off) (length core+) (length core-z) (if cold (length cold) 0)
+                (floor cache 1024) (floor ram (* 1024 1024)))))))
