@@ -48,6 +48,9 @@ def main():
                         "page numbers) to FILE, from the image's first character -- for paging simulations")
     p.add_argument("--block-stats", action="store_true",
                    help="count every executed block and its bytes (instructions = bytes / 4): slow")
+    p.add_argument("--hot-order", nargs=2, metavar=("FILE", "SYMMAP"),
+                   help="write the functions executed, in the order first entered (from the image's "
+                        "first character), one name a line, for the build's MODUS_HOT_ORDER")
     p.add_argument("--linger", type=float, default=0,
                    help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
@@ -116,6 +119,8 @@ def main():
             state.pop("arm")()
         if state.get("arm_trace"):
             state.pop("arm_trace")()
+        if state.get("arm_hot"):
+            state.pop("arm_hot")()
         c = word & 0xff
         sys.stdout.write(chr(c)); sys.stdout.flush()
         log.write(chr(c)); log.flush()
@@ -201,6 +206,25 @@ def main():
             bs["n"] += 1; bs["bytes"] += size
         uc.hook_add(unicorn.UC_HOOK_BLOCK, on_any)
         state["bs"] = bs
+    if a.hot_order:
+        import unicorn, bisect
+        syms = []
+        for line in open(a.hot_order[1]):
+            if line.startswith("#"):
+                continue
+            va, size, _off, name = line.rstrip("\n").split("\t")
+            syms.append((int(va, 16), int(size), name))
+        syms.sort()
+        starts = [x[0] for x in syms]
+        first = {}
+        def on_hblock(uc_, addr, size, _):
+            i = bisect.bisect_right(starts, addr) - 1
+            if i >= 0 and addr < syms[i][0] + syms[i][1] and i not in first:
+                first[i] = len(first)
+        def arm_hot():
+            uc.hook_add(unicorn.UC_HOOK_BLOCK, on_hblock, begin=0x10000, end=0x10000 + (64 << 20))
+        state["arm_hot"] = arm_hot
+        state["hot"] = (first, syms)
     if a.frames > 0:
         (out / "frames").mkdir(exist_ok=True)
         every = int(a.frames * BLOCKS_PER_S)
@@ -210,6 +234,14 @@ def main():
             machine.schedule(every, shot)
         machine.schedule(every, shot)
     machine.run()
+    if a.hot_order:
+        first, syms = state["hot"]
+        order = sorted(first, key=first.get)
+        with open(a.hot_order[0], "w") as f:
+            for i in order:
+                f.write(syms[i][2] + "\n")
+        print(f"modus-nokia: {len(order)} functions entered, {sum(syms[i][1] for i in order)} bytes "
+              f"-> {a.hot_order[0]}")
     if a.block_stats:
         bs = state["bs"]; ms = machine.nblocks / emu.BLOCKS_PER_MS
         print(f"modus-nokia: {bs['n']} blocks, {bs['bytes'] // 4} instructions "
