@@ -4,9 +4,13 @@
 ;;;; pre-stub copies IMAGE (placed at ROM offset #x1000) to RAM #xC0010000 -- where QEMU's -kernel
 ;;;; would have put it, relative to the RAM base -- and jumps there with r0-r2 = 0: no ATAGs, the
 ;;;; build names the RAM (MODUS_ARM32_RAM_MB).  Hand-encoded ARM; nothing here needs an assembler.
+;;;; It first clears the desk's "on" word (psion-desk.lisp's +PSDESK-ON-ADDR+, VA #x0E041000 = PA
+;;;; #xC1F41000): the 5mx's RAM outlives a reset (and MAME's nvram restores it), so a word left by the
+;;;; last run would send boot's first characters to panels that do not exist yet.
 
 (defconstant +img-rom+ #x1000)
 (defconstant +dest+ #xC0010000)
+(defconstant +desk-on-pa+ #xC1F41000)
 
 (defun le32 (w) (loop for i below 4 collect (ldb (byte 8 (* 8 i)) w)))
 
@@ -15,13 +19,14 @@
               (let ((v (make-array (file-length s) :element-type '(unsigned-byte 8))))
                 (read-sequence v s) v)))
        (len (* 4 (ceiling (length img) 4)))
-       (lits (list +img-rom+ +dest+ (+ +img-rom+ len) +dest+))
+       (lits (list +img-rom+ +dest+ (+ +img-rom+ len) +dest+ +desk-on-pa+))
        ;; (:lit REG K) = LDR REG, [pc, #pool+4K]; (:blo N) = BLO to word N
-       (code '((:lit 0 0) (:lit 1 1) (:lit 3 2)
+       (code '((:lit 0 4) #xE3A01000 #xE5801000   ; the desk's on word := 0
+               (:lit 0 0) (:lit 1 1) (:lit 3 2)
                #xE4904004              ; loop: LDR r4, [r0], #4
                #xE4814004              ;       STR r4, [r1], #4
                #xE1500003              ;       CMP r0, r3
-               (:blo 3)
+               (:blo 6)
                #xE3A00000 #xE3A01000 #xE3A02000   ; MOV r0/r1/r2, #0
                (:lit 15 3)))           ; LDR pc, =DEST
        (pool (* 4 (length code)))

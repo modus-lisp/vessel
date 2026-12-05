@@ -19,8 +19,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 : "${PSION_MAME:?set PSION_MAME to a MAME binary with the psion drivers}"
 : "${PSION_ROMS:?set PSION_ROMS to a rompath with psion5mxp/}"
 mkdir -p "$OUT-snap"
+# nvram: none read or written (MAME would save the 5mx's RAM in the working directory and restore it
+# into the next boot); cfg likewise kept out of the working directory
+rm -rf "$OUT-nvram" "$OUT-cfg"
 export PSION_TOOLS=$HERE PSION_OUT=$OUT.console PSION_STAMPS=$OUT.stamps PSION_FORMS=$FORMS
 export PSION_PCLOG=$OUT.pc PSION_FAULTLOG=$OUT.fault
 exec "$PSION_MAME" psion5mxp -rompath "$PSION_ROMS" -quik "$ROM" \
   -autoboot_script "$HERE/${PSION_WATCH:-psion-console.lua}" -snapshot_directory "$OUT-snap" \
+  -nvram_directory "$OUT-nvram" -nonvram_save -cfg_directory "$OUT-cfg" \
   -video none -sound none -seconds_to_run "$SECS" -nothrottle -skip_gameinfo

@@ -5,7 +5,8 @@
 -- answer and the next prompt, MAME exits.
 -- After the forms (env, all optional):
 --   PSION_TYPE    a file whose lines are TYPED on the 5mx's own keyboard (ioport fields, each key held
---                 PSION_KEY_HOLD s, default 0.15, then PSION_KEY_GAP s up, 0.10), one line a prompt,
+--                 until echoed and PSION_KEY_HOLD s, default 0.15, then up for PSION_KEY_GAP s, 0.10,
+--                 and two keyboard scans -- port A reads -- so a repeated key is seen), a line a prompt,
 --                 PSION_TYPE_PAUSE s (1.5) after each prompt; PSION_TYPER (default psion-typer-5mx.json here: char -> col, bit,
 --                 layer 0 plain / 1 Shift / 2 Fn, JSON as gen'd from MAME's matrix)
 --   PSION_FRAMES  a screenshot every so many emulated seconds (0.1 = a 10 fps video) until exit
@@ -21,6 +22,8 @@ psion_line = ""
 stamps = os.getenv("PSION_STAMPS") and io.open(os.getenv("PSION_STAMPS"), "w")
 local space = manager.machine.devices[":maincpu"].spaces["program"]
 local prompt_seen = false
+psion_tx_count = 0
+psion_scan_reads = 0     -- reads of port A (the keyboard's rows): 8 a scan of the desk's
 
 -- the keyboard typer
 local typer = {}
@@ -50,26 +53,19 @@ local function after_forms()
   local gap = tonumber(os.getenv("PSION_KEY_GAP") or "0.10")
   local pause = tonumber(os.getenv("PSION_TYPE_PAUSE") or "1.5")
   local next_shot, t_end = now(), nil
-  local li, events, ei, wait_until = 0, {}, 1, now() + pause
+  local li, keys, ki, wait_until = 0, {}, 1, now() + pause
+  local held, held_t, held_tx, next_t, up_reads = nil, 0, 0, 0, 0
   local waiting_prompt = false
   local function plan_line(l)
-    events, ei = {}, 1
+    keys, ki = {}, 1
     prompt_seen = false
-    local t = now()
-    local function press(c, b, layer)
-      local mod = (layer == 1 and {7, 6}) or (layer == 2 and {5, 6}) or nil
-      if mod then events[#events + 1] = {t, mod[1], mod[2], true}; t = t + 0.03 end
-      events[#events + 1] = {t, c, b, true}
-      events[#events + 1] = {t + hold, c, b, false}
-      if mod then events[#events + 1] = {t + hold + 0.02, mod[1], mod[2], false} end
-      t = t + hold + gap + (mod and 0.03 or 0)
-    end
     for i = 1, #l do
       local k = typer[l:byte(i)]
-      if k then press(k[1], k[2], k[3]) else out:write("\n[psion-console: no key for " .. l:sub(i, i) .. "]\n") end
+      if k then keys[#keys + 1] = k else out:write("\n[psion-console: no key for " .. l:sub(i, i) .. "]\n") end
     end
-    press(3, 0, 0)                          -- Enter
+    keys[#keys + 1] = {3, 0, 0}                     -- Enter
   end
+  local function mod_of(k) return (k[3] == 1 and {7, 6}) or (k[3] == 2 and {5, 6}) or nil end
   psion_after = emu.register_periodic(function()
     local t = now()
     if frames > 0 and t >= next_shot then manager.machine.video:snapshot(); next_shot = next_shot + frames
@@ -78,11 +74,23 @@ local function after_forms()
       if t >= t_end then manager.machine:exit() end
       return
     end
-    if ei <= #events then
-      while ei <= #events and t >= events[ei][1] do
-        local e = events[ei]; key(e[2], e[3], e[4]); ei = ei + 1
+    if held then
+      -- a key stays down until the REPL has echoed it (a scan can be late: a collection, the
+      -- once-a-second redraw), and at least HOLD
+      if psion_tx_count > held_tx and t >= held_t + hold then
+        key(held[1], held[2], false)
+        local m = mod_of(held); if m then key(m[1], m[2], false) end
+        held, next_t, up_reads = nil, t + gap, psion_scan_reads
+        if ki > #keys then waiting_prompt = true end
       end
-      if ei > #events then waiting_prompt = true end
+    elseif ki <= #keys then
+      -- and up until two whole scans have seen it up, so a repeated key makes a new edge
+      if t >= next_t and psion_scan_reads >= up_reads + 16 then
+        local k = keys[ki]; ki = ki + 1
+        local m = mod_of(k); if m then key(m[1], m[2], true) end
+        key(k[1], k[2], true)
+        held, held_t, held_tx = k, t, psion_tx_count
+      end
     elseif waiting_prompt then
       if prompt_seen then waiting_prompt = false; wait_until = t + pause end
     elseif t >= wait_until then
@@ -103,6 +111,7 @@ local function feed()
 end
 psion_tx = space:install_write_tap(0x80000600, 0x80000603, "psion-tx", function(offset, data, mask)
   local c = data & 0xff
+  psion_tx_count = psion_tx_count + 1
   out:write(string.char(c)); out:flush()
   if c == 10 and psion_line:sub(1, 6) == "clock:" then
     manager.machine.video:snapshot()
@@ -124,6 +133,10 @@ psion_tx = space:install_write_tap(0x80000600, 0x80000603, "psion-tx", function(
   elseif c ~= 10 then psion_line = psion_line .. string.char(c) end
   tail = (tail .. string.char(c)):sub(-2)
   if tail == "> " and #inq == 0 then feed() end
+  return data
+end)
+psion_pa = space:install_read_tap(0x80000e00, 0x80000e03, "psion-pa", function(offset, data, mask)
+  psion_scan_reads = psion_scan_reads + 1
   return data
 end)
 psion_rx = space:install_read_tap(0x80000600, 0x80000603, "psion-rx", function(offset, data, mask)
