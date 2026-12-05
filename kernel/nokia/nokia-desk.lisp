@@ -13,8 +13,9 @@
 ;;;; keypad or a byte from the console, and while neither waits runs the desk: a clock frame (its
 ;;;; damage boxes converted to RGB565), the time once a second, then one LCD refresh if anything
 ;;;; changed.  Nothing runs while a form evaluates.
-;;;; THE KEYPAD types Lisp by T9, its dictionary COMMON-LISP's external symbols (NKDESK-CL-WORDS,
-;;;; written by the build) and every word you spell in abc mode, lower case.  Key 1 is punctuation and the hyphen, as on
+;;;; THE KEYPAD types Lisp by T9, its dictionary COMMON-LISP's external symbols ranked
+;;;; (NKDESK-T9-TEXT, written by the build from +T9-COMMON+ and the host's COMMON-LISP: a constant
+;;;; kept with the code, so it costs the heap nothing) and every word you spell in abc mode.  Key 1 is punctuation and the hyphen, as on
 ;;;; a phone: - + * / ' " = < > all spell 1, so MULTIPLE-VALUE-BIND and 1+ are digit strings too.
 ;;;;   T9   2-9 a word, its best candidate in the line; * or right: the next, left or down: the one
 ;;;;        before; 0 space; call deletes a digit (or a character)
@@ -133,7 +134,6 @@
 
 ;;; --- T9 ---------------------------------------------------------------------------------------------
 
-(defvar *t9-dict* nil "Simple-vector of (NAME . DIGITS), best first.")
 (defvar *t9-mode* 0 "0 T9, 1 abc (multi-tap), 2 123.")
 (defvar *t9-seq* "")     (defvar *t9-cands* nil) (defvar *t9-i* 0)
 (defvar *t9-shown* "")   (defvar *mt-key* nil)   (defvar *mt-i* 0)
@@ -165,45 +165,41 @@
         (unless x (return nil))
         (setf (char d i) x)))))
 
-(defvar *t9-ranks* nil "+T9-COMMON+'s words -> their place.")
-(defvar *t9-names* nil "Every word in the dictionary -> T.")
-
-(defun %t9-rank (name)
-  (or (gethash name *t9-ranks*) (+ 1000 (length name))))
+(defvar *t9-learned* nil "Words spelt in abc mode: (NAME . DIGITS), the latest first.")
 
 (defun t9-add-words (names)
-  "NAMES (strings) into the dictionary, kept in rank order; returns the dictionary's size.  Linear
-   but for one sort: hash tables for the duplicates and the ranks, each rank computed once (a
-   quadratic first cut took 50 emulated seconds for COMMON-LISP's 978 names)."
-  (let ((new '()))
-    (dolist (n names)
-      (let ((name (string-downcase n)))
-        (unless (gethash name *t9-names*)
-          (let ((d (%t9-digits name)))
-            (when (and d (plusp (length d)))
-              (setf (gethash name *t9-names*) t)
-              (push (cons (%t9-rank name) (cons name d)) new))))))
-    (when new
-      (let ((all (nconc (map 'list (lambda (e) (cons (%t9-rank (car e)) e)) *t9-dict*) new)))
-        (setq *t9-dict* (map 'simple-vector #'cdr (sort all #'< :key #'car)))))
-    (length *t9-dict*)))
+  "NAMES (strings) learnt: offered before the dictionary's own, the latest first."
+  (dolist (n names)
+    (let* ((name (string-downcase n)) (d (%t9-digits name)))
+      (when (and d (plusp (length d)) (not (assoc name *t9-learned* :test #'string=)))
+        (push (cons name d) *t9-learned*))))
+  (length *t9-learned*))
 
 (defun t9-init ()
-  (setq *t9-ranks* (make-hash-table :test #'equal) *t9-names* (make-hash-table :test #'equal))
-  (let ((i 0)) (dolist (w +t9-common+) (unless (gethash w *t9-ranks*) (setf (gethash w *t9-ranks*) i)) (incf i)))
-  (setq *t9-dict* (vector) *t9-mode* 0 *t9-seq* "" *t9-cands* nil *t9-i* 0 *t9-shown* ""
+  (setq *t9-learned* nil *t9-mode* 0 *t9-seq* "" *t9-cands* nil *t9-i* 0 *t9-shown* ""
         *mt-key* nil *mt-i* 0 *mt-word* "")
-  (t9-add-words (append +t9-common+ (nkdesk-cl-words))))
+  t)
 
 (defun %t9-candidates (seq)
-  "Words spelt by SEQ, best first; failing any, the starts of longer ones."
-  (let ((exact '()) (longer '()) (n (length seq)))
-    (loop for e across *t9-dict*
-          do (let ((d (cdr e)))
-               (cond ((string= d seq) (push (car e) exact))
-                     ((and (> (length d) n) (string= d seq :end1 n))
-                      (let ((pre (subseq (car e) 0 n)))
-                        (unless (member pre longer :test #'string=) (push pre longer)))))))
+  "Words spelt by SEQ, best first -- the learnt ones, then NKDESK-T9-TEXT's (the build's: one
+   \"DIGITS NAME\" line a word, ranked, a constant the image keeps with its code, so no heap) --
+   and failing any, the starts of longer ones."
+  (let ((exact '()) (longer '()) (n (length seq)) (text (nkdesk-t9-text)))
+    (flet ((consider (d name)
+             (cond ((string= d seq) (push name exact))
+                   ((and (> (length d) n) (string= d seq :end1 n))
+                    (let ((pre (subseq name 0 n)))
+                      (unless (member pre longer :test #'string=) (push pre longer)))))))
+      (dolist (e *t9-learned*) (consider (cdr e) (car e)))
+      (let ((i 0) (len (length text)))
+        (loop
+          (when (>= i len) (return nil))
+          (let* ((sp (position #\Space text :start i))
+                 (nl (or (position #\Newline text :start sp) len)))
+            ;; only a line whose digits could match is cut out of the text
+            (when (and (>= (- sp i) n) (string= text seq :start1 i :end1 (+ i n)))
+              (consider (subseq text i sp) (subseq text (+ sp 1) nl)))
+            (setq i (+ nl 1))))))
     (or (nreverse exact) (nreverse longer))))
 
 (defun %t9-emit (string)
