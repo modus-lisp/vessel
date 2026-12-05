@@ -13,8 +13,8 @@
 ;;;; keypad or a byte from the console, and while neither waits runs the desk: a clock frame (its
 ;;;; damage boxes converted to RGB565), the time once a second, then one LCD refresh if anything
 ;;;; changed.  Nothing runs while a form evaluates.
-;;;; THE KEYPAD types Lisp by T9, its dictionary the image's own symbols (COMMON-LISP's and the
-;;;; ones you define, added at each Enter), lower case.  Key 1 is punctuation and the hyphen, as on
+;;;; THE KEYPAD types Lisp by T9, its dictionary COMMON-LISP's external symbols (NKDESK-CL-WORDS,
+;;;; written by the build) and every word you spell in abc mode, lower case.  Key 1 is punctuation and the hyphen, as on
 ;;;; a phone: - + * / ' " = < > all spell 1, so MULTIPLE-VALUE-BIND and 1+ are digit strings too.
 ;;;;   T9   2-9 a word, its best candidate in the line; * or right: the next, left or down: the one
 ;;;;        before; 0 space; call deletes a digit (or a character)
@@ -137,7 +137,7 @@
 (defvar *t9-mode* 0 "0 T9, 1 abc (multi-tap), 2 123.")
 (defvar *t9-seq* "")     (defvar *t9-cands* nil) (defvar *t9-i* 0)
 (defvar *t9-shown* "")   (defvar *mt-key* nil)   (defvar *mt-i* 0)
-(defvar *t9-learn* nil "True after an Enter: learn CL-USER's new symbols at the next key.")
+(defvar *mt-word* "" "The word being spelt in abc mode: learnt when it ends.")
 
 (defparameter +t9-letters+ "22233344455566677778889999")
 (defparameter +t9-punct+ "-+*/'\"=<>.")
@@ -185,16 +185,8 @@
 
 (defun t9-init ()
   (setq *t9-dict* (vector) *t9-mode* 0 *t9-seq* "" *t9-cands* nil *t9-i* 0 *t9-shown* ""
-        *mt-key* nil *mt-i* 0)
-  (let ((names (copy-list +t9-common+)))
-    (do-external-symbols (s "COMMON-LISP") (push (symbol-name s) names))
-    (t9-add-words names)))
-
-(defun t9-learn-user-symbols ()
-  "The symbols CL-USER itself holds (what the REPL has defined) into the dictionary."
-  (let ((pkg (find-package "COMMON-LISP-USER")) (names '()))
-    (do-symbols (s pkg) (when (eq (symbol-package s) pkg) (push (symbol-name s) names)))
-    (t9-add-words names)))
+        *mt-key* nil *mt-i* 0 *mt-word* "")
+  (t9-add-words (append +t9-common+ (nkdesk-cl-words))))
 
 (defun %t9-candidates (seq)
   "Words spelt by SEQ, best first; failing any, the starts of longer ones."
@@ -220,6 +212,17 @@
 (defun %t9-commit ()
   (setq *t9-seq* "" *t9-cands* nil *t9-i* 0 *t9-shown* "" *mt-key* nil *mt-i* 0))
 
+(defun %mt-take ()
+  "abc mode: the letter on show is kept, and joins the word being spelt."
+  (setq *mt-word* (concatenate 'string *mt-word* *t9-shown*))
+  (%t9-commit))
+
+(defun %mt-word-end ()
+  "abc mode: the word spelt so far goes into the dictionary."
+  (when *mt-key* (%mt-take))
+  (when (plusp (length *mt-word*)) (t9-add-words (list *mt-word*)))
+  (setq *mt-word* ""))
+
 (defun %t9-show-candidate ()
   (%t9-show (if *t9-cands* (nth *t9-i* *t9-cands*) *t9-seq*)))
 
@@ -232,12 +235,13 @@
 
 (defun nkdesk-key (code)
   "One key's effect: characters into the REPL's queue, the T9 state, the mode."
-  (when *t9-learn* (setq *t9-learn* nil) (t9-learn-user-symbols))
+  (when (and (= *t9-mode* 1) (not (and (<= #x31 code #x39))) (not (member code '(#x07 #x2a #x01))))
+    (%mt-word-end))                                      ; anything but a letter key ends the word
   (let ((d (and (<= #x30 code #x39) (code-char code))))
     (cond
       ((= code #x08) (%t9-commit) (%t9-emit "("))
       ((= code #x09) (%t9-commit) (%t9-emit ")"))
-      ((= code #x0d) (%t9-commit) (%t9-emit (string (code-char 10))) (setq *t9-learn* t))
+      ((= code #x0d) (%t9-commit) (%t9-emit (string (code-char 10))))
       ((= code #x23) (%t9-commit) (setq *t9-mode* (mod (+ *t9-mode* 1) 3)))
       ((= code #x01)                                     ; call: delete
        (cond ((and (= *t9-mode* 0) (plusp (length *t9-seq*)))
@@ -262,10 +266,11 @@
                   (let ((letters (%mt-letters d)))
                     (setq *mt-i* (mod (+ *mt-i* 1) (length letters)))
                     (%t9-show (string (char letters *mt-i*))))
-                  (progn (setq *t9-shown* "" *mt-key* d *mt-i* 0)
+                  (progn (when *mt-key* (%mt-take))
+                         (setq *t9-shown* "" *mt-key* d *mt-i* 0)
                          (%t9-show (string (char (%mt-letters d) 0))))))
              ((eql d #\0) (%t9-commit) (%t9-emit " "))
-             ((member code '(#x07 #x2a)) (%t9-commit))))          ; right *: take the letter
+             ((member code '(#x07 #x2a)) (when *mt-key* (%mt-take)))))  ; right *: take the letter
       (t                                                 ; 123
        (cond (d (%t9-emit (string d)))
              ((= code #x2a) (%t9-emit " "))
