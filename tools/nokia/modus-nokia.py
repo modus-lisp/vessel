@@ -277,6 +277,14 @@ def main():
                                        uc.reg_read(arm.UC_ARM_REG_R10), vread)
         open(a.save_core[0], "wb").write(data)
         print(f"modus-nokia: {a.save_core[0]}: {summary}")
+        # the freeze's cold function records (kernel/nokia/nokia-cold.lisp), sent as hex
+        txt = (out / "console.txt").read_text(errors="replace")
+        at = txt.find("COLD-FNS ")
+        if at >= 0:
+            hexs = txt[at + 9: txt.index("\n", at)]
+            recs = bytes.fromhex(hexs)
+            open(a.save_core[0] + ".fns", "wb").write(recs)
+            print(f"modus-nokia: {len(recs)} bytes of cold function records -> {a.save_core[0]}.fns")
     print(f"\n[modus-nokia: stopped: {machine.stop_reason}]")
     return 1 if machine.failed else 0
 
