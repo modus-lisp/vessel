@@ -1,4 +1,4 @@
-"""modus-nokia.py ROM FORMS OUT [--psram-mb N] [--emu DIR] [emu.py options]
+"""modus-nokia.py ROM FORMS OUT [--psram-mb N] [--save-core CORE IMAGE] [--emu DIR] [emu.py options]
 
 Boot a Modus ROM (pre-stub + image: tools/psion/psion-rom.lisp IMAGE ROM #x04010000 -) on
 rohit746/nokia105-emu, the Nokia 105 (2022, TA-1423) emulator: UNISOC SC6531E, ARM926EJ-S under
@@ -9,17 +9,27 @@ is needed.  Two liberties, both outside the phone's hardware:
     not have: boot/boot-arm32-cl.lisp's board :nokia105 writes the REPL there.  Its output goes to
     OUT/console.txt and stdout; FORMS are fed one line each time the REPL prints its "> " prompt,
     and after the last form's answer the run stops.
+The RAM size reaches the image as ATAGs (ATAG_MEM: N MB at 0x04000000) at 0x04000100, the r2 the
+ROM's pre-stub passes (psion-rom.lisp IMAGE ROM '#x04010000' - '#x04000100'), so one image runs in
+any size -- build it WITHOUT MODUS_ARM32_RAM_MB.
+--save-core CORE IMAGE: boot IMAGE's ROM with the core-save request (modus scripts/arm32-core.py's
+protocol: #x5A7EC0 at RAM + #x1040), and when it stops at CORE-SAVE write CORE, IMAGE + its saved
+core (arm32-core.py's MAKE-CORE; MODUS names the modus tree, default ~/modus).
 Run with the emulator's venv python, e.g.
   ~/nokia105-emu/.venv/bin/python -I modus-nokia.py rom.bin forms.txt out --emu ~/nokia105-emu
 """
-import argparse, pathlib, sys
+import argparse, os, pathlib, struct, sys
 
 CONSOLE = 0x81004000
+PSRAM = 0x04000000
+ATAGS = PSRAM + 0x100
+REQUEST = 0x5A7EC0
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("rom"); p.add_argument("forms"); p.add_argument("out")
     p.add_argument("--psram-mb", type=int, default=32)
+    p.add_argument("--save-core", nargs=2, metavar=("CORE", "IMAGE"))
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
     a, rest = p.parse_known_args()
     a.rest = [r for r in rest if r != "--"]
@@ -47,6 +57,11 @@ def main():
         c = word & 0xff
         sys.stdout.write(chr(c)); sys.stdout.flush()
         log.write(chr(c)); log.flush()
+        state["line"] = state.get("line", "") + chr(c)
+        if c == 10:
+            if a.save_core and "CORE-SAVE" in state["line"]:
+                state["m"].schedule(40_000, lambda: state["m"].stop("CORE-SAVE"))  # 10 ms: into HALT
+            state["line"] = ""
         state["tail"] = (state["tail"] + bytes([c]))[-2:]
         if state["tail"] == b"> " and not state["q"]:
             feed()
@@ -68,7 +83,33 @@ def main():
     args = options.parse_args(["--dump", str(dump), "--start", "flash", "--out", str(out / "emu"),
                                "--poll-limit", str(10 ** 12), "--max-blocks", str(10 ** 12)] + a.rest)
     machine = emu.Machine(args)
+    uc = machine.uc
+    # ATAG_CORE, ATAG_MEM (size, start), ATAG_NONE
+    uc.mem_write(ATAGS, struct.pack("<9I", 5, 0x54410001, 0, 0, 0, 4, 0x54410002, a.psram_mb << 20, PSRAM)
+                 + struct.pack("<2I", 0, 0))
+    if a.save_core:
+        uc.mem_write(PSRAM + 0x1040, struct.pack("<I", REQUEST))
     machine.run()
+    if a.save_core and machine.stop_reason == "CORE-SAVE":
+        import arm_exc
+        from unicorn import arm_const as arm
+        sys.path.insert(0, os.path.join(os.environ.get("MODUS", str(pathlib.Path.home() / "modus")), "scripts"))
+        core = __import__("arm32-core")
+        def vread(addr, n):
+            out = bytearray()
+            while n:
+                pa, fault = arm_exc.walk(uc, addr)
+                if pa is None:
+                    raise SystemExit(f"modus-nokia: {addr:#x} is not mapped")
+                k = min(n, 0x1000 - (addr & 0xfff))
+                out += uc.mem_read(pa, k); addr += k; n -= k
+            return bytes(out)
+        img_path = a.save_core[1]
+        img = open(img_path, "rb").read()
+        data, summary = core.make_core(img_path, img, uc.reg_read(arm.UC_ARM_REG_R9),
+                                       uc.reg_read(arm.UC_ARM_REG_R10), vread)
+        open(a.save_core[0], "wb").write(data)
+        print(f"modus-nokia: {a.save_core[0]}: {summary}")
     print(f"\n[modus-nokia: stopped: {machine.stop_reason}]")
     return 1 if machine.failed else 0
 
