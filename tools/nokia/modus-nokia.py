@@ -310,6 +310,11 @@ def main():
             recs = bytes.fromhex(hexs)
             open(a.save_core[0] + ".fns", "wb").write(recs)
             print(f"modus-nokia: {len(recs)} bytes of cold function records -> {a.save_core[0]}.fns")
+        at = txt.find("COLD-SYMS ")
+        if at >= 0:
+            recs = bytes.fromhex(txt[at + 10: txt.index("\n", at)])
+            open(a.save_core[0] + ".syms", "wb").write(recs)
+            print(f"modus-nokia: {len(recs)} bytes of cold symbol records -> {a.save_core[0]}.syms")
     print(f"\n[modus-nokia: stopped: {machine.stop_reason}]")
     return 1 if machine.failed else 0
 

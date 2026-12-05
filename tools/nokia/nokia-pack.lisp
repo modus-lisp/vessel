@@ -25,6 +25,7 @@
 ;;;;   ..      COLD FUNCTIONS: CORE-IMAGE.fns, the freeze's records (modus-nokia.py --save-core),
 ;;;;           sorted by hash into 512-byte pages after an index (the Mac's mac68k-core.lisp
 ;;;;           COLD-FN-PAGES); the descriptor's +#x30 / +#x34 say where
+;;;;   ..      COLD SYMBOLS: CORE-IMAGE.syms, the same, records with a 14-byte head; +#x3C / +#x40
 
 (defvar cl-user::*sprd-lzma-library* t)
 (load (merge-pathnames "sprd-lzma.lisp" *load-truename*))
@@ -42,13 +43,15 @@
 
 (defun be32 (v i) (logior (ash (aref v i) 24) (ash (aref v (+ i 1)) 16) (ash (aref v (+ i 2)) 8) (aref v (+ i 3))))
 
-(defun cold-fn-pages (recs)
+(defun cold-fn-pages (recs &optional (head 10))
   "The cold function records (hash.l value.l flags.b len.b name, even; big-endian) as index pages
    and record pages: page 0.. the count of record pages, then each's first hash; a run of one hash
-   never straddles two pages (mac68k-core.lisp's COLD-FN-PAGES)."
+   never straddles two pages (mac68k-core.lisp's COLD-FN-PAGES).  HEAD is a record's bytes before
+   its name, the last of them its length: 14 for the cold symbols (hash.l table.l home.l flags.b
+   len.b)."
   (let ((rows nil) (i 0))
     (loop while (< i (length recs))
-          do (let ((n (+ 10 (aref recs (+ i 9)))))
+          do (let ((n (+ head (aref recs (+ i (1- head))))))
                (incf n (logand n 1))
                (push (cons (be32 recs i) (subseq recs i (+ i n))) rows)
                (incf i n)))
@@ -203,7 +206,11 @@
                   (and (probe-file ff) (cold-fn-pages (read-octets ff)))))
            (end1 (if cold (+ cold-at (length cold)) (+ core-at (length core-z))))
            (fns-at (if fns (up end1 512) 0))
-           (total (if fns (+ fns-at (length fns)) end1)))
+           (end2 (if fns (+ fns-at (length fns)) end1))
+           (syms (let ((ff (concatenate 'string (second args) ".syms")))
+                   (and (probe-file ff) (cold-fn-pages (read-octets ff) 14))))
+           (syms-at (if syms (up end2 512) 0))
+           (total (if syms (+ syms-at (length syms)) end2)))
       (when (> total +flash-bytes+)
         (error "the flash would be ~D bytes: more than the phone's ~D" total +flash-bytes+))
       (let ((flash (make-array total :element-type '(unsigned-byte 8) :initial-element #xFF)))
@@ -213,7 +220,8 @@
                                        (length core+) #x1F00)))
         (loop for x in (list #x4741504D h code-end index-off cache head-off core-at (length core-z)
                              (length core+) ram cold-at (if cold (length cold) 0)
-                             fns-at (if fns (length fns) 0) demand)
+                             fns-at (if fns (length fns) 0) demand
+                             syms-at (if syms (length syms) 0))
               for i from 0 do (put32 flash (+ #x200 (* 4 i)) x))
         (replace flash head :start1 head-off)
         (dotimes (p (1+ npages)) (put32 flash (+ index-off (* 4 p)) (aref index p)))
@@ -221,10 +229,11 @@
         (replace flash core-z :start1 core-at)
         (when cold (replace flash cold :start1 cold-at))
         (when fns (replace flash fns :start1 fns-at))
+        (when syms (replace flash syms :start1 syms-at))
         (with-open-file (o out :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
           (write-sequence flash o))
-        (format t "~A: ~D bytes of ~D (~,1F%): head ~D, ~D pages of 8 KB (~D absent), streams ~D, core ~D -> ~D, cold names ~D, cold functions ~D; cache ~D KB, RAM ~D MB~%"
+        (format t "~A: ~D bytes of ~D (~,1F%): head ~D, ~D pages of 8 KB (~D absent), streams ~D, core ~D -> ~D, cold names ~D, cold functions ~D, cold symbols ~D; cache ~D KB, RAM ~D MB~%"
                 out total +flash-bytes+ (/ (* 100.0 total) +flash-bytes+) h npages absent
                 (- pos streams-off) (length core+) (length core-z) (if cold (length cold) 0)
-                (if fns (length fns) 0)
+                (if fns (length fns) 0) (if syms (length syms) 0)
                 (floor cache 1024) (floor ram (* 1024 1024)))))))
