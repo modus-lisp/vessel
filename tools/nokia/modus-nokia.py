@@ -30,6 +30,10 @@ def main():
     p.add_argument("rom"); p.add_argument("forms"); p.add_argument("out")
     p.add_argument("--psram-mb", type=int, default=32)
     p.add_argument("--save-core", nargs=2, metavar=("CORE", "IMAGE"))
+    p.add_argument("--frames", type=float, default=0,
+                   help="save the panel as OUT/frames/NNNNN.png every so many emulated seconds")
+    p.add_argument("--linger", type=float, default=0,
+                   help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
     a, rest = p.parse_known_args()
     a.rest = [r for r in rest if r != "--"]
@@ -40,6 +44,7 @@ def main():
     (dump / "bootrom.bin").write_bytes(bytes(4))          # unused: --start flash
     sys.path.insert(0, a.emu)
     import emu, options
+    BLOCKS_PER_S = emu.BLOCKS_PER_MS * 1000
     emu.PSRAM_SIZE = a.psram_mb << 20
     forms = [l.rstrip("\n") for l in open(a.forms) if l.strip()]
     log = open(out / "console.txt", "w")
@@ -47,9 +52,15 @@ def main():
 
     def feed():
         m = state["m"]
-        if state["i"] >= len(forms):
+        if state["i"] > len(forms):
+            return
+        if state["i"] == len(forms):
             log.write("\n[modus-nokia: forms done]\n"); log.flush()
-            m.stop("forms done")
+            if a.linger > 0:
+                m.schedule(int(a.linger * BLOCKS_PER_S), lambda: m.stop("forms done"))
+            else:
+                m.stop("forms done")
+            state["i"] += 1
             return
         state["q"] += forms[state["i"]].encode() + b"\n"; state["i"] += 1
 
@@ -89,6 +100,14 @@ def main():
                  + struct.pack("<2I", 0, 0))
     if a.save_core:
         uc.mem_write(PSRAM + 0x1040, struct.pack("<I", REQUEST))
+    if a.frames > 0:
+        (out / "frames").mkdir(exist_ok=True)
+        every = int(a.frames * BLOCKS_PER_S)
+        def shot():
+            state["shots"] = state.get("shots", 0) + 1
+            machine.panel.save_png(out / "frames" / f"{state['shots']:05d}.png")
+            machine.schedule(every, shot)
+        machine.schedule(every, shot)
     machine.run()
     if a.save_core and machine.stop_reason == "CORE-SAVE":
         import arm_exc
