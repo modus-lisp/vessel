@@ -32,6 +32,8 @@ def main():
     p.add_argument("--save-core", nargs=2, metavar=("CORE", "IMAGE"))
     p.add_argument("--frames", type=float, default=0,
                    help="save the panel as OUT/frames/NNNNN.png every so many emulated seconds")
+    p.add_argument("--pause", type=float, default=0,
+                   help="emulated seconds the REPL idles at each prompt before the next form")
     p.add_argument("--linger", type=float, default=0,
                    help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
@@ -75,7 +77,10 @@ def main():
             state["line"] = ""
         state["tail"] = (state["tail"] + bytes([c]))[-2:]
         if state["tail"] == b"> " and not state["q"]:
-            feed()
+            if a.pause > 0:
+                state["m"].schedule(int(a.pause * BLOCKS_PER_S), feed)
+            else:
+                feed()
 
     def rx():
         return state["q"].pop(0) if state["q"] else 0
