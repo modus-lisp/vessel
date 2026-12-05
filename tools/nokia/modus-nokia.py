@@ -59,6 +59,13 @@ def main():
                    help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
     a, rest = p.parse_known_args()
+
+    def image_len():
+        """The image's bytes from VA #x10000: a paged flash's descriptor says where its code ends
+        (word 1 of its head is the RAM copy's length, head and core); a plain ROM's word 1."""
+        if rom[0x200:0x204] == b"MPAG":
+            return struct.unpack_from("<I", rom, 0x208)[0] - 0x10000
+        return struct.unpack_from("<I", rom, 0x1000 + 4)[0]
     a.rest = [r for r in rest if r != "--"]
     out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)
     dump = out / "dump"; dump.mkdir(exist_ok=True)
@@ -173,7 +180,7 @@ def main():
         machine.schedule(int(0.005 * BLOCKS_PER_S), sample)
     if a.touch_pages:
         import unicorn
-        img_len = struct.unpack_from("<I", rom, 0x1000 + 4)[0]
+        img_len = image_len()
         lo, hi = 0x10000, 0x10000 + img_len
         touched = {}
         def on_block(uc_, addr, size, _):
@@ -194,7 +201,7 @@ def main():
     if a.page_trace:
         import unicorn
         from array import array
-        img_len = struct.unpack_from("<I", rom, 0x1000 + 4)[0]
+        img_len = image_len()
         trace = array("I"); last = [0]
         def on_tblock(uc_, addr, size, _):
             pg = addr >> 12
