@@ -663,6 +663,161 @@
   (list (cons "mic" '%story-microphone)
         (cons "playing" '%story-playing)))
 
+;;; ---- the app-grade components (ios-native.lisp): an alert with a field, a form, an invoice, Quick Look ----------
+;;; Called by name: this file is read before ios-native.lisp.
+
+(defun %native (name &rest args) (apply (find-symbol name "KILN-NATIVE") args))
+
+(defun %story-native-alert ()
+  "An alert with a field, its text there already: OK is (:alert alert (0 text))."
+  (let* ((readout (kiln-swift:ui-label "answer: none" 24 200 350 30))
+         (ask (kiln-swift:ui-button "ask" 24 240 100 36)))
+    (kiln-swift:on-tap ask
+                       (lambda (value h)
+                         (declare (ignore value h))
+                         (let ((a (%native "APP-ALERT" "Your name" "")))
+                           (%native "APP-ALERT-FIELD" a "name" :text "Ada")
+                           (%native "APP-ALERT-ACTION" a "OK")
+                           (%native "APP-ALERT-ACTION" a "Cancel" :style :cancel)
+                           (kiln-swift:on-event :alert a
+                                                (lambda (v h)
+                                                  (declare (ignore h))
+                                                  (kiln-swift:ui-set-text readout (format nil "answer: ~{~a~^ ~}" v))))
+                           (%native "APP-ALERT-SHOW" a))))
+    (list readout ask)))
+
+(defun %story-native-form ()
+  "A form: a field, a number, a switch, a choice, a button and a note; Save is (:form form (1 value ...))."
+  (let* ((readout (kiln-swift:ui-label "form: none" 24 200 350 30))
+         (edit (kiln-swift:ui-button "edit" 24 240 100 36))
+         (checked nil))
+    (kiln-swift:on-tap edit
+                       (lambda (value h)
+                         (declare (ignore value h))
+                         (let ((f (%native "APP-FORM" "Server" :save "Save")))
+                           (%native "APP-FORM-FIELD" f "Host" "example.org")
+                           (%native "APP-FORM-FIELD" f "Port" "443" :kind :number)
+                           (%native "APP-FORM-FIELD" f "TLS" "1" :kind :switch)
+                           (%native "APP-FORM-FIELD" f "Mode" "1" :kind :choice :choices '("plain" "fast" "safe"))
+                           (let ((check (%native "APP-FORM-BUTTON" f "Check")))
+                             (kiln-swift:on-tap check (lambda (value h) (declare (ignore value h)) (setf checked t))))
+                           (%native "APP-FORM-NOTE" f "A note under the form.")
+                           (kiln-swift:on-event :form f
+                                                (lambda (v h)
+                                                  (declare (ignore h))
+                                                  (kiln-swift:ui-set-text readout (format nil "form: ~{~a~^ ~}~:[~; checked~]" v checked))))
+                           (%native "APP-FORM-SHOW" f))))
+    (list readout edit)))
+
+(defun %story-native-invoice ()
+  "A Lightning invoice's sheet: its QR code, Copy, Open in Wallet; Done is (:invoice invoice)."
+  (let* ((readout (kiln-swift:ui-label "invoice: none" 24 200 350 30))
+         (pay (kiln-swift:ui-button "pay" 24 240 100 36)))
+    (kiln-swift:on-tap pay
+                       (lambda (value h)
+                         (declare (ignore value h))
+                         (let ((inv (%native "APP-INVOICE" "Top Up" "5,000 sats"
+                                             "lnbc50u1p3storybookexampleinvoicexyzqqqqqqqqqqqqqqqqqqqqqqqqqqqq")))
+                           (%native "APP-INVOICE-STATUS" inv "Waiting for the storybook...")
+                           (kiln-swift:on-event :invoice inv
+                                                (lambda (v h) (declare (ignore v h))
+                                                  (kiln-swift:ui-set-text readout "invoice: closed"))))))
+    (list readout pay)))
+
+(defun %story-native-preview ()
+  "Quick Look, for a text file written in Documents; closing it is (:previewed handle)."
+  (let* ((readout (kiln-swift:ui-label "previewed: no" 24 200 350 30))
+         (look (kiln-swift:ui-button "open note" 24 240 140 36)))
+    (kiln-swift:on-tap look
+                       (lambda (value h)
+                         (declare (ignore value h))
+                         (let ((path (format nil "~a/storybook-note.txt" (%native "APP-DOCUMENTS"))))
+                           (with-open-file (o path :direction :output :if-exists :supersede)
+                             (write-string "A note from the storybook." o))
+                           (let ((p (%native "APP-PREVIEW" path)))
+                             (kiln-swift:on-event :previewed p
+                                                  (lambda (v h) (declare (ignore v h))
+                                                    (kiln-swift:ui-set-text readout "previewed: yes")))))))
+    (list readout look)))
+
+;;; An app that is an ordinary iPhone app, shown over the storybook: its navigation, a table of sections, swipe
+;;; actions, a bar button and a bar menu, a status ring, a pushed screen, a chat with a compose bar, and a browser of
+;;; folders whose file opens in its shelf.  What happens goes into the readout, for the suite to read.
+
+(defun %story-app (readout)
+  (let* ((nav (%native "APP-NAV-PRESENT" "Story App"))
+         (root (%native "APP-NAV-ROOT" nav))
+         (table (%native "APP-TABLE" root)))
+    (labels ((note (s) (kiln-swift:ui-set-text readout (format nil "app: ~a" s)))
+             (chat ()
+               (let* ((s (%native "APP-SCREEN" "Chat")) (tb (%native "APP-TABLE" s :plain t))
+                      (c (%native "APP-COMPOSE" s "Message")) (lines '()))
+                 (%native "APP-TABLE-EMPTY" tb "No Messages" "Say something." "bubble.left")
+                 (kiln-swift:on-event :compose c (lambda (text h) (declare (ignore h))
+                                                   (note (format nil "said ~a" text))
+                                                   (setf lines (append lines (list text)))
+                                                   (%native "APP-TABLE-SET" tb (mapcar (lambda (l) (list :title l)) lines))))
+                 (%native "APP-SHOW" nav s)))
+             (browse ()
+               (let* ((b (%native "APP-BROWSER")) (home (%native "APP-BROWSER-PUSH" b '("home")))
+                      (path (format nil "~a/storybook-notes.txt" (%native "APP-DOCUMENTS"))))
+                 (with-open-file (o path :direction :output :if-exists :supersede)
+                   (format o "Notes from the storybook.~%A second line.~%"))
+                 (%native "APP-TABLE-SET" home '((:title "docs" :image "folder" :chevron t :sort "docs" :group 0)
+                                                 (:title "notes.txt" :image "doc.text" :sort "notes.txt" :group 1)))
+                 (kiln-swift:on-event :previewed b (lambda (v h) (declare (ignore v h)) (note "shelf closed")))
+                 (kiln-swift:on-event :select home
+                                      (lambda (row h) (declare (ignore h))
+                                        (case row
+                                          (0 (let ((docs (%native "APP-BROWSER-PUSH" b '("home" "docs"))))
+                                               (%native "APP-TABLE-SET" docs '((:title "plan.md" :image "doc.richtext")))
+                                               (kiln-swift:on-event :pop docs (lambda (v h) (declare (ignore v h)) (note "up a folder")))
+                                               (note "docs")))
+                                          (1 (%native "APP-BROWSER-PREVIEW" b path "notes.txt" :kind :text)
+                                             (note "previewing")))))
+                 (kiln-swift:on-event :pop b (lambda (v h) (declare (ignore v h)) (note "left the browser")))
+                 (%native "APP-SHOW" nav b))))
+      (%native "APP-TABLE-SET" table
+               '((:title "Inbox" :subtitle "3 new" :image "tray" :chevron t :section "Places")
+                 (:title "Archive" :detail "120" :image "archivebox" :section "Places")
+                 (:title "Browse" :subtitle "folders and a file" :image "folder" :chevron t :section "Files" :dot #x34c759)
+                 (:title "Chat" :image "bubble.left" :chevron t :section "Files")))
+      (%native "APP-TABLE-ACTIONS" table '((:title "Delete" :destructive t) (:title "Flag" :tint #xff9500)))
+      (let ((close (%native "APP-BAR-BUTTON" root "xmark"))
+            (more (%native "APP-BAR-MENU" root "ellipsis" '((:id 1 :title "Sort by Name" :image "textformat")
+                                                            (:id 2 :title "Show Status" :image "circle.dotted"))
+                           :right t)))
+        (kiln-swift:on-event :tap close (lambda (v h) (declare (ignore v h)) (note "closed") (%native "APP-NAV-DISMISS" nav)))
+        (kiln-swift:on-event :menu more (lambda (id h) (declare (ignore h))
+                                          (note (format nil "menu ~a" id))
+                                          (when (eql id 2) (%native "APP-STATUS" nav "Working — 40%" :progress 0.4 :cancel t)))))
+      (kiln-swift:on-event :rowaction table (lambda (v h) (declare (ignore h)) (note (format nil "action ~{~a~^ ~}" v))))
+      (kiln-swift:on-event :select table
+                           (lambda (row h) (declare (ignore h))
+                             (note (format nil "row ~a" row))
+                             (case row
+                               (0 (let ((s (%native "APP-PUSH" nav "Inbox")))
+                                    (kiln-swift:on-event :pop s (lambda (v h) (declare (ignore v h)) (note "popped")))))
+                               (2 (browse))
+                               (3 (chat))))))))
+
+(defun %story-native-nav ()
+  "An app over the storybook: its readout says what was done in it last."
+  (let* ((readout (kiln-swift:ui-label "app: none" 24 200 350 30))
+         (open (kiln-swift:ui-button "open app" 24 240 140 36)))
+    (kiln-swift:on-tap open (lambda (value h) (declare (ignore value h)) (%story-app readout)))
+    (list readout open)))
+
+(defparameter *stories-10*
+  (list (cons "nalert" '%story-native-alert)
+        (cons "form" '%story-native-form)
+        (cons "invoice" '%story-native-invoice)
+        (cons "look" '%story-native-preview)
+        (cons "app" '%story-native-nav)
+        (cons "live" (lambda ()
+                       (let ((f (find-symbol "STORY-LIVE" "KILN-UI")))
+                         (list (if f (funcall f 24 200 350 560) (kiln-swift:ui-label "no live tables here" 24 200 350 30))))))))
+
 ;;; ---- now playing and the media keys -------------------------------------------------------------------------
 
 (defparameter *pretend-album* '("First Light" "Long Division" "The Quiet Car")
@@ -1220,7 +1375,7 @@ float4 spin_fragment(V i) : SV_Target { return i.colour; }
         (cons "navctl" #'%story-navctl)))
 
 (defparameter *pages* (list *stories* *stories-2* *stories-3* *stories-4* *stories-5* *stories-6* *stories-7* *stories-8*
-                            *stories-9*))
+                            *stories-9* *stories-10*))
 
 ;;; ---- the storybook ------------------------------------------------------------------------------
 

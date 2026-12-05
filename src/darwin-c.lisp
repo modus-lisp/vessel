@@ -59,8 +59,11 @@
            #:c-copy-out #:c-copy-in #:c-string #:c-variable
            #:objc-class #:objc-sel #:objc-send #:objc-send-main #:objc-string #:with-autorelease-pool
            #:objc-retain #:objc-release
-           #:c-block #:c-block-ring #:c-constant-block #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
-           #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-release-recorded))
+           #:c-block #:c-block-ring #:c-constant-block #:objc-constant-methods #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
+           #:ui-root-view #:forget-process
+           #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-recorder-answer #:c-sections #:c-pairs
+           #:c-callback #:objc-callback-method #:c-callback-block #:objc-define-class #:objc-send-super #:c-closure-block #:c-closure-free #:serve-callbacks #:wait-frame-serving
+           #:objc-release-recorded))
 
 (in-package #:kiln-c)
 
@@ -165,7 +168,9 @@
                     (integer a)
                     ((or (simple-array (unsigned-byte 8) (*)) (simple-array single-float (*))
                          (simple-array (unsigned-byte 32) (*))
-                         (cons (simple-array (unsigned-byte 8) (*)) integer))
+                         (cons (or (simple-array (unsigned-byte 8) (*)) (simple-array single-float (*))
+                                   (simple-array (unsigned-byte 32) (*)))
+                               integer))
                      (push (cons (if (< xi 8) (+ 8 (* 8 xi)) (+ 136 (* 8 si))) a) vectors)
                      0)
                     (t (error "c: an argument C cannot take: ~s" a)))))
@@ -206,10 +211,12 @@
         ;; FROM HERE TO THE CALL, NOTHING ALLOCATES: the vectors' addresses hold until C returns
         (%addresses r vectors)
         (modus-int::syscall6 1041 (%addr r) 0 0 0 0 0)
-        (let ((v (%result r return)))
-          ;; here nothing drains between this call and the next: retained now, as the main thread's host does
-          (when (and (eq return :retained) (plusp v)) (%call (%lookup "objc_retain") :pointer (list v)))
-          v))))
+        (if (eq return :retained)
+            (let ((v (%result r return)))
+              ;; here nothing drains between this call and the next: retained now, as the main thread's host does
+              (when (plusp v) (%call (%lookup "objc_retain") :pointer (list v)))
+              v)
+            (%result r return)))))                       ; every value: :DOUBLES (a CGRect) is four, :PAIR two
 
 (defun %call-big (fn return args)
   "RETURN (:STRUCT-DOUBLES N): a struct of N doubles returned in memory (more than four: a CMRotationMatrix's
@@ -259,26 +266,270 @@
           (svref *main* 2) (%lookup "modus_c_call")))
   (values (svref *main* 0) (svref *main* 1) (svref *main* 2)))
 
+(defvar *mailbox* (make-array 2 :initial-element 0) "whether the host has the mailbox (1 or -1), and in which process")
+
+(defun %mailbox-p ()
+  (let ((here (svref *process* 0)) (cell *mailbox*))
+    (if (and (plusp here) (/= 0 (svref cell 0)) (= (svref cell 1) here))
+        (plusp (svref cell 0))
+        (let ((yes (plusp (%lookup "modus_main_sync"))))
+          (when (plusp here) (setf (svref cell 1) here (svref cell 0) (if yes 1 -1)))
+          yes))))
+
+(defun %call-posted (fn return args)
+  "FN on the main thread by the mailbox: posted, then waited for -- answering, meanwhile, any callback the call makes
+   (a delegate asked, a view laid out).  This thread runs on while it waits, so a collection may move what it holds:
+   the record and every vector it points into are copied into C memory first, and back after."
+  (multiple-value-bind (r vectors) (%record fn return args)
+    (let ((rec (c-alloc +record-bytes+)) (done (c-alloc 8))
+          (place (if (consp return) (c-alloc 128) 0)) (copies '()))
+      (unwind-protect
+           (progn
+             ;; in bytes: a vector of (unsigned-byte 32) or single-floats has four to an element (a START given
+             ;; with a vector is in bytes, as %ADDRESSES adds it)
+             (dolist (v vectors)
+               (let* ((a (cdr v)) (vec (if (consp a) (car a) a)) (start (if (consp a) (cdr a) 0))
+                      (size (if (typep vec '(simple-array (unsigned-byte 8) (*))) 1 4))
+                      (n (- (* size (length vec)) start)) (m (c-alloc (max 1 n))))
+                 (when (plusp n) (c-copy-in vec m :start start :end (+ start n)))
+                 (push (list m vec start n) copies)
+                 (%put-word r (car v) m)))
+             (unless (zerop place) (%put-word r 208 place))
+             (c-copy-in r rec)
+             (c-set done 0 0)
+             (modus-int::syscall6 1043 rec done 0 0 0 0)
+             (loop (let ((w (modus-int::syscall6 1044 done 1000 (if (%ui-thread-p) 1 0) 0 0 0)))
+                     (cond ((zerop w) (return))
+                           ((plusp w) (%serve w)))))
+             (c-copy-out rec r)
+             (dolist (c copies)
+               (destructuring-bind (m vec start n) c
+                 (when (plusp n) (c-copy-out m vec :start start :end (+ start n)))))
+             (if (consp return)
+                 (loop for i below (second return) collect (%bits-double (c-ref place (* 8 i))))
+                 (%result r return)))
+        (c-free rec) (c-free done)
+        (unless (zerop place) (c-free place))
+        (dolist (c copies) (c-free (first c)))))))
+
+;;; CALLBACKS: Lisp asked, synchronously, by C (modus's mailbox, 1043-1045).  A handler is a function of the call's
+;;; x0..x7 and d0..d3 (two lists); what it returns is the answer -- an integer (an object, a count, NIL 0, T 1) in x0,
+;;; a float in d0, or a list of up to four in d0..d3 (a struct of doubles: a CGSize, a CGRect).  It runs on this
+;;; thread, the image's, while the caller waits: keep it short, and never wait on the caller.
+
+(defvar *callbacks* (make-array 1 :initial-element nil) "the handlers, by number: a vector in a cell")
+(defvar *ui-thread* (make-array 1 :initial-element 0)
+  "the thread that answers callbacks (pthread_self): the one the frame loop runs on, which says so as it waits")
+
+(defun %ui-thread-p ()
+  (let ((ui (svref *ui-thread* 0))) (and (plusp ui) (= ui (c-call "pthread_self" :pointer)))))
+
+(defvar *callback-names* (make-hash-table) "a handler's number: what it answers (a selector), for its errors")
+
+(defun c-callback (fn &optional name)
+  "FN's number as a handler, for the host to ask.  NAME (a selector, say) is what its errors are reported under."
+  (let ((v (svref *callbacks* 0)))
+    (unless v (setf v (make-array 16 :adjustable t :fill-pointer 1 :initial-element nil) (svref *callbacks* 0) v))
+    (vector-push-extend fn v)
+    (when name (setf (gethash (1- (fill-pointer v)) *callback-names*) name))
+    (1- (fill-pointer v))))
+
+(defun %serve (cb)
+  "Answer the callback CB (the host's record of it): its handler run, its answer written into it, the caller woken."
+  (let* ((h (c-ref cb 0)) (v (svref *callbacks* 0)) (fn (and v (< 0 h (fill-pointer v)) (aref v h)))
+         (xs (loop for i below 8 collect (c-ref cb (+ 8 (* 8 i)))))
+         (ds (loop for i below 4 collect (%bits-double (c-ref cb (+ 72 (* 8 i))))))
+         (answer (if fn
+                     (handler-case (funcall fn xs ds)
+                       (serious-condition (e) (format t "~&callback ~a~@[ (~a)~]: ~a~%" h (gethash h *callback-names*) e) 0))
+                     0)))
+    (typecase answer
+      (float (c-set cb 104 0) (c-set cb 112 (%double-bits (float answer 1d0))))
+      ((cons real)                                           ; a struct of up to four doubles: a CGSize, a CGRect
+       (c-set cb 104 0)
+       (loop for v in answer for i below 4 do (c-set cb (+ 112 (* 8 i)) (%double-bits (float v 1d0)))))
+      (t (c-set cb 104 (cond ((null answer) 0) ((eq answer t) 1)
+                             ((integerp answer) (ldb (byte 64 0) answer)) (t 0)))
+         (c-set cb 112 0)))
+    (modus-int::syscall6 1045 cb 0 0 0 0 0)))
+
+(defun serve-callbacks ()
+  "Answer every callback waiting now (from the frame loop, say), without waiting for one."
+  (when (%mailbox-p)
+    (setf (svref *ui-thread* 0) (c-call "pthread_self" :pointer))   ; this is the thread that answers
+    (loop (let ((w (modus-int::syscall6 1044 0 0 1 0 0 0)))
+            (if (plusp w) (%serve w) (return))))))
+
+(defun objc-callback-method (class selector encoding fn &key override)
+  "CLASS's SELECTOR (of type ENCODING) answered by FN, synchronously: (FN xs ds) with xs (self selector arg ...).  A
+   float return (\"d...\") is answered in d0; a struct of up to four doubles (\"{CGSize=dd}...\"), a list, in d0..d3.
+   OVERRIDE: replace the method CLASS inherits (a view's layoutSubviews -- FN calls the superclass's itself, by
+   OBJC-SEND-SUPER, if it wants it)."
+  (let* ((sel (objc-sel selector)) (h (c-callback fn selector))
+         (imp (c-symbol (if (member (char encoding 0) '(#\d #\f #\{)) "modus_callback_method_d" "modus_callback_method"))))
+    (when (zerop imp) (error "c: this host has no MODUS_CALLBACK_METHOD"))
+    (when (char= (char encoding 0) #\f) (error "c: a float (not double) return is not answered: ~a" selector))
+    (if override
+        (c-call "class_replaceMethod" :pointer class sel imp (%octets encoding))
+        (c-call "class_addMethod" :bool class sel imp (%octets encoding)))
+    (c-call "modus_callback_register" :u64 class sel h)
+    h))
+
+;;; A CLASS OF LISP'S: a subclass whose methods -- overrides, delegate methods, a data source's questions -- are
+;;; answered by Lisp functions (OBJC-CALLBACK-METHOD), each method's handler given xs (self selector arg ...).
+
+;;; CONSTANT ANSWERS WITH NO LISP.  AppKit and UIKit ask a view whether it is flipped, focusable, a first responder (and
+;;; the like) constantly, from inside their layout and display; a Lisp method there has the main thread wait for the
+;;; image, and run the image's queued calls as it waits -- which change the layout under the layout being done (seen:
+;;; a corrupted heap, in NSISEngine, on the Mac; a trap on the main thread, on a TV, for canBecomeFocused).  So these
+;;; are answered by methods that answer YES (NSObject's +accessInstanceVariablesDirectly) or NO (-isProxy) whatever
+;;; they are sent to.  Lisp methods are kept for events, which the system sends from its event loop.
+(defun %yes-imp ()
+  (c-call "method_getImplementation" :pointer
+          (c-call "class_getClassMethod" :pointer (objc-class "NSObject") (objc-sel "accessInstanceVariablesDirectly"))))
+
+(defun %no-imp ()
+  (c-call "method_getImplementation" :pointer
+          (c-call "class_getInstanceMethod" :pointer (objc-class "NSObject") (objc-sel "isProxy"))))
+
+(defun objc-constant-methods (class answers)
+  "CLASS's methods ANSWERS -- (selector encoding yes) each, a BOOL's -- answering YES (YES true) or NO, with no Lisp."
+  (loop for (selector encoding yes) in answers
+        do (c-call "class_addMethod" :bool class (objc-sel selector) (if yes (%yes-imp) (%no-imp)) (%octets encoding)))
+  class)
+
+(defun objc-define-class (name superclass methods &optional protocols)
+  "The class NAME (made once per process), a subclass of SUPERCLASS, conforming to PROTOCOLS (names), whose METHODS
+   -- (selector encoding fn) each -- are answered by FN (OBJC-CALLBACK-METHOD).  A method SUPERCLASS has is
+   overridden; FN may call the superclass's own (OBJC-SEND-SUPER)."
+  (let ((existing (objc-class name)))
+    (if (plusp existing)
+        existing
+        (let ((cls (c-call "objc_allocateClassPair" :pointer (objc-class superclass) (%octets name) 0)))
+          (when (zerop cls) (error "c: no class ~a made (is ~a a class?)" name superclass))
+          (dolist (p protocols)
+            (let ((proto (c-call "objc_getProtocol" :pointer (%octets p))))
+              (unless (zerop proto) (c-call "class_addProtocol" :bool cls proto))))
+          (dolist (m methods)
+            (destructuring-bind (selector encoding fn) m
+              (objc-callback-method cls selector encoding fn)))
+          (c-call "objc_registerClassPair" :void cls)
+          cls))))
+
+(defun %send-super (object class selector return args)
+  (let ((sup (c-alloc 16)))
+    (unwind-protect
+         (progn (c-set sup 0 object)
+                (c-set sup 8 (c-call "class_getSuperclass" :pointer class))
+                (%call-main (c-symbol "objc_msgSendSuper") return (list* sup (objc-sel selector) args)))
+      (c-free sup))))
+
+(defmacro objc-send-super (object class selector return &rest args)
+  "OBJECT sent SELECTOR as CLASS's superclass answers it (objc_msgSendSuper), on the main thread: what an override
+   of CLASS's does to keep what it overrides -- [super layoutSubviews]."
+  `(%send-super ,object ,class ,selector ,return (list ,@args)))
+
+(defun c-callback-block (fn)
+  "A block whose call is answered by FN, synchronously: (FN xs ds), xs (the block arg ...).  Global, in C memory."
+  (let ((b (c-alloc (+ 32 8 16))) (h (c-callback fn)))
+    (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
+    (c-set b 8 (ash 1 28))
+    (c-set b 16 (c-symbol "modus_callback_block"))
+    (c-set b 24 (+ b 40))
+    (c-set b 32 h)
+    (c-set b 40 0) (c-set b 48 32)
+    b))
+
+;;; CLOSURES AS BLOCKS: a block per use (an animation's completion, a menu's provider) without a handler apiece --
+;;; one handler answers them all, finding the function by the key the block carries after its handler.  A block
+;;; called ONCE goes back to a pool when it has been, for the next to use; another lives until C-CLOSURE-FREE.
+
+(defvar *closures* (make-hash-table) "a closure block's key: (fn . once)")
+(defvar *closure-state* (make-array 3 :initial-element nil) "the dispatching handler's number, the free blocks, the next key")
+
+(defun %closure-dispatch (xs ds)
+  (let* ((block (first xs)) (key (c-ref block 56)) (entry (gethash key *closures*)))
+    (when entry
+      (when (cdr entry) (c-closure-free block))
+      (funcall (car entry) xs ds))))
+
+(defun c-closure-block (fn &key once)
+  "A block whose calls FN answers, synchronously, as C-CALLBACK-BLOCK's do: (FN xs ds), xs (the block arg ...).
+   ONCE: called once (a completion), then recycled; otherwise kept until C-CLOSURE-FREE."
+  (let ((st *closure-state*))
+    (unless (svref st 0) (setf (svref st 0) (c-callback #'%closure-dispatch) (svref st 2) 1))
+    (let ((b (or (pop (svref st 1))
+                 (let ((b (c-alloc 64)))
+                   (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
+                   (c-set b 8 (ash 1 28))                                     ; BLOCK_IS_GLOBAL
+                   (c-set b 16 (c-symbol "modus_callback_block"))
+                   (c-set b 24 (+ b 40))                                      ; its descriptor
+                   (c-set b 32 (svref st 0))                                  ; the dispatching handler
+                   (c-set b 40 0) (c-set b 48 64)
+                   b)))
+          (key (svref st 2)))
+      (setf (svref st 2) (1+ key))
+      (c-set b 56 key)
+      (setf (gethash key *closures*) (cons fn once))
+      b)))
+
+(defun c-closure-free (block)
+  "BLOCK (C-CLOSURE-BLOCK's) no longer called: its function let go, the block kept for the next."
+  (let ((key (c-ref block 56)))
+    (when (remhash key *closures*)
+      (c-set block 56 0)
+      (push block (svref *closure-state* 1))))
+  nil)
+
+(defun wait-frame-serving ()
+  "Wait for the display's next refresh (pseudo-syscall 1008), answering callbacks as they come: the main thread is
+   waiting in each, and a frame's wait must not keep it waiting."
+  (setf (svref *ui-thread* 0) (c-call "pthread_self" :pointer))   ; the frame loop's thread answers callbacks, from now
+  (loop (let ((r (modus-int::syscall6 1008 34 0 0 0 0 0)))
+          (if (= r 2) (serve-callbacks) (return r)))))
+
+(defvar cl-user::*kiln-vsync-wait* nil)
+(setf cl-user::*kiln-vsync-wait* 'wait-frame-serving)   ; the app's frame loop (app.lisp) waits by it
+
 (defun %call-main (fn return args)
   ;; already there (the CLI's image runs on the process's main thread): dispatch_sync onto the queue it is on traps
   (when (= 1 (c-call "pthread_main_np" :s32))
     (return-from %call-main (%call fn return args)))
+  ;; the mailbox, where the host has it: a callback during the call is answered
+  (when (%mailbox-p)
+    (return-from %call-main (%call-posted fn return args)))
   (multiple-value-bind (sync queue c-call) (%main-words)
     (when (zerop c-call) (error "c: this host has no MODUS_C_CALL"))
     (multiple-value-bind (r vectors) (%record fn return args)
-      (let ((outer (make-array +record-bytes+ :element-type '(unsigned-byte 8) :initial-element 0)))
-        (%put-word outer 0 sync) (%put-word outer 8 queue) (%put-word outer 24 c-call)
-        ;; FROM HERE TO THE CALL, NOTHING ALLOCATES
-        (%addresses r vectors)
-        (%put-word outer 16 (%addr r))
-        (modus-int::syscall6 1041 (%addr outer) 0 0 0 0 0)
-        (%result r return)))))
+      (let ((outer (make-array +record-bytes+ :element-type '(unsigned-byte 8) :initial-element 0))
+            (place (if (consp return) (c-alloc 128) 0)))        ; (:struct-doubles n): returned in memory, here
+        (unwind-protect
+             (progn
+               (%put-word outer 0 sync) (%put-word outer 8 queue) (%put-word outer 24 c-call)
+               (unless (zerop place) (%put-word r 208 place))
+               ;; FROM HERE TO THE CALL, NOTHING ALLOCATES
+               (%addresses r vectors)
+               (%put-word outer 16 (%addr r))
+               (modus-int::syscall6 1041 (%addr outer) 0 0 0 0 0)
+               (if (consp return)
+                   (loop for i below (second return) collect (%bits-double (c-ref place (* 8 i))))
+                   (%result r return)))
+          (unless (zerop place) (c-free place)))))))
 
 (defun %same-process ()
   "Note where dlsym is: a cell found in another process (a saved world, started) no longer matches."
   (let ((here (%lookup "dlsym")))
     (unless (= here (svref *process* 0))
       (setf (svref *process* 0) here))))
+
+(defun forget-process ()
+  "Before a world is saved: every address, selector and class kept so far is this process's, and the saved world
+   starts in another, maybe before anything calls C-LIBRARY (which would notice) -- so each is looked up again at
+   its first use there."
+  (setf (svref *process* 0) 0 (svref *ui-thread* 0) 0)
+  ;; closure blocks are C memory, which a saved world does not carry
+  (clrhash *closures*)
+  (setf (svref *closure-state* 0) nil (svref *closure-state* 1) nil (svref *closure-state* 2) nil))
 
 (defun c-library (path)
   "Load the library or framework at PATH (dlopen, RTLD_NOW): its symbols are found from then on.  True if it
@@ -319,7 +570,8 @@
   (let ((a (c-symbol name))) (and a (c-ref a))))
 
 (defun c-copy-out (src vector &key (start 0) (end (length vector)))
-  "Copy bytes from C's memory at SRC into the octet VECTOR, from START below END (memcpy)."
+  "Copy bytes from C's memory at SRC into the octet VECTOR, from START below END (memcpy).  (A vector of four-byte
+   elements is copied too, START and END then in bytes.)"
   (when (> end start) (c-call "memcpy" :pointer (cons vector start) src (- end start)))
   vector)
 
@@ -450,27 +702,76 @@
 
 (defun objc-define-recorder-class (name protocol methods &optional (superclass "NSObject"))
   "The class NAME (made once per process), whose METHODS -- (selector . type-encoding) -- each record their call
-   into the instance's ring (modus's MODUS_RECORD_METHOD), and which says it conforms to PROTOCOL (or NIL)."
+   into the instance's ring (modus's MODUS_RECORD_METHOD), and which says it conforms to PROTOCOL (or NIL).  A
+   method (selector type-encoding :answer) instead ANSWERS, from the instance's table (OBJC-RECORDER-ANSWER) --
+   for a data source UIKit asks while it draws, when the image is not there to be asked."
   (let ((existing (objc-class name)))
     (if (plusp existing)
         existing
         (let ((cls (c-call "objc_allocateClassPair" :pointer (objc-class superclass) (%octets name) 0))
-              (imp (c-symbol "modus_record_method")))
+              (imp (c-symbol "modus_record_method"))
+              (answer (c-symbol "modus_answer_method")))
           (dolist (m methods)
-            (c-call "class_addMethod" :bool cls (objc-sel (car m)) imp (%octets (cdr m))))
+            (let ((encoding (if (consp (cdr m)) (second m) (cdr m)))
+                  (answers (and (consp (cdr m)) (eq (third m) :answer))))
+              (when (and answers (zerop answer)) (error "c: this host has no MODUS_ANSWER_METHOD"))
+              (c-call "class_addMethod" :bool cls (objc-sel (car m)) (if answers answer imp) (%octets encoding))))
           (when protocol
             (let ((p (c-call "objc_getProtocol" :pointer (%octets protocol))))
               (unless (zerop p) (c-call "class_addProtocol" :bool cls p))))
           (c-call "objc_registerClassPair" :void cls)
           cls))))
 
-(defun objc-recorder (class entries)
+(defun objc-recorder (class entries &key (answers 0))
   "An instance of a recorder CLASS (retained, +1) with a ring of ENTRIES calls in its own extra bytes: x0 the
    object, x1 the selector, then the method's arguments.  Each call keeps its object arguments (retained) and its
-   blocks (copied) as THAT method's type encoding names them -- release them with OBJC-RELEASE-RECORDED."
-  (let ((o (c-call "class_createInstance" :pointer class (%ring-bytes entries))))
+   blocks (copied) as THAT method's type encoding names them -- release them with OBJC-RELEASE-RECORDED.  ANSWERS:
+   room for that many answering selectors' answers, after the ring (OBJC-RECORDER-ANSWER)."
+  (let ((o (c-call "class_createInstance" :pointer class (+ (%ring-bytes entries) 8 (* 32 answers)))))
     (setf o (objc-send o "init" :pointer))
     (%ring-init (objc-recorder-ring o) entries nil)
+    (c-set (%answers o) 0 0)
+    o))
+
+(defun %answers (o)
+  (let ((ring (objc-recorder-ring o))) (+ ring (%ring-bytes (c-ref ring 24)))))
+
+(defun c-sections (sections)
+  "SECTIONS, a list of lists of words (a table's cells, section by section), laid out in C memory as an answering
+   method's kind-2 VALUE wants it: the sections' count, each one's offset, then the words.  (values place count)."
+  (let* ((n (length sections)) (total (reduce #'+ sections :key #'length))
+         (p (c-alloc (* 8 (+ 1 n (max 1 total))))))
+    (c-set p 0 n)
+    (let ((offset 0) (w (+ 1 n)))
+      (loop for section in sections for i from 1
+            do (c-set p (* 8 i) offset)
+               (dolist (word section) (c-set p (* 8 w) word) (incf w))
+               (incf offset (length section))))
+    (values p total)))
+
+(defun c-pairs (pairs)
+  "PAIRS, a list of (key . answer) words, laid out in C memory as an answering method's kind-3 VALUE wants it.
+   (values place count)."
+  (let ((p (c-alloc (* 16 (max 1 (length pairs))))))
+    (loop for (key . answer) in pairs for i from 0
+          do (c-set p (* 16 i) key) (c-set p (+ 8 (* 16 i)) answer))
+    (values p (length pairs))))
+
+(defun objc-recorder-answer (o selector value &key index-arg index-path-arg key-arg (count 0))
+  "What O's answering method SELECTOR answers from now on: VALUE (a word -- an object, an integer); or, with
+   INDEX-ARG k, the word at x_k of VALUE, an array of COUNT words in C memory (0 past its end) -- a row's title from
+   its index; or, with INDEX-PATH-ARG k, x_k an NSIndexPath, the word for its section and row in VALUE as C-SECTIONS
+   lays it out (COUNT words) -- a table's cell; or, with KEY-ARG k, the answer paired with x_k in VALUE as C-PAIRS
+   lays it out (COUNT pairs) -- the page after this one.  O must have been made with room for it (OBJC-RECORDER's ANSWERS).
+   Set an entry before anything can ask for it: the table is read on whatever thread asks."
+  (let* ((table (%answers o)) (n (c-ref table 0)) (sel (objc-sel selector))
+         (i (or (loop for i below n when (= (c-ref table (+ 8 (* 32 i))) sel) return i) n))
+         (e (+ table 8 (* 32 i))))
+    (c-set e 24 (let ((k (or index-arg index-path-arg key-arg))) (if k (logior (ash k 32) count) 0)))
+    (c-set e 16 value)
+    (c-set e 8 (cond (key-arg 3) (index-path-arg 2) (index-arg 1) (t 0)))
+    (c-set e 0 sel)
+    (when (= i n) (c-set table 0 (1+ n)))
     o))
 
 (defun %arg-kinds (encoding)
@@ -511,3 +812,35 @@
                  (case k (:object (objc-release a)) (:block (c-block-release a))))))))
 
 (defun objc-recorder-ring (object) (c-call "object_getIndexedIvars" :pointer object))
+
+;;; ------------------------------------------------------------------ the app's views
+
+(defvar *root-view* (make-array 2 :initial-element 0) "UI-ROOT-VIEW's answer and the process it was found in")
+
+(defun ui-root-view ()
+  "The view the UI's components go into: the Mac's window view, the phone's key window's root view.  Kept for the
+   process (it is the app's for its life): finding it is six calls on the main thread."
+  (let ((here (svref *process* 0)) (cell *root-view*))
+    (if (and (plusp here) (plusp (svref cell 0)) (= (svref cell 1) here))
+        (svref cell 0)
+        (let ((root (%find-root-view)))
+          (when (and (plusp here) (plusp root)) (setf (svref cell 1) here (svref cell 0) root))
+          root))))
+
+(defun %find-root-view ()
+  (if (zerop (objc-class "UIApplication"))
+      ;; the Mac's window view: the image's own where it made the window (mac-host.lisp), else the host's
+      (let ((mine (find-symbol "ROOT-VIEW" "KILN-MAC-HOST")))
+        (if (and mine (fboundp mine) (plusp (funcall mine)))
+            (funcall mine)
+            (c-call "modus_mac_root_view" :pointer)))
+      ;; each answer RETAINED where it was given: the main queue lets its autoreleased objects go block by block
+      (let* ((app (objc-send-main (objc-class "UIApplication") "sharedApplication" :pointer))
+             (scenes (objc-send-main app "connectedScenes" :retained))
+             (scene (objc-send-main scenes "anyObject" :retained))
+             (windows (if (zerop scene) 0 (objc-send-main scene "windows" :retained)))
+             (window (if (zerop windows) 0 (objc-send-main windows "firstObject" :retained)))
+             (root (if (zerop window) 0
+                       (objc-send-main (objc-send-main window "rootViewController" :pointer) "view" :pointer))))
+        (mapc #'objc-release (list window windows scene scenes))
+        root)))

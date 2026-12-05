@@ -13,10 +13,18 @@
 ;;;; In CL-USER on purpose: it calls modus internals (%GC-SAFE-BLOCK-6,
 ;;;; %GC-WORD-OF, %CLI-COLLECT-ARGV), which a script names unqualified.
 
+(defvar *kiln-host-sys* nil
+  "Where the host is the one built with no Apple tool (modus's host/ios/shim-ios.lisp), the image makes its own screen
+   (vessel's darwin-host.lisp): a function of (n a b c d) answering 1001, 1004 and 1006 -- or :PASS, for the host.")
+(defvar *kiln-host-opened* nil "The same for the files opened with the app (1009): a function, its answer or :PASS.")
+(defvar *kiln-host-copy* nil "The same for the pasteboard (1007): a function of the text, its answer or :PASS.")
+
 (defun %kiln-sys (n a b c &optional (d 0) (e 8))
   ;; E, bytes a pixel (a blit's): 4 where (unsigned-byte 32) vectors pack, said to the host in bit 32 of D, the
   ;; source's row length (modus's host/ios/modus-ui.m and host/macos/modus-ui-mac.m blit)
-  (modus-int::%gc-safe-block-6 n a b c (if (= e 4) (logior d (ash 1 32)) d)))
+  (let* ((d (if (= e 4) (logior d (ash 1 32)) d))
+         (r (if (and *kiln-host-sys* (member n '(1001 1004 1006))) (funcall *kiln-host-sys* n a b c d) :pass)))
+    (if (eq r :pass) (modus-int::%gc-safe-block-6 n a b c d) r)))
 
 ;; the iOS shim answers 1001 3..6 with the safe area's insets (modus-ui.m), so a turned phone
 ;; lays the desk out inside it (%KILN-LAYOUT).  A SETQ, not a DEFVAR: app.lisp's DEFVAR may come first.
@@ -28,11 +36,12 @@
   "Put TEXT on the iPhone's pasteboard: pseudo-syscall 1007 reads the bytes in place and makes
    the UTF-8 string from them.  Characters past ASCII come out as ?, which is what a copy of a
    Terminal's text needs and no more."
-  (let* ((v (map '(simple-array (unsigned-byte 8) (*))
+  (unless (and *kiln-host-copy* (not (eq (funcall *kiln-host-copy* text) :pass)))
+   (let* ((v (map '(simple-array (unsigned-byte 8) (*))
                  (lambda (c) (if (< (char-code c) 128) (char-code c) 63)) text))
          (addr (+ (modus-int::%gc-word-of v (modus-int::%conv-addr #x100050A0)) 7)))
-    (%kiln-sys 1007 addr (length v) 0)
-    t))
+    (%kiln-sys 1007 addr (length v) 0)))
+  t)
 
 (defun kiln-ios-main (&key autoplay)
   "The iPhone app (src/app.lisp), below the status bar, with the media player: the films beside
@@ -43,6 +52,9 @@
   ;; the platform's voice and ear behind glass's Speak and Listen (speech.lisp)
   (when (find-package "KILN-SPEECH")
     (funcall (find-symbol "INSTALL-PLATFORM-SPEECH" "KILN-SPEECH")))
+  ;; the screen first: where the image makes its own (darwin-host.lisp) it is made when first asked about, and the
+  ;; storybook's views go into its window
+  (%kiln-sys 1001 0 0 0)
   (when (modus-int::%cli-getenv "KILN_STORYBOOK")
     (funcall (find-symbol "STORYBOOK" "KILN-STORYBOOK")))
   (kiln-app-main :autoplay autoplay :top 60 :media t))

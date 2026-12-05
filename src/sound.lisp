@@ -174,30 +174,34 @@
 (defvar *spatial-sounds* (make-hash-table :test 'eq) "A sound's handle there, by the sound: handed over once.")
 (defvar *args* (make-array 9 :element-type 'single-float :initial-element 0.0) "Floats for a call, reused.")
 
+;;; Where Lisp calls C (darwin-c.lisp: the phone, the Mac, the TV), the renderer is made here, from AVFAudio's
+;;; environment node and CoreMotion's headphone motion; elsewhere it is the host's (modus's Spatial.swift, or
+;;; Windows' own in win-host.lisp), through SWIFT-CALL.
+
 (defun %call (name &rest args) (apply #'kiln-swift:swift-call name args))
 (defun %addr (v) (kiln-swift::%addr v))
 
-(defun spatial-open ()
+(defun %swift-spatial-open ()
   "The platform's 3D sound renderer: T when it is there and running."
   (or *spatial*
       (setf *spatial* (and (find-package "KILN-SWIFT") (eql 1 (ignore-errors (%call "spatial_start")))))))
 
-(defun %spatial-sound (sound)
+(defun %swift-spatial-sound (sound)
   (or (gethash sound *spatial-sounds*)
       (setf (gethash sound *spatial-sounds*) (%call "spatial_sound" (%addr sound) (length sound) *rate*))))
 
-(defun spatial-voice (sound &key loop)
+(defun %swift-spatial-voice (sound &key loop)
   "SOUND (a TONE or PLUCK) playing in 3D, at the listener until placed: a voice, or NIL."
   (when (spatial-open)
-    (let ((v (%call "spatial_voice" (%spatial-sound sound) (if loop 1 0))))
+    (let ((v (%call "spatial_voice" (%swift-spatial-sound sound) (if loop 1 0))))
       (and (plusp v) v))))
 
-(defun spatial-place (voice x y z &key (gain 1.0))
+(defun %swift-spatial-place (voice x y z &key (gain 1.0))
   (let ((a *args*))
     (setf (aref a 0) (float x 1.0) (aref a 1) (float y 1.0) (aref a 2) (float z 1.0) (aref a 3) (float gain 1.0))
     (%call "spatial_place" voice (%addr a))))
 
-(defun spatial-listener (x y z yaw &optional (pitch 0.0))
+(defun %swift-spatial-listener (x y z yaw &optional (pitch 0.0))
   "The listener at X Y Z, facing YAW (about the vertical; 0 is down -Z, positive turns left) and PITCH (up)."
   (let* ((a *args*) (cp (cos pitch))
          (fx (* -1 (sin yaw) cp)) (fy (sin pitch)) (fz (* -1 (cos yaw) cp))
@@ -206,26 +210,245 @@
     (loop for v in (list x y z fx fy fz ux uy uz) for i from 0 do (setf (aref a i) (float v 1.0)))
     (%call "spatial_listener" (%addr a))))
 
-(defun spatial-stop (voice) (%call "spatial_stop" voice))
+(defun %swift-spatial-stop (voice) (%call "spatial_stop" voice))
 
-(defun spatial-volume (v) (%call "spatial_volume" (round (* 1000 (max 0.0 (min 1.0 v))))))
+(defun %swift-spatial-volume (v) (%call "spatial_volume" (round (* 1000 (max 0.0 (min 1.0 v))))))
 
-(defun spatial-head (on)
+(defun %swift-spatial-head (on)
   "Follow the listener's head through their headphones (ON), or stop.  On a phone the first time asks for Motion &
    Fitness: see SPATIAL-HEAD-PERMISSION."
   (%call "spatial_head" (if on 1 0)))
 
-(defun spatial-head-permission ()
+(defun %swift-spatial-head-permission ()
   (case (%call "spatial_head_permission") (0 :not-asked) (1 :allowed) (2 :refused) (t :not-needed)))
 
 (defvar *attitude* (make-array 3 :element-type 'single-float :initial-element 0.0))
 
-(defun spatial-head-attitude ()
+(defun %swift-spatial-head-attitude ()
   "The listener's head as the headphones report it: (values yaw pitch roll) in radians -- yaw from where it was when
    following began, positive turning left; pitch positive looking up -- or NIL when nothing is following it."
   (when (eql 1 (%call "spatial_head_attitude" (%addr *attitude*)))
     (values (aref *attitude* 0) (aref *attitude* 1) (aref *attitude* 2))))
 
-(defun spatial-head-recenter ()
+(defun %swift-spatial-head-recenter ()
   "Where the head faces now is ahead."
   (%call "spatial_head_recenter"))
+
+#+kiln-c
+(progn
+(defstruct (sp (:conc-name sp%-)) engine environment (sounds (make-hash-table)) (voices (make-hash-table)) (next 4000000)
+  head head-block (head-reader (kiln-c:make-ring-reader)) reference (settle-until 0) (yaw 0d0) (pitch 0d0) (roll 0d0)
+  (orientation (make-array 6 :element-type 'single-float :initial-element 0.0)))
+(defvar *sp* nil)
+
+(defun %m (object selector return &rest args)
+  (kiln-c::%call-main (kiln-c:c-symbol "objc_msgSend") return (list* object (kiln-c:objc-sel selector) args)))
+(defun %new-object (class) (%m (%m (kiln-c:objc-class class) "alloc" :pointer) "init" :pointer))
+(defun %now-s () (/ (get-internal-real-time) (float internal-time-units-per-second 1d0)))
+
+(defun %sp-start ()
+  (or *sp*
+      (progn
+        (dolist (f '("AVFAudio" "CoreMotion"))
+          (kiln-c:c-library (format nil "/System/Library/Frameworks/~a.framework/~a" f f)))
+        (let* ((engine (%new-object "AVAudioEngine")) (env (%new-object "AVAudioEnvironmentNode")))
+          (%m engine "attachNode:" :void env)
+          (%m engine "connect:to:format:" :void env (%m engine "mainMixerNode" :pointer) 0)
+          ;; full within 2.5 m, then fading as the inverse of distance, gone by 80
+          (let ((d (%m env "distanceAttenuationParameters" :pointer)))
+            (%m d "setDistanceAttenuationModel:" :void 2)                   ; inverse
+            (%m d "setReferenceDistance:" :void 2.5)
+            (%m d "setMaximumDistance:" :void 80.0)
+            (%m d "setRolloffFactor:" :void 1.0))
+          (let ((session (kiln-c:objc-class "AVAudioSession")))             ; the phone's and the TV's: playback, mixed
+            (unless (zerop session)
+              (let ((s (%m session "sharedInstance" :pointer)))
+                (%m s "setCategory:mode:options:error:" :bool (kiln-c:c-variable "AVAudioSessionCategoryPlayback")
+                    (kiln-c:c-variable "AVAudioSessionModeDefault") 1 0)
+                (%m s "setActive:error:" :bool 1 0))))
+          (if (%m engine "startAndReturnError:" :bool 0)
+              (setf *sp* (make-sp :engine engine :environment env))
+              (progn (format t "~&spatial: the engine does not start~%") nil))))))
+
+(defun %sp-sound (samples frames rate)
+  (let* ((sp *sp*)
+         (format (%m (%m (kiln-c:objc-class "AVAudioFormat") "alloc" :pointer) "initStandardFormatWithSampleRate:channels:"
+                     :pointer (float rate 1d0) 1))
+         (buffer (%m (%m (kiln-c:objc-class "AVAudioPCMBuffer") "alloc" :pointer) "initWithPCMFormat:frameCapacity:"
+                     :pointer format frames)))
+    (kiln-c:objc-release format)
+    (%m buffer "setFrameLength:" :void frames)
+    (let ((out (kiln-c:c-ref (kiln-c:objc-send buffer "floatChannelData" :pointer) 0))
+          (floats (coerce samples '(simple-array single-float (*)))))
+      (kiln-c:c-call "memcpy" :pointer out floats (* 4 frames)))
+    (let ((h (sp%-next sp))) (incf (sp%-next sp)) (setf (gethash h (sp%-sounds sp)) buffer) h)))
+
+(defun %sp-voice (sound loop)
+  (let* ((sp *sp*) (buffer (gethash sound (sp%-sounds sp))))
+    (if (null buffer)
+        0
+        (let ((player (%new-object "AVAudioPlayerNode")) (engine (sp%-engine sp)))
+          (%m engine "attachNode:" :void player)
+          (%m engine "connect:to:format:" :void player (sp%-environment sp) (%m buffer "format" :pointer))   ; mono: placed
+          (%m player "setRenderingAlgorithm:" :void 7)        ; auto: binaural on headphones, what suits the speakers
+          (%m player "setSourceMode:" :void 2)                ; a point source
+          (%m player "scheduleBuffer:atTime:options:completionHandler:" :void buffer 0 (if loop 1 0) 0)
+          ;; NOT PLAYED YET: placed first, or it starts inside the listener's head and sweeps out to where it is
+          (let ((h (sp%-next sp))) (incf (sp%-next sp)) (setf (gethash h (sp%-voices sp)) player) h)))))
+
+(defun %sp-place (voice x y z gain)
+  (let ((player (gethash voice (sp%-voices *sp*))))
+    (when player
+      (%m player "setPosition:" :void (float x 1.0) (float y 1.0) (float z 1.0))
+      (%m player "setVolume:" :void (float (max 0 gain) 1.0))
+      (unless (%m player "isPlaying" :bool) (%m player "play" :void)))   ; its first place: it starts where it is
+    (if player 1 0)))
+
+(defun %turned-by-head (f u)
+  "FORWARD and UP (lists of three) turned by the head: by its yaw about UP (positive: turned left), then its pitch about
+   the listener's right (positive: looking up)."
+  (let ((yaw (sp%-yaw *sp*)) (pitch (sp%-pitch *sp*)))
+    (if (and (zerop yaw) (zerop pitch))
+        (values f u)
+        (destructuring-bind ((f0 f1 f2) (u0 u1 u2)) (list f u)
+          (let* ((l0 (- (* u1 f2) (* u2 f1))) (l1 (- (* u2 f0) (* u0 f2))) (l2 (- (* u0 f1) (* u1 f0)))   ; up x forward
+                 (cy (cos yaw)) (sy (sin yaw)) (cp (cos pitch)) (sp (sin pitch))
+                 (g0 (+ (* f0 cy) (* l0 sy))) (g1 (+ (* f1 cy) (* l1 sy))) (g2 (+ (* f2 cy) (* l2 sy))))
+            (values (list (+ (* g0 cp) (* u0 sp)) (+ (* g1 cp) (* u1 sp)) (+ (* g2 cp) (* u2 sp)))
+                    (list (- (* u0 cp) (* g0 sp)) (- (* u1 cp) (* g1 sp)) (- (* u2 cp) (* g2 sp)))))))))
+
+(defun %sp-listener (x y z f u)
+  (let* ((sp *sp*) (env (sp%-environment sp)) (o (sp%-orientation sp)))
+    (%sp-head-poll)
+    (%m env "setListenerPosition:" :void (float x 1.0) (float y 1.0) (float z 1.0))
+    (multiple-value-bind (f2 u2) (%turned-by-head f u)
+      (loop for v in (append f2 u2) for i from 0 do (setf (aref o i) (float v 1.0))))
+    ;; six floats are more than a struct passed in registers: it goes by its address
+    (%m env "setListenerVectorOrientation:" :void o)
+    1))
+
+(defun %sp-stop (voice)
+  (let* ((sp *sp*) (player (gethash voice (sp%-voices sp))))
+    (when player
+      (remhash voice (sp%-voices sp))
+      (%m player "stop" :void)
+      (%m (sp%-engine sp) "detachNode:" :void player)
+      (kiln-c:objc-release player))
+    (if player 1 0)))
+
+;; THE HEAD, READ HERE: the AirPods' attitude (CMHeadphoneMotionManager) turns the listener -- from its neutral pose,
+;; where it was when following began or was recentered; the first half second settles it (the first reports are
+;; still finding the head).  A TV has no headphone motion: there the environment's own following is used.
+
+(defun %sp-head-manager ()
+  (let ((sp *sp*))
+    (or (sp%-head sp)
+        (and (plusp (kiln-c:objc-class "CMHeadphoneMotionManager"))
+             (setf (sp%-head sp) (%new-object "CMHeadphoneMotionManager"))))))
+
+(defun %sp-head (on)
+  (let ((m (%sp-head-manager)) (sp *sp*))
+    (cond ((null m)
+           (when (%m (sp%-environment sp) "respondsToSelector:" :bool (kiln-c:objc-sel "setListenerHeadTrackingEnabled:"))
+             (%m (sp%-environment sp) "setListenerHeadTrackingEnabled:" :void (if on 1 0))))
+          (on
+           (when (and (%m m "isDeviceMotionAvailable" :bool) (not (%m m "isDeviceMotionActive" :bool)))
+             (unless (sp%-head-block sp) (setf (sp%-head-block sp) (kiln-c:c-block 64 :retain '(1))))
+             (%sp-head-recenter)
+             (%m m "startDeviceMotionUpdatesToQueue:withHandler:" :void
+                 (%m (kiln-c:objc-class "NSOperationQueue") "mainQueue" :pointer) (sp%-head-block sp))))
+          (t (%m m "stopDeviceMotionUpdates" :void)
+             (setf (sp%-yaw sp) 0d0 (sp%-pitch sp) 0d0 (sp%-roll sp) 0d0)))
+    1))
+
+(defun %sp-head-recenter ()
+  (let ((sp *sp*))
+    (when (sp%-reference sp) (kiln-c:objc-release (sp%-reference sp)))
+    (setf (sp%-reference sp) nil (sp%-settle-until sp) (+ (%now-s) 0.5d0))
+    1))
+
+(defun %sp-head-poll ()
+  "The headphones' reports since the last look: the newest sets the head's yaw, pitch and roll."
+  (let* ((sp *sp*) (b (sp%-head-block sp)))
+    (when b
+      (let ((calls (kiln-c:c-ring-take (kiln-c:c-block-ring b) (sp%-head-reader sp))))
+        (loop for (call . more) on calls
+              do (let ((motion (second call)))
+                   (when (and (null more) (plusp motion))
+                     (let ((a (kiln-c:objc-send motion "attitude" :pointer)))
+                       (when (or (null (sp%-reference sp)) (< (%now-s) (sp%-settle-until sp)))
+                         (when (sp%-reference sp) (kiln-c:objc-release (sp%-reference sp)))
+                         (setf (sp%-reference sp) (kiln-c:objc-send a "copy" :pointer)))
+                       (let ((relative (kiln-c:objc-send a "copy" :pointer)))
+                         (kiln-c:objc-send relative "multiplyByInverseOfAttitude:" :void (sp%-reference sp))
+                         (setf (sp%-yaw sp) (kiln-c:objc-send relative "yaw" :double)
+                               (sp%-pitch sp) (kiln-c:objc-send relative "pitch" :double)
+                               (sp%-roll sp) (kiln-c:objc-send relative "roll" :double))
+                         (kiln-c:objc-release relative))))
+                   (kiln-c:objc-release motion)))))))
+
+(defun %sp-head-attitude ()
+  (%sp-head-poll)
+  (let ((m (%sp-head-manager)) (sp *sp*))
+    (and m (%m m "isDeviceMotionActive" :bool) (values (sp%-yaw sp) (sp%-pitch sp) (sp%-roll sp)))))
+
+(defun %sp-head-permission ()
+  (if (zerop (kiln-c:objc-class "CMHeadphoneMotionManager"))
+      :not-needed
+      (case (kiln-c:objc-send (kiln-c:objc-class "CMHeadphoneMotionManager") "authorizationStatus" :s64)
+        (0 :not-asked) (3 :allowed) (t :refused))))
+) ; #+kiln-c
+
+(defmacro %either (here swift)
+  #+kiln-c `(if (find-package "KILN-C") ,here ,swift)
+  #-kiln-c (declare (ignore here))
+  #-kiln-c swift)
+
+(defun spatial-open ()
+  "The platform's 3D sound renderer: T when it is there and running."
+  (%either (or *spatial* (setf *spatial* (and (%sp-start) t))) (%swift-spatial-open)))
+
+(defun %spatial-sound (sound)
+  (%either (or (gethash sound *spatial-sounds*)
+               (setf (gethash sound *spatial-sounds*) (%sp-sound sound (length sound) *rate*)))
+           (%swift-spatial-sound sound)))
+
+(defun spatial-voice (sound &key loop)
+  "SOUND (a TONE or PLUCK) playing in 3D, at the listener until placed: a voice, or NIL."
+  (%either (when (spatial-open) (let ((v (%sp-voice (%spatial-sound sound) loop))) (and (plusp v) v)))
+           (%swift-spatial-voice sound :loop loop)))
+
+(defun spatial-place (voice x y z &key (gain 1.0))
+  (%either (if *sp* (%sp-place voice x y z gain) 0) (%swift-spatial-place voice x y z :gain gain)))
+
+(defun spatial-listener (x y z yaw &optional (pitch 0.0))
+  "The listener at X Y Z, facing YAW (about the vertical; 0 is down -Z, positive turns left) and PITCH (up)."
+  (%either (if (null *sp*) 0 (let ((cp (cos pitch)))
+             (%sp-listener x y z
+                           (list (* -1 (sin yaw) cp) (sin pitch) (* -1 (cos yaw) cp))
+                           ;; up: perpendicular to forward, in the plane of forward and the world's up
+                           (list (* (sin yaw) (sin pitch)) cp (* (cos yaw) (sin pitch))))))
+           (%swift-spatial-listener x y z yaw pitch)))
+
+(defun spatial-stop (voice) (%either (if *sp* (%sp-stop voice) 0) (%swift-spatial-stop voice)))
+
+(defun spatial-volume (v)
+  (%either (progn (when *sp* (%m (sp%-environment *sp*) "setOutputVolume:" :void (float (max 0.0 (min 1.0 v)) 1.0))) 1)
+           (%swift-spatial-volume v)))
+
+(defun spatial-head (on)
+  "Follow the listener's head through their headphones (ON), or stop.  On a phone the first time asks for Motion &
+   Fitness: see SPATIAL-HEAD-PERMISSION."
+  (%either (if (or *sp* (%sp-start)) (%sp-head on) 0) (%swift-spatial-head on)))
+
+(defun spatial-head-permission ()
+  (%either (%sp-head-permission) (%swift-spatial-head-permission)))
+
+(defun spatial-head-attitude ()
+  "The listener's head as the headphones report it: (values yaw pitch roll) in radians -- yaw from where it was when
+   following began, positive turning left; pitch positive looking up -- or NIL when nothing is following it."
+  (%either (and *sp* (%sp-head-attitude)) (%swift-spatial-head-attitude)))
+
+(defun spatial-head-recenter ()
+  "Where the head faces now is ahead."
+  (%either (if *sp* (%sp-head-recenter) 0) (%swift-spatial-head-recenter)))

@@ -47,11 +47,11 @@
 (defun %text-call (name text &rest more)
   "NAME with TEXT as a pointer and a length, then MORE."
   (let ((b (kiln-swift::%octets text)))
-    (apply #'swift-call name (kiln-swift::%addr b) (length b) more)))
+    (apply #'swift-call name b (length b) more)))
 
 (defun %term-call (name handle term)
   (let ((b (kiln-swift::%term-octets term)))
-    (swift-call name handle (kiln-swift::%addr b) (length b))))
+    (swift-call name handle b (length b))))
 
 ;;; navigation
 
@@ -69,7 +69,7 @@
   "A text field and a send button along SCREEN's bottom, above the keyboard: what is sent is a :compose event
    with the text, on the handle this returns."
   (let ((b (kiln-swift::%octets placeholder)))
-    (swift-call "app_compose" screen (kiln-swift::%addr b) (length b))))
+    (swift-call "app_compose" screen b (length b))))
 (defun app-table-scroll-end (table &key animated) (swift-call "app_table_scroll_end" table (if animated 1 0)))
 
 ;;; ---- Bluetooth LE links (Bluetooth.swift): this phone a central and a peripheral of one service ----
@@ -78,14 +78,14 @@
 (defun ble-start (service characteristic)
   "The radio on: finding peers that offer SERVICE (a UUID string), and offering it, its one CHARACTERISTIC."
   (let ((s (kiln-swift::%octets service)) (c (kiln-swift::%octets characteristic)))
-    (swift-call "ble_start" (kiln-swift::%addr s) (length s) (kiln-swift::%addr c) (length c))))
+    (swift-call "ble_start" s (length s) c (length c))))
 (defun ble-send (link bytes)
   "BYTES (an (unsigned-byte 8) vector) to LINK's peer.  T if it went."
   (let ((b (coerce bytes '(simple-array (unsigned-byte 8) (*)))))
-    (= 1 (swift-call "ble_send" link (kiln-swift::%addr b) (length b)))))
+    (= 1 (swift-call "ble_send" link b (length b)))))
 (defun ble-stop () (swift-call "ble_stop"))
 (defun app-push (nav title)
-  (let ((b (kiln-swift::%octets title))) (swift-call "app_push" nav (kiln-swift::%addr b) (length b))))
+  (let ((b (kiln-swift::%octets title))) (swift-call "app_push" nav b (length b))))
 (defun app-screen (title)
   "A screen to push, not shown yet: add its table and buttons, then APP-SHOW it, and it slides in whole."
   (%text-call "app_screen" title))
@@ -100,7 +100,7 @@
 (defun app-browser-push (browser path &key plain)
   "A new page in BROWSER -- a table, returned -- with PATH (strings, outermost first) as the bar's title."
   (let ((b (kiln-swift::%term-octets path)))
-    (swift-call "app_browser_push" browser (kiln-swift::%addr b) (length b) (if plain 1 0))))
+    (swift-call "app_browser_push" browser b (length b) (if plain 1 0))))
 
 (defun app-browser-preview (browser path name &key (kind :quick-look))
   "The local file PATH in BROWSER's pane -- KIND :text, monospaced in a view of ours; :image, in a zoomable
@@ -111,7 +111,7 @@
    landscape -- headed NAME, with share and close buttons.  Another file replaces it.  Its close button is a
    :previewed event with the browser."
   (let ((pb (kiln-swift::%octets path)) (nb (kiln-swift::%octets name)))
-    (swift-call "app_browser_preview" browser (kiln-swift::%addr pb) (length pb) (kiln-swift::%addr nb) (length nb)
+    (swift-call "app_browser_preview" browser pb (length pb) nb (length nb)
                 (ecase kind (:quick-look 0) (:text 1) (:image 2) (:hex 3) (:markdown 4) (:log 5)))))
 
 (defun app-browser-hex-total (browser size)
@@ -134,12 +134,12 @@
 (defun app-browser-subtitle (browser text)
   "A line under BROWSER's path, smaller: where the path is (a server's name).  \"\": none."
   (let ((b (kiln-swift::%octets text)))
-    (swift-call "app_browser_subtitle" browser (kiln-swift::%addr b) (length b))))
+    (swift-call "app_browser_subtitle" browser b (length b))))
 
 (defun app-browser-set-path (browser table path)
   "The page whose table is TABLE has PATH now (strings, outermost first): a server's home, once connected."
   (let ((b (kiln-swift::%term-octets path)))
-    (swift-call "app_browser_set_path" browser table (kiln-swift::%addr b) (length b))))
+    (swift-call "app_browser_set_path" browser table b (length b))))
 
 (defun app-browser-pop-to (browser table)
   "Back to the page whose table is TABLE: the pages after it go, a :pop for each -- a tap in an earlier column
@@ -155,12 +155,12 @@
    an ellipsis when it does not fit."
   (%term-call "app_path_title" screen parts))
 (defun app-set-title (screen title)
-  (let ((b (kiln-swift::%octets title))) (swift-call "app_set_title" screen (kiln-swift::%addr b) (length b))))
+  (let ((b (kiln-swift::%octets title))) (swift-call "app_set_title" screen b (length b))))
 
 (defun app-bar-button (screen symbol-or-title &key right)
   "A navigation-bar button on SCREEN: an SF Symbol when one is named SYMBOL-OR-TITLE, else text.  A :tap."
   (let ((b (kiln-swift::%octets symbol-or-title)))
-    (swift-call "app_bar_button" screen (kiln-swift::%addr b) (length b) (if right 1 0))))
+    (swift-call "app_bar_button" screen b (length b) (if right 1 0))))
 
 (defun app-bar-menu (screen symbol items &key right)
   "A bar button on SCREEN (the SF Symbol SYMBOL) that opens a menu of ITEMS -- plists of :ID :TITLE :SUBTITLE :IMAGE :ON
@@ -179,7 +179,7 @@
   "Lines about what TABLE shows (TEXT, newlines between them), above its filter: out of sight until pulled down
    to.  \"\": none."
   (let ((b (kiln-swift::%octets text)))
-    (swift-call "app_table_info" table (kiln-swift::%addr b) (length b))))
+    (swift-call "app_table_info" table b (length b))))
 
 (defun app-table-options (table items)
   "A button beside TABLE's filter that opens a menu of ITEMS (as APP-BAR-MENU's); a choice is an :options event
@@ -189,13 +189,13 @@
 (defun app-file-stamp (path)
   "PATH's (values size mtime) -- the mtime in seconds since 1970 -- or NIL when it is not there."
   (let* ((b (kiln-swift::%octets path))
-         (mtime (swift-call "app_file_stamp" (kiln-swift::%addr b) (length b))))
-    (and (plusp mtime) (values (swift-call "app_file_size" (kiln-swift::%addr b) (length b)) mtime))))
+         (mtime (swift-call "app_file_stamp" b (length b))))
+    (and (plusp mtime) (values (swift-call "app_file_size" b (length b)) mtime))))
 
 (defun app-set-mtime (path seconds)
   "PATH's modification time set to SECONDS since 1970.  True if it was."
   (let ((b (kiln-swift::%octets path)))
-    (eql 1 (swift-call "app_set_mtime" (kiln-swift::%addr b) (length b) seconds))))
+    (eql 1 (swift-call "app_set_mtime" b (length b) seconds))))
 
 (defun app-table-readme (table title text &key markdown)
   "TEXT under TABLE's rows, headed TITLE -- a folder's README -- drawn as Markdown when MARKDOWN.  \"\": none."
@@ -246,17 +246,17 @@
 
 (defun app-alert (title message &key sheet)
   (let ((tb (kiln-swift::%octets (or title ""))) (mb (kiln-swift::%octets (or message ""))))
-    (swift-call "app_alert" (kiln-swift::%addr tb) (length tb) (kiln-swift::%addr mb) (length mb) (if sheet 1 0))))
+    (swift-call "app_alert" tb (length tb) mb (length mb) (if sheet 1 0))))
 
 (defun app-alert-action (alert title &key (style :default))
   "A button; STYLE :default, :cancel or :destructive.  Returns its index (the :alert event's first value)."
   (let ((b (kiln-swift::%octets title)))
-    (swift-call "app_alert_action" alert (kiln-swift::%addr b) (length b)
+    (swift-call "app_alert_action" alert b (length b)
                 (ecase style (:default 0) (:cancel 1) (:destructive 2)))))
 
 (defun app-alert-field (alert placeholder &key (text "") secure)
   (let ((pb (kiln-swift::%octets placeholder)) (tb (kiln-swift::%octets text)))
-    (swift-call "app_alert_field" alert (kiln-swift::%addr pb) (length pb) (kiln-swift::%addr tb) (length tb)
+    (swift-call "app_alert_field" alert pb (length pb) tb (length tb)
                 (if secure 1 0))))
 
 (defun app-alert-show (alert) (swift-call "app_alert_show" alert))
@@ -265,7 +265,7 @@
 
 (defun app-form (title &key (save "Save"))
   (let ((tb (kiln-swift::%octets title)) (sb (kiln-swift::%octets save)))
-    (swift-call "app_form" (kiln-swift::%addr tb) (length tb) (kiln-swift::%addr sb) (length sb))))
+    (swift-call "app_form" tb (length tb) sb (length sb))))
 
 (defun app-form-field (form label value &key (kind :text) (placeholder "") choices)
   "A field; KIND :text :number :secure :url, :switch (its value \"1\" or \"0\"), or :choice -- a pop-up menu
@@ -276,9 +276,9 @@
                      (and choices (list :choices choices)))))
 
 (defun app-form-button (form title)
-  (let ((b (kiln-swift::%octets title))) (swift-call "app_form_button" form (kiln-swift::%addr b) (length b))))
+  (let ((b (kiln-swift::%octets title))) (swift-call "app_form_button" form b (length b))))
 (defun app-form-note (form text)
-  (let ((b (kiln-swift::%octets text))) (swift-call "app_form_note" form (kiln-swift::%addr b) (length b))))
+  (let ((b (kiln-swift::%octets text))) (swift-call "app_form_note" form b (length b))))
 (defun app-form-show (form) (swift-call "app_form_show" form))
 
 ;;; a Lightning invoice
@@ -299,8 +299,8 @@
   (let* ((cap (* max-side max-side 4))
          (buf (make-array cap :element-type '(unsigned-byte 8) :initial-element 0))
          (pb (kiln-swift::%octets path))
-         (r (swift-call "app_thumbnail" (kiln-swift::%addr pb) (length pb) max-side
-                        (kiln-swift::%addr buf) cap background)))
+         (r (swift-call "app_thumbnail" pb (length pb) max-side
+                        buf cap background)))
     (when (and (integerp r) (plusp r))
       (let* ((w (ash r -16)) (h (logand r #xffff))
              (px (make-array (* w h) :element-type '(unsigned-byte 32))))
@@ -313,8 +313,8 @@
   "The picture at PATH, scaled to fit MAX-SIDE pixels, written to OUT as a JPEG.  The size written,
    or NIL.  Native (ImageIO)."
   (let* ((pb (kiln-swift::%octets path)) (ob (kiln-swift::%octets out))
-         (r (swift-call "app_image_jpeg" (kiln-swift::%addr pb) (length pb) max-side
-                        (kiln-swift::%addr ob) (length ob) quality)))
+         (r (swift-call "app_image_jpeg" pb (length pb) max-side
+                        ob (length ob) quality)))
     (and (integerp r) (plusp r) r)))
 
 ;;; the status bar, files, the pasteboard
@@ -323,7 +323,7 @@
   "Show TEXT at the bottom of NAV, with a progress bar at PROGRESS (0 to 1) when given and Cancel when CANCEL;
    TEXT \"\" hides it."
   (let ((b (kiln-swift::%octets text)))
-    (swift-call "app_status" nav (kiln-swift::%addr b) (length b)
+    (swift-call "app_status" nav b (length b)
                 (if progress (max 0 (min 1000 (round (* 1000 progress)))) 1001)
                 (if cancel 1 0))))
 
@@ -339,7 +339,7 @@
   "The app's Documents directory, which the Files app shows as the app's folder."
   (let* ((cap 1024)
          (buf (make-array cap :element-type '(unsigned-byte 8) :initial-element 0))
-         (n (swift-call "app_documents" (kiln-swift::%addr buf) cap)))
+         (n (swift-call "app_documents" buf cap)))
     (if (<= 1 n cap) (seal:utf8-decode buf :end n) "")))
 
 (defun app-choose-folder (key)
@@ -347,7 +347,7 @@
    (a string) for APP-FOLDER-PATH on later runs.  Returns a handle (0 when no picker could come up); its :FOLDER
    event's value is the chosen folder's path, or \"\" when the picker was cancelled."
   (let ((b (kiln-swift::%octets key)))
-    (swift-call "files_choose_folder" (kiln-swift::%addr b) (length b))))
+    (swift-call "files_choose_folder" b (length b))))
 
 (defun app-folder-path (key)
   "The folder chosen under KEY (APP-CHOOSE-FOLDER), opened for this run: its path, ending in /, or NIL when none
@@ -355,7 +355,7 @@
   (let* ((cap 2048)
          (k (kiln-swift::%octets key))
          (buf (make-array cap :element-type '(unsigned-byte 8) :initial-element 0))
-         (n (swift-call "files_folder_path" (kiln-swift::%addr k) (length k) (kiln-swift::%addr buf) cap)))
+         (n (swift-call "files_folder_path" k (length k) buf cap)))
     (when (<= 1 n cap)
       (let ((s (seal:utf8-decode buf :end n)))
         (if (char= (char s (1- (length s))) #\/) s (concatenate 'string s "/"))))))
