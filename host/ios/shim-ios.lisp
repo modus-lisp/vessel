@@ -50,16 +50,18 @@
 
 (defun scene-open-urls (self cmd scene contexts) (keep-opened contexts) 0)
 
-;; UIApplicationDelegate's window property: a real watch's CarouselUIServices asks the app delegate for it (the
-;; Simulator does not), and an app delegate without it ends the app with "unrecognized selector"
+;; UIApplicationDelegate's window property, on a watch: a real watch's CarouselUIServices asks the app delegate for
+;; it (the Simulator does not), and an app delegate without it ends the app with "unrecognized selector".  Not on a
+;; phone: there accessibility takes the delegate's window, when it has one, for the app's, and nil hides every view.
 (defun app-window (self cmd) (ld-ptr (addr g-app-window)))
 (defun app-set-window (self cmd w) (st-ptr (addr g-app-window) w) 0)
 
 (defun make-delegates ()
   (let ((app (make-class (addr s-uiresponder) (addr s-app-delegate))))
     (add-method app (addr s-did-finish) (addr did-finish) (addr s-enc-did-finish))
-    (add-method app (addr s-window) (addr app-window) (addr s-enc-window))
-    (add-method app (addr s-set-window) (addr app-set-window) (addr s-enc-set-window))
+    (when (= watch 1)               ; a watch only: on a phone a nil window hides the app from accessibility
+      (add-method app (addr s-window) (addr app-window) (addr s-enc-window))
+      (add-method app (addr s-set-window) (addr app-set-window) (addr s-enc-set-window)))
     (callptr (ios-fn 4 (addr s-register-class-pair)) app))
   (let ((sc (make-class (addr s-uiresponder) (addr s-scene-delegate))))
     (add-method sc (addr s-will-connect) (addr scene-will-connect) (addr s-enc-will-connect))

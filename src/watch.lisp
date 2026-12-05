@@ -25,13 +25,36 @@
 (defvar *kiln-frame-seconds* 1/30
   "How long a frame of the watch loop sleeps: the events wait at most this long.")
 
+(defun %watch-env (name)
+  (let ((v (modus-int::%cli-getenv name))) (and v (plusp (length v)) v)))
+
+(defun %watch-ms (since) (round (* 1000 (- (get-internal-real-time) since)) internal-time-units-per-second))
+
 (defun kiln-watch-run ()
   "The watch app: the screen made (darwin-host.lisp, when first asked for: the storybook's views go into its window),
-   the storybook opened, then its events delivered, a frame at a time, for good."
-  (%kiln-sys 1001 0 0 0)
-  (funcall (find-symbol "WATCH-STORYBOOK" "KILN-WATCH-STORYBOOK"))
-  (loop
-    (dolist (f *kiln-frame-hooks*)
-      (handler-case (funcall f)
-        (error (e) (format t "~&watch: frame hook ~A: ~A~%" f e))))
-    (sleep *kiln-frame-seconds*)))
+   the storybook opened, then its events delivered, a frame at a time, for good.
+   KILN_EVAL: a form read and evaluated first (a measurement on the device).  KILN_WATCH_STATS: how long the start
+   took, and every five seconds the frames run and the time the hooks took, on stdout (Documents/modus.log)."
+  (let ((t0 (get-internal-real-time)) (stats (%watch-env "KILN_WATCH_STATS")) (form (%watch-env "KILN_EVAL")))
+    (when form
+      (handler-case (format t "~&watch: eval: ~S~%" (eval (read-from-string form)))
+        (error (e) (format t "~&watch: eval: ~A~%" e)))
+      (finish-output))
+    (%kiln-sys 1001 0 0 0)
+    (when stats (format t "~&watch: screen in ~D ms~%" (%watch-ms t0)) (finish-output))
+    (funcall (find-symbol "WATCH-STORYBOOK" "KILN-WATCH-STORYBOOK"))
+    (when stats (format t "~&watch: storybook in ~D ms~%" (%watch-ms t0)) (finish-output))
+    (let ((frames 0) (busy 0) (worst 0) (since (get-internal-real-time)))
+      (loop
+        (let ((f0 (get-internal-real-time)))
+          (dolist (f *kiln-frame-hooks*)
+            (handler-case (funcall f)
+              (error (e) (format t "~&watch: frame hook ~A: ~A~%" f e))))
+          (when stats
+            (let ((ms (%watch-ms f0)))
+              (incf frames) (incf busy ms) (setf worst (max worst ms)))
+            (when (>= (%watch-ms since) 5000)
+              (format t "~&watch: ~D frames in ~D ms, hooks ~D ms (worst ~D)~%" frames (%watch-ms since) busy worst)
+              (finish-output)
+              (setf frames 0 busy 0 worst 0 since (get-internal-real-time)))))
+        (sleep *kiln-frame-seconds*)))))
