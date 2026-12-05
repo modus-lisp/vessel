@@ -1,22 +1,28 @@
 ;;;; psion-desk.lisp -- a small desktop on the Psion 5mx's LCD (board psion5mxp), around the REPL.
 ;;;;
-;;;;   0          160                         480          640
-;;;;   +-----------+---------------------------+-------------+  0
-;;;;   |  station  | NOTES   (NOTE "...")      | MODUS       |
-;;;;   |  clock    |                           | up, fps, gc |
-;;;;   |  160x160  +---------------------------+-------------+  80
-;;;;   |           |  the REPL: 60 x 20 characters            |
-;;;;   +-----------+                                          |  160
-;;;;   | time/date |                                          |
-;;;;   +-----------+------------------------------------------+  240
+;;;;   0               160|162                                                     640
+;;;;   +-----------------+|  +--[ Notes ]-----------------+   +--[ Modus ]---------+
+;;;;   |  +-----------+  ||  | (note "...") lines          |   | up, clock fps, gc  |
+;;;;   |  |   clock   |  ||  +-----------------------------+   +--------------------+
+;;;;   |  |  144x144  |  ||  ------------------------------------------------------  86
+;;;;   |  +-----------+  ||  > the REPL, 58 x 18 characters
+;;;;   |    23:29:44     ||
+;;;;   |  Fri 4 Dec 2026 ||
+;;;;   +-----------------+|
 ;;;;
 ;;;; Output: the build sets the compiler's write-char-serial hook (as the Mac's and the PC's
 ;;;; console builds do), so every WRITE-CHAR-SERIAL reaches %CONSOLE-WRITE-CHAR, which sends it to
 ;;;; UART1 -- the harness's console -- and draws it in the REPL panel in the 8x8 font.
-;;;; Input: lib/serial-repl.lisp reads through %CONSOLE-READ-CHAR, which here polls UART1's flag
-;;;; register itself and, while no character is waiting, runs the desk: a station-clock frame (glass's
-;;;; clock in a 160x160 framebuffer, its damage boxes blitted natively) and, once a second, the time,
-;;;; date and status panels.  Nothing runs while a form evaluates: one thread, cooperative.
+;;;; Input: lib/serial-repl.lisp reads through %CONSOLE-READ-CHAR, which here takes a key from the
+;;;; Psion's own keyboard or a byte from UART1, whichever comes first, and while neither waits runs
+;;;; the desk: a station-clock frame (glass's clock, its damage boxes blitted natively) and, once a
+;;;; second, the time, date and status.  Nothing runs while a form evaluates: one thread.
+;;;;
+;;;; THE KEYBOARD is the Windermere's scan: KSCAN (#xE28) = 8 | column drives one of 8 columns, and
+;;;; port A (#xE00) reads its keys, active high.  A key's three characters (plain, Shift, Fn) are
+;;;; +PSDESK-KEYS+, made from MAME's matrix for the 5mx; Shift is column 7 bit 6 (left) or 6/6
+;;;; (right), Fn 5/6, Ctrl 4/6.  A key counts when it goes down (no auto-repeat); the desk scans
+;;;; between clock frames, so a key held under ~80 ms can be missed.
 ;;;;
 ;;;; Text panels draw straight into the LCD's 4-bit frame buffer (psion-lcd.lisp): a glyph row is 8
 ;;;; pixels = 4 bytes, each byte two pixels (the even one low), looked up from the panel's 4-entry
@@ -110,6 +116,73 @@
     (dotimes (i (svref p 2))
       (psdesk-glyph p i row (if (< i n) (char-code (char string i)) 32)))))
 
+;;; --- rectangles and big text ---------------------------------------------------------------------
+
+(defun psdesk-fill (x y w h shade)
+  "The LCD's pixels X..X+W-1 x Y..Y+H-1 to SHADE (0 white .. 15 black); X and W even."
+  (let ((v (* shade 17)) (n (ash w -1)))
+    (declare (fixnum v n))
+    (dotimes (r h)
+      (let ((a (+ +psion-fb+ 32 (* (+ y r) +psdesk-row+) (ash x -1))))
+        (declare (fixnum a))
+        (dotimes (i n) (setf (mem-ref (+ a i) :u8) v))))))
+
+(defun psdesk-big-text (x y string ink paper)
+  "STRING at (X, Y) in the 8x8 font doubled: 16 x 16 a character, each glyph pixel a 2x2 square."
+  (let ((ib (* ink 17)) (pb (* paper 17)))
+    (dotimes (ci (length string))
+      (let* ((code (char-code (char string ci)))
+             (font (+ +psdesk-font+ (* 8 (if (and (>= code 32) (<= code 126)) (- code 32) 0))))
+             (a (+ +psion-fb+ 32 (* y +psdesk-row+) (ash (+ x (* ci 16)) -1))))
+        (declare (fixnum font a))
+        (dotimes (r 8)
+          (let ((bits (mem-ref (+ font r) :u8)))
+            (declare (fixnum bits))
+            (dotimes (b 8)
+              (let ((v (if (logbitp (- 7 b) bits) ib pb)))
+                (setf (mem-ref (+ a b) :u8) v (mem-ref (+ a b +psdesk-row+) :u8) v)))
+            (setq a (+ a (* 2 +psdesk-row+)))))))))
+
+(defun psdesk-card (x y w h title)
+  "A card: a dark title bar (TITLE in light text) over a light body.  Its body's text panel at
+   X+4, Y+14, as many cells as fit."
+  (psdesk-fill x y w 12 12)
+  (psdesk-fill x (+ y 12) w (- h 12) 1)
+  (let ((tp (psdesk-make-panel (+ x 4) (+ y 2) (floor (- w 8) 8) 1 12 0)))
+    (psdesk-line tp 0 title))
+  (psdesk-make-panel (+ x 4) (+ y 15) (floor (- w 8) 8) (floor (- h 17) 8) 1 15))
+
+;;; --- the keyboard ----------------------------------------------------------------------------------
+
+(defparameter +psdesk-keys+
+  '(54 94 62 53 37 60 52 36 64 51 163 92 50 34 35 49 33 95 0 0 0 0 0 0 39 126 58 8 0 0 48 41 125 57 40 123 56 42 93 55 38 91 0 0 0 0 0 0 121 89 0 116 84 0 114 82 0 101 69 128 119 87 0 113 81 0 27 0 0 0 0 0 13 0 0 108 76 59 112 80 61 111 79 45 105 73 43 117 85 0 0 0 0 0 0 0 103 71 0 102 70 0 100 68 0 115 83 0 97 65 0 9 0 0 0 0 0 0 0 0 0 0 0 46 63 0 109 77 0 107 75 0 106 74 0 104 72 0 0 0 0 0 0 0 110 78 0 98 66 0 118 86 0 99 67 0 120 88 0 122 90 0 0 0 0 0 0 0 0 0 0 0 0 0 44 47 0 0 0 0 32 0 0 0 0 0 0 0 0 0 0 0)
+  "Index 3 * (8 * column + bit): the key's character, then with Shift, then with Fn; 0 none.")
+(defvar *psdesk-keyvec* nil)
+(defvar *psdesk-prev* nil "Each column's keys at the last scan.")
+(defvar *psdesk-queue* '() "Characters typed and not yet read, oldest first.")
+
+(defun psdesk-scan-keys ()
+  "Every column; each key that went down since the last scan queued as its character."
+  (let ((kv *psdesk-keyvec*) (prev *psdesk-prev*) (cols (make-array 8)))
+    (dotimes (c 8)
+      (%psion-reg-set #xE28 (logior 8 c))
+      (setf (svref cols c) (mem-ref (+ +psion-wm+ #xE00) :u8)))
+    (let ((shift (or (logbitp 6 (svref cols 7)) (logbitp 6 (svref cols 6))))
+          (fn (logbitp 6 (svref cols 5)))
+          (ctrl (logbitp 6 (svref cols 4))))
+      (dotimes (c 8)
+        (let ((down (logand (svref cols c) (lognot (svref prev c)) #x3F)))
+          (dotimes (b 6)
+            (when (logbitp b down)
+              (let* ((i (* 3 (+ (* 8 c) b)))
+                     (ch (or (and fn (plusp (svref kv (+ i 2))) (svref kv (+ i 2)))
+                             (and shift (plusp (svref kv (+ i 1))) (svref kv (+ i 1)))
+                             (svref kv i))))
+                (when (plusp ch)
+                  (when (and ctrl (<= 97 ch 122)) (setq ch (- ch 96)))
+                  (setq *psdesk-queue* (append *psdesk-queue* (list (if (= ch 13) 10 ch))))))))))
+      (dotimes (c 8) (setf (svref prev c) (svref cols c))))))
+
 ;;; --- the widgets -----------------------------------------------------------------------------------
 
 (defun psdesk-note (string)
@@ -128,24 +201,30 @@
 (defun %psdesk-2 (n) (if (< n 10) (format nil "0~D" n) (format nil "~D" n)))
 
 (defun psdesk-seconds ()
-  "Once a second (when the universal time has turned): the time and date, the status panel."
+  "Once a second (when the universal time has turned): the time, the date, the status card."
   (let ((ut (get-universal-time)))
     (unless (eql ut *psdesk-last-ut*)
       (setq *psdesk-last-ut* ut)
       (multiple-value-bind (s m h d mo y dow) (decode-universal-time ut 0)
-        (let ((p *psdesk-date*))
-          (psdesk-line p 1 (format nil "  ~A:~A:~A UTC" (%psdesk-2 h) (%psdesk-2 m) (%psdesk-2 s)))
-          (psdesk-line p 3 (format nil "  ~A ~D ~A ~D"
-                                   (nth dow '("Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun")) d
-                                   (nth (- mo 1) '("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug"
-                                                   "Sep" "Oct" "Nov" "Dec"))
-                                   y))))
+        (psdesk-big-text 16 164 (format nil "~A:~A:~A" (%psdesk-2 h) (%psdesk-2 m) (%psdesk-2 s)) 15 2)
+        (psdesk-line *psdesk-date* 0
+                     (let ((txt (format nil "~A ~D ~A ~D"
+                                        (nth dow '("Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun")) d
+                                        (nth (- mo 1) '("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug"
+                                                        "Sep" "Oct" "Nov" "Dec"))
+                                        y)))
+                       ;; centred in the column's 18 cells
+                       (concatenate 'string (make-string (floor (- 18 (length txt)) 2) :initial-element #\Space)
+                                    txt)))
+        (psdesk-line *psdesk-date* 2 "   universal time"))
       (let ((p *psdesk-status*) (up (- ut *psdesk-boot-ut*)))
         (setq *psdesk-fps* *psdesk-frames* *psdesk-frames* 0)
-        (psdesk-line p 2 (format nil " up ~D:~A:~A" (floor up 3600) (%psdesk-2 (mod (floor up 60) 60))
+        (psdesk-line p 0 (format nil "up    ~D:~A:~A" (floor up 3600) (%psdesk-2 (mod (floor up 60) 60))
                                  (%psdesk-2 (mod up 60))))
-        (psdesk-line p 3 (format nil " clock ~D fps" *psdesk-fps*))
-        (psdesk-line p 4 (format nil " gc ~D" (%gc-count)))))))
+        (psdesk-line p 1 (format nil "clock ~D fps" *psdesk-fps*))
+        (psdesk-line p 2 (format nil "gc    ~D" (%gc-count)))
+        (psdesk-line p 4 "ARM710T  32 MB")
+        (psdesk-line p 5 "bare-metal Lisp")))))
 
 (defun psdesk-tick ()
   "One step of the desk while the REPL waits: a clock frame (its damage blitted), and the panels
@@ -154,7 +233,7 @@
   (when (funcall *psdesk-clock*)
     (setq *psdesk-frames* (+ *psdesk-frames* 1))
     (dolist (b *psdesk-boxes*)
-      (psion-lcd-blit *psdesk-clock-fb* 0 0 (first b) (second b) (third b) (fourth b))))
+      (psion-lcd-blit *psdesk-clock-fb* 8 8 (first b) (second b) (third b) (fourth b))))
   (psdesk-seconds))
 
 ;;; --- the console seams ------------------------------------------------------------------------------
@@ -165,21 +244,20 @@
   (psion-set-time-from-rtc)
   (let ((a +psdesk-font+))
     (dolist (b (psdesk-font-bytes)) (setf (mem-ref a :u8) b) (setq a (+ a 1))))
-  (setq *psdesk-repl*   (psdesk-make-panel 160 80 60 20 0 15)
-        *psdesk-notes*  (psdesk-make-panel 160 8 40 9 1 15)
-        *psdesk-status* (psdesk-make-panel 480 0 20 10 3 15)
-        *psdesk-date*   (psdesk-make-panel 0 160 20 10 3 15))
-  (let ((title (psdesk-make-panel 160 0 40 1 15 0)))      ; the notes' title bar, white on black
-    (psdesk-line title 0 " NOTES  (note \"...\")"))
-  (psdesk-clear-rows *psdesk-notes* 0 9)
-  (psdesk-clear-rows *psdesk-status* 0 10)
-  (psdesk-clear-rows *psdesk-date* 0 10)
-  (psdesk-clear-rows *psdesk-repl* 0 20)
-  (psdesk-line *psdesk-status* 0 " MODUS  Psion 5mx")
-  (psdesk-line *psdesk-status* 6 " ARM710T  32 MB")
-  (psdesk-line *psdesk-status* 7 " bare-metal Lisp")
+  (setq *psdesk-keyvec* (coerce +psdesk-keys+ 'simple-vector)
+        *psdesk-prev* (make-array 8 :initial-element 0)
+        *psdesk-queue* '())
+  ;; the left column, its rule, the rule over the REPL
+  (psdesk-fill 0 0 160 240 2)
+  (psdesk-fill 160 0 2 240 9)
+  (psdesk-fill 168 86 464 2 5)
+  ;; the cards and the panels
+  (setq *psdesk-notes*  (psdesk-card 168 6 248 74 "Notes")
+        *psdesk-status* (psdesk-card 424 6 208 74 "Modus on Psion 5mx")
+        *psdesk-date*   (psdesk-make-panel 8 190 18 3 2 15)
+        *psdesk-repl*   (psdesk-make-panel 168 94 58 18 0 15))
   (setq *psdesk-boot-ut* (get-universal-time) *psdesk-last-ut* 0 *psdesk-frames* 0)
-  (setq *psdesk-clock-fb* (psfb-make 160 160 0))
+  (setq *psdesk-clock-fb* (psfb-make 144 144 0))
   (setq *psdesk-clock*
         (third (multiple-value-list
                 (station-clock-app *psdesk-clock-fb* :zone 0
@@ -199,9 +277,13 @@
   (when (psdesk-on-p) (psdesk-write-char *psdesk-repl* code)))
 
 (defun %console-read-char ()
-  "A character from UART1 -- its flag register (#x18, RXFE bit 4) polled here, the desk ticking
-   while none waits.  Return arrives as 13, which the REPL's line reader wants as 10."
+  "A key from the Psion's keyboard or a byte from UART1 (its flag register, #x18 RXFE bit 4, polled
+   here), the desk ticking while neither waits.  Return arrives as 13, which the REPL's line reader
+   wants as 10."
   (loop
+    (when (psdesk-on-p)
+      (psdesk-scan-keys)
+      (when *psdesk-queue* (return (pop *psdesk-queue*))))
     (when (zerop (logand (mem-ref (+ +psion-wm+ #x618) :u8) #x10))
       (let ((c (mem-ref (+ +psion-wm+ #x600) :u8)))
         (return (if (= c 13) 10 c))))

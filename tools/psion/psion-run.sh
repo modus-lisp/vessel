@@ -5,6 +5,8 @@
 #   OUT.stamps    each console line with its emulated time
 #   OUT-snap/     a screenshot each time the console prints a line starting "clock:"
 # Env: PSION_LINGER  emulated seconds to stay up after the last form (screenshots every 5)
+#      PSION_TYPE    a file of lines typed on the 5mx's keyboard after the forms (psion-console.lua)
+#      PSION_FRAMES  a screenshot every so many emulated seconds after the forms (0.1: 10 fps)
 #      PSION_MAME  a MAME (0.289+, Lua taps) with the psion drivers, e.g. built with
 #                  make SUBTARGET=psion SOURCES=src/mame/psion/psion5mx.cpp USE_QTDEBUG=0
 #      PSION_ROMS  a rompath holding psion5mxp/s5mx_blge_v109.bin (any 128 KB file: quickload
