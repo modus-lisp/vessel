@@ -85,7 +85,8 @@
 ;;; Nokia's core with their name strings, of which a session asks for a few dozen.  At the arm32
 ;;; freeze %NOKIA-COLD-FNS-CUT takes out every entry whose function is the image's own (its code
 ;;; never moves) as a record -- hash.l, the function's word less CAR's.l (big-endian), flags.b
-;;; (bit 0: a kernel name), length.b, the name, even -- and sends them on the console as
+;;; (bit 0: a kernel function name, bit 1: a kernel global's name (*KERNEL-GLOBAL-NAMES*, emptied
+;;; too: 47 KB), bit 2: the record holds a function), length.b, the name, even -- and sends them as
 ;;; "COLD-FNS <hex>" (vessel tools/nokia/modus-nokia.py --save-core keeps them as CORE.fns), so the
 ;;; core never carries them.  nokia-pack.lisp sorts them by hash into 512-byte pages after an index
 ;;; (page 0..: the count of record pages, then each's first hash) and puts them in the flash
@@ -104,12 +105,19 @@
   "At the arm32 freeze: the image's functions out of the function and kernel-name tables, sent as
    records on the console.  Returns how many."
   (when *symbol-function-table*
-    (let ((names nil) (vals nil) (bytes 0) (kfn *kernel-fn-names*) (n 0))
+    (let ((names nil) (vals nil) (kfn *kernel-fn-names*) (kgl *kernel-global-names*) (n 0)
+          (seen (make-hash-table :test (function equal))))
       (maphash (lambda (k v)
                  (when (and (stringp k) (< (length k) 256) (%image-function-p v))
-                   (setq names (cons k names) vals (cons v vals))
-                   (setq bytes (+ bytes 10 (length k) (logand (length k) 1)))))
+                   (puthash k seen t)
+                   (setq names (cons k names) vals (cons v vals))))
                *symbol-function-table*)
+      ;; the kernel globals' names that name no image function: a record with no function
+      (when kgl
+        (maphash (lambda (k v)
+                   (when (and (stringp k) (< (length k) 256) (not (gethash k seen)))
+                     (setq names (cons k names) vals (cons nil vals))))
+                 kgl))
       (write-string-serial "COLD-FNS ")
       (flet ((hex2 (b)
                (let ((hi (ash b -4)) (lo (logand b 15)))
@@ -120,18 +128,20 @@
                  (hex2 (logand (ash x -8) 255)) (hex2 (logand x 255))))
           (loop
             (when (null names) (return nil))
-            (let* ((k (car names)) (len (length k))
-                   (kernel (and kfn (multiple-value-bind (x present) (gethash k kfn) x present))))
+            (let* ((k (car names)) (len (length k)) (fn (car vals))
+                   (kernel (and fn kfn (multiple-value-bind (x present) (gethash k kfn) x present)))
+                   (global (and kgl (multiple-value-bind (x present) (gethash k kgl) x present))))
               (put4 (compute-name-hash k))
-              (put4 (logand (- (%val->word (car vals)) (%val->word (function car))) #xFFFFFFFF))
-              (hex2 (if kernel 1 0)) (hex2 len)
+              (put4 (if fn (logand (- (%val->word fn) (%val->word (function car))) #xFFFFFFFF) 0))
+              (hex2 (logior (if kernel 1 0) (if global 2 0) (if fn 4 0))) (hex2 len)
               (let ((j 0))
                 (loop (when (>= j len) (return nil))
                   (hex2 (char-code (char k j)))
                   (setq j (+ j 1))))
               (when (oddp len) (hex2 0))
-              (remhash k *symbol-function-table*)
+              (when fn (remhash k *symbol-function-table*))
               (when kernel (remhash k kfn))
+              (when global (remhash k kgl))
               (setq n (+ n 1)))
             (setq names (cdr names) vals (cdr vals)))))
       (write-char-serial 10)
@@ -201,8 +211,11 @@
 (defun %ht-cold-miss (key ht)
   (cond ((eq ht *symbol-function-table*)
          (let ((r (%cold-fn-find key)))
-           (when r (puthash key ht (car r)) (list (car r)))))
+           (when (and r (logbitp 2 (cdr r))) (puthash key ht (car r)) (list (car r)))))
         ((eq ht *kernel-fn-names*)
          (let ((r (%cold-fn-find key)))
-           (when (and r (eql (logand (cdr r) 1) 1)) (puthash key ht t) (list t))))
+           (when (and r (logbitp 0 (cdr r))) (puthash key ht t) (list t))))
+        ((eq ht *kernel-global-names*)
+         (let ((r (%cold-fn-find key)))
+           (when (and r (logbitp 1 (cdr r))) (puthash key ht t) (list t))))
         (t nil)))
