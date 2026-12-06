@@ -55,6 +55,269 @@ index cbfe127c0b..8dafdfe40d 100644
  
      qemu_register_reset(ipod_touch_cpu_reset, nms);
  
+diff --git a/hw/arm/ipod_touch_usb_ecm_host.inc b/hw/arm/ipod_touch_usb_ecm_host.inc
+new file mode 100644
+index 0000000000..1633eabcbb
+--- /dev/null
++++ b/hw/arm/ipod_touch_usb_ecm_host.inc
+@@ -0,0 +1,236 @@
++/* ===========================================================================
++ * THE BUILT-IN HOST (for bare images): a USB host on the other end of the cable, so a guest's
++ * DEVICE-mode driver can be exercised under qemu-ios.  It runs the core's device side in DMA
++ * mode, as iOS and openiBoot drive it:
++ *   - an IN endpoint, once ENABLEd, gives up its transfer (DIEPTSIZ's xfersize bytes from
++ *     DIEPDMA) to the host: XferCompl, the endpoint disabled, xfersize and pktcnt to 0;
++ *   - an OUT endpoint, once ENABLEd, takes the host's next packet or transfer at DOEPDMA:
++ *     XferCompl, xfersize left as what did not arrive; a SETUP on endpoint 0 is 8 bytes
++ *     there and SetUp instead.
++ * The host enumerates a CDC-ECM function (device descriptor, SET_ADDRESS, the configuration,
++ * SET_CONFIGURATION, SET_INTERFACE to the data interface's alternate 1) and then moves Ethernet
++ * frames between its bulk endpoints and a QEMU NIC: -nic user,model=usb-ecm.  Everything is
++ * polled from a 1 ms virtual-time timer.  Included by ipod_touch_usb_otg.c.
++ * ======================================================================== */
++#include "net/net.h"
++#include "qemu/timer.h"
++#include "exec/cpu-common.h"
++
++enum { EH_WAIT, EH_RESET, EH_ENUM, EH_RUN, EH_FAIL };
++enum { CT_SETUP, CT_DATA_IN, CT_DATA_OUT, CT_STATUS_IN, CT_STATUS_OUT, CT_DONE };
++#define EH_RXQ 16
++
++typedef struct EcmHost {
++	synopsys_usb_state *s;
++	QEMUTimer *timer;
++	NICState *nic;
++	NICConf conf;
++	int state, step, ct, ticks;
++	uint8_t setup[8];
++	uint8_t buf[2048];
++	int want, got;
++	int bulk_in, bulk_out, data_iface, data_alt;
++	uint8_t rxq[EH_RXQ][1600];
++	int rxlen[EH_RXQ];
++	int rxh, rxn;
++	uint64_t tx_frames, rx_frames;
++} EcmHost;
++
++static void eh_dma_read(hwaddr a, void *buf, int n) { cpu_physical_memory_read(a, buf, n); }
++static void eh_dma_write(hwaddr a, const void *buf, int n) { cpu_physical_memory_write(a, buf, n); }
++
++/* the device's IN endpoint EP, if it is armed: copy its transfer to BUF (at most MAX), finish
++ * it, and answer its length; else -1 */
++static int eh_take_in(synopsys_usb_state *s, int ep, uint8_t *buf, int max)
++{
++	synopsys_usb_ep_state *e = &s->in_eps[ep];
++	if(!(e->control & USB_EPCON_ENABLE)) return -1;
++	int n = e->tx_size & (ep == 0 ? DEPTSIZ0_XFERSIZ_MASK : DEPTSIZ_XFERSIZ_MASK);
++	if(n > max) n = max;
++	if(n > 0) eh_dma_read(e->dma_address, buf, n);
++	e->dma_address += n;
++	e->tx_size &= ~((DEPTSIZ_PKTCNT_MASK << DEPTSIZ_PKTCNT_SHIFT) | DEPTSIZ_XFERSIZ_MASK);
++	e->control &= ~(USB_EPCON_ENABLE | USB_EPCON_DISABLE);
++	e->interrupt_status |= USB_EPINT_XferCompl;
++	synopsys_usb_update_irq(s);
++	return n;
++}
++
++/* give BUF (N bytes) to the device's OUT endpoint EP if it is armed: 1 done, 0 NAK */
++static int eh_give_out(synopsys_usb_state *s, int ep, const uint8_t *buf, int n, int setup)
++{
++	synopsys_usb_ep_state *e = &s->out_eps[ep];
++	if(!(e->control & USB_EPCON_ENABLE)) return 0;
++	int room = e->tx_size & (ep == 0 ? DEPTSIZ0_XFERSIZ_MASK : DEPTSIZ_XFERSIZ_MASK);
++	if(!setup && n > room) n = room;
++	if(n > 0) eh_dma_write(e->dma_address, buf, n);
++	e->dma_address += n;
++	if(setup) {
++		e->interrupt_status |= USB_EPINT_SetUp;
++		e->tx_size &= ~(DOEPTSIZ0_SUPCNT_MASK << DOEPTSIZ0_SUPCNT_SHIFT);
++	} else {
++		int left = room - n;
++		e->tx_size = (e->tx_size & ~((DEPTSIZ_PKTCNT_MASK << DEPTSIZ_PKTCNT_SHIFT) | DEPTSIZ_XFERSIZ_MASK)) | left;
++		e->interrupt_status |= USB_EPINT_XferCompl;
++	}
++	e->control &= ~(USB_EPCON_ENABLE | USB_EPCON_DISABLE);
++	synopsys_usb_update_irq(s);
++	return 1;
++}
++
++static void eh_control(EcmHost *h, int type, int req, int value, int index, int length)
++{
++	h->setup[0] = type; h->setup[1] = req;
++	h->setup[2] = value & 0xFF; h->setup[3] = value >> 8;
++	h->setup[4] = index & 0xFF; h->setup[5] = index >> 8;
++	h->setup[6] = length & 0xFF; h->setup[7] = length >> 8;
++	h->want = length; h->got = 0; h->ct = CT_SETUP;
++}
++
++/* one step of the control transfer in flight; CT_DONE when it has finished */
++static void eh_control_step(EcmHost *h)
++{
++	synopsys_usb_state *s = h->s;
++	switch(h->ct) {
++	case CT_SETUP:
++		if(eh_give_out(s, 0, h->setup, 8, 1))
++			h->ct = h->want == 0 ? CT_STATUS_IN : ((h->setup[0] & 0x80) ? CT_DATA_IN : CT_DATA_OUT);
++		break;
++	case CT_DATA_IN: {
++		int n = eh_take_in(s, 0, h->buf + h->got, h->want - h->got);
++		if(n < 0) break;
++		h->got += n;
++		if(h->got >= h->want || n < 64) h->ct = CT_STATUS_OUT;
++		break; }
++	case CT_DATA_OUT:
++		if(eh_give_out(s, 0, h->buf, h->want, 0)) h->ct = CT_STATUS_IN;
++		break;
++	case CT_STATUS_OUT:
++		if(eh_give_out(s, 0, h->buf, 0, 0)) h->ct = CT_DONE;
++		break;
++	case CT_STATUS_IN:
++		if(eh_take_in(s, 0, h->buf, 0) >= 0) h->ct = CT_DONE;
++		break;
++	}
++}
++
++/* the configuration's CDC data interface with two bulk endpoints (its alternate 1, ECM's) */
++static int eh_parse_config(EcmHost *h, const uint8_t *c, int n)
++{
++	int iface = -1, alt = 0, cls = 0, i = 0;
++	h->bulk_in = h->bulk_out = -1;
++	while(i + 2 <= n && c[i] >= 2) {
++		int len = c[i], type = c[i + 1];
++		if(type == 4 && i + 9 <= n) { iface = c[i + 2]; alt = c[i + 3]; cls = c[i + 5]; }
++		if(type == 5 && i + 7 <= n && cls == 0x0A && (c[i + 3] & 3) == 2) {
++			h->data_iface = iface; h->data_alt = alt;
++			if(c[i + 2] & 0x80) h->bulk_in = c[i + 2] & 0xF; else h->bulk_out = c[i + 2] & 0xF;
++		}
++		i += len;
++	}
++	return h->bulk_in >= 0 && h->bulk_out >= 0;
++}
++
++static void eh_enum_step(EcmHost *h)
++{
++	if(h->ct != CT_DONE) { eh_control_step(h); if(h->ct != CT_DONE) return; }
++	switch(h->step) {
++	case 0: eh_control(h, 0x80, 6, 0x0100, 0, 18); break;                         /* GET_DESCRIPTOR device */
++	case 1: printf("usb-ecm host: device %04x:%04x\n", h->buf[8] | h->buf[9] << 8, h->buf[10] | h->buf[11] << 8);
++	        eh_control(h, 0x00, 5, 9, 0, 0); break;                                /* SET_ADDRESS 9 */
++	case 2: eh_control(h, 0x80, 6, 0x0200, 0, 9); break;                          /* config header */
++	case 3: eh_control(h, 0x80, 6, 0x0200, 0, h->buf[2] | h->buf[3] << 8); break; /* the whole config */
++	case 4: if(!eh_parse_config(h, h->buf, h->got)) {
++	            printf("usb-ecm host: no CDC data interface with bulk endpoints (%d bytes)\n", h->got);
++	            h->state = EH_FAIL; return; }
++	        printf("usb-ecm host: data interface %d alt %d, bulk in %d out %d\n",
++	               h->data_iface, h->data_alt, h->bulk_in, h->bulk_out);
++	        eh_control(h, 0x00, 9, 1, 0, 0); break;                                /* SET_CONFIGURATION 1 */
++	case 5: eh_control(h, 0x01, 11, h->data_alt, h->data_iface, 0); break;        /* SET_INTERFACE */
++	case 6: eh_control(h, 0x21, 0x43, 0x000E, 0, 0); break;                        /* SET_ETHERNET_PACKET_FILTER */
++	case 7: printf("usb-ecm host: configured\n"); h->state = EH_RUN; return;
++	}
++	h->step++;
++	eh_control_step(h);
++}
++
++static void eh_run_step(EcmHost *h)
++{
++	synopsys_usb_state *s = h->s;
++	uint8_t frame[2048];
++	/* device -> host: an armed bulk IN endpoint's transfer is one frame (ECM: a short packet ends it) */
++	int n = eh_take_in(s, h->bulk_in, frame, sizeof(frame));
++	if(n > 0 && h->nic) { qemu_send_packet(qemu_get_queue(h->nic), frame, n); h->tx_frames++; }
++	/* host -> device: the oldest queued frame to an armed bulk OUT endpoint */
++	if(h->rxn > 0 && eh_give_out(s, h->bulk_out, h->rxq[h->rxh], h->rxlen[h->rxh], 0)) {
++		h->rxh = (h->rxh + 1) % EH_RXQ; h->rxn--; h->rx_frames++;
++		if(h->nic) qemu_flush_queued_packets(qemu_get_queue(h->nic));
++	}
++}
++
++static void eh_tick(void *opaque)
++{
++	EcmHost *h = opaque;
++	synopsys_usb_state *s = h->s;
++	int connected = !(s->dctl & DCTL_SFTDISCONNECT) && (s->gintmsk & GINTMSK_RESET);
++	switch(h->state) {
++	case EH_WAIT:
++		if(connected && ++h->ticks > 50) {                 /* the device has been on the bus 50 ms */
++			s->gintsts |= GINTMSK_RESET | GINTMSK_ENUMDONE;
++			s->dsts = 0;                                   /* high speed */
++			synopsys_usb_update_irq(s);
++			h->state = EH_RESET; h->ticks = 0;
++		}
++		break;
++	case EH_RESET:
++		if(++h->ticks > 20) { h->state = EH_ENUM; h->step = 0; h->ct = CT_DONE; }
++		break;
++	case EH_ENUM: eh_enum_step(h); break;
++	case EH_RUN: eh_run_step(h); break;
++	default: break;
++	}
++	if(h->state != EH_WAIT && (s->dctl & DCTL_SFTDISCONNECT)) { h->state = EH_WAIT; h->ticks = 0; }
++	timer_mod(h->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
++}
++
++static bool eh_can_receive(NetClientState *nc)
++{
++	EcmHost *h = qemu_get_nic_opaque(nc);
++	return h->state == EH_RUN && h->rxn < EH_RXQ;
++}
++
++static ssize_t eh_receive(NetClientState *nc, const uint8_t *buf, size_t size)
++{
++	EcmHost *h = qemu_get_nic_opaque(nc);
++	if(h->state != EH_RUN || h->rxn >= EH_RXQ) return 0;
++	if(size > 1600) return size;                           /* drop what no Ethernet frame is */
++	int t = (h->rxh + h->rxn) % EH_RXQ;
++	memcpy(h->rxq[t], buf, size); h->rxlen[t] = size; h->rxn++;
++	return size;
++}
++
++static NetClientInfo eh_net_info = {
++	.type = NET_CLIENT_DRIVER_NIC,
++	.size = sizeof(NICState),
++	.can_receive = eh_can_receive,
++	.receive = eh_receive,
++};
++
++static void eh_attach(synopsys_usb_state *s)
++{
++	EcmHost *h = g_new0(EcmHost, 1);
++	h->s = s;
++	h->ct = CT_DONE;
++	s->ecm_host = h;
++	NICInfo *nd = &nd_table[0];
++	if(nd->used && nd->model && !strcmp(nd->model, "usb-ecm")) {
++		qemu_macaddr_default_if_unset(&nd->macaddr);
++		h->conf.macaddr = nd->macaddr;
++		h->conf.peers.ncs[0] = nd->netdev;
++		h->nic = qemu_new_nic(&eh_net_info, &h->conf, "usb-ecm", "usb-ecm-host", h);
++		nd->instantiated = 1;
++		printf("usb-ecm host: attached to netdev %s\n", nd->netdev ? nd->netdev->name : "?");
++	}
++	h->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, eh_tick, h);
++	timer_mod(h->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
++}
+diff --git a/hw/arm/ipod_touch_usb_otg.c b/hw/arm/ipod_touch_usb_otg.c
+index 0de5a7bf5c..e59a7a5ce7 100644
+--- a/hw/arm/ipod_touch_usb_otg.c
++++ b/hw/arm/ipod_touch_usb_otg.c
+@@ -578,6 +578,8 @@ static void s5l8900_usb_otg_init1(Object *obj)
+     sysbus_init_irq(sbd, &s->irq);
+ }
+ 
++#include "ipod_touch_usb_ecm_host.inc"
++
+ // Helper for adding to a machine
+ DeviceState *ipod_touch_init_usb_otg(qemu_irq _irq, uint32_t _hwcfg[4])
+ {
+@@ -591,6 +593,7 @@ DeviceState *ipod_touch_init_usb_otg(qemu_irq _irq, uint32_t _hwcfg[4])
+ 
+ 	SysBusDevice *sdev = SYS_BUS_DEVICE(dev);
+     sysbus_connect_irq(sdev, 0, _irq);
++	eh_attach(state);
+ 
+     return dev;
+ }
 diff --git a/include/hw/arm/ipod_touch.h b/include/hw/arm/ipod_touch.h
 index 21e0969c40..229ad857b3 100644
 --- a/include/hw/arm/ipod_touch.h
@@ -66,4 +329,16 @@ index 21e0969c40..229ad857b3 100644
 +    bool bare;              /* a bare image as "iboot": no iOS workarounds */
  	char nand_path[1024];
  } IPodTouchMachineState;
+ 
+diff --git a/include/hw/arm/ipod_touch_usb_otg.h b/include/hw/arm/ipod_touch_usb_otg.h
+index 10cdc75c5e..85c61216dc 100644
+--- a/include/hw/arm/ipod_touch_usb_otg.h
++++ b/include/hw/arm/ipod_touch_usb_otg.h
+@@ -257,6 +257,7 @@ typedef struct synopsys_usb_state
+ 
+ 	synopsys_usb_ep_state in_eps[USB_NUM_ENDPOINTS];
+ 	synopsys_usb_ep_state out_eps[USB_NUM_ENDPOINTS];
++	void *ecm_host;		/* the built-in USB host bridging CDC-ECM to a QEMU NIC (bare=on) */
+ 
+ 	uint8_t fifos[0x100 * (USB_NUM_FIFOS+1)];
  

@@ -5,6 +5,9 @@
 #   IMAGE: MODUS_ARM32_BOARD=iphone3g MODUS_ARM32_RAM_MB=126 ... mvm/build-arm32-cl-repl.lisp
 # SAVED CORE (boot 2.36e9 -> 25e6 instructions): modus scripts/arm32-core.py IMAGE IMAGEc --board iphone3g
 #   --qemu QEMU --rom ROM --nor NOR, then the ROM of IMAGEc.
+# qemu-ios needs slirp for USB Ethernet (configure --enable-slirp, libslirp-dev); the patch adds the
+# OTG core's device-side DMA transfers and a built-in USB host bridging CDC-ECM to a QEMU NIC:
+#   -nic user,model=usb-ecm,hostfwd=tcp::2222-:22   (a MODUS_NET_BUILD=1 MODUS_SSH_BUILD=1 image)
 # The machine wants a 1 MB NOR image; a zeroed one is made beside the ROM.  UART0 on stdio.
 Q=${1:?usage: iphone-run.sh QEMU ROM [SECONDS]}; ROM=${2:?}; NOR=${ROM%.*}.nor
 [ -e "$NOR" ] || head -c 1048576 /dev/zero > "$NOR"

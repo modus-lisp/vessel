@@ -41,6 +41,7 @@
 (defun pci-config-write (bus dev fn reg val)
   (when (zerop bus) (%arm32-out32 (%ecam dev fn reg) val)))
 
+(declaim (overridable pci-assign-bars))
 (defun pci-assign-bars ()
   "BAR 0 of every device on bus 0, from the PCI window's start, memory decoding on."
   (let ((next #x10000000))
