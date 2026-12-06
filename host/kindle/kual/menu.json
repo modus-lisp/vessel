@@ -1,0 +1,18 @@
+{
+  "items": [
+    {
+      "name": "Modus",
+      "priority": 0,
+      "action": "./modus.sh",
+      "params": "",
+      "exitmenu": true
+    },
+    {
+      "name": "Modus: probe the display (read-only)",
+      "priority": 1,
+      "action": "./probe.sh",
+      "params": "",
+      "exitmenu": true
+    }
+  ]
+}
