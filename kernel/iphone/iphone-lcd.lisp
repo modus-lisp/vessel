@@ -16,17 +16,12 @@
 (defconstant +ip-h+ 480)
 
 (defun %ip-out32 (va value)
-  "One 32-bit store of VALUE to the device register at VA (translate-arm32's MMIO-DO-WRITE32 trap):
-   a :U32 MEM-REF store is two 16-bit halves, and the controller takes each as a whole write."
-  (setf (mem-ref #x1300 :u32) va)
-  (setf (mem-ref #x1308 :u32) value)
-  (mmio-do-write32)
-  value)
+  "One 32-bit store of VALUE to the device register at VA: a :U32 MEM-REF store is two 16-bit
+   halves, and the controller takes each as a whole write.  Bare arm32's %MMIO-WRITE32 (modus
+   mvm/build-cl-repl-common.lisp, translate-arm32's MMIO-DO-WRITE32 trap), as the Kindle's."
+  (%mmio-write32 va value))
 
-(defun %ip-in32 (va)
-  (setf (mem-ref #x1300 :u32) va)
-  (mmio-do-read32)
-  (mem-ref #x1308 :u32))
+(defun %ip-in32 (va) (%mmio-read32 va))
 
 (defun iphone-lcd-fill (x y w h rgb)
   (dotimes (r h)

@@ -21,7 +21,8 @@
 ;;;;              LUT that completes at once), and is logged to a ring the harness reads
 ;;;;              (tools/kindle/bare-harness.py replays it through an EPDC model and draws the
 ;;;;              panel).  QEMU's i.MX6UL has no EPDC, so this is the mode there.
-;;;;   :HARDWARE  the real block at PA #x020F4000 (VA +KB-EPDC-HW+), *KB-PANEL* required.
+;;;;   :HARDWARE  the real block at PA #x020F4000 (VA +KB-EPDC-HW+), *KB-PANEL* required; every
+;;;              access one 32-bit word (%MMIO-WRITE32 / %MMIO-READ32, below).
 ;;;;
 ;;;; MEMORY: the top 16 MB of RAM (board kindle, MODUS_ARM32_RAM_MB=496), physical, as the EPDC
 ;;;; reads it by DMA:
@@ -69,26 +70,23 @@
 ;;; ---- device registers: one 32-bit access each ----------------------------------
 ;;; On this 32-bit target a :U32 MEM-REF store is two 16-bit stores (and a read two 16-bit loads):
 ;;; fine for RAM, wrong for a peripheral (QEMU's trace showed an i.MX GPT zeroing its control
-;;; register on the second half, a GIC rejecting the high halves).  A register value is built in
-;;; RAM with 16-bit stores and moved by %MEM-COPY-U32 -- one LDR, one STR (mvm/compiler.lisp).
-(defconstant +kb-regword+ (+ #x0E290000 #xFF0) "A RAM word for a register's value in transit.")
+;;; register on the second half, a GIC rejecting the high halves).  So every register goes through
+;;; %MMIO-WRITE32 / %MMIO-READ32 (modus mvm/build-cl-repl-common.lisp, bare arm32: one LDR or STR
+;;; between the words translate-arm32's MMIO-DO-READ32 / -WRITE32 use -- the iPhone's too).
+(defun kb-reg-w32 (addr value)
+  "VALUE (0 <= VALUE < 2^32) to the register at ADDR, in one access."
+  (%mmio-write32 addr value))
 
 (defun kb-reg-w (addr hi lo)
   "Write HI:LO (u16 halves) to the 32-bit register at ADDR, in one access."
-  (setf (mem-ref +kb-regword+ :u16) lo (mem-ref (+ +kb-regword+ 2) :u16) hi)
-  (%mem-copy-u32 addr +kb-regword+))
+  (%mmio-write32 addr (+ (* hi 65536) lo)))
 
-(defun kb-reg-w32 (addr value)
-  "VALUE (0 <= VALUE < 2^32) to the register at ADDR, in one access."
-  (kb-reg-w addr (logand (ash value -16) #xFFFF) (logand value #xFFFF)))
+(defun kb-reg-r32 (addr) (%mmio-read32 addr))
 
 (defun kb-reg-r (addr)
   "The register at ADDR, read in one access, as (values HI LO)."
-  (%mem-copy-u32 +kb-regword+ addr)
-  (values (mem-ref (+ +kb-regword+ 2) :u16) (mem-ref +kb-regword+ :u16)))
-
-(defun kb-reg-r32 (addr)
-  (multiple-value-bind (hi lo) (kb-reg-r addr) (+ lo (* 65536 hi))))
+  (let ((v (%mmio-read32 addr)))
+    (values (ldb (byte 16 16) v) (ldb (byte 16 0) v))))
 
 (defvar *kb-epdc-mode* :trace)
 (defvar *kb-epdc-ready* nil)
@@ -159,8 +157,8 @@
 
 (defun kb-u32-store-ok-p ()
   "KB-REG-W's path moves words with bit 31 (the buffers' addresses, SFTRST, USE_FIXED) whole: a
-   word copied RAM to RAM by it and read back by halves, before any register is touched.  (That
-   it is ONE access is the compiler's promise, seen in QEMU's GIC trace: size 4.)"
+   word written to RAM through it and read back by halves, before any register is touched.  (That
+   the register access is ONE access is translate-arm32's MMIO-DO-WRITE32: one STR.)"
   (let ((a (+ +kb-shadow+ #xFF8)))
     (dolist (v (list #x9F600000 #x80000000 #xFFFFFFFF #x0050462E) t)
       (kb-reg-w32 a v)
