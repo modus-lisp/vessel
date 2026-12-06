@@ -55,19 +55,20 @@
 
 (defun iphone-lcd-blit (fb x0 y0 &optional (bx0 0) (by0 0) bx1 by1)
   "FB's pixels into the frame buffer with their top left at X0, Y0 -- all of them, or the box
-   BX0 BY0 BX1 BY1 (inclusive)."
+   BX0 BY0 BX1 BY1 (inclusive).  A row is one BULK-MOVE of kind 2 (u32 elements to raw memory,
+   translate-arm32): a :U32 MEM-REF store a pixel went through generic ASH for its halves, and
+   was most of a station clock frame."
   (let* ((w (psfb-fb-width fb)) (h (psfb-fb-height fb)) (px (psfb-fb-pixels fb))
          (bx0 (max 0 bx0)) (bx1 (min (1- w) (or bx1 (1- w))))
-         (by0 (max 0 by0)) (by1 (min (1- h) (or by1 (1- h)))))
-    (declare (fixnum w h bx0 bx1 by0 by1) (type (simple-array (unsigned-byte 32) (*)) px))
-    (loop for y fixnum from by0 to by1
-          do (let ((dst (+ +ip-fb+ (* 4 (+ (* (+ y y0) +ip-w+) x0 bx0))))
-                   (src (+ (* y w) bx0)))
-               (declare (fixnum dst src))
-               (do ((x bx0 (+ x 1))) ((> x bx1))
-                 (declare (fixnum x))
-                 (setf (mem-ref dst :u32) (aref px src))
-                 (setq dst (+ dst 4) src (+ src 1)))))
+         (by0 (max 0 by0)) (by1 (min (1- h) (or by1 (1- h))))
+         (n (+ (- bx1 bx0) 1)))
+    (declare (fixnum w h bx0 bx1 by0 by1 n))
+    (when (> n 0)
+      (loop for y fixnum from by0 to by1
+            do (let ((dst (+ +ip-fb+ (* 4 (+ (* (+ y y0) +ip-w+) x0 bx0))))
+                     (src (+ (* y w) bx0)))
+                 (declare (fixnum dst src))
+                 (%bulk-move dst 0 px src n 2))))
     fb))
 
 (defun iphone-station-clock (&key (size 300) (zone 0) frames)
