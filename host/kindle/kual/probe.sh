@@ -2,7 +2,8 @@
 # probe.sh -- KUAL's "Modus: probe the display": READ-ONLY facts the bare-metal e-ink driver needs,
 # into probe-<time>.txt beside this script.  Writes nothing anywhere else; changes no setting.
 #   system: kernel, I2C devices and drivers, regulators and voltages, the kernel log about the
-#           display, power chip and waveform, candidate waveform files, partitions
+#           display, power chip and waveform, candidate waveform files, the radios (SDIO devices,
+#           network interfaces, Bluetooth, their firmware and kernel log), partitions
 #   registers: the EPDC, clocks and GPIOs as Lab126's kernel programmed them, via modus's
 #           (kindle-probe) -- the framework is paused for it, as for the desk
 cd "$(dirname "$0")" || exit 1
@@ -27,6 +28,22 @@ OUT=probe-$(date +%Y%m%d-%H%M%S).txt
   echo "== kernel log";  dmesg | grep -i -E "epdc|eink|waveform|wbf|pmic|max77|fp99|tps65|sy76|vcom|panel|papyrus|zforce|cyttsp|touch" | head -200
   echo "== waveform candidates"
   find / -xdev \( -iname "*wbf*" -o -iname "*waveform*" -o -iname "epdc*.fw" \) 2>/dev/null | head -50
+  echo "== radios: SDIO devices (vendor:device class driver)"
+  for d in /sys/bus/sdio/devices/*; do
+    [ -e "$d/vendor" ] && echo "$(basename "$d") $(cat "$d/vendor"):$(cat "$d/device") class=$(cat "$d/class" 2>/dev/null) driver=$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)"
+  done
+  echo "== radios: network interfaces"
+  for n in /sys/class/net/*; do
+    echo "$(basename "$n") driver=$(basename "$(readlink "$n/device/driver" 2>/dev/null)" 2>/dev/null) bus=$(basename "$(readlink "$n/device/subsystem" 2>/dev/null)" 2>/dev/null) addr=$(cat "$n/address" 2>/dev/null)"
+  done
+  echo "== radios: bluetooth"
+  ls -la /sys/class/bluetooth 2>/dev/null; for h in /sys/class/bluetooth/*; do [ -e "$h" ] && echo "$(basename "$h") $(cat "$h/device/modalias" 2>/dev/null)"; done
+  echo "== radios: tty devices with a driver (a UART-attached Bluetooth core shows here)"
+  for t in /sys/class/tty/tty*; do dr=$(readlink "$t/device/driver" 2>/dev/null) && echo "$(basename "$t") $(basename "$dr")"; done
+  echo "== radios: firmware files"
+  ls -la /lib/firmware /lib/firmware/* /opt/firmware 2>/dev/null | head -80
+  echo "== radios: kernel log"
+  dmesg | grep -i -E "wlan|wifi|sdio|mmc[0-9]|bluetooth|hci|bt_|ath|brcm|mwifiex|marvell|mt66|mtk|wcn|rtl8" | head -120
   echo "== partitions";  cat /proc/partitions
   echo "== modules";     lsmod 2>/dev/null
 } > "$OUT" 2>&1
