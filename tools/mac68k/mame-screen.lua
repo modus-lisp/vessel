@@ -164,6 +164,14 @@ emu.register_frame_done(function()
     local w = {}
     for k = 0, 0x28, 4 do w[#w + 1] = string.format("%X", u32(0x9200 + k)) end
     out:write("[console words 9200..: " .. table.concat(w, " ") .. string.format("] ScrnBase=%X\n", mem:read_u32(0x824)))
+    out:write(string.format("[pc %X; cold code floor %X, JIT top %X (low block +6068/+606C)]\n",
+                            cpu.state["PC"].value, u32(0x6068), u32(0x606C)))
+    if os.getenv("MAC_DUMP") then   -- the first MAC_DUMP_LEN bytes of RAM (default 4 MB), raw
+      local f = io.open(os.getenv("MAC_DUMP"), "wb")
+      local n = tonumber(os.getenv("MAC_DUMP_LEN") or "4194304")
+      for a = 0, n - 1, 4 do f:write(string.pack(">I4", mem:read_u32(a))) end
+      f:close()
+    end
     out:write(string.format("[stopped at %.1f s emulated]\n", t)); out:close()
     if samples then samples:close() end
     if loads then loads:close() end
