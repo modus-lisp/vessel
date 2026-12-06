@@ -437,3 +437,27 @@
   "FIND-SYMBOL's last resort: a symbol only the intern table held, cut at the freeze."
   (let ((home (%cold-sym-find name 0 4 (modus.runtime::%pkg-name-hash pkg))))
     (and home (%cold-sym-make name home))))
+
+;;; THE WARM-UP.  The cut also empties the static symbol slots, and the compiler's own code is full
+;;; of quoted symbols: the first form compiled after a restore made ~840 of them again -- in the
+;;; copying heap, where a byte costs two of RAM, when the core had held them for one.  So, after
+;;; the cut and before the save, the freeze compiles a few forms of the kinds a session types
+;;; (none defines anything): the symbols they reach are made again then, and are saved in the core;
+;;; the rest stay cold.
+(defun %nokia-warm-up ()
+  (dolist (f '((let ((x 0)) (when (= x 0) (setq x 5)) (unless nil (incf x)) x)
+               (let ((l nil)) (dotimes (i 4) (push i l)) (dolist (e l) e) l)
+               (case 3 (1 :one) ((2 3) :two-or-three) (t :other))
+               (let ((v (list 1 2 3))) (setf (second v) 20) (decf (third v)) v)
+               (loop for i from 1 to 5 collect (* i i))
+               (destructuring-bind (a (b c) &rest d) '(1 (2 3) 4 5) (list a b c d))
+               (multiple-value-bind (q r) (floor 17 5) (list q r))
+               (let ((h (make-hash-table :test 'equal))) (setf (gethash "k" h) 9) (gethash "k" h))
+               (handler-case (error "boom ~D" 7) (error (c) (format nil "~A" c)))
+               (funcall (lambda (n) (if (< n 2) 1 (* n 2))) 5)
+               (sort (list 5 3 9 1 7) (function <))
+               (string-upcase "nokia")
+               (reduce (function +) (list 1 2 3))
+               (macroexpand-1 '(push 1 x))
+               (list :foo 'bar (type-of 1.5) (type-of "x"))))
+    (handler-case (mvm-eval f) (t (c) c nil))))

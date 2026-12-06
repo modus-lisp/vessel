@@ -66,8 +66,27 @@
 (defun nokia-set-time-from-rtc () (set-universal-time (nokia-rtc-universal-time)))
 
 ;;; glass's framebuffer, as much of it as the station clock uses (psion-lcd.lisp's shims)
+;;; The frame buffers the desk will make (its 104-pixel clock: the picture and the clock's BASE)
+;;; are made at the freeze, before the core is saved (%NOKIA-FB-POOL-FILL), so they live in the
+;;; core -- which is never copied -- and not in the copying heap, where a byte of live data costs
+;;; two of RAM: 2 x 43 KB at the Nokia's 1 MB.  PSFB-MAKE hands one of the size asked for out of
+;;; the pool, filled with BG, before it makes one.
+(defvar *psfb-pool* nil)
+
+(defun %nokia-fb-pool-fill (w h n)
+  (dotimes (i n)
+    (setq *psfb-pool*
+          (cons (vector w h (make-array (* w h) :element-type '(unsigned-byte 32) :initial-element 0))
+                *psfb-pool*))))
+
 (defun psfb-make (w h &optional (bg 0))
-  (vector w h (make-array (* w h) :element-type '(unsigned-byte 32) :initial-element bg)))
+  (let ((p (dolist (fb *psfb-pool* nil)
+             (when (and (eql (svref fb 0) w) (eql (svref fb 1) h)) (return fb)))))
+    (if p
+        (progn (setq *psfb-pool* (remove p *psfb-pool* :count 1))
+               (fill (svref p 2) bg)
+               p)
+        (vector w h (make-array (* w h) :element-type '(unsigned-byte 32) :initial-element bg)))))
 (defun psfb-make-framebuffer (w h &optional (bg 0)) (psfb-make w h bg))
 (defun psfb-fb-width (fb) (svref fb 0))
 (defun psfb-fb-height (fb) (svref fb 1))

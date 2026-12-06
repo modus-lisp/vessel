@@ -55,6 +55,9 @@ def main():
                    help="at the end, the 4 KB pages of the low block (#x10000000..#x10028000) and the stack "
                         "(#x0EF00000..#x0F000000) that hold anything non-zero (Unicorn's memory hooks see "
                         "physical addresses, so this reads through the page tables instead)")
+    p.add_argument("--gc-trace", nargs=2, metavar=("FILE", "ADDR"),
+                   help="each collection's live bytes into FILE: ADDR is the collector's count "
+                        "store (STR r0,[r12,#32]) -- read r6/r8/r9 just after it")
     p.add_argument("--linger", type=float, default=0,
                    help="emulated seconds to keep running after the last form")
     p.add_argument("--emu", default=str(pathlib.Path.home() / "nokia105-emu"))
@@ -245,7 +248,38 @@ def main():
             machine.panel.save_png(out / "frames" / f"{state['shots']:05d}.png")
             machine.schedule(every, shot)
         machine.schedule(every, shot)
+    if a.gc_trace:
+        import arm_exc, unicorn
+        from unicorn import arm_const as arm
+        gct = open(a.gc_trace[0], "w")
+        at = int(a.gc_trace[1], 0) + 4
+        def on_gc(uc_, addr, size, ud):
+            r6, r8, r9 = (uc_.reg_read(r) for r in (arm.UC_ARM_REG_R6, arm.UC_ARM_REG_R8, arm.UC_ARM_REG_R9))
+            pa, _ = arm_exc.walk(uc_, 0x10000050)
+            space = struct.unpack("<I", uc_.mem_read(pa, 4))[0] if pa is not None else 0
+            gct.write(f"{machine.nblocks} {r8 - r6} {r6 + space - r9} {space}\n")
+            dump = os.environ.get("MODUS_GC_DUMP_OVER")
+            if dump and not state.get("dumped") and (r8 - r6) + (r6 + space - r9) > int(dump):
+                # the heap as this collection left it: objects [r6, r8), conses [r9, r6+space),
+                # and the kind bytes of both, for a census (MODUS_GC_DUMP_OVER bytes of live data)
+                state["dumped"] = True
+                def vr(va, n):
+                    out = bytearray(); x = va
+                    while x < va + n:
+                        pa, _ = arm_exc.walk(uc_, x)
+                        k = min(0x1000 - (x & 0xFFF), va + n - x)
+                        out += uc_.mem_read(pa, k) if pa is not None else bytes(k)
+                        x += k
+                    return bytes(out)
+                hi = r6 + space
+                with open(a.gc_trace[0] + ".dump", "wb") as f:
+                    f.write(struct.pack("<4I", r6, r8, r9, hi))
+                    f.write(vr(r6, r8 - r6)); f.write(vr(r9, hi - r9))
+                    f.write(vr(0x1FC00000 + (r6 - 0x10000000) // 16, (hi - r6) // 16))
+        uc.hook_add(unicorn.UC_HOOK_CODE, on_gc, begin=at, end=at)
     machine.run()
+    if a.gc_trace:
+        gct.close()
     if a.data_pages:
         import arm_exc
         def nonzero(lo, hi):
