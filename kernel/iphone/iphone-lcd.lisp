@@ -1,0 +1,92 @@
+;;;; iphone-lcd.lisp -- the iPhone 3G's screen for a bare arm32 image (board iphone3g: Samsung's
+;;;; S5L8900 under devos50's qemu-ios, boot/boot-arm32-cl.lisp).
+;;;;
+;;;; THE SCREEN is 320 x 480, portrait, and the display controller (#x38900000) scans window 1 from
+;;;; a frame buffer in DRAM -- the top 2 MB, PA #x0FE00000, which iBoot uses too and the board leaves
+;;;; out of the heap (MODUS_ARM32_RAM_MB=126).  One word a pixel, #x00RRGGBB, as glass draws them,
+;;;; so a blit is a copy.  Window 1's base is +#x60; the rest of the controller is left as iBoot
+;;;; leaves it (qemu-ios scans 320 x 480 x 32 bits from that base whatever else is set).
+;;;; Both are mapped low (the board's :LOW-MAPS), where MEM-REF reaches; a register is written
+;;;; whole through %IP-OUT32.
+
+(defconstant +ip-fb+   #x0E000000 "VA of the frame buffer, PA #x0FE00000.")
+(defconstant +ip-fb-pa+ #x0FE00000)
+(defconstant +ip-lcd+  #x0E100000 "VA of the display controller, PA #x38900000.")
+(defconstant +ip-w+ 320)
+(defconstant +ip-h+ 480)
+
+(defun %ip-out32 (va value)
+  "One 32-bit store of VALUE to the device register at VA (translate-arm32's MMIO-DO-WRITE32 trap):
+   a :U32 MEM-REF store is two 16-bit halves, and the controller takes each as a whole write."
+  (setf (mem-ref #x1300 :u32) va)
+  (setf (mem-ref #x1308 :u32) value)
+  (mmio-do-write32)
+  value)
+
+(defun %ip-in32 (va)
+  (setf (mem-ref #x1300 :u32) va)
+  (mmio-do-read32)
+  (mem-ref #x1308 :u32))
+
+(defun iphone-lcd-fill (x y w h rgb)
+  (dotimes (r h)
+    (let ((a (+ +ip-fb+ (* 4 (+ (* (+ y r) +ip-w+) x)))))
+      (declare (fixnum a))
+      (dotimes (i w) (setf (mem-ref (+ a (* 4 i)) :u32) rgb)))))
+
+(defun iphone-lcd-init (&optional (bg 0))
+  "Window 1 onto the frame buffer, cleared to BG."
+  (%ip-out32 (+ +ip-lcd+ #x60) +ip-fb-pa+)
+  (iphone-lcd-fill 0 0 +ip-w+ +ip-h+ bg))
+
+;;; glass's framebuffer, as much of it as the station clock uses (psion-lcd.lisp's shims)
+(defun psfb-make (w h &optional (bg 0))
+  (vector w h (make-array (* w h) :element-type '(unsigned-byte 32) :initial-element bg)))
+(defun psfb-make-framebuffer (w h &optional (bg 0)) (psfb-make w h bg))
+(defun psfb-fb-width (fb) (svref fb 0))
+(defun psfb-fb-height (fb) (svref fb 1))
+(defun psfb-fb-pixels (fb) (svref fb 2))
+(defun psfb-fb-touch (fb) fb)
+(defun psfb-fb-fill (fb color) (fill (svref fb 2) color) fb)
+(defun psfb-fb-resize (fb w h &optional (bg 0))
+  (setf (svref fb 0) w (svref fb 1) h
+        (svref fb 2) (make-array (* w h) :element-type '(unsigned-byte 32) :initial-element bg))
+  fb)
+
+(defun iphone-lcd-blit (fb x0 y0 &optional (bx0 0) (by0 0) bx1 by1)
+  "FB's pixels into the frame buffer with their top left at X0, Y0 -- all of them, or the box
+   BX0 BY0 BX1 BY1 (inclusive)."
+  (let* ((w (psfb-fb-width fb)) (h (psfb-fb-height fb)) (px (psfb-fb-pixels fb))
+         (bx0 (max 0 bx0)) (bx1 (min (1- w) (or bx1 (1- w))))
+         (by0 (max 0 by0)) (by1 (min (1- h) (or by1 (1- h)))))
+    (declare (fixnum w h bx0 bx1 by0 by1) (type (simple-array (unsigned-byte 32) (*)) px))
+    (loop for y fixnum from by0 to by1
+          do (let ((dst (+ +ip-fb+ (* 4 (+ (* (+ y y0) +ip-w+) x0 bx0))))
+                   (src (+ (* y w) bx0)))
+               (declare (fixnum dst src))
+               (do ((x bx0 (+ x 1))) ((> x bx1))
+                 (declare (fixnum x))
+                 (setf (mem-ref dst :u32) (aref px src))
+                 (setq dst (+ dst 4) src (+ src 1)))))
+    fb))
+
+(defun iphone-station-clock (&key (size 300) (zone 0) frames)
+  "glass's railway station clock on the iPhone's screen, SIZE pixels square, centred, in ZONE
+   (hours west of Greenwich).  Runs for FRAMES redraws, or for ever.  Prints the frame count every
+   ten frames on the console."
+  (iphone-lcd-init #xF2F2F2)
+  (let ((fb (psfb-make size size 0))
+        (x0 (floor (- +ip-w+ size) 2))
+        (y0 (floor (- +ip-h+ size) 2))
+        (n 0) (boxes '()))
+    (multiple-value-bind (a b dirty)
+        (station-clock-app fb :zone zone
+                              :damage (lambda (bx0 by0 bx1 by1) (push (list bx0 by0 bx1 by1) boxes)))
+      (declare (ignore a b))
+      (loop
+        (setf boxes '())
+        (when (funcall dirty)
+          (dolist (b boxes) (iphone-lcd-blit fb x0 y0 (first b) (second b) (third b) (fourth b)))
+          (incf n)
+          (when (zerop (mod n 10)) (format t "~&clock: ~D frames~%" n))
+          (when (and frames (>= n frames)) (return n)))))))
