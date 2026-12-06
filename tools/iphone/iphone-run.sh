@@ -3,6 +3,8 @@
 # ipod_touch_1g, the iPhone 3G's SoC) with qemu-ios-bare.patch applied (machine option bare=on).
 #   ROM: sbcl --script tools/psion/psion-rom.lisp IMAGE ROM '#x08010000' - 0 '#x18000000'
 #   IMAGE: MODUS_ARM32_BOARD=iphone3g MODUS_ARM32_RAM_MB=126 ... mvm/build-arm32-cl-repl.lisp
+# SAVED CORE (boot 2.36e9 -> 25e6 instructions): modus scripts/arm32-core.py IMAGE IMAGEc --board iphone3g
+#   --qemu QEMU --rom ROM --nor NOR, then the ROM of IMAGEc.
 # The machine wants a 1 MB NOR image; a zeroed one is made beside the ROM.  UART0 on stdio.
 Q=${1:?usage: iphone-run.sh QEMU ROM [SECONDS]}; ROM=${2:?}; NOR=${ROM%.*}.nor
 [ -e "$NOR" ] || head -c 1048576 /dev/zero > "$NOR"
