@@ -6,8 +6,8 @@
 ;;;;
 ;;;; THE SCREEN: the frame buffer at VA #x0E000000 (PA #x0FE00000), a word a pixel, #x00RRGGBB
 ;;;; -- glass's own -- so a damaged row is one BULK-MOVE of kind 2 (translate-arm32).
-;;;; INPUT comes from UART0 (the dock connector's serial pins; a harness under qemu-ios) until
-;;;; the touch screen's driver is written:
+;;;; INPUT: the touch screen (kernel/iphone/iphone-touch.lisp), a finger as the first button;
+;;;; and UART0 (the dock connector's serial pins; a harness under qemu-ios):
 ;;;;   a byte #x20..#x7E      that key, down and up (its keysym is its code)
 ;;;;   CR / LF, BS / DEL, TAB, ESC   Return, BackSpace, Tab, Escape
 ;;;;   #x10 X0 X1 Y0 Y1 M     the pointer at (X, Y) (16-bit little-endian) with buttons M
@@ -95,7 +95,17 @@
 (defun %key (keysym)
   (setq *events* (append *events* (list (list :key t keysym) (list :key nil keysym)))))
 
+(defun touch-poll ()
+  "The touch screen's frames (kernel/iphone/iphone-touch.lisp) as pointer events: a finger is
+   the first button."
+  (loop
+    (multiple-value-bind (ev x y) (modus-int::iphone-touch-poll)
+      (unless ev (return))
+      (setq *px* x *py* y)
+      (setq *events* (append *events* (list (list :pointer (if (eq ev :up) 0 1) x y)))))))
+
 (defun input-poll ()
+  (touch-poll)
   (loop for b = (%uart-byte) while b
         do (cond
              (*in-p*

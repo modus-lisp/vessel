@@ -18,12 +18,25 @@ cmd = [f'{D}/qemu-ios/build/qemu-system-arm']
 if a.shift: cmd += ['-icount', f'shift={a.shift},align=on']
 cmd += ['-M', f'iPod-Touch,bare=on,iboot={a.rom}', '-drive', f'if=pflash,format=raw,file={D}/nor.bin,readonly=on',
         '-device', f'loader,addr=0x0FEA0010,data={ut + 1:#x},data-len=4',
-        '-display', 'none', '-serial', 'stdio', '-monitor', f'unix:{mon},server,nowait']
+        '-display', 'none', '-serial', 'stdio', '-monitor', f'unix:{mon},server,nowait',
+        '-qmp', f'unix:{a.out}/qmp.sock,server,nowait']
 p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(f'{a.out}/qemu.err', 'w'))
 os.set_blocking(p.stdout.fileno(), False)
 log = open(f'{a.out}/console.txt', 'wb'); seen = b''
 while not os.path.exists(mon): time.sleep(0.05)
 time.sleep(0.1); s = socket.socket(socket.AF_UNIX); s.connect(mon); s.setblocking(False)
+import json
+while not os.path.exists(f'{a.out}/qmp.sock'): time.sleep(0.05)
+q = socket.socket(socket.AF_UNIX); q.connect(f'{a.out}/qmp.sock'); q.recv(65536)
+q.sendall(b'{"execute":"qmp_capabilities"}\n'); q.recv(65536); q.setblocking(False)
+def qmp_events(evs):
+    q.sendall((json.dumps({"execute": "input-send-event", "arguments": {"events": evs}}) + "\n").encode())
+    try: q.recv(65536)
+    except BlockingIOError: pass
+def tpos(x, y):
+    qmp_events([{"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / 320)}},
+                {"type": "abs", "data": {"axis": "y", "value": int(y * 32767 / 480)}}])
+def tbtn(down): qmp_events([{"type": "btn", "data": {"down": down, "button": "left"}}])
 t0 = time.time(); n = 0; px, py, mask = 160, 240, 0
 def hmp(c):
     s.sendall((c + '\n').encode())
@@ -77,6 +90,23 @@ for line in open(a.script).read().splitlines():
     elif op == 'wait': pump(float(arg))
     elif op == 'shot': hmp(f'screendump {a.out}/{arg}.ppm'); pump(0.3)
     elif op == 'leave': send(b'\x1d')
+    # the TOUCH SCREEN: QEMU's absolute mouse through the monitor (qemu-ios turns it into
+    # multitouch frames): 0..32767 across, its y from the top here
+    elif op == 'hmp': hmp(arg)
+    elif op in ('touch', 'tdown', 'tup', 'tmove'):
+        xs = arg.split()
+        if op == 'touch':
+            x, y = float(xs[0]), float(xs[1]); tpos(x, y); pump(0.05); tbtn(True); pump(0.15); tbtn(False)
+            px, py = x, y
+        elif op == 'tdown': tpos(px, py); tbtn(True)
+        elif op == 'tup': tbtn(False)
+        else:
+            x, y = float(xs[0]), float(xs[1]); secs = float(xs[2]) if len(xs) > 2 else 0.5
+            x0, y0 = px, py; steps = max(1, int(secs * 20))
+            for i in range(1, steps + 1):
+                f = i / steps; f = f * f * (3 - 2 * f)
+                tpos(x0 + (x - x0) * f, y0 + (y - y0) * f); pump(secs / steps)
+            px, py = x, y
     elif op == 'prof':
         secs, fn = arg.split(); end = time.time() + float(secs); pcs = []
         while time.time() < end:
