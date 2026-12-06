@@ -108,12 +108,12 @@ class Bare:
         self.mon_path = os.path.join(a.outdir, 'monitor.sock')
         if os.path.exists(self.mon_path):
             os.unlink(self.mon_path)
-        # the image at the board's R + #x10000 (#x80010000, the PW4's), the core started there: not
-        # -kernel, which would put it at RAM's base #x10000000 (modus boot/boot-arm32-cl.lisp, :kindle-sabrelite)
+        # booted as Linux is on this machine: -kernel (the image at RAM's base + #x10000, r2 the
+        # device tree) and -dtb, the sabrelite's tree (--dtb: Debian's linux-image-*-armmp has
+        # imx6q-sabrelite.dtb; without one QEMU passes ATAGs, which the stub reads as well)
         img = os.path.abspath(a.image)
-        self.p = subprocess.Popen([a.qemu, '-M', 'sabrelite', '-m', '2560',
-                                   '-device', 'loader,file=%s,addr=0x80010000,force-raw=on' % img,
-                                   '-device', 'loader,addr=0x80010000,cpu-num=0',
+        self.p = subprocess.Popen([a.qemu, '-M', 'sabrelite', '-m', '2560', '-kernel', img]
+                                  + (['-dtb', os.path.abspath(a.dtb)] if a.dtb else []) + [
                                    '-display', 'none', '-serial', 'stdio', '-no-reboot',
                                    '-monitor', 'unix:%s,server,nowait' % self.mon_path,
                                    '-device', 'loader,file=%s,addr=0x%x,force-raw=on' % (wbf, WV_PA)],
@@ -183,6 +183,7 @@ def main():
     ap.add_argument('--second', type=int, default=57,
                     help='start the clock at this second of the minute (57: the minute turns early in the watch)')
     ap.add_argument('--qemu', default='qemu-system-arm')
+    ap.add_argument('--dtb', default=None, help="the sabrelite's device tree (imx6q-sabrelite.dtb)")
     a = ap.parse_args()
     t0 = time.time()
     b = Bare(a)

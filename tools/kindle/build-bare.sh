@@ -21,10 +21,11 @@ sbcl --script "$VESSEL/host/kindle/make-font.lisp" "$TTF" 64 "$OUT/kindle-font-6
 BOARD=${MODUS_KINDLE_BOARD:-kindle-sabrelite}
 # RAM up to #x9F000000: the EPDC's buffers above it (kernel/kindle/kindle-epdc.lisp MEMORY)
 case $BOARD in
-  kindle|kindle-sabrelite) RAM_MB=496 ;;   # #x80000000 + 496 MB (the stand-in uses the PW4's layout)
+  kindle) RAMENV="MODUS_ARM32_RAM_MB=496" ;;   # #x80000000 + 496 MB: the top 16 MB the EPDC's
+  kindle-sabrelite) RAMENV="" ;;                # RAM from the device tree, as Linux reads it
   *) echo "build-bare: MODUS_KINDLE_BOARD=$BOARD: kindle or kindle-sabrelite" >&2; exit 2 ;;
 esac
-( cd "$MODUS" && MODUS_VESSEL="$VESSEL" MODUS_GLASS_DIR="$GLASS" MODUS_ARM32_BOARD=$BOARD MODUS_ARM32_RAM_MB=$RAM_MB \
+( cd "$MODUS" && env MODUS_VESSEL="$VESSEL" MODUS_GLASS_DIR="$GLASS" MODUS_ARM32_BOARD=$BOARD $RAMENV \
     MODUS_KINDLE_FONT="$OUT/kindle-font.kfnt" MODUS_KINDLE_BIG_FONT="$OUT/kindle-font-64.kfnt" \
     MODUS_CL_REPL_OUT="$OUT/modus-kindle-bare.bin" \
     sbcl --dynamic-space-size 12288 --script mvm/build-arm32-cl-repl.lisp > "$OUT/build.log" 2>&1 ) \
