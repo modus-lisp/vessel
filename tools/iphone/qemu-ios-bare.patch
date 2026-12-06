@@ -1,0 +1,69 @@
+diff --git a/hw/arm/ipod_touch.c b/hw/arm/ipod_touch.c
+index cbfe127c0b..8dafdfe40d 100644
+--- a/hw/arm/ipod_touch.c
++++ b/hw/arm/ipod_touch.c
+@@ -203,7 +203,8 @@ static void ipod_touch_memory_setup(MachineState *machine, MemoryRegion *sysmem,
+     // load iBoot
+     file_data = NULL;
+     if (g_file_get_contents(nms->iboot_path, (char **)&file_data, &fsize, NULL)) {
+-        allocate_ram(sysmem, "iboot", IBOOT_BASE, 0x400000);
++        allocate_ram(sysmem, "iboot", IBOOT_BASE,
++                     nms->bare && fsize > 0x400000 ? align_64k_high(fsize) : 0x400000);
+         address_space_rw(nsas, IBOOT_BASE, MEMTXATTRS_UNSPECIFIED, (uint8_t *)file_data, fsize, 1);
+      }
+ 
+@@ -239,6 +240,16 @@ static void ipod_touch_memory_setup(MachineState *machine, MemoryRegion *sysmem,
+     }
+ }
+ 
++static bool ipod_touch_get_bare(Object *obj, Error **errp)
++{
++    return IPOD_TOUCH_MACHINE(obj)->bare;
++}
++
++static void ipod_touch_set_bare(Object *obj, bool value, Error **errp)
++{
++    IPOD_TOUCH_MACHINE(obj)->bare = value;
++}
++
+ static char *ipod_touch_get_bootrom_path(Object *obj, Error **errp)
+ {
+     IPodTouchMachineState *nms = IPOD_TOUCH_MACHINE(obj);
+@@ -277,6 +288,8 @@ static void ipod_touch_set_nand_path(Object *obj, const char *value, Error **err
+ 
+ static void ipod_touch_instance_init(Object *obj)
+ {
++	object_property_add_bool(obj, "bare", ipod_touch_get_bare, ipod_touch_set_bare);
++	object_property_set_description(obj, "bare", "Run a bare image given as iboot (no iOS workarounds)");
+ 	object_property_add_str(obj, "bootrom", ipod_touch_get_bootrom_path, ipod_touch_set_bootrom_path);
+     object_property_set_description(obj, "bootrom", "Path to the S5L8900 bootrom binary");
+ 
+@@ -642,10 +655,12 @@ static void ipod_touch_machine_init(MachineState *machine)
+     nms->tvout3_state = tvout_state;
+     memory_region_add_subregion(sysmem, TVOUT3_MEM_BASE, &tvout_state->iomem);
+ 
+-    // setup workaround for TVOut
+-    iomem = g_new(MemoryRegion, 1);
+-    memory_region_init_io(iomem, OBJECT(nms), &tvout_workaround_ops, NULL, "tvoutworkaround", 0x4);
+-    memory_region_add_subregion(sysmem, TVOUT_WORKAROUND_MEM_BASE, iomem);
++    // setup workaround for TVOut (iOS only: it is a hole in DRAM)
++    if (!nms->bare) {
++        iomem = g_new(MemoryRegion, 1);
++        memory_region_init_io(iomem, OBJECT(nms), &tvout_workaround_ops, NULL, "tvoutworkaround", 0x4);
++        memory_region_add_subregion(sysmem, TVOUT_WORKAROUND_MEM_BASE, iomem);
++    }
+ 
+     qemu_register_reset(ipod_touch_cpu_reset, nms);
+ 
+diff --git a/include/hw/arm/ipod_touch.h b/include/hw/arm/ipod_touch.h
+index 21e0969c40..229ad857b3 100644
+--- a/include/hw/arm/ipod_touch.h
++++ b/include/hw/arm/ipod_touch.h
+@@ -169,6 +169,7 @@ typedef struct {
+ 	ARMCPU *cpu;
+ 	char bootrom_path[1024];
+ 	char iboot_path[1024];
++    bool bare;              /* a bare image as "iboot": no iOS workarounds */
+ 	char nand_path[1024];
+ } IPodTouchMachineState;
+ 

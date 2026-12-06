@@ -1,9 +1,11 @@
-;;;; psion-rom.lisp IMAGE OUT [DEST [CLEAR [R2]]] -- a Psion 5mx PRO quickload ROM for MAME's psion5mxp:
+;;;; psion-rom.lisp IMAGE OUT [DEST [CLEAR [R2 [BASE]]]] -- a Psion 5mx PRO quickload ROM for MAME's psion5mxp:
 ;;;;   sbcl --script tools/psion/psion-rom.lisp /tmp/modus-psion.bin /tmp/modus-psion-rom.bin
 ;;;; DEST (default #xC0010000) and CLEAR (the word zeroed first, default the Psion desk's; "-" none)
 ;;;; make the same ROM for another board whose RAM is elsewhere: the Nokia 105's flash
 ;;;; (tools/nokia/) is "#x04010000 - #x04000100": R2 (default 0) is what the image gets in r2, there
-;;;; the ATAG list the harness writes, so the image sizes its RAM at run time.
+;;;; the ATAG list the harness writes, so the image sizes its RAM at run time.  BASE (default 0) is
+;;;; where the ROM itself runs: the iPhone 3G's (S5L8900, tools/iphone/) runs where iBoot would,
+;;;; "#x08010000 - 0 #x18000000".
 ;;;; MAME's quickload maps the file as the ROM at 0 (16 MB window) and resets into it.  At 0, a
 ;;;; pre-stub copies IMAGE (placed at ROM offset #x1000) to RAM #xC0010000 -- where QEMU's -kernel
 ;;;; would have put it, relative to the RAM base -- and jumps there with r0-r2 = 0: no ATAGs, the
@@ -26,11 +28,12 @@
        (+dest+ (arg-number (third args) #xC0010000))
        (+desk-on-pa+ (arg-number (fourth args) #xC1F41000))
        (r2 (arg-number (fifth args) 0))
+       (base (arg-number (sixth args) 0))
        (img (with-open-file (s (first args) :element-type '(unsigned-byte 8))
               (let ((v (make-array (file-length s) :element-type '(unsigned-byte 8))))
                 (read-sequence v s) v)))
        (len (* 4 (ceiling (length img) 4)))
-       (lits (list +img-rom+ +dest+ (+ +img-rom+ len) +dest+ (or +desk-on-pa+ +dest+) (or r2 0)))
+       (lits (list (+ base +img-rom+) +dest+ (+ base +img-rom+ len) +dest+ (or +desk-on-pa+ +dest+) (or r2 0)))
        ;; (:lit REG K) = LDR REG, [pc, #pool+4K]; (:blo N) = BLO to word N
        ;; with no CLEAR the zeroed word is DEST's first, which the copy then fills
        (code '((:lit 0 4) #xE3A01000 #xE5801000   ; the desk's on word := 0
