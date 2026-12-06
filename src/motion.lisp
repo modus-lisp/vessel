@@ -1,7 +1,7 @@
 ;;;; motion.lisp -- how the device itself is held, from Lisp: its turn against how it was held when following began
 ;;;; (or was last recentered), as a rotation.  The headphones' turn is SOUND.LISP's SPATIAL-HEAD-ATTITUDE; this is
-;;;; the phone's, beside it: CoreMotion from here (darwin-c.lisp), and on the watch modus's host/watch/Motion.swift.
-;;;; A Mac has none: DEVICE-MOTION is NIL there.
+;;;; the phone's and the watch's, beside it: CoreMotion from here (darwin-c.lisp).  A Mac has none: DEVICE-MOTION
+;;;; is NIL there.
 ;;;;
 ;;;;   (device-motion on)                   follow the device (ON) or stop; T if it can be followed here
 ;;;;   (device-attitude)                    a 3x3 rotation, row-major (a vector of nine), from the device's own axes
@@ -9,21 +9,23 @@
 ;;;;                                        to the screen's at the neutral pose (x right, y up, z out, as the GPU's,
 ;;;;                                        in the interface's orientation); NIL while nothing is reported
 ;;;;   (device-recenter)                    how it is held now is neutral
+;;;;   (device-heading)                     the compass: degrees clockwise from magnetic north that the device's top
+;;;;                                        points, while following; NIL where there is no magnetometer or no reading
 
 (defpackage #:kiln-motion
   (:use #:cl)
-  (:export #:device-motion #:device-attitude #:device-recenter))
+  (:export #:device-motion #:device-attitude #:device-recenter #:device-heading))
 
 (in-package #:kiln-motion)
 
 ;;; ON THE PHONE AND THE MAC, CoreMotion from here (darwin-c.lisp): a CMMotionManager whose DEVICEMOTION is read
 ;;; when asked -- no handler, nothing native.  As Motion.swift did: the first half second's reports settle the
 ;;; neutral pose, and the screen's turn in the hand (the interface's orientation) is taken with it.  A Mac reports
-;;; no device motion.  On the watch (its world has no darwin-c.lisp) the host's device_* calls, by SWIFT-CALL.
+;;; no device motion.  Without darwin-c.lisp (a world that has none) the host's device_* calls, by SWIFT-CALL.
 
 (defun %darwin-p ()
-  "True where darwin-c.lisp was loaded first (it pushes :KILN-C): the phone, the Mac, the TV.  Elsewhere -- Windows,
-   the watch -- the code below is not even read."
+  "True where darwin-c.lisp was loaded first (it pushes :KILN-C): the phone, the watch, the Mac, the TV.  Elsewhere
+   -- Windows -- the code below is not even read."
   #+kiln-c t #-kiln-c nil)
 
 #+kiln-c
@@ -69,8 +71,21 @@
           (t (unless (kiln-c:objc-send m "isDeviceMotionActive" :bool)
                (%settle-from-now)
                (kiln-c:objc-send m "setDeviceMotionUpdateInterval:" :void (/ 1d0 60))
-               (kiln-c:objc-send m "startDeviceMotionUpdatesUsingReferenceFrame:" :void 1))   ; x arbitrary, z vertical
+               ;; x toward magnetic north (4) where there is a magnetometer, for DEVICE-HEADING; else arbitrary (1).
+               ;; Either way z is vertical, and the attitude is read against the neutral pose's, so the same
+               (kiln-c:objc-send m "startDeviceMotionUpdatesUsingReferenceFrame:" :void (if (%north-p) 4 1)))
              t))))
+
+(defun %north-p ()
+  "Whether this device's motion can be referred to magnetic north (CMAttitudeReferenceFrameXMagneticNorthZVertical)."
+  (logtest 4 (kiln-c:objc-send (kiln-c:objc-class "CMMotionManager") "availableAttitudeReferenceFrames" :u64)))
+
+(defun %darwin-heading ()
+  (when (%north-p)
+    (let ((h (kiln-c:with-autorelease-pool ()
+               (let ((dm (kiln-c:objc-send (%manager) "deviceMotion" :pointer)))
+                 (if (zerop dm) -1d0 (kiln-c:objc-send dm "heading" :double))))))
+      (and (>= h 0d0) h))))
 
 (defun %darwin-attitude (out)
   (let ((now (kiln-c:with-autorelease-pool ()
@@ -117,6 +132,11 @@
       (%darwin-attitude *rotation*)
       (when (eql 1 (%call "device_attitude" (kiln-swift::%addr *rotation*)))
         *rotation*)))
+
+(defun device-heading ()
+  "The compass, while following (DEVICE-MOTION): degrees clockwise from magnetic north that the device's top points
+   (CoreMotion's heading), or NIL."
+  (and (%darwin-p) (%darwin-heading)))
 
 (defun device-recenter ()
   "How the device is held now is neutral."

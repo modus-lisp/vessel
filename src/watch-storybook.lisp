@@ -1,10 +1,11 @@
-;;;; watch-storybook.lisp -- the storybook on the watch: the native components (ios-swift.lisp's, which
-;;;; modus's host/watch/modus-watch-ui.swift makes in SwiftUI), one story at a time.  Laid out for a 46 mm
+;;;; watch-storybook.lisp -- the storybook on the watch: the native components (ios-swift.lisp's calls, which
+;;;; darwin-ui.lisp makes on watchOS's own UIKit and PepperUICore), one story at a time.  Laid out for a 46 mm
 ;;;; watch's 208 x 248 points and scaled to the screen it opens on (a 44 mm SE is 184 x 224).
 ;;;; The story's name is the title; "prev" and "next" step through them.  kiln/test/watch-sim-ui.sh taps
 ;;;; and reads them.
 ;;;;
-;;;; The same calls as the phone's storybook, and two only the watch has: a gauge and the Digital Crown.
+;;;; The same calls as the phone's storybook, and two only the watch has: a gauge and the Digital Crown; and its
+;;;; motion and compass (motion.lisp), the speaker (sound.lisp) and the phone (link.lisp).
 
 (defpackage #:kiln-watch-storybook
   (:use #:cl)
@@ -187,12 +188,111 @@
     (list mirror field)))
 
 (defun %story-stack ()
-  (let ((stack (kiln-swift:ui-stack nil 8 *x* (%y 90) *w* (%y 40)))
-        (row (list (kiln-swift:ui-image "sun.max.fill" 0 0 30 30)
-                   (kiln-swift:ui-image "moon.fill" 0 0 30 30)
-                   (kiln-swift:ui-image "cloud.fill" 0 0 30 30))))
+  ;; the images made where the row will be: each is on screen (in the root view) from when it is made until it is
+  ;; added, and a frame drawn between shows it there -- made at 0, 0 the row seemed to fly in from the top
+  (let* ((stack (kiln-swift:ui-stack nil 8 *x* (%y 90) *w* (%y 40)))
+         (row (list (kiln-swift:ui-image "sun.max.fill" *x* (%y 90) 30 30)
+                    (kiln-swift:ui-image "moon.fill" *x* (%y 90) 30 30)
+                    (kiln-swift:ui-image "cloud.fill" *x* (%y 90) 30 30))))
     (dolist (child row) (kiln-swift:ui-add stack child))
     (list* (%readout "a row") stack row)))
+
+;; the watch's tilt (motion.lisp's DEVICE-ATTITUDE: CoreMotion, from Lisp): a dot in a ring, where the axis out of
+;; the screen leans from how the watch was held when the story opened (or "center" was tapped)
+(defun %story-motion ()
+  (let* ((readout (%readout "motion: waiting"))
+         (cx (%x 104)) (cy (%y 116)) (reach (%y 32)) (r (%y 6))
+         (ring (kiln-swift:ui-panel (- cx reach r) (- cy reach r) (* 2 (+ reach r)) (* 2 (+ reach r)) #x2c2c2e))
+         (dot (kiln-swift:ui-panel (- cx r) (- cy r) (* 2 r) (* 2 r) #x30d158))
+         (center (kiln-swift:ui-button "center" *x* (%y 160) *w* (%y 32)))
+         (shown *index*))
+    (%on :tap center (v) (kiln-motion:device-recenter))
+    (if (not (kiln-motion:device-motion t))
+        (kiln-swift:ui-set-text readout "motion: none here")
+        (kiln-swift:add-poller
+         (lambda ()
+           (if (not (and (eql *index* shown) (member dot *story*)))
+               (progn (%motion-done) t)                               ; the story closed: stop, and stop polling
+               (let ((m (kiln-motion:device-attitude)))
+                 (when m                                              ; the screen's axis out of it, in the level pose's
+                   (let ((tx (max -1.0 (min 1.0 (aref m 2)))) (ty (max -1.0 (min 1.0 (aref m 5)))))
+                     (kiln-swift:ui-set-frame dot (round (- (+ cx (* tx reach)) r)) (round (- (- cy (* ty reach)) r))
+                                              (* 2 r) (* 2 r))
+                     (kiln-swift:ui-set-text readout (format nil "tilt ~,2F ~,2F" tx ty))))
+                 nil)))))
+    (list readout ring dot center)))
+
+;; motion stopped as a story that follows it closes -- unless the one shown now follows it too (stopped and started
+;; again, the compass calibrates again)
+(defun %motion-done ()
+  (unless (member (car (nth *index* *stories*)) '("motion" "compass") :test #'string=)
+    (kiln-motion:device-motion nil)))
+
+;; a poller for a story that reads something each frame: FN until the story is closed, then DONE once
+(defun %while-shown (handle fn &optional done)
+  (let ((shown *index*))
+    (kiln-swift:add-poller
+     (lambda ()
+       (if (and (eql *index* shown) (member handle *story*))
+           (progn (funcall fn) nil)
+           (progn (when done (funcall done)) t))))))
+
+;; the compass (motion.lisp's DEVICE-HEADING: CoreMotion referred to magnetic north): the heading, and a dot on a
+;; ring where north is from the top of the watch
+(defun %story-compass ()
+  (let* ((readout (%readout "compass: waiting"))
+         (cx (%x 104)) (cy (%y 120)) (reach (%y 34)) (r (%y 6))
+         (ring (kiln-swift:ui-panel (- cx reach r) (- cy reach r) (* 2 (+ reach r)) (* 2 (+ reach r)) #x2c2c2e))
+         (north (kiln-swift:ui-panel (- cx r) (- cy reach r) (* 2 r) (* 2 r) #xff453a)))
+    (if (not (kiln-motion:device-motion t))
+        (kiln-swift:ui-set-text readout "compass: none here")
+        (%while-shown north
+                      (lambda ()
+                        (let ((h (kiln-motion:device-heading)))
+                          (if (null h)
+                              (kiln-swift:ui-set-text readout "compass: calibrating")
+                              (let ((a (* (- h) (/ pi 180))))   ; north is HEADING degrees anticlockwise of the top
+                                (kiln-swift:ui-set-frame north (round (- (+ cx (* reach (sin a))) r))
+                                                         (round (- (- cy (* reach (cos a))) r)) (* 2 r) (* 2 r))
+                                (kiln-swift:ui-set-text readout (format nil "heading ~D" (round h)))))))
+                      #'%motion-done))
+    (list readout ring north)))
+
+;; the speaker (sound.lisp: Lisp's own mix, written to the host's AudioQueue): a tone and a plucked note
+(defvar *sound* nil "T once the speaker is open")
+(defun %story-sound ()
+  (let* ((readout (%readout "sound: tap one"))
+         (tone (kiln-swift:ui-button "tone" *x* (%y 84) *w* (%y 34)))
+         (pluck (kiln-swift:ui-button "pluck" *x* (%y 124) *w* (%y 34))))
+    (unless *sound* (setf *sound* (if (kiln-sound:sound-open) :open :none)))
+    (if (eq *sound* :none)
+        (kiln-swift:ui-set-text readout "sound: no speaker")
+        (progn
+          (%on :tap tone (v) (kiln-sound:play (kiln-sound:tone 440 :seconds 0.6) :gain 0.5)
+            (kiln-swift:ui-set-text readout "sound: tone 440"))
+          (%on :tap pluck (v) (kiln-sound:play (kiln-sound:pluck 660 :seconds 0.5) :gain 0.7)
+            (kiln-swift:ui-set-text readout "sound: pluck 660"))
+          (%while-shown tone #'kiln-sound:sound-pump)))
+    (list readout tone pluck)))
+
+;; the phone (link.lisp: WatchConnectivity): its state, a term sent, and what comes back
+(defvar *sent* 0)
+(defun %story-link ()
+  (let* ((readout (%readout "link: closed"))
+         (heard (kiln-swift:ui-label "" *x* (%y 80) *w* (%y 22)))
+         (send (kiln-swift:ui-button "send" *x* (%y 110) *w* (%y 34))))
+    (flet ((state (st) (kiln-swift:ui-set-text readout (format nil "link: ~(~A~)" (or st "none")))))
+      (if (not (kiln-link:link-open))
+          (kiln-swift:ui-set-text readout "link: none here")
+          (progn
+            (state (kiln-link:link-state))
+            (kiln-link:on-link-state #'state)
+            (kiln-link:on-link (lambda (term) (kiln-swift:ui-set-text heard (format nil "heard ~S" term))))
+            (%on :tap send (v)
+              (kiln-swift:ui-set-text heard (if (kiln-link:link-send (list :watch (incf *sent*)))
+                                                (format nil "sent ~D" *sent*)
+                                                "not reachable"))))))
+    (list readout heard send)))
 
 ;; quoted symbols, not #': looked up when a story is shown, after these are defined
 (defparameter *stories*
@@ -200,7 +300,8 @@
     ("slider" . %story-slider) ("stepper" . %story-stepper) ("progress" . %story-progress)
     ("gauge" . %story-gauge) ("picker" . %story-picker) ("list" . %story-list) ("crown" . %story-crown)
     ("alert" . %story-alert) ("sheet" . %story-sheet) ("nav" . %story-nav) ("tabs" . %story-tabs)
-    ("date" . %story-date) ("image" . %story-image) ("text" . %story-text) ("stack" . %story-stack)))
+    ("date" . %story-date) ("image" . %story-image) ("text" . %story-text) ("stack" . %story-stack)
+    ("motion" . %story-motion) ("compass" . %story-compass) ("sound" . %story-sound) ("link" . %story-link)))
 
 ;;; ---- the book -----------------------------------------------------------------------------------
 

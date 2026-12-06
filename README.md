@@ -10,7 +10,7 @@ modus and not in kiln.
 | file | what it is |
 |---|---|
 | `src/app.lisp` | the device app: clock, notes, terminal (with `ssh`), media, on a glass desk, over a small platform interface (`%kiln-sys` calls 1001-1012) |
-| `src/ios.lisp`, `src/android.lisp` | that interface on a phone, over hosted modus (modus's `host/ios`, `host/android` answer the calls) |
+| `src/ios.lisp`, `src/android.lisp` | that interface on a phone, over hosted modus (`host/ios`, `host/android` answer the calls) |
 
 **The desktop** -- what kiln's desktop loads:
 
@@ -55,6 +55,22 @@ modus and not in kiln.
 modus's `"mvm/mac68k-files.lisp"`); modus's Mac disk scripts assemble the `.s` files from
 here.  The image itself -- `boot/boot-mac68k.lisp`, the 68k translator's cold code,
 `mvm/mac68k-cold.lisp` -- stays in modus: it changes with the compiler.
+
+**The hosts** -- what runs a modus image on a platform that is not modus's own (`host/`).  modus builds the image
+and speaks Linux's syscall ABI; a host is the executable around it that answers those calls on another system:
+
+| path | what it is |
+|---|---|
+| `host/macos/shim.lisp` | the Mac's CLI host: Linux's syscalls in Darwin's terms, the image remapped and entered, threads, signals, C from Lisp -- in an untagged C-shaped Lisp compiled by `host/build/macho-cc.lisp` |
+| `host/apple/shim-app.lisp`, `host/ios/shim-ios.lisp`, `host/macos/shim-mac.lisp` | an app's host over that: UIKit or AppKit beside the image, the frame clock, the screen's surface, the speaker, the keychain, the mailbox; the iPhone's, TV's and watch's (arm64_32 too) and the Mac's |
+| `host/build/` | the Lisp toolchain, no Apple tool: `macho-cc` (the compiler), `macho-writer` (Mach-O, arm64 and arm64_32), `macho-sign` (code signatures, CMS, profiles), and the builders -- `build-macos-cli`, `build-ios-app`, `build-mac-app` (`apple-app` their common part) |
+| `host/macos/*.c`, `host/ios/*.m`, `*.sh` | the same hosts in C and Objective-C, built with clang (`build-macos.sh`, `build-ios.sh`): the older path, kept beside the Lisp one |
+| `host/android/` | the Android launcher (C, NDK) and its APK |
+| `host/test/` | the shim's logic on Linux under qemu (`run-macho-shim-test.sh`), and end to end on a Mac (`run-macho-e2e.sh`, `macos/mac-test.sh`) |
+
+Run from a modus checkout, which they build the image from (or `MODUS_SRC`):
+`cd modus && sbcl --dynamic-space-size 16384 --script ../vessel/host/build/build-macos-cli.lisp` makes modus's Mac CLI.
+modus's `docs/macos-hosting.md` has the hosted layout they run.
 
 kiln assembles desktops and images from these and never carries what goes into one: `kiln local`
 loads `src/wm-desktop.lisp` from the workspace; `kiln ios` / `kiln android` load

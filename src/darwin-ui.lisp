@@ -1,5 +1,5 @@
-;;;; darwin-ui.lisp -- the native components (UIKit: a phone, a tablet, a TV) made from Lisp: views by objc_msgSend
-;;;; (darwin-c.lisp), in place of what was modus's host/ios/swift/ModusSwift.swift, which keeps the bridge alone now.
+;;;; darwin-ui.lisp -- the native components (UIKit: a phone, a tablet, a TV, and a watch's private UIKit) made from
+;;;; Lisp: views by objc_msgSend (darwin-c.lisp), in place of the Swift components there were.
 ;;;; The calls keep their names ("ui_label_new" ...): kiln-swift's SWIFT-CALL looks here first -- as win-host.lisp
 ;;;; answers the same names on Windows.  Load it after ios-swift.lisp and darwin-c.lisp.
 ;;;;
@@ -45,12 +45,12 @@
            ,@body)))
 
 (defun %uikit-p ()
-  "Components from here: where UIKit is (a phone, a tablet, a TV) -- Swift's are gone (modus's ModusSwift.swift keeps
-   the bridge alone)."
+  "Components from here: where UIKit is (a phone, a tablet, a TV, a watch)."
   (plusp (kiln-c:objc-class "UIApplication")))
-(defun %tv-p ()
-  (= 2 (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "UIDevice") "currentDevice" :pointer)
-                         "userInterfaceIdiom" :s64)))          ; UIUserInterfaceIdiomTV
+(defun %idiom ()
+  (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "UIDevice") "currentDevice" :pointer) "userInterfaceIdiom" :s64))
+(defun %tv-p () (= 2 (%idiom)))                                ; UIUserInterfaceIdiomTV
+(defun %watch-p () (= 4 (%idiom)))                             ; watchOS's own UIKit: no UISwitch, no UIDatePicker
 
 (defun %text (bytes n)
   "The UTF-8 text in BYTES (an octet vector, as SWIFT-CALL is given), N long."
@@ -73,7 +73,9 @@
 (defun %new (class &optional (init "init") &rest args)
   "[[CLASS alloc] INIT args...], made on the main thread (+1)."
   (let ((o (main (kiln-c:objc-class class) "alloc" :pointer)))
-    (kiln-c::%call-main (kiln-c:c-symbol "objc_msgSend") :pointer (list* o (kiln-c:objc-sel init) args))))
+    ;; through %OBJC-SEND, which on a watch makes the CGFloats of initWithFrame: and the like single floats: passed
+    ;; as doubles their low halves -- zero for every whole number -- are what the method reads, and the view is 0 x 0
+    (kiln-c::%objc-send o (kiln-c:objc-sel init) :pointer args t)))
 
 (defun %frame (v x y w h) (main v "setFrame:" :void (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0)))
 
@@ -112,6 +114,8 @@
 (defvar *alert-actions* (make-hash-table) "a UIAlertAction: (alert-handle . index)")
 (defvar *alert-block* (make-array 1 :initial-element 0) "every alert button's handler, recording which was tapped")
 (defvar *alert-reader* (kiln-c:make-ring-reader))
+(defvar *watch-alert-reader* (kiln-c:make-ring-reader) "the target's ring again, for a watch alert's buttons")
+(defvar *watch-alert-buttons* (make-hash-table) "a watch alert's button: (alert-handle . index)")
 
 (defvar *bar-items* (make-hash-table) "a toolbar's UIBarButtonItem: (toolbar-handle . index)")
 (defvar *gestures* (make-hash-table)
@@ -129,7 +133,9 @@
                 "ModusUITarget" nil
                 (append (mapcar (lambda (s) (cons s "v@:@")) '("tap:" "switch:" "slider:" "select:" "step:" "text:"
                                                                 "page:" "date:" "textViewDidChange:" "item:"
-                                                                "gesture:" "refresh:" "tile:" "color:" "key:"))
+                                                                "gesture:" "refresh:" "tile:" "color:" "key:"
+                                                                "watchMinus:" "watchPlus:" "watchAlert:" "watchClose:"
+                                                                "watchText:" "watchBack:"))
                         '(("tabBar:didSelectItem:" . "v@:@@") ("searchBar:textDidChange:" . "v@:@@")
                           ("animationDidStop:finished:" . "v@:@c"))))))
       (setf (svref *target* 0) (kiln-c:objc-recorder cls 256))
@@ -154,6 +160,16 @@
         (flet ((deliver (kind &optional value) (kiln-swift::%deliver kind h value)))
           (cond ((string= name "tap:") (deliver :tap))
                 ((string= name "switch:") (deliver :switch (if (kiln-c:objc-send sender "isOn" :bool) 1 0)))
+                ((or (string= name "watchMinus:") (string= name "watchPlus:"))
+                 (deliver :step (float (%watch-step h (if (string= name "watchPlus:") 1 -1)) 1d0)))
+                ((string= name "watchText:") (%watch-quickboard h))   ; a watch's text field tapped
+                ((string= name "watchBack:")                      ; a watch's pushed page's Back (ui_nav_push_view)
+                 (main (gethash h *controllers*) "popViewControllerAnimated:" :pointer 1)
+                 (setf (gethash h *contents*) (butlast (gethash h *contents*)))
+                 (deliver :pop))
+                ((string= name "watchClose:")                    ; a watch's presented screen closed
+                 (main (gethash h *controllers*) "dismissViewControllerAnimated:completion:" :void 1 0)
+                 (deliver :dismiss))
                 ((string= name "slider:") (deliver :slider (float (kiln-c:objc-send sender "value" :float) 1d0)))
                 ((string= name "select:") (deliver :select (kiln-c:objc-send sender "selectedSegmentIndex" :s64)))
                 ((string= name "step:") (deliver :step (kiln-c:objc-send sender "value" :double)))
@@ -189,6 +205,13 @@
     (dolist (call (kiln-c:c-ring-take (kiln-c:c-block-ring (svref *alert-block* 0)) *alert-reader*))
       (let ((where (gethash (second call) *alert-actions*)))
         (when where (kiln-swift::%deliver :alert (car where) (cdr where))))))
+  ;; a watch's alert (%WATCH-ALERT): its buttons, keyed by the button
+  (dolist (call (kiln-c:c-ring-take (kiln-c:objc-recorder-ring (svref *target* 0)) *watch-alert-reader*))
+    (when (string= (kiln-c:c-string (kiln-c:c-call "sel_getName" :pointer (second call))) "watchAlert:")
+      (let ((where (gethash (third call) *watch-alert-buttons*)))
+        (when where
+          (%watch-alert-close (car where))
+          (kiln-swift::%deliver :alert (car where) (cdr where))))))
   nil)
 
 ;;; ---- the components -----------------------------------------------------------------------------------------------
@@ -217,22 +240,26 @@
     (declare (ignore fx fy))
     (%frame v x y w h)))
 
+;; A WATCH'S SWITCH: PepperUICore's PUICSwitch, a UISwitch (SwiftUI's Toggle there), 36 x 22; watchOS's UIKit
+;; has no look for a plain UISwitch ("Nil UISwitch visual element")
 (defui "ui_switch_new" (on x y)
-  (if (%tv-p) 0
-      (let ((v (%new "UISwitch")))
+  (cond ((%tv-p) 0)
+        (t
+      (let ((v (%new (if (%watch-p) "PUICSwitch" "UISwitch"))))
         (%at v x y)
         (main v "setOn:" :void (if (zerop on) 0 1))
         (%on v "switch:" +value-changed+)
-        (%adopt v :switch))))
+        (%adopt v :switch)))))
 
 (defui "ui_slider_new" (value x y w h)
-  (if (%tv-p) 0
-      (let ((v (%new "UISlider" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
+  (cond ((%tv-p) 0)
+        ((%watch-p) (%watch-slider value x y w h))
+        (t (let ((v (%new "UISlider" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
         (main v "setMinimumValue:" :void 0.0)
         (main v "setMaximumValue:" :void 100.0)
         (main v "setValue:" :void (float value 1.0))
         (%on v "slider:" +value-changed+)
-        (%adopt v :slider))))
+        (%adopt v :slider)))))
 
 (defui "ui_text_field_new" (p n x y w h)
   (let ((v (%new "UITextField" "initWithFrame:" (float x 1d0) (float y 1d0) (float w 1d0) (float h 1d0))))
@@ -241,7 +268,14 @@
       (main v "setPlaceholder:" :void s)
       (main v "setTextColor:" :void white))
     (%on v "text:" +editing-changed+)
-    (%adopt v :text-field)))
+    (let ((handle (%adopt v :text-field)))
+      (when (%watch-p)                ; a watch edits no text in place: a tap opens its quickboard (%WATCH-QUICKBOARD)
+        (let ((b (%new "UIButton" "initWithFrame:" 0d0 0d0 (float w 1d0) (float h 1d0))))
+          (main b "setAutoresizingMask:" :void 18)                              ; flexible width and height
+          (main v "addSubview:" :void b)
+          (%on b "watchText:" +touch-up-inside+)
+          (setf (gethash b *handles*) handle)))
+      handle)))
 
 (defui "ui_segmented_new" (p n x y w h)
   (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
@@ -264,6 +298,303 @@
     (main v "setProgress:" :void (/ (min percent 100) 100.0))
     (%adopt v :progress)))
 
+;; THE WATCH'S GAUGE (SwiftUI's accessoryCircular, which only Swift can make): an open ring, its arc filled to the value
+;; (0 to 100), the value in its middle and its name in the ring's gap below
+(defun %gauge-label (frame-args size bold)
+  (let ((l (apply #'%new "UILabel" "initWithFrame:" frame-args)))
+    (with-objects ((white (%white))
+                   (font (main (kiln-c:objc-class "UIFont") (if bold "boldSystemFontOfSize:" "systemFontOfSize:")
+                               :retained size)))
+      (main l "setTextColor:" :void white)
+      (main l "setFont:" :void font))
+    (main l "setTextAlignment:" :void 1)                              ; centred
+    l))
+
+(defui "ui_gauge_new" (value x y w h)
+  (let* ((w (float w 1d0)) (h (float h 1d0))
+         (v (%new "UIView" "initWithFrame:" (float x 1d0) (float y 1d0) w h))
+         (r (- (/ (min w h) 2) 4d0))
+         (track (main (kiln-c:objc-class "CAShapeLayer") "layer" :retained))
+         (arc (main (kiln-c:objc-class "CAShapeLayer") "layer" :retained))
+         (number (%gauge-label (list 0d0 (- (/ h 2) 10d0) w 20d0) 16d0 t))
+         (name (%gauge-label (list 0d0 (- h 14d0) w 12d0) 9d0 nil)))
+    ;; from 135 degrees round to 405: the gap at the bottom, as the watch's own gauges have it
+    (with-objects ((path (main (kiln-c:objc-class "UIBezierPath") "bezierPathWithArcCenter:radius:startAngle:endAngle:clockwise:"
+                               :retained (/ w 2) (/ h 2) r (* 0.75d0 pi) (* 2.25d0 pi) 1))
+                   (clear (main (kiln-c:objc-class "UIColor") "clearColor" :retained))
+                   (gray (main (kiln-c:objc-class "UIColor") "colorWithWhite:alpha:" :retained 1d0 0.25d0))
+                   (green (main (kiln-c:objc-class "UIColor") "systemGreenColor" :retained)))
+      (dolist (l (list track arc))
+        (main l "setPath:" :void (main path "CGPath" :pointer))
+        (main l "setFillColor:" :void (main clear "CGColor" :pointer))
+        (main l "setLineWidth:" :void 5d0)
+        (main l "setLineCap:" :void (kiln-c:c-variable "kCALineCapRound"))
+        (main (main v "layer" :pointer) "addSublayer:" :void l))
+      (main track "setStrokeColor:" :void (main gray "CGColor" :pointer))
+      (main arc "setStrokeColor:" :void (main green "CGColor" :pointer)))
+    (main v "addSubview:" :void number)
+    (main v "addSubview:" :void name)
+    (let ((h (%adopt v :gauge (list arc number name))))
+      (%gauge-set h value)
+      (kiln-c:objc-release track)
+      h)))
+
+(defun %gauge-set (h value)
+  (destructuring-bind (arc number name) (third (gethash h *views*))
+    (declare (ignore name))
+    (let ((value (max 0 (min value 100))))
+      (main arc "setStrokeEnd:" :void (/ value 100d0))
+      (with-objects ((s (%string (princ-to-string value)))) (main number "setText:" :void s)))))
+
+;; THE WATCH'S DIGITAL CROWN (SwiftUI's digitalCrownRotation): a scroll view with room for 101 steps, which the crown
+;; scrolls (%CROWN-EVENT: the root controller's wheel events, sent on); read a frame at a time, its offset is a value
+;; from 0 to 100, shown after the label (which stays where it is) and sent as a :crown event when it changes
+(defparameter *crown-step* 8d0 "points of the crown's scroll a step of its value takes")
+(defvar *crowns* (make-hash-table) "a crown's handle: (label text last-value)")
+(defvar *watch-pollers* (make-array 2 :initial-element nil) "whether the crowns' (0) and the pages' (1) poller runs")
+
+(defun %start-poller (i fn)
+  (unless (svref *watch-pollers* i)
+    (setf (svref *watch-pollers* i) t)
+    (kiln-swift:add-poller fn)))
+
+(defun %crown-show (h value)
+  (destructuring-bind (label text last) (gethash h *crowns*)
+    (declare (ignore last))
+    (with-objects ((s (%string (format nil "~a ~d" text value)))) (main label "setText:" :void s))
+    (setf (third (gethash h *crowns*)) value)))
+
+;; the views that take the crown (a crown's, a slider), by handle, the latest first: the first still in a window is
+;; sent each of the crown's wheel events (KILN-HOST::*CROWN-HANDLER*), to its own PepperUICore handler -- a PUICSlider's
+;; steps its value, a UIScrollView's scrolls it
+(defvar *crown-takers* (make-array 1 :initial-element nil) "handles of the views that take the crown, latest first")
+(defvar *crown-log* nil "T: each crown event said on stdout (a watch's Documents/modus.log)")
+
+(defun %take-crown (h)
+  (push h (svref *crown-takers* 0))
+  (setf (svref kiln-host::*crown-handler* 0) '%crown-event))
+
+(defun %crown-target ()
+  (setf (svref *crown-takers* 0) (remove-if-not #'%view (svref *crown-takers* 0)))      ; removed ones forgotten
+  (dolist (h (svref *crown-takers* 0))
+    (let ((v (%view h)))
+      (unless (zerop (main v "window" :pointer)) (return (values v h))))))
+
+(defvar *crown-sending* (make-array 1 :initial-element nil)
+  "while an event is sent on to a view: :SENT, or :BACK once it came back -- the view's handler declined it, and gave it
+   to its next responder, and so up the chain to the controller again")
+
+(defvar *crown-ticker* (make-array 1 :initial-element nil)
+  "what clicks: (:device . WKInterfaceDevice) a watch's, (:generator . UISelectionFeedbackGenerator) elsewhere, or :none")
+
+(defun %crown-tick ()
+  "The crown's detent felt: the click a step of a crown-turned value gives (SwiftUI's crown and slider give one).
+   WatchKit's playHaptic: on a watch -- a UISelectionFeedbackGenerator there clicked only once something else (a
+   PUICSlider) had started the haptics -- else UIKit's generator, prepared."
+  (let ((cell *crown-ticker*))
+    (unless (svref cell 0)
+      (kiln-c:c-library "/System/Library/Frameworks/WatchKit.framework/WatchKit")
+      (setf (svref cell 0)
+            (cond ((plusp (kiln-c:objc-class "WKInterfaceDevice"))
+                   (cons :device (main (kiln-c:objc-class "WKInterfaceDevice") "currentDevice" :retained)))
+                  ((plusp (kiln-c:objc-class "UISelectionFeedbackGenerator"))
+                   (let ((g (%new "UISelectionFeedbackGenerator"))) (main g "prepare" :void) (cons :generator g)))
+                  (t :none))))
+    (let ((ticker (svref cell 0)))
+      (when (consp ticker)
+        (if (eq (car ticker) :device)
+            (main (cdr ticker) "playHaptic:" :void 8)                      ; WKHapticTypeClick
+            (progn (main (cdr ticker) "selectionChanged" :void) (main (cdr ticker) "prepare" :void)))))))
+
+(defun %crown-turn (h v velocity)
+  "A wheel event's turn (VELOCITY: -2 or 2 a detent, as a watch's crown sends them) done in Lisp, for a view whose own
+   handler declines it: a crown's scroll view scrolled, a slider stepped."
+  (case (%kind h)
+    (:crown (multiple-value-bind (ox oy) (main v "contentOffset" :doubles)
+              (multiple-value-bind (cw ch) (main v "contentSize" :doubles)
+                (declare (ignore cw))
+                (multiple-value-bind (bx by bw bh) (main v "bounds" :doubles)
+                  (declare (ignore bx by bw))
+                  (main v "setContentOffset:" :void ox
+                        (max 0d0 (min (- ch bh) (- oy (* velocity (/ *crown-step* 2))))))))))
+    (:slider (let ((value (main v "value" :double)))
+               (main v "setValue:" :void (float (max 0d0 (min 100d0 (- value (* velocity 5)))) 1.0))
+               (unless (= value (main v "value" :double))
+                 (%crown-tick)
+                 (kiln-swift::%deliver :slider h (main v "value" :double)))))))
+
+(defun %crown-event (event)
+  (let ((cell *crown-sending*))
+    (if (svref cell 0)
+        (setf (svref cell 0) :back)                     ; back up the responder chain: declined, done below
+        (multiple-value-bind (v h) (%crown-target)
+          (when *crown-log*
+            (format t "~&crown event ~a velocity ~a~%" (and v (kiln-c:c-string (kiln-c:c-call "object_getClassName" :pointer v)))
+                    (main event "_wheelVelocity" :double))
+            (finish-output))
+          (when v
+            (setf (svref cell 0) :sent)
+            (unwind-protect (main v "_wheelChangedWithEvent:" :void event)
+              (let ((back (eq (svref cell 0) :back)))
+                (setf (svref cell 0) nil)
+                (when (and back h) (%crown-turn h v (main event "_wheelVelocity" :double))))))))))
+
+(defun %crown-poll ()
+  (maphash (lambda (h c)
+             (let ((v (%view h)))
+               (if (null v)
+                   (remhash h *crowns*)                             ; removed (ui-remove): forgotten
+                 (multiple-value-bind (ox oy) (main v "contentOffset" :doubles)
+                   (declare (ignore ox))
+                   (multiple-value-bind (bx by bw bh) (main v "bounds" :doubles)
+                     (declare (ignore bx by))
+                     (%frame (first c) 0 oy bw bh))                  ; the label stays in view
+                   (let ((value (max 0 (min 100 (round oy *crown-step*)))))
+                     (unless (eql value (third c))
+                       (when (third c) (%crown-tick))                 ; a step turned (not the first showing)
+                       (%crown-show h value)
+                       (kiln-swift::%deliver :crown h (float value 1d0))))))))
+           *crowns*))
+
+(defui "ui_crown_new" (p n x y w h)
+  (let* ((w (float w 1d0)) (h (float h 1d0))
+         (v (%new "UIScrollView" "initWithFrame:" (float x 1d0) (float y 1d0) w h))
+         (label (%gauge-label (list 0d0 0d0 w h) 14d0 nil)))
+    (main v "setContentSize:" :void w (+ h (* 100 *crown-step*)))
+    (main v "setShowsVerticalScrollIndicator:" :void 0)
+    (main v "addSubview:" :void label)
+    (when (kiln-c:objc-send v "respondsToSelector:" :bool (kiln-c:objc-sel "puic_crownInputSequencer"))
+      (main v "puic_crownInputSequencer" :pointer))                  ; made now: its wheel events turn it (%CROWN-EVENT)
+    (let ((handle (%adopt v :crown)))
+      (setf (gethash handle *crowns*) (list label (%text p n) nil))
+      (%crown-show handle 0)
+      (%start-poller 0 '%crown-poll)
+      (%take-crown handle)
+      handle)))
+
+;; A WATCH'S SLIDER: PepperUICore's PUICSlider, a UISlider, which is SwiftUI's Slider there: a "-" and a "+" at its
+;; ends, the bar in steps between them, and the crown turns it while it is first responder.  Ten steps of 0 to 100,
+;; each a :slider event, as the phone's.
+(defun %watch-slider (value x y w h)
+  (let ((v (%new "PUICSlider" "initWithSliderStyle:" 0)))
+    (%frame v x y w h)
+    (main v "setMinimumValue:" :void 0.0)
+    (main v "setMaximumValue:" :void 100.0)
+    (main v "setNumberOfSteps:" :void 10)
+    (main v "setValue:" :void (float value 1.0))
+    (%on v "slider:" +value-changed+)
+    (let ((handle (%adopt v :slider)))
+      (%take-crown handle)
+      handle)))
+
+;; A WATCH'S TEXT: there is no keyboard in a watch's view; a tap on a field presents the system's quickboard
+;; (PepperUICore's PUICQuickboardController: dictation, scribble, the keyboard where there is one), the field's text
+;; its initial text, and what it gives back is the field's text, delivered as a :text event, as typing would be.
+(defvar *quickboards* (make-hash-table) "a text field's handle: its quickboard controller on show")
+
+(defun %quickboard-class ()
+  (kiln-c:objc-define-recorder-class
+   "ModusQuickboardDelegate" nil
+   '(("quickboardController:textInputValueDidChange:" . "v@:@@")
+     ("quickboardControllerTextInputValueCancelled:" . "v@:@"))))
+
+(defun %quickboard-done (h)
+  (let ((qc (gethash h *quickboards*)))
+    (when qc (remhash h *quickboards*) (kiln-c:objc-release qc))))
+
+(defun %watch-quickboard (h)
+  (let ((field (%view h)) (presenter (%presenter)))
+    (unless (or (null field) (zerop presenter) (gethash h *quickboards*))
+      (let ((qc (%new "PUICQuickboardController"))
+            (o (kiln-c:objc-recorder (%quickboard-class) 8)))
+        (with-objects ((context (%new "PUICTextInputContext"))
+                       (text (main field "text" :retained))
+                       (placeholder (main field "placeholder" :retained)))
+          (unless (zerop placeholder) (main context "setPlaceholder:" :void placeholder))
+          (unless (zerop text) (main context "setInitialText:" :void text))
+          (main qc "setTextInputContext:" :void context))
+        (main qc "setDelegate:" :void o)                                  ; weak: O kept in *SOURCES*
+        (push (list o (kiln-c:make-ring-reader) h) (svref *sources* 0))
+        (%target)                                                          ; %POLL running, which reads the sources
+        (setf (gethash h *quickboards*) qc)
+        (main qc "presentFromViewController:completion:" :void presenter 0)))))
+
+;; A WATCH'S STEPPER, as SwiftUI draws it there: a "-" at one end and a "+" at the other.  It steps by 1, from 0 to
+;; 100; each tap is the :step event the phone's would send.  (UIKit's UIStepper is laid out for a phone.)
+(defun %watch-button (title frame-args autoresize)
+  (let ((b (apply #'%new "UIButton" "initWithFrame:" frame-args)))
+    (with-objects ((s (%string title))
+                   (font (main (kiln-c:objc-class "UIFont") "boldSystemFontOfSize:" :retained 20d0)))
+      (main b "setTitle:forState:" :void s 0)
+      (main (main b "titleLabel" :pointer) "setFont:" :void font))
+    (main b "setAutoresizingMask:" :void autoresize)
+    b))
+
+(defun %watch-steps (kind value x y w h)
+  (let* ((w (float w 1d0)) (h (float h 1d0))
+         (v (%new "UIView" "initWithFrame:" (float x 1d0) (float y 1d0) w h))
+         (minus (%watch-button "-" (list 0d0 0d0 36d0 h) 16))                 ; flexible height
+         (plus (%watch-button "+" (list (- w 36d0) 0d0 36d0 h) (logior 1 16)))) ; and flexible left margin
+    (main v "addSubview:" :void minus)
+    (main v "addSubview:" :void plus)
+    (%on minus "watchMinus:" +touch-up-inside+)
+    (%on plus "watchPlus:" +touch-up-inside+)
+    (let ((handle (%adopt v kind (list (vector value)))))
+      (setf (gethash minus *handles*) handle (gethash plus *handles*) handle)   ; their taps are the control's
+      handle)))
+
+(defun %watch-step (h direction)
+  "H's value moved a step in DIRECTION (1 or -1), within 0 to 100: the new value."
+  (let ((state (first (third (gethash h *views*)))))
+    (setf (svref state 0) (max 0 (min 100 (+ (svref state 0) direction))))))
+
+;; A WATCH'S ALERT: watchOS's UIKit asserts in UIAlertController's presentation, so an alert there is a screen of our
+;; own over the app -- its title, its message, a button for each action -- and a tap answers (:alert h index) as the
+;; phone's does, closing it
+(defun %watch-alert-present (h)
+  (destructuring-bind (title message actions &optional shown) (cdr (gethash h *alerts*))
+    (declare (ignore shown))
+    (let ((root (kiln-c:ui-root-view)))
+      (unless (zerop root)
+        (multiple-value-bind (bx by bw bh) (main root "bounds" :doubles)
+          (let ((o (%new "UIView" "initWithFrame:" bx by bw bh)) (y 30d0))
+            (with-objects ((black (main (kiln-c:objc-class "UIColor") "blackColor" :retained)))
+              (main o "setBackgroundColor:" :void black))
+            (flet ((label (text size bold)
+                     (let ((l (%gauge-label (list 8d0 y (- bw 16d0) (+ size 8d0)) size bold)))
+                       (main l "setNumberOfLines:" :void 0)
+                       (with-objects ((s (%string text))) (main l "setText:" :void s))
+                       (main l "sizeToFit" :void)
+                       (multiple-value-bind (lx ly lw lh) (main l "frame" :doubles)
+                         (declare (ignore lx lw))
+                         (%frame l 8 ly (- bw 16d0) lh)
+                         (setf y (+ ly lh 6d0)))
+                       (main o "addSubview:" :void l)
+                       (kiln-c:objc-release l))))
+              (label title 16d0 t)
+              (when (plusp (length message)) (label message 13d0 nil)))
+            (loop for a in actions for i from 0
+                  do (let ((b (%watch-button a (list 8d0 (+ y 4d0) (- bw 16d0) 36d0) 0)))
+                       (with-objects ((gray (main (kiln-c:objc-class "UIColor") "colorWithWhite:alpha:" :retained 1d0 0.2d0))
+                                      (font (main (kiln-c:objc-class "UIFont") "systemFontOfSize:" :retained 15d0)))
+                         (main b "setBackgroundColor:" :void gray)
+                         (main (main b "titleLabel" :pointer) "setFont:" :void font))
+                       (main (main b "layer" :pointer) "setCornerRadius:" :void 10d0)
+                       (%on b "watchAlert:" +touch-up-inside+)
+                       (setf (gethash b *watch-alert-buttons*) (cons h i))
+                       (main o "addSubview:" :void b)
+                       (setf y (+ y 44d0))))
+            (main root "addSubview:" :void o)
+            (setf (gethash h *alerts*) (list :watch title message actions o))
+            1))))))
+
+(defun %watch-alert-close (h)
+  (let ((overlay (fifth (gethash h *alerts*))))
+    (when overlay
+      (main overlay "removeFromSuperview" :void)
+      (kiln-c:objc-release overlay)
+      (setf (fifth (gethash h *alerts*)) nil))))
+
 (defui "ui_spinner_new" (x y w h)
   (let ((v (%new "UIActivityIndicatorView" "initWithActivityIndicatorStyle:" 100)))   ; medium
     (%frame v x y w h)
@@ -272,15 +603,16 @@
     (%adopt v :spinner)))
 
 (defui "ui_stepper_new" (value x y)
-  (if (%tv-p) 0
-      (let ((v (%new "UIStepper")))
+  (cond ((%tv-p) 0)
+        ((%watch-p) (%watch-steps :watch-stepper value x y 120 40))
+        (t (let ((v (%new "UIStepper")))
         (main v "setMinimumValue:" :void 0d0)
         (main v "setMaximumValue:" :void 100d0)
         (main v "setStepValue:" :void 1d0)
         (main v "setValue:" :void (float value 1d0))
         (%at v x y)
         (%on v "step:" +value-changed+)
-        (%adopt v :stepper))))
+        (%adopt v :stepper)))))
 
 (defui "ui_panel_new" (x y w h rgb)
   (let ((v (if (zerop w)
@@ -356,7 +688,12 @@
         (unless (or (zerop p) (zerop c))
           (case (and (%mine-p parent) (%kind parent))
             (:scroll (main (third (gethash parent *views*)) "addArrangedSubview:" :void c))
-            (:stack (main p "addArrangedSubview:" :void c))
+            ;; laid out now, with UIView's animations off: else the child, made where it was first put, slides into its
+            ;; place in the row (on a watch, inside some animation the system is running as the story is shown)
+            (:stack (let ((uiview (kiln-c:objc-class "UIView")))
+                      (main uiview "setAnimationsEnabled:" :void 0)
+                      (unwind-protect (progn (main p "addArrangedSubview:" :void c) (main p "layoutIfNeeded" :void))
+                        (main uiview "setAnimationsEnabled:" :void 1))))
             (:blur (main (main p "contentView" :pointer) "addSubview:" :void c))
             (t (main p "addSubview:" :void c))))
         0)))
@@ -368,6 +705,7 @@
         (with-objects ((s (%string (%text p n))))
           (case (%kind h)
             (:button (main v "setTitle:forState:" :void s 0))
+            (:gauge (main (third (third (gethash h *views*))) "setText:" :void s))     ; its name
             ((:label :text-field :text-view :search) (main v "setText:" :void s))))
         0)))
 
@@ -377,6 +715,8 @@
       (let ((v (%view h)))
         (case (%kind h)
           (:progress (main v "setProgress:" :void (/ (min value 100) 100.0)))
+          (:gauge (%gauge-set h value))
+          (:watch-stepper (setf (svref (first (third (gethash h *views*))) 0) (max 0 (min 100 (round value)))))
           (:spinner (main v (if (zerop value) "stopAnimating" "startAnimating") :void))
           (:switch (main v "setOn:" :void (if (zerop value) 0 1)))
           (:slider (main v "setValue:" :void (float value 1.0)))
@@ -406,7 +746,10 @@
 
 (defui "ui_set_frame" (h x y w hh)
   (let ((v (%swift-view h)))                          ; Lisp's, a GPU view, or Swift's (a camera's preview)
-    (unless (or (null v) (zerop v)) (%frame v x y w hh))
+    (unless (or (null v) (zerop v))
+      (if (and (%mine-p h) (eq (%kind h) :switch) (%watch-p))
+          (%frame v x y 36 22)                          ; its own size, as a phone's UISwitch keeps whatever it is given
+          (%frame v x y w hh)))
     0))
 
 (defun %dark (v) (main v "setOverrideUserInterfaceStyle:" :void 2))          ; UIUserInterfaceStyleDark
@@ -437,9 +780,18 @@
     (%on v "page:" +value-changed+)
     (%adopt v :page)))
 
+;; A WATCH'S DATE: watchOS's UIKit cannot make a UIDatePicker ("Unable to resolve UIDatePickerStyleAutomatic"), so the
+;; date is shown, as a button's title (YYYY-MM-DD, UTC); choosing another is not there yet
+(defun %watch-date (seconds x y)
+  (multiple-value-bind (s mi hr d mo yr) (decode-universal-time (+ seconds 2208988800) 0)
+    (declare (ignore s mi hr))
+    (let ((v (%new "UIButton" "initWithFrame:" (float x 1d0) (float y 1d0) 120d0 30d0)))
+      (with-objects ((title (%string (format nil "~4,'0d-~2,'0d-~2,'0d" yr mo d)))) (main v "setTitle:forState:" :void title 0))
+      (%adopt v :watch-date))))
+
 (defui "ui_date_new" (seconds x y)
-  (if (%tv-p)
-      0                                                                       ; a TV has none: no view, nothing shown
+  (if (or (%tv-p) (%watch-p))
+      (if (%tv-p) 0 (%watch-date seconds x y))                              ; a TV has none: no view, nothing shown
       (let ((v (%new "UIDatePicker")))
         (main v "setDatePickerMode:" :void 1)                                  ; date
         (main v "setPreferredDatePickerStyle:" :void 1)                        ; compact
@@ -459,6 +811,9 @@
     (loop for title in titles for i from 0
           do (with-objects ((s (%string title)))
                (with-objects ((item (%new "UITabBarItem" "initWithTitle:image:tag:" s 0 i)))
+                 ;; no image: the title up into the middle, where an image and its title would sit -- else it is at
+                 ;; the bottom of the bar (iOS 26's glass one most of all) under an empty space for an image
+                 (main item "setTitlePositionAdjustment:" :void 0d0 -10d0)
                  (main items "addObject:" :void item))))
     (main v "setItems:" :void items)
     (kiln-c:objc-release items)
@@ -488,12 +843,16 @@
 ;;; that records the UIAlertAction tapped, read by %POLL into (:alert alert-handle index).
 
 (defui "ui_alert_new" (tp tn mp mn sheet)
-  (with-objects ((title (%string (%text tp tn))) (message (%string (%text mp mn))))
-    (let ((alert (main (kiln-c:objc-class "UIAlertController") "alertControllerWithTitle:message:preferredStyle:"
-                       :retained title message (if (zerop sheet) 1 0)))   ; UIAlertControllerStyleAlert 1, ActionSheet 0
-          (h (%mint)))
-      (setf (gethash h *alerts*) alert)
-      h)))
+  (if (%watch-p)                                                ; a screen of our own (%WATCH-ALERT-PRESENT)
+      (let ((h (%mint)))
+        (setf (gethash h *alerts*) (list :watch (%text tp tn) (%text mp mn) '() nil))
+        h)
+      (with-objects ((title (%string (%text tp tn))) (message (%string (%text mp mn))))
+        (let ((alert (main (kiln-c:objc-class "UIAlertController") "alertControllerWithTitle:message:preferredStyle:"
+                           :retained title message (if (zerop sheet) 1 0)))   ; UIAlertControllerStyleAlert 1, ActionSheet 0
+              (h (%mint)))
+          (setf (gethash h *alerts*) alert)
+          h))))
 
 (defun %alert-block ()
   (when (zerop (svref *alert-block* 0))
@@ -503,8 +862,13 @@
 
 (defui "ui_alert_action" (h p n)
   (let ((alert (gethash h *alerts*)))
-    (if (null alert)
-        (%swift "ui_alert_action" h p n)
+    (cond
+      ((and (consp alert) (eq (first alert) :watch))
+       (setf (fourth alert) (append (fourth alert) (list (%text p n))))
+       0)
+      ((null alert)
+        (%swift "ui_alert_action" h p n))
+      (t
         (with-objects ((title (%string (%text p n))) (actions (main alert "actions" :retained)))
           (let ((index (main actions "count" :u64))
                 (action (main (kiln-c:objc-class "UIAlertAction") "actionWithTitle:style:handler:" :retained
@@ -512,11 +876,12 @@
             (setf (gethash action *alert-actions*) (cons h index))
             (main alert "addAction:" :void action)
             (kiln-c:objc-release action)                                       ; the alert holds it; the key stays valid
-            0)))))
+            0))))))
 
 (defui "ui_alert_present" (h)
   (let ((alert (gethash h *alerts*)) (root (kiln-c:ui-root-view)))
     (cond ((null alert) (%swift "ui_alert_present" h))
+          ((and (consp alert) (eq (first alert) :watch)) (%watch-alert-present h))
           ((zerop root) 0)
           (t (with-objects ((window (main root "window" :retained)))
                (let ((controller (if (zerop window) 0 (main window "rootViewController" :pointer))))
@@ -640,6 +1005,20 @@
               (%target)                                                    ; %POLL running, which reads the sources
               (push (list* o (kiln-c:make-ring-reader) handle array) (svref *sources* 0))
               handle))))))
+
+;; a watch's quickboard (%WATCH-QUICKBOARD) answering: its text the field's
+(setf (gethash "quickboardController:textInputValueDidChange:" *source-handlers*)
+      (lambda (h call)
+        (let ((text (fourth call)) (field (%view h)))                     ; an NSString, or an NSAttributedString
+          (when (and field (not (zerop text)))
+            (let ((s (if (kiln-c:objc-send text "isKindOfClass:" :bool (kiln-c:objc-class "NSAttributedString"))
+                         (kiln-c:objc-send text "string" :pointer)
+                         text)))
+              (main field "setText:" :void s)
+              (kiln-swift::%deliver :text h nil))))
+        (%quickboard-done h))
+      (gethash "quickboardControllerTextInputValueCancelled:" *source-handlers*)
+      (lambda (h call) (declare (ignore call)) (%quickboard-done h)))
 
 ;;; Lists: a UITableView whose source answers from cells made ahead, one per row (a table takes a cell it did not
 ;;; dequeue), found by index path (C-SECTIONS); runs of rows with the same :SECTION are its sections, titled by it.
@@ -766,7 +1145,7 @@
       (let ((where (gethash (second call) *row-actions*)) (done (fourth call)))
         (when where (kiln-swift::%deliver :rowaction (car where) (cdr where)))
         (unless (zerop done)                                                ; done(YES), on the main thread
-          (kiln-c::%call-main (kiln-c:c-ref done 16) :void (list done 1))
+          (kiln-c::%call-main (kiln-c:c-block-invoke done) :void (list done 1))
           (kiln-c:c-block-release done))))))
 
 (defui "ui_list_actions" (h p n)
@@ -878,8 +1257,9 @@
       0
       (let ((out (kiln-c:c-alloc 32)))
         (unwind-protect
-             (progn (kiln-c:objc-send color "getRed:green:blue:alpha:" :bool out (+ out 8) (+ out 16) (+ out 24))
-                    (flet ((byte-at (i) (max 0 (min 255 (floor (* 255 (kiln-c::%bits-double (kiln-c:c-ref out (* 8 i)))))))))
+             (progn (let ((w (kiln-c:c-word)))                                 ; CGFloats: 8 bytes, or a watch's 4
+                      (kiln-c:objc-send color "getRed:green:blue:alpha:" :bool out (+ out w) (+ out (* 2 w)) (+ out (* 3 w))))
+                    (flet ((byte-at (i) (max 0 (min 255 (floor (* 255 (kiln-c:c-ref-cgfloat out i)))))))
                       (logior (ash (byte-at 0) 16) (ash (byte-at 1) 8) (byte-at 2))))
           (kiln-c:c-free out)))))
 
@@ -893,7 +1273,7 @@
 (defui "ui_announce" (p n)
   (with-objects ((s (%string (%text p n))))
     (kiln-c:c-call-main "UIAccessibilityPostNotification" :void              ; the notification a uint32_t
-                        (ldb (byte 32 0) (kiln-c:c-ref (kiln-c:c-symbol "UIAccessibilityAnnouncementNotification"))) s))
+                        (ldb (byte 32 0) (kiln-c:c-ref-ptr (kiln-c:c-symbol "UIAccessibilityAnnouncementNotification"))) s))
   0)
 
 (defui "ui_set_accessibility" (h p n)
@@ -1187,7 +1567,8 @@
   "A UIImage (retained) of a shape SIZE points square: an oval (KIND 0) or a rounded square -- drawn on this thread,
    in an image context of its own (UIKit's drawing is safe off the main thread)."
   (let ((s (float size 1d0)))
-    (kiln-c:c-call "UIGraphicsBeginImageContextWithOptions" :void s s 0 0d0)   ; size, not opaque, the screen's scale
+    (kiln-c:c-call "UIGraphicsBeginImageContextWithOptions" :void                ; size, not opaque, the screen's scale
+                   (kiln-c:cgfloat s) (kiln-c:cgfloat s) 0 (kiln-c:cgfloat 0))
     (unwind-protect
          (with-objects ((fill (%color rgb))
                         (path (if (zerop kind)
@@ -1326,6 +1707,7 @@
   "A plain controller (retained), its view the storybook's panel gray: (values controller view-handle)."
   (let ((vc (%new "UIViewController")))
     (with-objects ((gray (%gray 0.12))) (main (main vc "view" :pointer) "setBackgroundColor:" :void gray))
+    (when (%watch-p) (main vc "setEdgesForExtendedLayout:" :void 0))   ; a watch's page starts below its bar
     (values vc (%register (kiln-c:objc-retain (main vc "view" :pointer)) :view))))
 
 (defun %white-titles (bar)
@@ -1356,6 +1738,19 @@
   (let ((vc (gethash h *controllers*)))
     (if (not vc)
         (%swift "ui_modal_present" h large)
+        (if (%watch-p)
+            ;; A WATCH'S: the whole screen, as SwiftUI's sheets there are, with their Close at the top left -- a tap
+            ;; closes it and says so (:dismiss), as a swipe down does a phone's sheet
+            (let ((close (%new "UIButton" "initWithFrame:" 4d0 26d0 64d0 28d0)))
+              (main vc "setModalPresentationStyle:" :void 0)                ; full screen
+              (with-objects ((title (%string "Close"))) (main close "setTitle:forState:" :void title 0))
+              (%on close "watchClose:" +touch-up-inside+)
+              (setf (gethash close *handles*) h)
+              (prog1 (%present vc)
+                ;; a navigation controller has its Close in its bar already (ui_nav_controller_new)
+                (unless (kiln-c:objc-send vc "isKindOfClass:" :bool (kiln-c:objc-class "UINavigationController"))
+                  (main (main vc "view" :pointer) "addSubview:" :void close))
+                (kiln-c:objc-release close)))
         (progn
           (main vc "setModalPresentationStyle:" :void 1)                    ; page sheet
           (let ((sheet (main vc "sheetPresentationController" :pointer)))
@@ -1366,7 +1761,7 @@
                   (main sheet "setDetents:" :void detents)))))
           (prog1 (%present vc)
             (let ((pc (main vc "presentationController" :pointer)))
-              (unless (zerop pc) (main pc "setDelegate:" :void (%source-for h 0)))))))))   ; a swipe down: :dismiss
+              (unless (zerop pc) (main pc "setDelegate:" :void (%source-for h 0))))))))))   ; a swipe down: :dismiss
 
 (defui "ui_modal_dismiss" (h)
   (let ((vc (gethash h *controllers*)))
@@ -1406,6 +1801,16 @@
       (kiln-c:objc-release root)                                              ; the navigation controller keeps it
       (%white-titles (main nav "navigationBar" :pointer))
       (setf (gethash h *controllers*) nav (gethash h *contents*) (list content))
+      (when (%watch-p)
+        ;; a watch's: Close in the bar (ui_modal_present's), and Back the way back, as SwiftUI's stack has them
+        (let ((item (main (main nav "topViewController" :pointer) "navigationItem" :pointer)))
+          (with-objects ((back (%string "Back")) (close (%string "Close")))
+            (main item "setBackButtonTitle:" :void back)
+            (let ((button (%new "UIBarButtonItem" "initWithTitle:style:target:action:" close 0 (%target)
+                                (kiln-c:objc-sel "watchClose:"))))
+              (main item "setLeftBarButtonItem:" :void button)
+              (setf (gethash button *handles*) h)
+              (kiln-c:objc-release button)))))
       h)))
 
 (defui "ui_nav_root" (h) (or (first (gethash h *contents*)) (%swift "ui_nav_root" h)))
@@ -1418,12 +1823,83 @@
           (with-objects ((title (%string (%text p n))) (back (%string "back")))
             (main vc "setTitle:" :void title)
             (main (main vc "navigationItem" :pointer) "setBackButtonTitle:" :void back))
+          (when (%watch-p)
+            ;; a watch's application (PUICApplication) styles its bars' buttons as PepperUICore's, which have no back
+            ;; button ("a visual style that does not support back buttons": an assertion, the app ended) -- so the
+            ;; system's is hidden, and a plain Back pops the page (%POLL's watchBack:)
+            (let ((item (main vc "navigationItem" :pointer)))
+              (main item "setHidesBackButton:" :void 1)
+              (with-objects ((label (%string "Back")))
+                (let ((button (%new "UIBarButtonItem" "initWithTitle:style:target:action:" label 0 (%target)
+                                    (kiln-c:objc-sel "watchBack:"))))
+                  (main item "setLeftBarButtonItem:" :void button)
+                  (setf (gethash button *handles*) h)
+                  (kiln-c:objc-release button)))))
           (setf (gethash h *contents*) (append (gethash h *contents*) (list content)))
           (main nav "pushViewController:animated:" :void vc 0)
           (kiln-c:objc-release vc)
           content))))
 
+;; A WATCH'S TABS are vertical pages, as SwiftUI's TabView there is (.verticalPage): a paging scroll view of one page
+;; per tab, read a frame at a time; the page it settles on is the :select event a tab bar's tap would send
+(defvar *watch-pages* (make-hash-table)
+  "a watch tab view's handle: (scroll-view page-height page count snapping), SNAPPING the frames an animated turn has
+   left before the page is looked at again")
+
+(defun %watch-pages-poll ()
+  "Each tab view at rest settles on a page: the next (or the one before) once a drag has gone a quarter of a page that
+   way -- UIKit's paging wants half, and SwiftUI's vertical pages turn sooner -- and a new page is a :select."
+  (maphash (lambda (h c)
+             (destructuring-bind (scroll height last count snapping) c
+               (if (null (gethash h *controllers*))
+                   (remhash h *watch-pages*)
+                   (unless (or (main scroll "isDragging" :bool) (main scroll "isDecelerating" :bool)
+                               ;; a turn animating: its offset is on its way, read mid-way it looks like a drag back
+                               (and (plusp snapping)
+                                    (multiple-value-bind (ox oy) (main scroll "contentOffset" :doubles)
+                                      (declare (ignore ox))
+                                      (and (> (abs (- oy (* last height))) 0.5d0) (setf (fifth c) (1- snapping))))))
+                     (multiple-value-bind (ox oy) (main scroll "contentOffset" :doubles)
+                       (declare (ignore ox))
+                       (let* ((moved (- oy (* last height)))
+                              (page (max 0 (min (1- count)
+                                                (cond ((> moved (/ height 4)) (1+ last))
+                                                      ((< moved (- (/ height 4))) (1- last))
+                                                      (t last))))))
+                         (if (> (abs (- oy (* page height))) 0.5d0)
+                             (progn (main scroll "setContentOffset:animated:" :void 0d0 (* page height) 1)
+                                    (setf (fifth c) 15))                       ; half a second at most
+                             (setf (fifth c) 0))                               ; there: a drag is read at once
+                         (unless (eql page last)
+                           (setf (third c) page)
+                           (kiln-swift::%deliver :select h page))))))))
+           *watch-pages*)
+  nil)
+
+(defun %watch-tabs (titles)
+  (multiple-value-bind (bx by bw bh) (%root-bounds)
+    (declare (ignore bx by))
+    (let* ((vc (%new "UIViewController")) (h (%mint)) (n (max 1 (length titles)))
+           (top 56d0) (bh (- bh top))                               ; below the Close (ui_modal_present's)
+           (scroll (%new "UIScrollView" "initWithFrame:" 0d0 top bw bh)) (contents '()))
+      (with-objects ((gray (%gray 0.12))) (main (main vc "view" :pointer) "setBackgroundColor:" :void gray))
+      (main scroll "setShowsVerticalScrollIndicator:" :void 0)             ; pages turned by %WATCH-PAGES-POLL
+      (main scroll "setScrollsToTop:" :void 0)                             ; a tap up by the clock is the Close's
+      (main scroll "setContentSize:" :void bw (* n bh))
+      (main scroll "setAutoresizingMask:" :void 18)
+      (dotimes (i n)
+        (let ((page (%new "UIView" "initWithFrame:" 0d0 (* i bh) bw bh)))
+          (main scroll "addSubview:" :void page)
+          (push (%register page :view) contents)))
+      (main (main vc "view" :pointer) "addSubview:" :void scroll)
+      (setf (gethash h *controllers*) vc (gethash h *contents*) (nreverse contents)
+            (gethash h *watch-pages*) (list scroll bh 0 n 0))
+      (%start-poller 1 '%watch-pages-poll)
+      h)))
+
 (defui "ui_tab_controller_new" (p n)
+  (if (%watch-p)
+      (%watch-tabs (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
   (let* ((titles (remove-if-not #'stringp (let ((term (%term p n))) (if (listp term) term '()))))
          (tabs (%new "UITabBarController")) (h (%mint))
          (controllers (main (kiln-c:objc-class "NSMutableArray") "array" :retained)) (contents '()))
@@ -1439,7 +1915,7 @@
     (kiln-c:objc-release controllers)
     (setf (gethash h *controllers*) tabs (gethash h *contents*) (nreverse contents))
     (main tabs "setDelegate:" :void (%source-for h 0))                       ; didSelectViewController: -> :select
-    h))
+    h)))
 
 (defui "ui_tab_content" (h i) (or (nth i (gethash h *contents*)) (%swift "ui_tab_content" h i)))
 

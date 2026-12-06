@@ -1,5 +1,5 @@
 ;;;; darwin-native.lisp -- the app-grade components (ios-native.lisp's calls, "app_*") made from Lisp, in place of
-;;;; modus's host/ios/swift/Native.swift, a group at a time: here, what the public apps use -- alerts with fields,
+;;;; the former Native.swift, a group at a time: here, what the public apps use -- alerts with fields,
 ;;;; forms, a Lightning invoice, Quick Look, the document picker, the share sheet for a file, the pasteboard, the
 ;;;; Documents folder, a picture's thumbnail or JPEG, a file's dates.  The calls keep their names and their events
 ;;;; (Native.swift lists them); what is not here yet still goes to Swift.  Load it after darwin-ui.lisp, whose

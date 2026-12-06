@@ -5,7 +5,7 @@
 ;;;; keyboard and speaker -- and an entry point that calls KILN-APP-MAIN.  Loaded
 ;;;; into the world the build snapshots (kiln's boot/ios-world.lisp), so it is native code
 ;;;; by the time the phone runs it.  The calls, by number (iOS: modus's
-;;;; host/ios/modus-ui.m; Android: modus's host/android/modus-launcher.c):
+;;;; host/ios/modus-ui.m; Android: vessel's host/android/modus-launcher.c):
 ;;;;   1001 size/scale  1002 fill  1003 present  1004 touch/key  1005 blit
 ;;;;   1006 keyboard  1010 speaker open  1011 speaker write  1012 samples queued
 ;;;;

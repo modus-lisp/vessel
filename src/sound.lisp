@@ -1,6 +1,6 @@
 ;;;; sound.lisp -- a game's sounds, from Lisp: sounds made (or loaded) once, played as voices -- each with its own
 ;;;; gain and pan, changed every frame for a sound that moves -- mixed here into stereo and written to the speaker
-;;;; (pseudo-syscalls 1010-1012, modus's host/macos/modus-audio.c, opened with two channels).  No glass: a game has
+;;;; (pseudo-syscalls 1010-1012, vessel's host/macos/modus-audio.c, opened with two channels).  No glass: a game has
 ;;;; its own loop, and calls SOUND-PUMP once a frame to keep the speaker fed.
 ;;;;
 ;;;;   (sound-open)                         the speaker, stereo, 48 kHz; NIL if there is none
@@ -14,7 +14,7 @@
 ;;;;   (place listener-x listener-z yaw source-x source-y source-z &key loudness)
 ;;;;                                        (values gain pan) for a source heard from a listener facing YAW
 ;;;;
-;;;; SPATIAL: sound placed in three dimensions by Apple's binaural renderer (modus's host/ios/swift/Spatial.swift):
+;;;; SPATIAL: sound placed in three dimensions by Apple's binaural renderer (the former Spatial.swift):
 ;;;; in front, behind, above, below -- and with AirPods, held still in the world as the head turns.  The samples
 ;;;; are still Lisp's (TONE, PLUCK); the placing and the rendering are the platform's.
 ;;;;   (spatial-open)                       T when the renderer is there
@@ -68,7 +68,7 @@
   "A steady tone at FREQUENCY (Hz, a whole number, so SECONDS hold whole cycles and it loops cleanly), its
    harmonics at the strengths in TIMBRE."
   (let ((w (/ (* 2 pi frequency) *rate*)))
-    (%sound (* seconds *rate*)
+    (%sound (round (* seconds *rate*))                       ; a frame count, whatever SECONDS is (0.6, 1/2)
             (lambda (i) (loop for a in timbre for k from 1 sum (* a (sin (* k w i))))))))
 
 (defun pluck (frequency &key (seconds 0.25))

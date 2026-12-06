@@ -1,6 +1,6 @@
 ;;;; darwin-nav.lisp -- an app that is an ordinary iPhone app: the navigation controller as the window's root,
 ;;;; screens pushed onto it, their bars' buttons and menus, a compose bar, the status ring -- ios-native.lisp's
-;;;; "app_*" calls made from Lisp, in place of the navigation part of modus's host/ios/swift/Native.swift.  The
+;;;; "app_*" calls made from Lisp, in place of the navigation part of the former Native.swift.  The
 ;;;; tables are darwin-table.lisp's and the browser darwin-browser.lisp's; the three share the screens and tables
 ;;;; here.  UIKit asks some things as it goes (a view laid out, a delegate's question): the classes here answer by
 ;;;; KILN-C:OBJC-DEFINE-CLASS, Lisp called back while the main thread waits.  Events are Native.swift's, queued and

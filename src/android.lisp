@@ -5,7 +5,7 @@
 ;;;; KILN_APP=android).  The app's modus.args say
 ;;;;   --core @kiln.core --eval (kiln-android-main)
 ;;;; On Android the image is not alone in its process: it is the CHILD of the
-;;;; app's launcher (modus's host/android/modus-launcher.c), which owns the
+;;;; app's launcher (vessel's host/android/modus-launcher.c), which owns the
 ;;;; window, the touches, the keyboard and the speaker.  So the calls are not
 ;;;; syscalls but 16-byte records <op a b c> on fd 3, a socket to the launcher;
 ;;;; 1001, 1004, 1010 and 1012 read an 8-byte reply.  1005 and 1011 hand iOS's

@@ -60,7 +60,7 @@
            #:objc-class #:objc-sel #:objc-send #:objc-send-main #:objc-string #:with-autorelease-pool
            #:objc-retain #:objc-release
            #:c-block #:c-block-ring #:c-constant-block #:objc-constant-methods #:c-call-block #:c-block-release #:c-ring-take #:make-ring-reader
-           #:ui-root-view #:forget-process
+           #:ui-root-view #:forget-process #:c-word #:c-ref-ptr #:c-set-ptr #:cgfloat #:c-ref-cgfloat #:c-block-invoke
            #:objc-define-recorder-class #:objc-recorder #:objc-recorder-ring #:objc-recorder-answer #:c-sections #:c-pairs
            #:c-callback #:objc-callback-method #:c-callback-block #:objc-define-class #:objc-send-super #:c-closure-block #:c-closure-free #:serve-callbacks #:wait-frame-serving
            #:objc-release-recorded))
@@ -129,6 +129,23 @@
 
 (defvar *process* (make-array 1 :initial-element 0) "where dlsym is in this process (C-LIBRARY sets it): a fixnum")
 
+;;; A WATCH (arm64_32) IS 32-BIT TO C: its pointers, longs, NSIntegers and CGFloats are 4 bytes.  The host says which
+;;; (pseudo-syscall 1046: modus's shim.lisp answers 4 there, 8 elsewhere; a host without the call, ENOSYS, is 64-bit),
+;;; asked once a process -- a world saved on the Mac, which is 64-bit, asks again on the watch.
+(defvar *word* (make-array 2 :initial-element 0) "C's pointer size here, and the process that said so (fixnums)")
+
+(defun c-word ()
+  "The size of a C pointer (and long, size_t, NSInteger) here: 4 on a watch, else 8."
+  (let ((here (svref *process* 0)) (cell *word*))
+    (if (and (plusp (svref cell 0)) (= (svref cell 1) here))
+        (svref cell 0)
+        (let ((w (if (= 4 (modus-int::syscall6 1046 0 0 0 0 0 0)) 4 8)))
+          (setf (svref cell 0) w (svref cell 1) here)
+          w))))
+
+(declaim (inline %c32-p))
+(defun %c32-p () (= (c-word) 4))
+
 (defun %lookup (name)
   (let ((b (%octets name)))
     (modus-int::syscall6 1042 (%addr b) 0 0 0 0 0)))
@@ -175,9 +192,15 @@
                      0)
                     (t (error "c: an argument C cannot take: ~s" a)))))
            (cond ((< xi 8) (%put-word r (+ 8 (* 8 xi)) w) (incf xi))
+                 ;; on the stack: 8-byte slots, or 4-byte ones on a watch (each int and pointer there is 4 bytes,
+                 ;; packed: arm64_32's DarwinPCS); a vector's address goes where its slot is, as %ADDRESSES puts it
+                 ((and (< si 8) (%c32-p))
+                  (let ((at (+ 136 (* 4 si))))
+                    (dotimes (i 4) (setf (aref r (+ at i)) (ldb (byte 8 (* 8 i)) w))))
+                  (incf si))
                  ((< si 8) (%put-word r (+ 136 (* 8 si)) w) (incf si))
                  (t (error "c: more than sixteen integer arguments")))))))
-    (when (member return '(:double :doubles :float)) (%put-word r 200 1))
+    (when (member return '(:double :doubles :float :cgfloat :cgfloats)) (%put-word r 200 1))
     (when (consp return) (%put-word r 200 2))                 ; (:struct-doubles n): in memory, where +208 says
     (when (eq return :retained) (%put-word r 200 4))          ; an object, retained where it was answered
     (values r vectors)))
@@ -189,11 +212,23 @@
       (%put-word r (car v) (if (consp a) (+ (%addr (car a)) (cdr a)) (%addr a))))))
 
 (defun %result (r return)
-  (let ((w (%get-word r (if (member return '(:double :float)) 216 208))))   ; x0, or d0
+  "R's result as RETURN says.  On a watch a pointer, an NSInteger and an NSUInteger are 4 bytes, the rest of x0 not
+   theirs: cut there.  :CGFLOAT and :CGFLOATS (a CGFloat, a CGRect) are OBJC-SEND's, where the method's encoding says
+   float: a watch's single floats in s0..s3, read back as doubles."
+  (let ((w (%get-word r (if (member return '(:double :float :cgfloat)) 216 208))))   ; x0, or d0
+    (when (and (%c32-p) (member return '(:pointer :u64 :retained :s64 :pair)))
+      (setf w (if (eq return :pair) (ldb (byte 64 0) w) (ldb (byte 32 0) w)))
+      (when (eq return :s64) (return-from %result (if (logbitp 31 w) (- w (ash 1 32)) w)))
+      (when (eq return :pair) (return-from %result (values (ldb (byte 32 0) w) (ldb (byte 32 32) w)))))
     (ecase return
       (:void nil)
       ((:pointer :u64 :retained) w)
       (:s64 (if (logbitp 63 w) (- w (ash 1 64)) w))
+      (:cgfloat (float (%bits-single (ldb (byte 32 0) w)) 1d0))
+      (:cgfloats (values (float (%bits-single (ldb (byte 32 0) (%get-word r 216))) 1d0)
+                         (float (%bits-single (ldb (byte 32 0) (%get-word r 224))) 1d0)
+                         (float (%bits-single (ldb (byte 32 0) (%get-word r 232))) 1d0)
+                         (float (%bits-single (ldb (byte 32 0) (%get-word r 240))) 1d0)))
       (:s32 (let ((v (ldb (byte 32 0) w))) (if (logbitp 31 v) (- v (ash 1 32)) v)))
       (:u32 (ldb (byte 32 0) w))
       (:u8 (ldb (byte 8 0) w))
@@ -337,17 +372,21 @@
 (defun %serve (cb)
   "Answer the callback CB (the host's record of it): its handler run, its answer written into it, the caller woken."
   (let* ((h (c-ref cb 0)) (v (svref *callbacks* 0)) (fn (and v (< 0 h (fill-pointer v)) (aref v h)))
-         (xs (loop for i below 8 collect (c-ref cb (+ 8 (* 8 i)))))
-         (ds (loop for i below 4 collect (%bits-double (c-ref cb (+ 72 (* 8 i))))))
+         (c32 (%c32-p))                                     ; a watch: 4-byte words, CGFloats single in s0..s3
+         (xs (loop for i below 8 collect (if c32 (c-ref-u32 cb (+ 8 (* 8 i))) (c-ref cb (+ 8 (* 8 i))))))
+         (ds (loop for i below 4 collect (if c32
+                                             (float (%bits-single (c-ref-u32 cb (+ 72 (* 8 i)))) 1d0)
+                                             (%bits-double (c-ref cb (+ 72 (* 8 i)))))))
          (answer (if fn
                      (handler-case (funcall fn xs ds)
                        (serious-condition (e) (format t "~&callback ~a~@[ (~a)~]: ~a~%" h (gethash h *callback-names*) e) 0))
                      0)))
     (typecase answer
-      (float (c-set cb 104 0) (c-set cb 112 (%double-bits (float answer 1d0))))
+      (float (c-set cb 104 0) (c-set cb 112 (if c32 (%single-bits answer) (%double-bits (float answer 1d0)))))
       ((cons real)                                           ; a struct of up to four doubles: a CGSize, a CGRect
        (c-set cb 104 0)
-       (loop for v in answer for i below 4 do (c-set cb (+ 112 (* 8 i)) (%double-bits (float v 1d0)))))
+       (loop for v in answer for i below 4
+             do (c-set cb (+ 112 (* 8 i)) (if c32 (%single-bits v) (%double-bits (float v 1d0))))))
       (t (c-set cb 104 (cond ((null answer) 0) ((eq answer t) 1)
                              ((integerp answer) (ldb (byte 64 0) answer)) (t 0)))
          (c-set cb 112 0)))
@@ -417,11 +456,13 @@
           cls))))
 
 (defun %send-super (object class selector return args)
-  (let ((sup (c-alloc 16)))
+  ;; struct objc_super { id receiver; Class super_class; }: two pointers, 4 bytes each on a watch
+  (let ((sup (c-alloc 16)) (sel (objc-sel selector)))
+    (when (%c32-p) (multiple-value-setq (args return) (%narrow object sel return args)))
     (unwind-protect
-         (progn (c-set sup 0 object)
-                (c-set sup 8 (c-call "class_getSuperclass" :pointer class))
-                (%call-main (c-symbol "objc_msgSendSuper") return (list* sup (objc-sel selector) args)))
+         (progn (c-set-ptr sup 0 object)
+                (c-set-ptr sup (c-word) (c-call "class_getSuperclass" :pointer class))
+                (%call-main (c-symbol "objc_msgSendSuper") return (list* sup sel args)))
       (c-free sup))))
 
 (defmacro objc-send-super (object class selector return &rest args)
@@ -432,12 +473,8 @@
 (defun c-callback-block (fn)
   "A block whose call is answered by FN, synchronously: (FN xs ds), xs (the block arg ...).  Global, in C memory."
   (let ((b (c-alloc (+ 32 8 16))) (h (c-callback fn)))
-    (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
-    (c-set b 8 (ash 1 28))
-    (c-set b 16 (c-symbol "modus_callback_block"))
-    (c-set b 24 (+ b 40))
+    (%block-header b (c-symbol "modus_callback_block") (+ b 40) 32)
     (c-set b 32 h)
-    (c-set b 40 0) (c-set b 48 32)
     b))
 
 ;;; CLOSURES AS BLOCKS: a block per use (an animation's completion, a menu's provider) without a handler apiece --
@@ -460,12 +497,8 @@
     (unless (svref st 0) (setf (svref st 0) (c-callback #'%closure-dispatch) (svref st 2) 1))
     (let ((b (or (pop (svref st 1))
                  (let ((b (c-alloc 64)))
-                   (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
-                   (c-set b 8 (ash 1 28))                                     ; BLOCK_IS_GLOBAL
-                   (c-set b 16 (c-symbol "modus_callback_block"))
-                   (c-set b 24 (+ b 40))                                      ; its descriptor
+                   (%block-header b (c-symbol "modus_callback_block") (+ b 40) 64)   ; its descriptor at +40
                    (c-set b 32 (svref st 0))                                  ; the dispatching handler
-                   (c-set b 40 0) (c-set b 48 64)
                    b)))
           (key (svref st 2)))
       (setf (svref st 2) (1+ key))
@@ -562,12 +595,30 @@
     (setf (modus-int::mem-ref (+ a 4) :u32) (ldb (byte 32 32) w))
     w))
 
+(defun c-ref-ptr (p &optional (off 0))
+  "The pointer (or long, size_t) at P + OFF: 8 bytes, or 4 on a watch."
+  (if (%c32-p) (modus-int::mem-ref (+ p off) :u32) (c-ref p off)))
+
+(defun c-set-ptr (p off w)
+  "Store the pointer W at P + OFF: 8 bytes, or 4 on a watch."
+  (if (%c32-p) (setf (modus-int::mem-ref (+ p off) :u32) (ldb (byte 32 0) w)) (c-set p off w)))
+
+(defun cgfloat (x)
+  "X as a CGFloat for a C function's argument (OBJC-SEND finds a method's own): a double, or on a watch a single."
+  (if (%c32-p) (coerce x 'single-float) (float x 1d0)))
+
+(defun c-ref-cgfloat (p i)
+  "The Ith CGFloat of the array at P (a getter's out-parameters, say), as a double."
+  (if (%c32-p)
+      (float (%bits-single (modus-int::mem-ref (+ p (* 4 i)) :u32)) 1d0)
+      (%bits-double (c-ref p (* 8 i)))))
+
 (defun c-ref-u32 (p &optional (off 0)) (modus-int::mem-ref (+ p off) :u32))
 (defun c-ref-u8 (p &optional (off 0)) (modus-int::mem-ref (+ p off) :u8))
 
 (defun c-variable (name)
   "The word held by the C variable NAME -- a framework's constant key (a CFStringRef), say.  NIL if no such."
-  (let ((a (c-symbol name))) (and a (c-ref a))))
+  (let ((a (c-symbol name))) (and a (c-ref-ptr a))))
 
 (defun c-copy-out (src vector &key (start 0) (end (length vector)))
   "Copy bytes from C's memory at SRC into the octet VECTOR, from START below END (memcpy).  (A vector of four-byte
@@ -613,11 +664,109 @@
 (defmacro objc-send (object selector return &rest args)
   "Send OBJECT the message SELECTOR (a string) with ARGS: objc_msgSend called as the method's own C function, which
    on arm64 is what it is.  Its result as RETURN says (a C-CALL return kind)."
-  `(c-call "objc_msgSend" ,return ,object (objc-sel ,selector) ,@args))
+  `(%objc-send ,object (objc-sel ,selector) ,return (list ,@args) nil))
 
 (defmacro objc-send-main (object selector return &rest args)
   "OBJC-SEND on the main thread."
-  `(c-call-main "objc_msgSend" ,return ,object (objc-sel ,selector) ,@args))
+  `(%objc-send ,object (objc-sel ,selector) ,return (list ,@args) t))
+
+(defvar *msg-send* (make-array 2 :initial-element 0) "objc_msgSend's address, and its process")
+
+(defvar *objc-trace* (make-array 2 :initial-element 0)
+  "Whether MODUS_OBJC_TRACE is set (1 yes, 2 no, 0 not yet asked), and the process that said so: each send then
+   says its receiver and selector on stderr before it is made -- the last line before a crash names the call.")
+
+(defun %objc-trace-p ()
+  (let ((cell *objc-trace*) (here (svref *process* 0)))
+    (unless (and (plusp (svref cell 0)) (= (svref cell 1) here))
+      (let ((v (modus-int::%cli-getenv "MODUS_OBJC_TRACE")))
+        (setf (svref cell 0) (if (and v (plusp (length v))) 1 2) (svref cell 1) here)))
+    (= (svref cell 0) 1)))
+
+(defun %objc-send (object sel return args main)
+  (when (%objc-trace-p)
+    (format *error-output* "~&objc~:[~; main~] ~X ~A~%" main object
+            (c-string (c-call "sel_getName" :pointer sel)))
+    (finish-output *error-output*))
+  ;; on a watch a CGFloat is a single float: the method's own encoding says which arguments are, and its result
+  (when (%c32-p) (multiple-value-setq (args return) (%narrow object sel return args)))
+  (if main
+      (%call-named-main "objc_msgSend" *msg-send* return (list* object sel args))
+      (%call-named "objc_msgSend" *msg-send* return (list* object sel args))))
+
+;;; A METHOD'S FLOATS, from its type encoding ("v24@0:4{CGRect={CGPoint=ff}{CGSize=ff}}8"): in order, the floating-
+;;; point values its arguments pass (a struct's members each its own, as an HFA's go in s0..s3) and its result's,
+;;; each :F or :D.  Kept by class and selector, for this process.
+(defvar *encodings* (make-hash-table :test 'equal))
+(defvar *encodings-process* (make-array 1 :initial-element 0))
+
+(defun %fp-kinds (enc)
+  "(arguments' kinds . result's kinds) of the type encoding ENC."
+  (let ((i 0) (n (length enc)))
+    (labels ((at () (and (< i n) (char enc i)))
+             (skip-digits () (loop while (and (at) (digit-char-p (at))) do (incf i)))
+             (close (open shut)                       ; past the matching SHUT, from just after OPEN
+               (let ((depth 1))
+                 (loop while (and (at) (plusp depth))
+                       do (cond ((char= (at) open) (incf depth)) ((char= (at) shut) (decf depth)))
+                          (incf i))))
+             (one ()
+               (loop while (and (at) (find (at) "rnNoORVA")) do (incf i))
+               (let ((c (at)))
+                 (incf i)
+                 (case c
+                   (#\f (list :f))
+                   (#\d (list :d))
+                   (#\{ (loop while (and (at) (not (find (at) "=}"))) do (incf i))
+                    (let ((kinds '()))
+                      (when (eql (at) #\=)
+                        (incf i)
+                        (loop while (and (at) (char/= (at) #\})) do (setf kinds (append kinds (one)))))
+                      (incf i)
+                      kinds))
+                   (#\^ (one) nil)                               ; a pointer: what it points at is not passed
+                   (#\@ (cond ((eql (at) #\?) (incf i))          ; a block
+                              ((eql (at) #\") (incf i)            ; @"NSString"
+                               (loop while (and (at) (char/= (at) #\")) do (incf i))
+                               (incf i)))
+                    nil)
+                   (#\[ (close #\[ #\]) nil)
+                   (#\( (close #\( #\)) nil)
+                   (t nil)))))
+      (let ((ret (one)) (args '()))
+        (skip-digits)
+        (loop while (at) do (setf args (append args (one))) (skip-digits))
+        (cons args ret)))))
+
+(defun %method-fp (object sel)
+  "OBJECT's method SEL's floats (%FP-KINDS), or NIL when its class has no such method to ask."
+  (unless (= (svref *encodings-process* 0) (svref *process* 0))
+    (clrhash *encodings*)
+    (setf (svref *encodings-process* 0) (svref *process* 0)))
+  (if (zerop object)
+      nil
+      (let* ((cls (c-call "object_getClass" :pointer object)) (key (cons cls sel)))
+        (multiple-value-bind (v found) (gethash key *encodings*)
+          (if found
+              v
+              (setf (gethash key *encodings*)
+                    (let ((m (c-call "class_getInstanceMethod" :pointer cls sel)))
+                      (unless (zerop m)
+                        (let ((e (c-call "method_getTypeEncoding" :pointer m)))
+                          (unless (zerop e) (%fp-kinds (c-string e))))))))))))
+
+(defun %narrow (object sel return args)
+  "ARGS and RETURN for a watch's objc_msgSend: each float argument the method takes as a float (a CGFloat) made one,
+   and a float or a struct of floats it answers read so."
+  (let ((kinds (%method-fp object sel)))
+    (if (null kinds)
+        (values args return)
+        (let ((fps (car kinds)) (ret (cdr kinds)))
+          (values (mapcar (lambda (a) (if (floatp a) (if (eq (pop fps) :f) (coerce a 'single-float) a) a)) args)
+                  (case return
+                    (:double (if (equal ret '(:f)) :cgfloat :double))
+                    (:doubles (if (member :f ret) :cgfloats :doubles))
+                    (t return)))))))
 
 (defun objc-string (text)
   "An NSString of TEXT, autoreleased: inside WITH-AUTORELEASE-POOL it goes at the pool's end; retain it to keep it."
@@ -660,9 +809,25 @@
   (let* ((n (c-ref ring 16)) (cap (c-ref ring 24)) (from (max (svref reader 0) (- n cap))) (out '()))
     (loop for k from from below n
           do (let ((e (+ ring 48 (* 64 (mod k cap)))))
-               (push (loop for i below 8 collect (c-ref e (* 8 i))) out)))
+               ;; on a watch only a register's low half is the argument's (an int, a pointer: 4 bytes)
+               (push (loop for i below 8 collect (if (%c32-p) (c-ref-u32 e (* 8 i)) (c-ref e (* 8 i)))) out)))
     (setf (svref reader 0) n)
     (nreverse out)))
+
+;; A BLOCK LITERAL: isa, flags, reserved, invoke, descriptor -- 8, 4, 4, 8, 8 bytes; on a watch each 4 (20 bytes in
+;; all) -- and what the host reads of ours after it at +32, as everywhere.  Its descriptor: reserved, size.
+(defun %block-header (b invoke desc size)
+  (if (%c32-p)
+      (progn (c-set-ptr b 0 (c-symbol "_NSConcreteGlobalBlock"))
+             (setf (modus-int::mem-ref (+ b 4) :u32) (ash 1 28))           ; flags BLOCK_IS_GLOBAL
+             (setf (modus-int::mem-ref (+ b 8) :u32) 0)
+             (c-set-ptr b 12 invoke) (c-set-ptr b 16 desc)
+             (c-set-ptr desc 0 0) (c-set-ptr desc 4 size))
+      (progn (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
+             (c-set b 8 (ash 1 28))                                         ; flags BLOCK_IS_GLOBAL, reserved 0
+             (c-set b 16 invoke) (c-set b 24 desc)
+             (c-set desc 0 0) (c-set desc 8 size)))
+  b)
 
 (defun c-block (entries &key retain blocks)
   "A block for a completion handler (or any block argument): each call's arguments -- x0 the block, then the
@@ -670,11 +835,7 @@
    system's copies and releases do nothing to it; C-FREE it when no call can come any more."
   (let* ((b (c-alloc (+ 32 (%ring-bytes entries) 16)))
          (desc (+ b 32 (%ring-bytes entries))))
-    (c-set desc 0 0) (c-set desc 8 32)                         ; Block_descriptor: reserved, size
-    (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
-    (c-set b 8 (ash 1 28))                                     ; flags BLOCK_IS_GLOBAL, reserved 0
-    (c-set b 16 (c-symbol "modus_record_block"))
-    (c-set b 24 desc)
+    (%block-header b (c-symbol "modus_record_block") desc 32)
     (%ring-init (+ b 32) entries retain blocks)
     b))
 
@@ -687,18 +848,18 @@
    for something the image has already (modus's MODUS_CONSTANT_BLOCK).  Global, in C memory, kept: C-FREE it only
    when nothing can call it any more."
   (let ((b (c-alloc (+ 32 8 16))))
-    (c-set b 0 (c-symbol "_NSConcreteGlobalBlock"))
-    (c-set b 8 (ash 1 28))                                     ; BLOCK_IS_GLOBAL
-    (c-set b 16 (c-symbol "modus_constant_block"))
-    (c-set b 24 (+ b 40))                                      ; its descriptor, after the value
+    (%block-header b (c-symbol "modus_constant_block") (+ b 40) 32)   ; its descriptor after the value
     (c-set b 32 value)
-    (c-set b 40 0) (c-set b 48 32)
     b))
+
+(defun c-block-invoke (block)
+  "BLOCK's invoke function (a block the system handed over)."
+  (if (%c32-p) (c-ref-ptr block 12) (c-ref block 16)))
 
 (defmacro c-call-block (block return &rest args)
   "Call BLOCK (one the system handed over) with ARGS: its invoke function, the block first."
   (let ((b (gensym "B")))
-    `(let ((,b ,block)) (c-call (c-ref ,b 16) ,return ,b ,@args))))
+    `(let ((,b ,block)) (c-call (c-block-invoke ,b) ,return ,b ,@args))))
 
 (defun objc-define-recorder-class (name protocol methods &optional (superclass "NSObject"))
   "The class NAME (made once per process), whose METHODS -- (selector . type-encoding) -- each record their call

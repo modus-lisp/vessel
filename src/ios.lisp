@@ -7,21 +7,21 @@
 ;;;; and this takes it from there: a glass framebuffer, the media player drawn
 ;;;; into it, touch turned into glass pointer events, and the picture copied to
 ;;;; the screen whenever the player repaints.  No VNC and no sockets: the
-;;;; screen is the iOS shim's framebuffer (modus's host/ios/modus-ui.m),
+;;;; screen is the iOS shim's framebuffer (vessel's host/ios/modus-ui.m),
 ;;;; reached through pseudo-syscalls 1001-1005.
 ;;;;
 ;;;; In CL-USER on purpose: it calls modus internals (%GC-SAFE-BLOCK-6,
 ;;;; %GC-WORD-OF, %CLI-COLLECT-ARGV), which a script names unqualified.
 
 (defvar *kiln-host-sys* nil
-  "Where the host is the one built with no Apple tool (modus's host/ios/shim-ios.lisp), the image makes its own screen
+  "Where the host is the one built with no Apple tool (vessel's host/ios/shim-ios.lisp), the image makes its own screen
    (vessel's darwin-host.lisp): a function of (n a b c d) answering 1001, 1004 and 1006 -- or :PASS, for the host.")
 (defvar *kiln-host-opened* nil "The same for the files opened with the app (1009): a function, its answer or :PASS.")
 (defvar *kiln-host-copy* nil "The same for the pasteboard (1007): a function of the text, its answer or :PASS.")
 
 (defun %kiln-sys (n a b c &optional (d 0) (e 8))
   ;; E, bytes a pixel (a blit's): 4 where (unsigned-byte 32) vectors pack, said to the host in bit 32 of D, the
-  ;; source's row length (modus's host/ios/modus-ui.m and host/macos/modus-ui-mac.m blit)
+  ;; source's row length (vessel's host/ios/modus-ui.m and host/macos/modus-ui-mac.m blit)
   (let* ((d (if (= e 4) (logior d (ash 1 32)) d))
          (r (if (and *kiln-host-sys* (member n '(1001 1004 1006))) (funcall *kiln-host-sys* n a b c d) :pass)))
     (if (eq r :pass) (modus-int::%gc-safe-block-6 n a b c d) r)))
@@ -55,12 +55,24 @@
   ;; the screen first: where the image makes its own (darwin-host.lisp) it is made when first asked about, and the
   ;; storybook's views go into its window
   (%kiln-sys 1001 0 0 0)
-  (when (modus-int::%cli-getenv "KILN_STORYBOOK")
-    (funcall (find-symbol "STORYBOOK" "KILN-STORYBOOK")))
+  ;; KILN_STORYBOOK=NAME opens it at the story NAME, as on the Mac
+  (let ((story (modus-int::%cli-getenv "KILN_STORYBOOK")))
+    (when (and story (plusp (length story)))
+      (funcall (find-symbol "STORYBOOK" "KILN-STORYBOOK") (unless (string= story "1") story))))
+  ;; KILN_EVAL: a form read and evaluated now (devicectl launch -e), its value or error on stdout (Documents/modus.log)
+  ;; -- a measurement or a probe on the device, as the watch's
+  (let ((form (modus-int::%cli-getenv "KILN_EVAL")))
+    (when (and form (plusp (length form)))
+      (handler-case (format t "~&kiln: eval: ~S~%" (eval (read-from-string form)))
+        (error (e) (format t "~&kiln: eval: ~A~%" e)))
+      (finish-output)))
   (kiln-app-main :autoplay autoplay :top 60 :media t))
 
 (defun kiln-watch-main ()
   "The watch app: the storybook of the watch's components, over the desk's frame loop (which delivers their
    events).  The desk itself is glass at the phone's size; a watch screen shows its corner."
+  ;; the screen first: on the Lisp host (darwin-host.lisp, on watchOS's UIKit) it is made when first asked for, and
+  ;; a component made before it has no root view to go into
+  (%kiln-sys 1001 0 0 0)
   (funcall (find-symbol "WATCH-STORYBOOK" "KILN-WATCH-STORYBOOK"))
   (kiln-app-main :top 0 :media nil))
