@@ -14,6 +14,9 @@
 	.set ALO,       0x7AB1000A
 	.set HLO,       0x7AB1000B
 	.set HHI,       0x7AB1000C
+	.set HDEPTH,    0x7AB1000D
+	.set HFR,       0x7AB1000E
+	.set HMAX,      0x7AB1000F
 | the table
 	.set CUR,       0               | the sweep's cursor (0: the top)
 	.set CANDN,     4               | candidates gathered (-2 not yet, -1 too many)
@@ -165,8 +168,8 @@ p_yes:	movem.l (%sp)+,%d1/%a1
 	ori.b   #1,%ccr
 	rts
 
-| the candidates: each long at a word of the stack and of the handler frames
-| that is in [D7, A5) -- return addresses, saved registers, resume addresses.
+| the candidates: each long at a word of the stack, the jmpbuf block and the
+| live handler frames that is in [D7, A5) -- return addresses, saved registers, resume addresses.
 | Code reaches a cold function only through its stub, so nothing else can
 | point into a body.
 gather:	movem.l %d0-%d1/%a0-%a2,-(%sp)
@@ -175,8 +178,16 @@ gather:	movem.l %d0-%d1/%a0-%a2,-(%sp)
 	movea.l %sp,%a0
 	movea.l (STACKBASE).l,%a1
 	bsr.s   g_scan
-	movea.l #HLO,%a0
+	movea.l #HLO,%a0                | the jmpbuf and the longjmp scratch
 	movea.l #HHI,%a1
+	bsr.s   g_scan
+	move.l  (HDEPTH).l,%d0          | the live handler frames, the depth
+	cmpi.l  #HMAX,%d0               |   clamped to the fixed area's
+	bls.s   g_fr
+	move.l  #HMAX,%d0
+g_fr:	lsl.l   #5,%d0
+	movea.l #HFR,%a0
+	lea     (%a0,%d0.l),%a1
 	bsr.s   g_scan
 	tst.l   CANDN(%a3)
 	bmi.s   g_r
