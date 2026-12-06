@@ -53,7 +53,8 @@
                                   (t (logior #x3A000000
                                              (ldb (byte 24 0) (floor (- (* 4 (second c)) (+ pc 8)) 4)))))))
        (stub (mapcan #'le32 (append words lits))))
-  (assert (<= (+ +img-rom+ len) #x1000000) () "the image does not fit the 16 MB quickload window")
+  ;; MAME's quickload window (a ROM at 0); qemu-ios's iBoot region is sized to the file
+  (assert (or (/= base 0) (<= (+ +img-rom+ len) #x1000000)) () "the image does not fit the 16 MB quickload window")
   (assert (<= (length stub) +img-rom+))
   (with-open-file (o (second args) :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
     (let ((rom (make-array (+ +img-rom+ len) :element-type '(unsigned-byte 8) :initial-element 0)))
