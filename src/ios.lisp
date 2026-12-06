@@ -55,8 +55,17 @@
   ;; the screen first: where the image makes its own (darwin-host.lisp) it is made when first asked about, and the
   ;; storybook's views go into its window
   (%kiln-sys 1001 0 0 0)
-  (when (modus-int::%cli-getenv "KILN_STORYBOOK")
-    (funcall (find-symbol "STORYBOOK" "KILN-STORYBOOK")))
+  ;; KILN_STORYBOOK=NAME opens it at the story NAME, as on the Mac
+  (let ((story (modus-int::%cli-getenv "KILN_STORYBOOK")))
+    (when (and story (plusp (length story)))
+      (funcall (find-symbol "STORYBOOK" "KILN-STORYBOOK") (unless (string= story "1") story))))
+  ;; KILN_EVAL: a form read and evaluated now (devicectl launch -e), its value or error on stdout (Documents/modus.log)
+  ;; -- a measurement or a probe on the device, as the watch's
+  (let ((form (modus-int::%cli-getenv "KILN_EVAL")))
+    (when (and form (plusp (length form)))
+      (handler-case (format t "~&kiln: eval: ~S~%" (eval (read-from-string form)))
+        (error (e) (format t "~&kiln: eval: ~A~%" e)))
+      (finish-output)))
   (kiln-app-main :autoplay autoplay :top 60 :media t))
 
 (defun kiln-watch-main ()

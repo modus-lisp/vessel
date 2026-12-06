@@ -1289,16 +1289,24 @@ float4 spin_fragment(V i) : SV_Target { return i.colour; }
     (list ball drop)))
 
 (defun %story-keyboard ()
-  "A field at the bottom that lifts when the keyboard comes up (posted by the buttons, as UIKit posts it) and
-   returns when it goes down."
+  "A field at the bottom that lifts when the keyboard comes up and returns when it goes down.  The real keyboard
+   (a tap on something that takes text) moves it, and so do the PRETEND buttons, which post UIKit's own keyboard
+   notifications with no keyboard (a 300-point one) -- for a test, where the simulator's keyboard may not come up.
+   Dismiss puts a real keyboard away."
   ;; 120 points above the bottom of the screen, whatever its height: under a 300-point keyboard on a phone or a tablet
-  (let* ((field (kiln-swift:ui-label "bottom field" 24 (- (kiln-swift:ui-screen-height) 120) 350 40))
-         (raise (kiln-swift:ui-button "raise keyboard" 24 200 160 40))
-         (lower (kiln-swift:ui-button "lower keyboard" 24 250 160 40)))
+  ;; a field that takes text, so a tap on it brings the keyboard up (a label let the tap through to the desk, whose
+  ;; own text focus brought it up, and kept it up); "bottom field" is its placeholder, and its accessibility label,
+  ;; by which the suites find it
+  (let* ((field (kiln-swift:ui-text-field "bottom field" 24 (- (kiln-swift:ui-screen-height) 120) 350 40))
+         (raise (kiln-swift:ui-button "pretend keyboard up" 24 200 220 40))
+         (lower (kiln-swift:ui-button "pretend keyboard down" 24 250 220 40))
+         (dismiss (kiln-swift:ui-button "dismiss keyboard" 24 300 220 40)))
+    (kiln-swift:ui-set-accessibility field "bottom field")
     (kiln-swift:ui-keyboard-avoid field)
     (kiln-swift:on-tap raise (lambda (value h) (declare (ignore value h)) (kiln-swift:ui-keyboard-post 300)))
     (kiln-swift:on-tap lower (lambda (value h) (declare (ignore value h)) (kiln-swift:ui-keyboard-post 0)))
-    (list field raise lower)))
+    (kiln-swift:on-tap dismiss (lambda (value h) (declare (ignore value h)) (kiln-swift:ui-resign)))
+    (list field raise lower dismiss)))
 
 (defun %story-files ()
   "A button that opens the system's document picker; its Cancel closes it."
