@@ -231,6 +231,7 @@
         t))))
 
 (defvar *conch-key-loader* nil "conch's own LOAD-PRIVATE-KEY, before SSH-INSTALL wrapped it.")
+(defvar *socket-close* nil "The shim's SOCKET-CLOSE, before SSH-INSTALL let it close :MODUS-TCP.")
 
 (defun ssh-install ()
   "Let conch take a key as bytes, and -- without modus's network service -- point its transport
@@ -248,7 +249,22 @@
     ;; a conch that reads packets in place (READ-EXACT-INTO) reads through this too
     (let ((into (find-symbol "READ-EXACT-INTO" "CONCH")))
       (when (and into (fboundp into))
-        (setf (symbol-function into) #'%read-exact-into))))
+        (setf (symbol-function into) #'%read-exact-into)))
+    ;; conch closes its socket with SB-BSD-SOCKETS:SOCKET-CLOSE (DISCONNECT, and CONNECT's cleanup
+    ;; when a login fails).  Ours is the board's one TCP connection, named :MODUS-TCP, which the
+    ;; shim's SOCKET-CLOSE cannot take: it signalled NO-APPLICABLE-METHOD for
+    ;; SOCKET-FILE-DESCRIPTOR, and -- modus's IGNORE-ERRORS inside an unwinding cleanup does not
+    ;; catch -- that replaced the real error (a refused key read as a socket error on the T420).
+    ;; So it closes the board's connection, with a FIN, which DISCONNECT never sent before.
+    (let ((sym (and (find-package "SB-BSD-SOCKETS") (find-symbol "SOCKET-CLOSE" "SB-BSD-SOCKETS"))))
+     (when (and sym (fboundp sym) (not *socket-close*))
+      (setf *socket-close* (symbol-function sym))
+      (let ((close *socket-close*))
+        (setf (symbol-function sym)
+              (lambda (socket &rest args)
+                (if (eq socket :modus-tcp)
+                    (progn (ignore-errors (%on-usb (lambda () (funcall (%kfn "TCP-CLOSE")) 0))) t)
+                    (apply close socket args))))))))
   t)
 
 (defun %base64 (bytes)

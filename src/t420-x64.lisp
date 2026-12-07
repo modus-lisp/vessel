@@ -79,6 +79,14 @@
                     (>= ew *t4-w*) (>= eh *t4-h*) (not (and (= ew *t4-w*) (= eh *t4-h*)))
                     (<= ew 4096) (<= eh 4096))
            (let ((pitch (* 64 (ceiling (* ew 4) 64))))
+             ;; The wider plane reads PITCH x EH bytes from GOP's base: past GOP's own
+             ;; framebuffer (1024x768, 3 MB) that is memory nobody has written, which showed on the
+             ;; T420 as a band of static over the bottom quarter until the desk's first frame,
+             ;; 1.5 s later (USB enumeration comes between).  So the tail takes the colour already
+             ;; on the screen first.
+             (let ((px (mem-ref *t4-base* :u32)))
+               (loop for a from (+ *t4-base* (* *t4-h* *t4-pitch*)) below (+ *t4-base* (* pitch eh)) by 4
+                     do (setf (mem-ref a :u32) px)))
              (funcall wr #x68080 0)                                    ; PF_CTL
              (funcall wr #x68070 0)                                    ; PF_WIN_POS
              (funcall wr #x68074 0)                                    ; PF_WIN_SZ: arms the change
