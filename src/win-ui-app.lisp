@@ -432,3 +432,139 @@
           1))))
 (defswift "app_documents" (buf cap) (answer-text (ap-documents) buf cap))
 (defswift "app_utc_offset" () (+ 86400 (ap-utc-offset)))
+
+;;; ---- files, pictures, names: the calls a phone's app makes beside its screens --------------------------------------
+;;;
+;;; A file's size and time (GetFileAttributesExW; the time in seconds since 1970), its time set (SetFileTime); a
+;;; picture decoded and scaled by WIC -- what ImageIO is on Apple's -- as pixels or a JPEG; a name resolved
+;;; (getaddrinfo); sharing a file shows it in Explorer, selected.  WIC's IWICImagingFactory: 3
+;;; CreateDecoderFromFilename, 8 CreateEncoder, 10 CreateFormatConverter, 11 CreateBitmapScaler, 14 CreateStream;
+;;; IWICBitmapDecoder 13 GetFrame; IWICBitmapSource 3 GetSize, 7 CopyPixels; the scaler's and the converter's 8
+;;; Initialize.
+
+(defconstant +unix-epoch-ft+ 116444736000000000 "1970-01-01 as a FILETIME (100 ns since 1601).")
+
+(defun ap-file-stamp (path)
+  "PATH's (values size seconds-since-1970), or NIL."
+  (let ((d (area 5)))
+    (zero d 40)
+    (unless (zerop (c (modus-int::w32-proc "kernel32.dll" "GetFileAttributesExW") (wide1 (substitute #\\ #\/ path)) 0 d))
+      (let ((ft (+ (peek32 (+ d 20)) (ash (peek32 (+ d 24)) 32))))
+        (values (+ (peek32 (+ d 32)) (ash (peek32 (+ d 28)) 32))
+                (max 1 (floor (- ft +unix-epoch-ft+) 10000000)))))))
+
+(defun ap-set-mtime (path seconds)
+  (let ((h (c (modus-int::w32-proc "kernel32.dll" "CreateFileW") (wide1 (substitute #\\ #\/ path))
+              #x100 7 0 3 #x02000000 0)))                    ; FILE_WRITE_ATTRIBUTES, share all, OPEN_EXISTING
+    (if (member (logand h #xFFFFFFFFFFFFFFFF) '(0 #xFFFFFFFFFFFFFFFF))
+        0
+        (let ((ft (cell 2)))
+          (poke64 ft (+ +unix-epoch-ft+ (* seconds 10000000)))
+          (prog1 (if (zerop (c (modus-int::w32-proc "kernel32.dll" "SetFileTime") h 0 0 ft)) 0 1)
+            (c (modus-int::w32-proc "kernel32.dll" "CloseHandle") h))))))
+
+(defun ap-picture (path max-side f)
+  "The picture at PATH decoded by WIC and scaled to fit MAX-SIDE (never up): (F wic source w h), source an
+   IWICBitmapSource of premultiplied BGRA; NIL when it does not decode."
+  (let ((wic (co-make "CACAF262-9370-4615-A13B-9F5539DA4C0A" "EC5EC8A9-C395-4314-9C77-54D7A935FF70"))
+        (dec 0) (frame 0) (scaler 0) (conv 0))
+    (unwind-protect
+         (when (and (plusp wic)
+                    (not (failed-p (m wic 3 (wide1 (substitute #\\ #\/ path)) 0 #x80000000 0 (out0))))
+                    (plusp (setf dec (peek64 (cell 0))))
+                    (not (failed-p (m dec 13 0 (out0)))) (plusp (setf frame (peek64 (cell 0)))))
+           (m frame 3 (cell 1) (cell 2))
+           (let* ((w0 (peek32 (cell 1))) (h0 (peek32 (cell 2)))
+                  (k (min 1 (/ max-side (max 1 w0 h0))))
+                  (w (max 1 (round (* w0 k)))) (h (max 1 (round (* h0 k)))))
+             (when (and (not (failed-p (m wic 11 (out0)))) (plusp (setf scaler (peek64 (cell 0))))
+                        (not (failed-p (m scaler 8 frame w h 3)))                         ; Fant
+                        (not (failed-p (m wic 10 (out0)))) (plusp (setf conv (peek64 (cell 0))))
+                        (not (failed-p (m conv 8 scaler (guid-at (area 3) "6FDDC324-4E03-4BFE-B185-3D77768DC910")
+                                          0 0 0 0))))                                    ; 32bppPBGRA
+               (funcall f wic conv w h))))
+      (dolist (o (list conv scaler frame dec wic)) (release o)))))
+
+(defun ap-thumbnail (path max-side buf cap bg)
+  "PATH's picture fit in MAX-SIDE over BG (#xRRGGBB), into BUF as B G R x bytes: (w << 16) | h, or 0."
+  (or (ap-picture path max-side
+                  (lambda (wic src w h)
+                    (declare (ignore wic))
+                    (when (<= (* 4 w h) cap)
+                      (let ((px (modus-int::w32-alloc (* 4 w h)))
+                            (out (make-array (* 4 w h) :element-type '(unsigned-byte 8))))
+                        (unwind-protect
+                             (unless (failed-p (m src 7 0 (* 4 w) (* 4 w h) px))
+                               (let ((br (ldb (byte 8 16) bg)) (bgg (ldb (byte 8 8) bg)) (bb (ldb (byte 8 0) bg)))
+                                 (dotimes (i (* w h))
+                                   (let* ((a (+ px (* 4 i))) (alpha (peek8 (+ a 3))) (rest (- 255 alpha)))
+                                     ;; premultiplied over the background
+                                     (setf (aref out (* 4 i)) (min 255 (+ (peek8 a) (round (* bb rest) 255)))
+                                           (aref out (+ (* 4 i) 1)) (min 255 (+ (peek8 (+ a 1)) (round (* bgg rest) 255)))
+                                           (aref out (+ (* 4 i) 2)) (min 255 (+ (peek8 (+ a 2)) (round (* br rest) 255)))
+                                           (aref out (+ (* 4 i) 3)) 255))))
+                               (put-bytes buf out)
+                               (logior (ash w 16) h))
+                          (modus-int::w32-free px (* 4 w h)))))))
+      0))
+
+(defun ap-image-jpeg (path max-side out)
+  "PATH's picture fit in MAX-SIDE, written to OUT as a JPEG (WIC's default quality): the bytes written, or 0."
+  (or (ap-picture path max-side
+                  (lambda (wic src w h)
+                    (let ((stream 0) (enc 0) (frame 0) (ok nil))
+                      (when (and (not (failed-p (m wic 14 (out0)))) (plusp (setf stream (peek64 (cell 0))))
+                                 (not (failed-p (m stream 15 (wide1 (substitute #\\ #\/ out)) #x40000000)))
+                                 (not (failed-p (m wic 8 (guid-at (area 2) "19E4A5AA-5662-4FC5-A0C0-1758028E1057") 0 (out0))))
+                                 (plusp (setf enc (peek64 (cell 0))))
+                                 (not (failed-p (m enc 3 stream 2)))
+                                 (progn (poke64 (cell 1) 0) (not (failed-p (m enc 10 (out0) (cell 1)))))
+                                 (plusp (setf frame (peek64 (cell 0)))))
+                        (let ((props (peek64 (cell 1))))
+                          (setf ok (and (not (failed-p (m frame 3 props)))
+                                        (not (failed-p (m frame 4 w h)))
+                                        (progn (guid-at (area 3) "6FDDC324-4E03-4BFE-B185-3D77768DC90F") (m frame 6 (area 3)) t)
+                                        (not (failed-p (m frame 11 src 0)))
+                                        (not (failed-p (m frame 12)))
+                                        (not (failed-p (m enc 11)))))
+                          (release props)))
+                      (dolist (o (list frame enc stream)) (release o))
+                      (and ok (or (ap-file-stamp out) 0)))))
+      0))
+
+(defun ap-resolve (name)
+  "NAME's IPv4 address (getaddrinfo), dotted, or \"\"."
+  (let ((hints (area 6)) (res (cell 3)))
+    (zero hints 48) (poke32 (+ hints 4) 2) (poke32 (+ hints 8) 1)              ; AF_INET, SOCK_STREAM
+    (poke64 res 0)
+    (let ((ascii (ascii1 name)))
+      (if (/= 0 (logand (c (modus-int::w32-proc "ws2_32.dll" "getaddrinfo") ascii 0 hints res) #xFFFFFFFF))
+          ""
+          (let* ((ai (peek64 res)) (sa (peek64 (+ ai 32))))
+            (prog1 (format nil "~D.~D.~D.~D" (peek8 (+ sa 4)) (peek8 (+ sa 5)) (peek8 (+ sa 6)) (peek8 (+ sa 7)))
+              (c (modus-int::w32-proc "ws2_32.dll" "freeaddrinfo") ai)))))))
+
+(defswift "app_file_stamp" (a n) (or (nth-value 1 (ap-file-stamp (utf8-text a n))) 0))
+(defswift "app_file_size" (a n) (or (ap-file-stamp (utf8-text a n)) 0))
+(defswift "app_set_mtime" (a n seconds) (ap-set-mtime (utf8-text a n) seconds))
+(defswift "app_thumbnail" (a n max-side buf cap bg) (ap-thumbnail (utf8-text a n) max-side buf cap bg))
+(defswift "app_image_jpeg" (a n max-side oa on quality)
+  (declare (ignore quality))
+  (ap-image-jpeg (utf8-text a n) max-side (utf8-text oa on)))
+(defswift "app_resolve" (a n)
+  ;; answered at once (the resolver's wait is short), the event after the handle is back
+  (let ((h (new-handle (make-ctl :kind :resolve))))
+    (ui-event (list :resolved h (ap-resolve (utf8-text a n))))
+    h))
+(defswift "app_share_file" (a n)
+  ;; no share sheet for a desktop window's file here: Explorer, the file selected, to send on from there
+  (c (modus-int::w32-proc "shell32.dll" "ShellExecuteW") 0 (wide1 "open") (wide2 "explorer.exe")
+     (wide-at (+ *cb* #x4800) (format nil "/select,\"~A\"" (substitute #\\ #\/ (utf8-text a n)))) 0 1)
+  1)
+(defswift "app_quit" () (sb-ext:exit :code 0))
+(defswift "app_orientation" (which) (declare (ignore which)) 0)         ; a window turns with its screen
+(defswift "print_window" (a n) (declare (ignore a n)) 0)                ; printing: not yet
+;; a watch's heart rate: no sensor here; the state says so (0, unavailable)
+(defswift "heart_rate" () 0)
+(defswift "heart_start" () 0)
+(defswift "heart_state" () 0)
