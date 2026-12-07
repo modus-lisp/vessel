@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """glass-drive.py ROM OUTDIR SCRIPT [--video FPS] [--shift N] [--nic NIC] [--machine iphone3g|iphone4|palmte2]
-[--payload FILE] [--qemu PATH] -- drive glass.wm on qemu-ios, or on QEMU's tosa as the Palm Tungsten|E2
-(palmte2: ROM is the image, -kernel; --payload, tools/iphone/iphone-payload.py's, goes to the flash at PA 0).
+[--payload FILE] [--qemu PATH] [--ram-mb N] -- drive glass.wm on qemu-ios, or on QEMU's tosa as the Palm
+Tungsten|E2 (palmte2: ROM is the image, -kernel; --payload, tools/iphone/iphone-payload.py's, goes to the
+flash at PA 0; --ram-mb 32 tells the guest, by its ATAGs, the device's 32 MB of tosa's 64).
 SCRIPT lines:  waitfor TEXT | line TEXT (typed + Return) | type TEXT | key NAME (ret bs tab esc)
   | move X Y [SECS] (pointer glides there, buttons as they are) | down | up | tap X Y
   | wait SECS | shot NAME | leave (Ctrl-]: back to the REPL)
@@ -16,6 +17,10 @@ ap.add_argument('--nic', default=None)
 ap.add_argument('--machine', default='iphone3g', help='iphone3g (ROM via psion-rom), iphone4 or palmte2 (the image, -kernel)')
 ap.add_argument('--payload', default=None, help='palmte2: the boot payload (tools/iphone/iphone-payload.py)')
 ap.add_argument('--qemu', default=None, help='the QEMU binary (palmte2: qemu-system-arm)')
+ap.add_argument('--ram-mb', type=int, default=64, help="palmte2: the RAM the ATAGs say (tosa has 64 MB)")
+ap.add_argument('--sd', default=None, help="palmte2: boot as the device does -- ROM is the second stage "
+                "(the build's OUT.loader), started as Cocoboot starts a kernel, and this the SD card "
+                "(an image with MODUS.BIN in its FAT volume's root: tools/palm/palm-card.sh)")
 a = ap.parse_args()
 shutil.rmtree(a.out, ignore_errors=True); os.makedirs(a.out)
 mon = f'{a.out}/mon.sock'
@@ -25,10 +30,27 @@ cmd = [a.qemu or ('qemu-system-arm' if a.machine == 'palmte2' else f'{D}/qemu-io
 if a.shift: cmd += ['-icount', f'shift={a.shift},align=on']
 if a.nic: cmd += ['-nic', a.nic]
 if a.machine == 'palmte2':   # QEMU's tosa (a PXA255): the image, the payload, the host time past the frame
-    cmd += ['-M', 'tosa', '-kernel', a.rom, '-device', f'loader,addr=0xA3F40010,data={ut + 1:#x},data-len=4',
+    # the frame buffer is RAM's top MB (board palmte2's :RAM-TOP-RESERVE), the host time past it;
+    # QEMU's ATAG_MEM size word is at RAM + #x11C
+    top = 0xA0000000 + (a.ram_mb - 1) * 0x100000
+    if a.sd:   # Cocoboot: its ATAGs at RAM + #x100, the kernel wherever Palm OS put it
+        atags = f'{a.out}/atags.bin'
+        open(atags, 'wb').write(struct.pack('<5I', 5, 0x54410001, 1, 4096, 0)
+                                + struct.pack('<4I', 4, 0x54410002, a.ram_mb << 20, 0xA0000000)
+                                + struct.pack('<2I', 0, 0))
+        boot = ['-drive', f'if=sd,format=raw,file={a.sd}',
+                '-device', f'loader,file={atags},addr=0xA0000100,force-raw=on',
+                '-device', f'loader,file={a.rom},addr=0xA1800000,force-raw=on,cpu-num=0']
+    else:
+        boot = ['-kernel', a.rom, '-device', f'loader,addr=0xA000011C,data={a.ram_mb * 0x100000:#x},data-len=4']
+    cmd += ['-M', 'tosa'] + boot + ['-device', f'loader,addr={top + 0x40010:#x},data={ut + 1:#x},data-len=4',
         '-display', 'none', '-serial', 'stdio', '-monitor', f'unix:{mon},server,nowait',
         '-qmp', f'unix:{a.out}/qmp.sock,server,nowait', '-no-reboot']
     if a.payload: cmd += ['-device', f'loader,file={a.payload},addr=0x0,force-raw=on']
+    if a.ram_mb < 64:   # the RAM past what the guest was told, filled, to check at the end
+        guard = f'{a.out}/guard.bin'
+        open(guard, 'wb').write(b'\xA5\x5A\xC3\x3C' * ((64 - a.ram_mb) << 18))
+        cmd += ['-device', f'loader,file={guard},addr={0xA0000000 + (a.ram_mb << 20):#x},force-raw=on']
 elif a.machine == 'iphone4':   # ROM is the image itself: -kernel; the host time past the pixels
     cmd += ['-M', 'iPhone4', '-kernel', a.rom, '-device', f'loader,addr=0x5F960010,data={ut + 1:#x},data-len=4',
         '-display', 'none', '-serial', 'stdio', '-monitor', f'unix:{mon},server,nowait',
@@ -145,6 +167,14 @@ for line in open(a.script).read().splitlines():
         open(f'{a.out}/sh.txt', 'a').write(f'$ {arg}\n{out}\n'); print('sh:', out.strip()[-300:])
     else: sys.exit(f'bad line: {line}')
     pump(0.02)
+if a.machine == 'palmte2' and a.ram_mb < 64:   # did the guest stay in the RAM it was told of?
+    s.setblocking(True); s.settimeout(30)
+    hmp(f'pmemsave {0xA0000000 + (a.ram_mb << 20):#x} {(64 - a.ram_mb) << 20} "{a.out}/guard.out"')
+    for _ in range(300):
+        if os.path.exists(f'{a.out}/guard.out') and os.path.getsize(f'{a.out}/guard.out') == (64 - a.ram_mb) << 20: break
+        time.sleep(0.1)
+    same = open(f'{a.out}/guard.out', 'rb').read() == open(f'{a.out}/guard.bin', 'rb').read()
+    print(f'RAM past {a.ram_mb} MB untouched: {"yes" if same else "NO"}')
 p.kill(); time.sleep(0.5)
 if a.video:
     subprocess.run(['ffmpeg', '-loglevel', 'error', '-y', '-framerate', str(a.video), '-i', f'{a.out}/f%05d.ppm',
