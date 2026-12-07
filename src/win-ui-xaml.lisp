@@ -3,9 +3,9 @@
 ;;;; On a Mac the controls are AppKit's; here they were Win32's common controls, which look like Windows of 2009.
 ;;;; Windows' current controls are XAML.  modus-winrt (modus/net/win32-winrt-bridge.lisp) calls any of them by name,
 ;;;; and this file makes the Swift calls' label, button, slider, switch, text field, text view, search bar, progress
-;;;; bar, spinner, segmented control, picker, menu button and list XAML ones: the same handles, frames and events
-;;;; (:tap, :slider, :switch, :text, :select, :menu, :rowaction, :delete, :refresh), so ios-swift.lisp and the apps
-;;;; above it do not change.  The other kinds stay Win32.  Loaded last by LOAD-WIDGETS; VESSEL_WIN_UI=win32
+;;;; bar, spinner, segmented control, picker, menu button, list, toolbar, grid, collection, tab bar, stepper, date
+;;;; picker and calendar XAML ones: the same handles, frames and events (:tap, :slider, :switch, :text, :select, :menu,
+;;;; :rowaction, :delete, :refresh, :step, :date), so ios-swift.lisp and the apps above it do not change.  The other kinds stay Win32.  Loaded last by LOAD-WIDGETS; VESSEL_WIN_UI=win32
 ;;;; keeps everything Win32, and so does a Windows (or an exe without a manifest saying maxversiontested) that cannot
 ;;;; host XAML.
 ;;;;
@@ -234,6 +234,165 @@
       (modus-int::wrt-unref fly))
     hd))
 
+;;; ---- tiles: toolbar, grid, collection ------------------------------------------------------------------------------
+;;;
+;;; Buttons placed where the Win32 ones were (win-ui-choices.lisp's arithmetic), in one Grid, each at its margin; a
+;;; collection's section headers are text.  A tile's click is (:select h index).
+
+(defun xaml-tiles (kind tiles headers x y w h)
+  "TILES ((TITLE TX TY TW TH INDEX) ...), HEADERS ((TEXT TX TY) ...), points from the frame's corner."
+  (let* ((grid (xaml-new-of "Grid"))
+         (kids (modus-int::wrt-get grid "Children"))
+         (buttons nil))
+    (flet ((place (el tx ty)
+             (modus-int::wrt-set el "HorizontalAlignment" :left)
+             (modus-int::wrt-set el "VerticalAlignment" :top)
+             (modus-int::wrt-set el "Margin" (list (float tx 1d0) (float ty 1d0) 0d0 0d0))
+             (modus-int::wrt-send kids "Append" el)))
+      (dolist (hd headers)
+        (let ((tb (xaml-new-of "TextBlock")))
+          (modus-int::wrt-set tb "Text" (first hd))
+          (modus-int::wrt-set tb "Opacity" 0.7d0)
+          (place tb (second hd) (third hd))
+          (modus-int::wrt-unref tb)))
+      (dolist (tile tiles)
+        (destructuring-bind (title tx ty tw th index) tile
+          (let ((b (xaml-new-of "Button")))
+            (modus-int::wrt-set b "Content" (xaml-text title))
+            (modus-int::wrt-set b "Width" (float tw 1d0))
+            (modus-int::wrt-set b "Height" (float th 1d0))
+            (modus-int::wrt-set b "Padding" '(4d0 2d0 4d0 2d0))
+            (place b tx ty)
+            (push (cons b index) buttons)))))
+    (modus-int::wrt-unref kids)
+    (xaml-stretch grid)
+    (let ((hd (xaml-new kind grid x y w h)))
+      (dolist (b buttons) (modus-int::wrt-on (car b) "Click" (list :tile hd (cdr b))))
+      hd)))
+
+(defun xaml-toolbar-new (a n x y w h)
+  (let* ((titles (term-titles a n)) (bw (/ w (max 1 (length titles)))))
+    (xaml-tiles :toolbar (loop for title in titles for i from 0 collect (list title (* i bw) 0 (- bw 2) h i))
+                nil x y w h)))
+
+(defun xaml-grid-new (a n x y w h)
+  (let* ((titles (term-titles a n))
+         (cols (max 1 (floor w *grid-tile-min*)))
+         (tw (/ (- w (* (1- cols) *tile-gap*)) cols)))
+    (xaml-tiles :grid (loop for title in titles for i from 0
+                            collect (list title (* (mod i cols) (+ tw *tile-gap*))
+                                          (* (floor i cols) (+ *tile-height* *tile-gap*)) tw *tile-height* i))
+                nil x y w h)))
+
+(defun xaml-collection-new (a n x y w h)
+  "Three to a row, under a header per section, as the Win32 collection: a row's index is among all the rows."
+  (let* ((rows (let ((v (term-arg a n))) (if (listp v) v '())))
+         (tw (/ (- w (* 2 *tile-gap*)) 3)) (th *tile-height*) (gap *tile-gap*)
+         (y0 0) (ry 0) (col 0) (prev :none) (tiles nil) (headers nil))
+    (loop for row in rows for i from 0
+          do (let ((sec (row-field row :section)))
+               (unless (equal sec prev)
+                 (when (plusp col) (setf y0 (+ ry th gap) col 0))
+                 (unless (eq prev :none) (incf y0 gap))
+                 (push (list sec 0 y0) headers)
+                 (incf y0 28)
+                 (setf prev sec))
+               (when (zerop col) (setf ry y0))
+               (push (list (row-title row) (* col (+ tw gap)) ry tw th i) tiles)
+               (incf col)
+               (when (= col 3) (setf y0 (+ ry th gap) col 0))))
+    (xaml-tiles :collection (nreverse tiles) (nreverse headers) x y w h)))
+
+;;; ---- tab bar: a Pivot's headers -------------------------------------------------------------------------------------
+
+(defun xaml-tab-bar-new (a n x y w h)
+  (let* ((pv (xaml-stretch (xaml-new-of "Pivot")))
+         (items (modus-int::wrt-get pv "Items")))
+    (dolist (title (term-titles a n))
+      (let ((it (xaml-new-of "PivotItem")))
+        (modus-int::wrt-set it "Header" (xaml-text title))
+        (modus-int::wrt-send items "Append" it)
+        (modus-int::wrt-unref it)))
+    (modus-int::wrt-unref items)
+    (let ((hd (xaml-new :tab-bar pv x y w h 0)))
+      (modus-int::wrt-on pv "SelectionChanged" (list :select hd))
+      hd)))
+
+;;; ---- stepper: its value between - and +, as an iPhone's --------------------------------------------------------------
+
+(defun xaml-stepper-new (value x y)
+  (let* ((v (clamp-percent value))
+         (row (xaml-new-of "StackPanel"))
+         (kids (modus-int::wrt-get row "Children"))
+         (label (xaml-new-of "TextBlock")))
+    (modus-int::wrt-set row "Orientation" :horizontal)
+    (modus-int::wrt-set label "Text" (format nil "~D" v))
+    (modus-int::wrt-set label "Width" 40d0)
+    (modus-int::wrt-set label "TextAlignment" :center)
+    (modus-int::wrt-set label "VerticalAlignment" :center)
+    (modus-int::wrt-send kids "Append" label)
+    (let ((buttons (loop for text in (list (string (code-char #x2212)) "+")
+                         collect (let ((b (xaml-new-of "Primitives.RepeatButton")))
+                                   (modus-int::wrt-set b "Content" (xaml-text text))
+                                   (modus-int::wrt-set b "Width" 44d0)
+                                   (modus-int::wrt-set b "Height" 32d0)
+                                   (modus-int::wrt-set b "Padding" '(0d0 0d0 0d0 0d0))
+                                   (modus-int::wrt-send kids "Append" b)
+                                   b))))
+      (modus-int::wrt-unref kids)
+      (let ((hd (xaml-new :stepper row x y 130 32 v)))
+        (setf (getf (ctl-data (ctl-of hd)) :label) label)
+        (modus-int::wrt-on (first buttons) "Click" (list :step hd -1))
+        (modus-int::wrt-on (second buttons) "Click" (list :step hd 1))
+        (dolist (b buttons) (modus-int::wrt-unref b))
+        hd))))
+
+(defun xaml-stepper-show (h v)
+  (setf (ctl-value (ctl-of h)) v)
+  (modus-int::wrt-set (xd h :label) "Text" (format nil "~D" v)))
+
+;;; ---- date picker and calendar ----------------------------------------------------------------------------------------
+;;;
+;;; Their dates are seconds since 1970 to vessel, a DateTime (100 ns since 1601, UTC) to XAML.
+
+(defun xaml-datetime (seconds) (list (* (+ (or seconds 0) 11644473600) 10000000)))
+(defun xaml-seconds (datetime) (- (floor (first datetime) 10000000) 11644473600))
+
+(defun xaml-date-new (seconds x y)
+  (let ((dp (xaml-new-of "DatePicker")))
+    (modus-int::wrt-set dp "Date" (xaml-datetime seconds))
+    (let ((hd (xaml-new :date dp x y 300 32 seconds)))
+      (modus-int::wrt-on dp "DateChanged" (list :date hd))
+      hd)))
+
+(defun xaml-calendar-new (seconds x y w h)
+  (let ((cv (xaml-stretch (xaml-new-of "CalendarView"))))
+    (modus-int::wrt-set cv "SelectionMode" :single)
+    (let ((hd (xaml-new :calendar cv x y w h)))
+      (xaml-calendar-set hd seconds)
+      (modus-int::wrt-on cv "SelectedDatesChanged" (list :date hd))
+      hd)))
+
+(defun xaml-calendar-set (h seconds)
+  (let ((cv (xel h)))
+    (setf (ctl-value (ctl-of h)) seconds)
+    (let ((dates (modus-int::wrt-get cv "SelectedDates")))
+      (modus-int::wrt-send dates "Clear")
+      (when seconds (modus-int::wrt-send dates "Append" (xaml-datetime seconds)))
+      (modus-int::wrt-unref dates))
+    (when seconds (modus-int::wrt-send cv "SetDisplayDate" (xaml-datetime seconds)))))
+
+(defun xaml-date-of (h)
+  "The date the picker or calendar H holds, in seconds, or NIL."
+  (let ((el (xel h)))
+    (if (eq (xd h :kind) :date)
+        (xaml-seconds (modus-int::wrt-get el "Date"))
+        (let ((dates (modus-int::wrt-get el "SelectedDates")))
+          ;; CalendarView's day carries the time of day it was picked at; the Win32 calendar's is the day's start
+          (prog1 (and (plusp (modus-int::wrt-get dates "Size"))
+                      (* 86400 (floor (xaml-seconds (modus-int::wrt-send dates "GetAt" 0)) 86400)))
+            (modus-int::wrt-unref dates))))))
+
 ;;; ---- list ---------------------------------------------------------------------------------------------------------
 ;;;
 ;;; A ListView: a row is its title over its subtitle.  Its row menu (a right click; a flyout on the list) holds the
@@ -332,6 +491,7 @@
   (let ((el (xel h)))
     (case (xd h :kind)
       ((:label :text-field :search-bar :text-view) (modus-int::wrt-get el "Text"))
+      (:stepper (format nil "~D" (or (ctl-value (ctl-of h)) 0)))
       (t ""))))
 
 (defun xaml-set-value (h v)
@@ -345,11 +505,16 @@
       (:segmented (xaml-segment-check h (and (integerp v) v)))
       (:picker (setf (ctl-value ctl) (if (integerp v) v -1))
                (modus-int::wrt-set el "SelectedIndex" (if (integerp v) v -1)))
+      (:tab-bar (setf (ctl-value ctl) (if (integerp v) v 0))
+                (modus-int::wrt-set el "SelectedIndex" (if (integerp v) v 0)))
+      (:stepper (xaml-stepper-show h (clamp-percent v)))
+      (:date (modus-int::wrt-set el "Date" (xaml-datetime v)))
+      (:calendar (xaml-calendar-set h v))
       (:spinner (modus-int::wrt-set el "IsActive" (and v (/= v 0)))))))
 
 (defun xaml-frame (h x y w hh)
   (let ((ctl (ctl-of h)))
-    (when (eq (xd h :kind) :switch) (setf w 52 hh 32))
+    (case (xd h :kind) (:switch (setf w 52 hh 32)) (:stepper (setf w 130 hh 32)) (:date (setf w 300 hh 32)))
     (c *set-window-pos* (ctl-hwnd ctl) 0 (px x) (px y) (px w) (px hh) #x14)            ; NOZORDER NOACTIVATE
     (c *set-window-pos* (xd h :island) 0 0 0 (px w) (px hh) #x14)))
 
@@ -412,6 +577,15 @@
             (:segment (xaml-segment-check h (third id))
                       (ui-event (list :select h (third id))))
             (:menu (ui-event (list :menu h (third id))))
+            (:tile (ui-event (list :select h (third id))))
+            (:step (let ((v (clamp-percent (+ (or (ctl-value (ctl-of h)) 0) (third id)))))
+                     (unless (eql v (ctl-value (ctl-of h)))
+                       (xaml-stepper-show h v)
+                       (ui-event (list :step h v)))))
+            (:date (let ((secs (xaml-date-of h)))
+                     (when (and secs (not (eql secs (ctl-value (ctl-of h)))))
+                       (setf (ctl-value (ctl-of h)) secs)
+                       (ui-event (list :date h secs)))))
             (:list-menu (xaml-list-menu-picked h (third id)))
             (:row-right (when (< (third id) (length (choice-list-rows (xd h :state))))
                           (setf (ctl-value (ctl-of h)) (third id))         ; the row of a right click is no choice
@@ -433,6 +607,13 @@
   (defswift "ui_picker_new" (a n x y w h) (xaml-picker-new a n x y w h))
   (defswift "ui_menu_button_new" (a n x y w h) (xaml-menu-button-new a n x y w h))
   (defswift "ui_list_new" (x y w h) (xaml-list-new x y w h))
+  (defswift "ui_toolbar_new" (a n x y w h) (xaml-toolbar-new a n x y w h))
+  (defswift "ui_grid_new" (a n x y w h) (xaml-grid-new a n x y w h))
+  (defswift "ui_collection_new" (a n x y w h) (xaml-collection-new a n x y w h))
+  (defswift "ui_tab_bar_new" (a n x y w h) (xaml-tab-bar-new a n x y w h))
+  (defswift "ui_stepper_new" (value x y) (xaml-stepper-new value x y))
+  (defswift "ui_date_new" (seconds x y) (xaml-date-new seconds x y))
+  (defswift "ui_calendar_new" (seconds x y w h) (xaml-calendar-new seconds x y w h))
   ;; a list's other calls: a XAML list's, else the Win32 one's as before
   (flet ((also (name xaml)
            (let ((win32 (gethash name *swift*)))
