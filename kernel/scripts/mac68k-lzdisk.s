@@ -12,7 +12,7 @@
 | the image reads it as it would read any boot disk.  Nothing in the image
 | knows.
 |
-| THE BLOCKS.  The tail from disk byte VBASE, in BLOCK (64 KB) pieces, each a
+| THE BLOCKS.  The tail from disk byte VBASE, in BLOCK pieces (64 KB, or 2^BLOCKSHIFT), each a
 | raw LZMA1 stream (lc 2 lp 1 pb 2) against a PRESET DICTIONARY: the image's
 | resident code, [LOAD, DICTEND) in RAM, which nothing writes once it runs
 | (scripts/mac68k-lzma.inc's DICTEND).  So a block packs nearly as well as the
@@ -42,10 +42,16 @@
 |
 | Assemble: m68k-linux-gnu-as -m68020 -I scripts (it .includes the decoder).
 
-        .equ    BLOCK, 0x10000          | 64 KB a block: a position's high word
+        .ifndef BLOCKSHIFT
+        .equ    BLOCKSHIFT, 16          | 64 KB a block (--defsym BLOCKSHIFT=17: 128 KB)
+        .endif
+        .equ    BLOCK, 1 << BLOCKSHIFT
         .equ    PROBS_OFF, 32           | in BUFS: 20 bytes under the probabilities
         .equ    CBUF_OFF, PROBS_OFF + 16384
-        .equ    CACHE_OFF, CBUF_OFF + BLOCK + 2048
+        .ifndef CBUFSIZE
+        .equ    CBUFSIZE, BLOCK + 2048  | the compressed block's sectors (--defsym:
+        .endif                          |   the largest block's, from the builder)
+        .equ    CACHE_OFF, CBUF_OFF + CBUFSIZE
         .ifndef NCACHE
         .equ    NCACHE, 1               | blocks kept unpacked (--defsym NCACHE=n)
         .endif
@@ -130,7 +136,8 @@ install:
         move.w  refnum(%pc), 8(%a0)     | dQRefNum
         clr.w   10(%a0)                 | dQFSID
         move.l  nblk(%pc), %d0          | its size in blocks: VBASE + the tail
-        swap    %d0
+        moveq   #BLOCKSHIFT, %d1
+        lsl.l   %d1, %d0
         add.l   vbase(%pc), %d0
         lsr.l   #8, %d0
         lsr.l   #1, %d0
@@ -179,8 +186,8 @@ ploop:  tst.l   %d7
         sub.l   vbase(%pc), %d4         | the position in the tail
         bcs     perr                    | before it: never read once booted
         move.l  %d4, %d1
-        clr.w   %d1
-        swap    %d1                     | D1 = the block
+        moveq   #BLOCKSHIFT, %d0
+        lsr.l   %d0, %d1                | D1 = the block
         cmp.l   nblk(%pc), %d1
         bcc     perr
         and.l   #BLOCK-1, %d4           | D4 = the offset in it
@@ -198,9 +205,9 @@ ploop:  tst.l   %d7
         add.l   %d4, %a0
         add.l   %d1, %d5
         sub.l   %d1, %d7
-        subq.l  #1, %d1
 2:      move.b  (%a0)+, (%a4)+
-        dbra    %d1, 2b                 | a word count: under 64 KB a block
+        subq.l  #1, %d1                 | a long count: a block can pass 64 KB
+        bne     2b
         bra     ploop
 pdone:  move.l  %d6, 40(%a2)            | ioActCount
         add.l   %d6, 16(%a3)            | dCtlPosition
@@ -278,8 +285,8 @@ fetch:  lea     nreq(%pc), %a0
         add.l   #PROBS_OFF, %a3
         move.l  dictend(%pc), -16(%a3)  | DICTEND: the resident code's end
         move.l  4(%sp), %d0             | the slot's buffer
-        swap    %d0
-        clr.w   %d0                     | x 64 KB
+        moveq   #BLOCKSHIFT, %d1
+        lsl.l   %d1, %d0                | x BLOCK
         lea     bufs(%pc), %a5
         add.l   #CACHE_OFF, %a5
         add.l   %d0, %a5
@@ -302,8 +309,8 @@ fhit:   lea     tick(%pc), %a0          | D2 the slot: used now
         lea     cuse(%pc), %a0
         move.l  %d0, (%a0,%d2.l*4)
         move.l  %d2, %d0
-        swap    %d0
-        clr.w   %d0
+        moveq   #BLOCKSHIFT, %d1
+        lsl.l   %d1, %d0
         lea     bufs(%pc), %a1
         add.l   #CACHE_OFF, %a1
         add.l   %d0, %a1                | A1 = its buffer
