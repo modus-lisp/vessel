@@ -3,8 +3,9 @@
 ;;;; On a Mac the controls are AppKit's; here they were Win32's common controls, which look like Windows of 2009.
 ;;;; Windows' current controls are XAML.  modus-winrt (modus/net/win32-winrt-bridge.lisp) calls any of them by name,
 ;;;; and this file makes the Swift calls' label, button, slider, switch, text field, text view, search bar, progress
-;;;; bar and spinner XAML ones: the same handles, frames and events (:tap, :slider, :switch, :text), so ios-swift.lisp
-;;;; and the apps above it do not change.  The other kinds stay Win32.  Loaded last by LOAD-WIDGETS; VESSEL_WIN_UI=win32
+;;;; bar, spinner, segmented control, picker, menu button and list XAML ones: the same handles, frames and events
+;;;; (:tap, :slider, :switch, :text, :select, :menu, :rowaction, :delete, :refresh), so ios-swift.lisp and the apps
+;;;; above it do not change.  The other kinds stay Win32.  Loaded last by LOAD-WIDGETS; VESSEL_WIN_UI=win32
 ;;;; keeps everything Win32, and so does a Windows (or an exe without a manifest saying maxversiontested) that cannot
 ;;;; host XAML.
 ;;;;
@@ -54,12 +55,14 @@
 (defun xaml-dark-p (rgb)
   (< (+ (* 299 (ldb (byte 8 16) rgb)) (* 587 (ldb (byte 8 8) rgb)) (* 114 (ldb (byte 8 0) rgb))) 128000))
 
-(defun xaml-paint (grid rgb)
-  "GRID painted RGB, its controls in the theme that reads on it."
+(defun xaml-paint (grid rgb &optional element)
+  "GRID painted RGB, its controls in the theme that reads on it -- ELEMENT's too, set on it for the popups it opens
+   (a ComboBox's list, a flyout), which are not in the Grid's tree."
   (let ((brush (modus-int::wrt-new "Windows.UI.Xaml.Media.SolidColorBrush" (xaml-color rgb))))
     (modus-int::wrt-set grid "Background" brush)
     (modus-int::wrt-unref brush))
-  (modus-int::wrt-set grid "RequestedTheme" (if (xaml-dark-p rgb) :dark :light)))
+  (modus-int::wrt-set grid "RequestedTheme" (if (xaml-dark-p rgb) :dark :light))
+  (when element (modus-int::wrt-set element "RequestedTheme" (if (xaml-dark-p rgb) :dark :light))))
 
 (defun xaml-island (element x y w h)
   "A host window at X Y W H (points) in the main window, holding ELEMENT; (values HOST DATA)."
@@ -71,7 +74,7 @@
     (when (zerop host) (error "vessel-windows: no XAML host window"))
     (modus-int::w32-com-call native 3 host)                                            ; AttachToWindow
     (let ((island (nth-value 2 (modus-int::w32-com-call native 4 '(:out :ptr)))))       ; get_WindowHandle
-      (xaml-paint grid *xaml-window-rgb*)
+      (xaml-paint grid *xaml-window-rgb* element)
       (modus-int::wrt-send (modus-int::wrt-get grid "Children") "Append" element)
       (modus-int::wrt-set src "Content" grid)
       (c *set-window-pos* island 0 0 0 (px w) (px h) #x54)                             ; NOZORDER NOACTIVATE SHOW
@@ -103,6 +106,7 @@
 (defun xaml-button-new (a n x y w h)
   (let ((b (xaml-stretch (modus-int::wrt-new "Windows.UI.Xaml.Controls.Button"))))
     (modus-int::wrt-set b "Content" (xaml-text (utf8-text a n)))
+    (modus-int::wrt-set b "Padding" '(4d0 2d0 4d0 2d0))          ; XAML's 8 a side clips a title an iPhone's fits
     (let ((hd (xaml-new :button b x y w h)))
       (modus-int::wrt-on b "Click" (list :tap hd))
       hd)))
@@ -158,6 +162,163 @@
     (modus-int::wrt-set r "IsActive" t)
     (xaml-new :spinner r x y w h 1)))
 
+;;; ---- choices: segmented control, picker, menu button ---------------------------------------------------------------
+;;;
+;;; A Mac's are an NSSegmentedControl, a pop-up button and a pull-down one; here a row of toggle buttons, one chosen,
+;;; a ComboBox, and a button whose flyout menu holds the choices.  Each says (:select h index) or (:menu h index), as
+;;; the Win32 ones do -- and only for a person's choice: CTL-VALUE holds the index set from Lisp, which XAML's
+;;; SelectionChanged reports too.
+
+(defun xaml-new-of (class) (modus-int::wrt-new (concatenate 'string "Windows.UI.Xaml.Controls." class)))
+
+(defun xaml-menu (titles id-of)
+  "A MenuFlyout of TITLES; a click on the Ith is the event (FUNCALL ID-OF I)."
+  (let ((fly (xaml-new-of "MenuFlyout")))
+    (let ((items (modus-int::wrt-get fly "Items")))
+      (loop for title in titles for i from 0
+            do (let ((it (xaml-new-of "MenuFlyoutItem")))
+                 (modus-int::wrt-set it "Text" title)
+                 (modus-int::wrt-on it "Click" (funcall id-of i))
+                 (modus-int::wrt-send items "Append" it)
+                 (modus-int::wrt-unref it)))
+      (modus-int::wrt-unref items))
+    fly))
+
+(defun xaml-segmented-new (a n x y w h)
+  (let* ((titles (term-titles a n))
+         (row (xaml-new-of "StackPanel"))
+         (kids (modus-int::wrt-get row "Children"))
+         (bw (/ w (max 1 (length titles))))
+         (buttons (loop for title in titles
+                        collect (let ((b (xaml-new-of "Primitives.ToggleButton")))
+                                  (modus-int::wrt-set b "Content" (xaml-text title))
+                                  (modus-int::wrt-set b "Width" (float bw 1d0))
+                                  (modus-int::wrt-set b "VerticalAlignment" :stretch)
+                                  (modus-int::wrt-send kids "Append" b)
+                                  b))))
+    (modus-int::wrt-unref kids)
+    (modus-int::wrt-set row "Orientation" :horizontal)
+    (xaml-stretch row)
+    (let ((hd (xaml-new :segmented row x y w h)))
+      (setf (getf (ctl-data (ctl-of hd)) :buttons) buttons)
+      (loop for b in buttons for i from 0 do (modus-int::wrt-on b "Click" (list :segment hd i)))
+      (when buttons (xaml-segment-check hd 0))                    ; the first chosen, as AppKit's and UIKit's
+      hd)))
+
+(defun xaml-segment-check (h index)
+  "The segment INDEX of H the chosen one (NIL: none)."
+  (setf (ctl-value (ctl-of h)) index)
+  (loop for b in (xd h :buttons) for i from 0
+        do (modus-int::wrt-set b "IsChecked" (modus-int::xaml-box (eql i index)))))
+
+(defun xaml-picker-new (a n x y w h)
+  (let ((cb (xaml-new-of "ComboBox")))
+    (let ((items (modus-int::wrt-get cb "Items")))
+      (dolist (title (term-titles a n)) (modus-int::wrt-send items "Append" (xaml-text title)))
+      (modus-int::wrt-unref items))
+    (modus-int::wrt-set cb "Width" (float (min w 240) 1d0))
+    (modus-int::wrt-set cb "VerticalAlignment" :top)
+    (let ((hd (xaml-new :picker cb x y w h (if (term-titles a n) 0 -1))))
+      (when (term-titles a n) (modus-int::wrt-set cb "SelectedIndex" 0))     ; the first, as a pop-up button's
+      (modus-int::wrt-on cb "SelectionChanged" (list :select hd))
+      hd)))
+
+(defun xaml-menu-button-new (a n x y w h)
+  (let* ((b (xaml-stretch (xaml-new-of "Button")))
+         (hd (xaml-new :menu-button b x y w h)))
+    (modus-int::wrt-set b "Content" (xaml-text "options"))
+    (modus-int::wrt-set b "Padding" '(4d0 2d0 4d0 2d0))
+    (let ((fly (xaml-menu (term-titles a n) (lambda (i) (list :menu hd i)))))
+      (modus-int::wrt-set fly "Placement" :bottom)                 ; under the button, as a pull-down's
+      (modus-int::wrt-set b "Flyout" fly)
+      (modus-int::wrt-unref fly))
+    hd))
+
+;;; ---- list ---------------------------------------------------------------------------------------------------------
+;;;
+;;; A ListView: a row is its title over its subtitle.  Its row menu (a right click; a flyout on the list) holds the
+;;; app's actions, then Delete when the list is editable, then Refresh when it can be refreshed -- as the Win32 list's.
+;;; A right click selects its row first (each row's RightTapped), so an action and Delete are for that row.
+
+(defun xaml-list-new (x y w h)
+  (let ((lv (xaml-stretch (xaml-new-of "ListView"))))
+    (modus-int::wrt-set lv "SelectionMode" :single)
+    (let ((hd (xaml-new :list lv x y w h -1)))
+      (setf (getf (ctl-data (ctl-of hd)) :state) (make-choice-list))
+      (modus-int::wrt-on lv "SelectionChanged" (list :select hd))
+      hd)))
+
+(defun xaml-list-row (h index row)
+  "A ListViewItem for ROW (a plist: :title, :subtitle), the INDEXth."
+  (let ((item (xaml-new-of "ListViewItem"))
+        (box (xaml-new-of "StackPanel"))
+        (title (xaml-new-of "TextBlock")))
+    (modus-int::wrt-set title "Text" (row-title row))
+    (let ((kids (modus-int::wrt-get box "Children")))
+      (modus-int::wrt-send kids "Append" title)
+      (let ((sub (row-field row :subtitle)))
+        (when (plusp (length sub))
+          (let ((tb (xaml-new-of "TextBlock")))
+            (modus-int::wrt-set tb "Text" sub)
+            (modus-int::wrt-set tb "FontSize" 12d0)
+            (modus-int::wrt-set tb "Opacity" 0.7d0)
+            (modus-int::wrt-send kids "Append" tb)
+            (modus-int::wrt-unref tb))))
+      (modus-int::wrt-unref kids))
+    (modus-int::wrt-unref title)
+    (modus-int::wrt-set item "Content" box)
+    (modus-int::wrt-unref box)
+    (modus-int::wrt-on item "RightTapped" (list :row-right h index))
+    item))
+
+(defun xaml-list-set-data (h a n)
+  (let* ((rows (let ((v (term-arg a n))) (if (listp v) v '())))
+         (st (xd h :state))
+         (items (modus-int::wrt-get (xel h) "Items")))
+    (setf (choice-list-rows st) rows
+          (ctl-value (ctl-of h)) -1)
+    (modus-int::wrt-send items "Clear")
+    (loop for row in rows for i from 0
+          do (let ((item (xaml-list-row h i row)))
+               (modus-int::wrt-send items "Append" item)
+               (modus-int::wrt-unref item)))
+    (modus-int::wrt-unref items)
+    0))
+
+(defun xaml-list-menu (h)
+  "The list H's row menu, made again from its actions and what it can do."
+  (let* ((st (xd h :state))
+         (titles (append (choice-list-actions st)
+                         (when (choice-list-editing st) (list "Delete"))
+                         (when (choice-list-refresh st) (list "Refresh")))))
+    (when titles
+      (let ((fly (xaml-menu titles (lambda (i) (list :list-menu h i)))))
+        (modus-int::wrt-set (xel h) "ContextFlyout" fly)
+        (modus-int::wrt-unref fly)))
+    0))
+
+(defun xaml-list-selected (h)
+  (let ((i (modus-int::wrt-get (xel h) "SelectedIndex"))) (and (integerp i) (>= i 0) i)))
+
+(defun xaml-list-menu-picked (h index)
+  (let* ((st (xd h :state)) (actions (length (choice-list-actions st))))
+    (cond ((< index actions) (ui-event (list :rowaction h index)))
+          ((and (choice-list-editing st) (= index actions))
+           (let ((row (xaml-list-selected h)) (rows (choice-list-rows st)))
+             (when (and row (< row (length rows)))
+               (setf (choice-list-rows st) (append (subseq rows 0 row) (nthcdr (1+ row) rows))
+                     (ctl-value (ctl-of h)) -1)
+               ;; the rows after it move up: their RightTapped indexes too, so the rows are made again
+               (let ((items (modus-int::wrt-get (xel h) "Items")))
+                 (modus-int::wrt-send items "Clear")
+                 (loop for r in (choice-list-rows st) for i from 0
+                       do (let ((item (xaml-list-row h i r)))
+                            (modus-int::wrt-send items "Append" item)
+                            (modus-int::wrt-unref item)))
+                 (modus-int::wrt-unref items))
+               (ui-event (list :delete h row)))))
+          (t (ui-event (list :refresh h))))))
+
 ;;; ---- what the generic calls do to one -----------------------------------------------------------------------------
 
 (defun xaml-set-text (h text)
@@ -175,11 +336,15 @@
 
 (defun xaml-set-value (h v)
   (let ((el (xel h)) (ctl (ctl-of h)))
-    (setf (ctl-value ctl) v)
+    ;; a list's value is its refresh ending (0), not a row: its CTL-VALUE is the row selected
+    (unless (eq (xd h :kind) :list) (setf (ctl-value ctl) v))
     (case (xd h :kind)
       (:slider (modus-int::wrt-set el "Value" (float v 1d0)))
       (:switch (modus-int::wrt-set el "IsOn" (and v (/= v 0))))
       (:progress (modus-int::wrt-set el "Value" (float (clamp-percent v) 1d0)))
+      (:segmented (xaml-segment-check h (and (integerp v) v)))
+      (:picker (setf (ctl-value ctl) (if (integerp v) v -1))
+               (modus-int::wrt-set el "SelectedIndex" (if (integerp v) v -1)))
       (:spinner (modus-int::wrt-set el "IsActive" (and v (/= v 0)))))))
 
 (defun xaml-frame (h x y w hh)
@@ -189,14 +354,28 @@
     (c *set-window-pos* (xd h :island) 0 0 0 (px w) (px hh) #x14)))
 
 (defun xaml-remove (h)
-  "Its island closed and its host destroyed here (a window may be destroyed only by its own thread)."
+  "Its island closed and its host destroyed here (a window may be destroyed only by its own thread).  Once: a control
+   inside a container that went first is gone already (XAML-REMOVE-INSIDE)."
   (let ((ctl (ctl-of h)))
+    (when (zerop (ctl-hwnd ctl)) (return-from xaml-remove nil))
     (ignore-errors (modus-int::wrt-send (xd h :source) "Close"))
     (modus-int::w32-com-release (xd h :native))
     (modus-int::wrt-unref (xd h :source))
     (remhash (ctl-hwnd ctl) *by-hwnd*)
     (c *destroy-window* (ctl-hwnd ctl))
     (setf (ctl-hwnd ctl) 0)))
+
+(defvar *is-child* (modus-int::w32-proc "user32.dll" "IsChild"))
+
+(defun xaml-remove-inside (hwnd)
+  "Close the XAML controls inside the window HWND, which is about to be destroyed (a paging view and the labels in
+   it): destroyed with it on the windows' thread, an island left open takes the process down."
+  (unless (zerop hwnd)
+    (maphash (lambda (h ctl)
+               (when (and (eq (ctl-kind ctl) :xaml) (/= 0 (ctl-hwnd ctl))
+                          (/= 0 (logand (c *is-child* hwnd (ctl-hwnd ctl)) #xFFFFFFFF)))
+                 (xaml-remove h)))
+             *ctls*)))
 
 (defun xaml-behind (hwnd)
   "The colour behind a control whose host is now a child of HWND: a panel's, else the window's."
@@ -224,7 +403,19 @@
             (:slider (let ((v (round (modus-int::wrt-get (xel h) "Value"))))
                        (unless (eql v (ctl-value (ctl-of h)))
                          (setf (ctl-value (ctl-of h)) v)
-                         (ui-event (list :slider h v)))))))))))
+                         (ui-event (list :slider h v)))))
+            ;; a picker's or a list's selection: news only if it is not the one Lisp set
+            (:select (let ((v (modus-int::wrt-get (xel h) "SelectedIndex")))
+                       (unless (or (not (integerp v)) (eql v (ctl-value (ctl-of h))))
+                         (setf (ctl-value (ctl-of h)) v)
+                         (when (>= v 0) (ui-event (list :select h v))))))
+            (:segment (xaml-segment-check h (third id))
+                      (ui-event (list :select h (third id))))
+            (:menu (ui-event (list :menu h (third id))))
+            (:list-menu (xaml-list-menu-picked h (third id)))
+            (:row-right (when (< (third id) (length (choice-list-rows (xd h :state))))
+                          (setf (ctl-value (ctl-of h)) (third id))         ; the row of a right click is no choice
+                          (modus-int::wrt-set (xel h) "SelectedIndex" (third id))))))))))
 
 ;;; ---- taking over --------------------------------------------------------------------------------------------------
 
@@ -238,11 +429,38 @@
   (defswift "ui_text_view_new" (a n x y w h) (xaml-text-view-new a n x y w h))
   (defswift "ui_progress_new" (p x y w h) (xaml-progress-new p x y w h))
   (defswift "ui_spinner_new" (x y w h) (xaml-spinner-new x y w h))
+  (defswift "ui_segmented_new" (a n x y w h) (xaml-segmented-new a n x y w h))
+  (defswift "ui_picker_new" (a n x y w h) (xaml-picker-new a n x y w h))
+  (defswift "ui_menu_button_new" (a n x y w h) (xaml-menu-button-new a n x y w h))
+  (defswift "ui_list_new" (x y w h) (xaml-list-new x y w h))
+  ;; a list's other calls: a XAML list's, else the Win32 one's as before
+  (flet ((also (name xaml)
+           (let ((win32 (gethash name *swift*)))
+             (setf (gethash name *swift*)
+                   (lambda (&optional (h 0) &rest more)
+                     (let ((ctl (gethash h *ctls*)))
+                       (if (and ctl (eq (ctl-kind ctl) :xaml) (eq (xd h :kind) :list))
+                           (apply xaml h more)
+                           (apply win32 h more))))))))
+    (also "ui_list_set_data" (lambda (h &optional (a 0) (n 0) &rest r) (declare (ignore r)) (xaml-list-set-data h a n)))
+    (also "ui_list_actions" (lambda (h &optional (a 0) (n 0) &rest r) (declare (ignore r)) (setf (choice-list-actions (xd h :state)) (term-titles a n))
+                              (xaml-list-menu h)))
+    (also "ui_list_editing" (lambda (h &optional (on 0) &rest r) (declare (ignore r)) (setf (choice-list-editing (xd h :state)) (not (eql on 0)))
+                              (xaml-list-menu h)))
+    (also "ui_refresh_on" (lambda (h &rest r) (declare (ignore r)) (setf (choice-list-refresh (xd h :state)) t)
+                            (xaml-list-menu h))))
   (setf (gethash :xaml *set-text-handlers*) #'xaml-set-text
         (gethash :xaml *text-value-handlers*) #'xaml-text-value
         (gethash :xaml *set-value-handlers*) #'xaml-set-value
         (gethash :xaml *frame-handlers*) #'xaml-frame
         (gethash :xaml *remove-handlers*) #'xaml-remove)
+  ;; a container removed: the XAML controls in it closed first
+  (let ((remove (gethash "ui_remove" *swift*)))
+    (setf (gethash "ui_remove" *swift*)
+          (lambda (&optional (h 0) &rest more)
+            (let ((ctl (gethash h *ctls*)))
+              (when (and ctl (not (eq (ctl-kind ctl) :xaml))) (xaml-remove-inside (ctl-hwnd ctl))))
+            (apply remove h more))))
   ;; after a control moves into a panel, the colour behind it is the panel's
   (let ((add (gethash "ui_add" *swift*)))
     (setf (gethash "ui_add" *swift*)
@@ -250,4 +468,4 @@
             (prog1 (apply add parent child more)
               (let ((ctl (gethash child *ctls*)))
                 (when (and ctl (eq (ctl-kind ctl) :xaml))
-                  (xaml-paint (xd child :grid) (xaml-behind (ctl-hwnd (ctl-of parent)))))))))))
+                  (xaml-paint (xd child :grid) (xaml-behind (ctl-hwnd (ctl-of parent))) (xd child :element)))))))))
