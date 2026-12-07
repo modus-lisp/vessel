@@ -16,6 +16,12 @@ from PIL import Image
 
 FRAME_PA, W, H, STRIDE = 0x9F000000, 1072, 1448, 1088
 UPD_PA = 0x9F1FF010
+KEYTAB_PA = 0x9F1F4000          # kindle-bare.lisp +KB-KEYTAB+ (VA #x0E2F4000)
+KEYWORDS = {1001: 'shift', 1002: 'del', 1003: 'sym', 1004: 'abc', 1005: 'enter', 1006: 'space'}
+QCODE = {' ': 'spc', '\n': 'ret', '(': 'shift-9', ')': 'shift-0', '+': 'shift-equal', '-': 'minus',
+         '*': 'shift-8', '/': 'slash', '=': 'equal', "'": 'apostrophe', '"': 'shift-apostrophe',
+         ':': 'shift-semicolon', '.': 'dot', ',': 'comma', '#': 'shift-3', '\\': 'backslash',
+         ';': 'semicolon', '<': 'shift-comma', '>': 'shift-dot', '?': 'shift-slash', '!': 'shift-1'}
 WV_PA, WB_PA = 0x9F600000, 0x9F200000
 TRACE_PA = 0x9F191000          # kindle-epdc.lisp +KB-TRACE+ (VA #x0E291000)
 REG = {0x000: 'CTRL', 0x010: 'WB_ADDR_TCE', 0x020: 'WVADDR', 0x030: 'WB_ADDR', 0x040: 'RES',
@@ -106,6 +112,10 @@ class Bare:
         wbf = os.path.abspath(os.path.join(a.outdir, 'synthetic.kwbf'))
         synthetic_wbf(wbf)
         self.mon_path = os.path.join(a.outdir, 'monitor.sock')
+        self.qmp_path = os.path.join(a.outdir, 'qmp.sock')
+        if os.path.exists(self.qmp_path):
+            os.unlink(self.qmp_path)
+        self.qmp = None
         if os.path.exists(self.mon_path):
             os.unlink(self.mon_path)
         # booted as Linux is on this machine: -kernel (the image at RAM's base + #x10000, r2 the
@@ -116,6 +126,9 @@ class Bare:
                                   + (['-dtb', os.path.abspath(a.dtb)] if a.dtb else []) + [
                                    '-display', 'none', '-serial', 'stdio', '-no-reboot',
                                    '-monitor', 'unix:%s,server,nowait' % self.mon_path,
+                                   # the simulator's touch and keyboard (kernel/kindle/kindle-usb.lisp)
+                                   '-device', 'usb-tablet,bus=usb-bus.0', '-device', 'usb-kbd,bus=usb-bus.1',
+                                   '-qmp', 'unix:%s,server,nowait' % self.qmp_path,
                                    '-device', 'loader,file=%s,addr=0x%x,force-raw=on' % (wbf, WV_PA)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.out = b''
@@ -163,6 +176,85 @@ class Bare:
             buf += self.mon.recv(65536)
         return buf
 
+    # ---- touch (the USB tablet, by QMP) and the on-screen keyboard ----
+    def qmp_cmd(self, obj):
+        import json
+        if self.qmp is None:
+            self.qmp = socket.socket(socket.AF_UNIX); self.qmp.connect(self.qmp_path)
+            self.qmp.settimeout(30); self.qmp_f = self.qmp.makefile('rw')
+            self.qmp_f.readline()
+            self.qmp_f.write(json.dumps({'execute': 'qmp_capabilities'}) + '\n'); self.qmp_f.flush()
+            self.qmp_f.readline()
+        self.qmp_f.write(json.dumps(obj) + '\n'); self.qmp_f.flush()
+        while True:
+            r = json.loads(self.qmp_f.readline())
+            if 'return' in r or 'error' in r:
+                return r
+
+    def touch(self, x, y, down):
+        ev = [{'type': 'abs', 'data': {'axis': 'x', 'value': x * 0x7FFF // (W - 1)}},
+              {'type': 'abs', 'data': {'axis': 'y', 'value': y * 0x7FFF // (H - 1)}}]
+        ev.append({'type': 'btn', 'data': {'down': down, 'button': 'left'}})
+        self.qmp_cmd({'execute': 'input-send-event', 'arguments': {'events': ev}})
+
+    def keys(self):
+        """The desk's key table: {label: (x, y, w, h)} and its serial."""
+        f = os.path.abspath(os.path.join(self.a.outdir, 'keytab.raw'))
+        self.monitor('pmemsave 0x%x %d "%s"' % (KEYTAB_PA, 8 + 20 * 64, f))
+        raw = open(f, 'rb').read(); os.unlink(f)
+        n, serial = struct.unpack_from('<II', raw, 0)
+        out = {}
+        for i in range(min(n, 64)):
+            x, y, w, h, code = struct.unpack_from('<5I', raw, 8 + 20 * i)
+            label = KEYWORDS.get(code) or (chr(code & 255) + (chr(code >> 8) if code >> 8 else ''))
+            out[label] = (x, y, w, h)
+        return out, serial
+
+    def tap(self, label, table):
+        x, y, w, h = table[label]
+        self.touch(x + w // 2, y + h // 2, True); time.sleep(0.25)
+        self.touch(x + w // 2, y + h // 2, False); time.sleep(0.35)
+
+    # the layers' characters (kernel/kindle/kindle-keys.lisp +KD-ROWS-ABC+ / -SHIFT+ / -SYM+)
+    LAYERS = {'abc': set("1234567890qwertyuiopasdfghjkl-zxcvbnm'() \n"),
+              'shift': set('!@#$%^&*_=QWERTYUIOPASDFGHJKL+ZXCVBNM"() \n'),
+              'sym': set('+-*/=<>%&|#:;,.?!`\\~[]{}@$^_"\'0123() \n')}
+
+    def layer_of(self, table):
+        return 'sym' if '[' in table else ('shift' if 'Q' in table else 'abc')
+
+    def wait_layout(self, serial):
+        t0 = time.time()
+        while time.time() - t0 < 20:
+            table, s2 = self.keys()
+            if s2 != serial:
+                return table, s2
+            time.sleep(0.2)
+        raise SystemExit('bare-harness: the keyboard was not laid out again')
+
+    def type_screen(self, text):
+        """Type TEXT on the desk's keyboard by tapping (switching layers as a person would)."""
+        table, serial = self.keys()
+        for ch in text:
+            want = next(l for l in ('abc', 'shift', 'sym') if ch in self.LAYERS[l])
+            route = {('abc', 'shift'): ['shift'], ('abc', 'sym'): ['sym'], ('shift', 'abc'): ['shift'],
+                     ('shift', 'sym'): ['sym'], ('sym', 'abc'): ['abc'], ('sym', 'shift'): ['abc', 'shift']}
+            for k in route.get((self.layer_of(table), want), []):
+                self.tap(k, table)
+                table, serial = self.wait_layout(serial)
+            label = {' ': 'space', '\n': 'enter'}.get(ch, ch)
+            was_shift = self.layer_of(table) == 'shift' and label not in ('space', 'enter')
+            self.tap(label, table)
+            if was_shift:                        # a shifted character drops the shift: a new layout
+                table, serial = self.wait_layout(serial)
+
+    def type_usb(self, text):
+        """Type TEXT on the USB keyboard (QEMU's sendkey)."""
+        for ch in text:
+            q = QCODE.get(ch) or (('shift-' + ch.lower()) if ch.isupper() else ch)
+            self.monitor('sendkey %s' % q)
+            time.sleep(0.15)
+
     def photograph(self, name):
         raw = os.path.abspath(os.path.join(self.a.outdir, name + '.raw'))
         self.monitor('pmemsave 0x%x %d "%s"' % (FRAME_PA, STRIDE * H, raw))
@@ -180,6 +272,9 @@ def main():
     ap.add_argument('image'); ap.add_argument('outdir')
     ap.add_argument('--form', action='append', default=[])
     ap.add_argument('--watch', type=int, default=5)
+    ap.add_argument('--screen', action='append', default=[],
+                    help='a form typed on the on-screen keyboard, by taps on the USB tablet')
+    ap.add_argument('--usbkeys', action='append', default=[], help='a form typed on the USB keyboard')
     ap.add_argument('--second', type=int, default=57,
                     help='start the clock at this second of the minute (57: the minute turns early in the watch)')
     ap.add_argument('--qemu', default='qemu-system-arm')
@@ -196,6 +291,16 @@ def main():
         t1 = time.time()
         b.send(f)
         print('form %-30s %.1fs' % (f, time.time() - t1))
+    for f in a.screen:
+        t1 = time.time(); mark = len(b.out)
+        b.type_screen(f + '\n')
+        b.wait_for('\n> ', mark, 120)
+        print('screen %-28s %.1fs' % (f, time.time() - t1))
+    for f in a.usbkeys:
+        t1 = time.time(); mark = len(b.out)
+        b.type_usb(f + '\n')
+        b.wait_for('\n> ', mark, 120)
+        print('usbkeys %-27s %.1fs' % (f, time.time() - t1))
     n = 0
     n_frames = max(1, a.watch)
     def cpu():

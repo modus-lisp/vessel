@@ -55,7 +55,10 @@ class Desk:
             self.log.write(line + '\n'); self.log.flush()
             if not line.endswith(' clock'):
                 self.last_line = time.time()
-            if line.startswith('KINDLE-KEY '):
+            if line == 'KINDLE-KEYS-BEGIN':
+                self.keys = {}
+                self.layouts = getattr(self, 'layouts', 0) + 1
+            elif line.startswith('KINDLE-KEY '):
                 _, label, x, y, w, h = line.split(' ')
                 self.keys[label] = (int(x), int(y), int(w), int(h))
             elif line.startswith('KINDLE-UPDATE '):
@@ -86,17 +89,34 @@ class Desk:
             return
         self.settle()
 
+    # the layers' characters (kernel/kindle/kindle-keys.lisp +KD-ROWS-ABC+ / -SHIFT+ / -SYM+)
+    LAYERS = {'abc': set("1234567890qwertyuiopasdfghjkl-zxcvbnm'() \n"),
+              'shift': set('!@#$%^&*_=QWERTYUIOPASDFGHJKL+ZXCVBNM"() \n'),
+              'sym': set('+-*/=<>%&|#:;,.?!`\\~[]{}@$^_"\'0123() \n')}
+
+    def layer(self):
+        return 'sym' if '[' in self.keys else ('shift' if 'Q' in self.keys else 'abc')
+
+    def tap_relayout(self, label):
+        n = getattr(self, 'layouts', 0)
+        self.tap(label)
+        t0 = time.time()
+        while getattr(self, 'layouts', 0) == n and time.time() - t0 < 60:
+            time.sleep(0.05)
+        self.settle()
+
     def type_char(self, ch):
+        """CH by taps, switching layers as a person would (a shifted character drops the shift)."""
+        want = next(l for l in ('abc', 'shift', 'sym') if ch in self.LAYERS[l])
+        route = {('abc', 'shift'): ['shift'], ('abc', 'sym'): ['sym'], ('shift', 'abc'): ['shift'],
+                 ('shift', 'sym'): ['sym'], ('sym', 'abc'): ['abc'], ('sym', 'shift'): ['abc', 'shift']}
+        for k in route.get((self.layer(), want), []):
+            self.tap_relayout(k)
         label = {' ': 'space', '\n': 'enter'}.get(ch, ch)
-        if label in self.keys:
-            return self.tap(label)
-        # Not on this layer: try shift, then the symbol layer, then back to abc.
-        for switch in ('shift', 'sym', 'abc', 'shift'):
-            if switch in self.keys:
-                self.tap(switch)
-                if label in self.keys:
-                    return self.tap(label)
-        raise SystemExit('harness: no key types %r' % ch)
+        if self.layer() == 'shift' and label not in ('space', 'enter'):
+            self.tap_relayout(label)
+        else:
+            self.tap(label)
 
     def snapshot(self, name):
         data = open(self.fb, 'rb').read()

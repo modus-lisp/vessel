@@ -4,6 +4,7 @@
 # Writes into OUTDIR:
 #   kindle-extra.lisp      the desk's source as the image bakes it: kernel/kindle/kindle-fb.lisp,
 #                          glass's station clock (its IN-PACKAGE dropped, GLASS: made KDFB-),
+#                          kernel/kindle/kindle-draw.lisp and kindle-keys.lisp,
 #                          host/kindle/kindle-desk.lisp
 #   modus-kindle           the hosted arm32 image with that source compiled in
 #   kindle-font.kfnt       IosevkaTerm at 40 px, kindle-font-big.kfnt at 128 px (make-font.lisp)
@@ -32,6 +33,8 @@ OUT=$(cd "$OUT" && pwd)
   grep -v '(in-package' "$GLASS/src/station-clock.lisp" | sed 's/glass:/kdfb-/g'
   echo
   cat "$KERNEL/kindle-draw.lisp"
+  echo
+  cat "$KERNEL/kindle-keys.lisp"
   echo
   cat "$HERE/kindle-desk.lisp"
 } > "$OUT/kindle-extra.lisp"

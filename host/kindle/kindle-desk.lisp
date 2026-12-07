@@ -229,78 +229,27 @@
     (let ((ew (+ (kd-text-width "exit") 32)))
       (setq *kd-exit-box* (list (- *kd-w* ew *kd-margin*) 6 ew (- *kd-header-h* 12))))))
 
-;;; ---- the keyboard -----------------------------------------------------------
-;;; A key is a string (typed as it is) or a keyword.  Units: 1 for a character.
-(defvar *kd-layer* :abc)
-(defvar *kd-shift* nil)
-(defvar *kd-keys* '() "The drawn keys: (x y w h key).")
+;;; ---- the keyboard: kernel/kindle/kindle-keys.lisp (shared with the bare desk) ----------
+;;; Its seam, KD-KEY-TYPED: a typed key edits the desk's input line; ENTER evaluates it.
+(defun kd-key-typed (k)
+  (cond ((stringp k) (setq *kd-line* (concatenate 'string *kd-line* k)))
+        ((eq k :space) (setq *kd-line* (concatenate 'string *kd-line* " ")))
+        ((eq k :del)
+         (when (plusp (length *kd-line*))
+           (setq *kd-line* (subseq *kd-line* 0 (1- (length *kd-line*)))))))
+  (if (eq k :enter)
+      (kd-enter)
+      (progn (kd-draw-input) (kd-update-input))))
 
-(defparameter +kd-rows-abc+
-  '(("1" "2" "3" "4" "5" "6" "7" "8" "9" "0")
-    ("q" "w" "e" "r" "t" "y" "u" "i" "o" "p")
-    ("a" "s" "d" "f" "g" "h" "j" "k" "l" "-")
-    (:shift "z" "x" "c" "v" "b" "n" "m" "'" :del)
-    (:sym "(" :space ")" :enter)))
-(defparameter +kd-rows-shift+
-  '(("!" "@" "#" "$" "%" "^" "&" "*" "_" "=")
-    ("Q" "W" "E" "R" "T" "Y" "U" "I" "O" "P")
-    ("A" "S" "D" "F" "G" "H" "J" "K" "L" "+")
-    (:shift "Z" "X" "C" "V" "B" "N" "M" "\"" :del)
-    (:sym "(" :space ")" :enter)))
-(defparameter +kd-rows-sym+
-  '(("+" "-" "*" "/" "=" "<" ">" "%" "&" "|")
-    ("#" ":" ";" "," "." "?" "!" "`" "\\" "~")
-    ("[" "]" "{" "}" "@" "$" "^" "_" "\"" "'")
-    (:shift "#'" "#\\" "0" "1" "2" "3" "." "/" :del)
-    (:abc "(" :space ")" :enter)))
-
-(defun kd-key-units (k)
-  (case k ((:shift :del :sym :abc) 3/2) (:space 4) (:enter 2) (t 1)))
-
-(defun kd-key-label (k)
-  (case k (:shift (if *kd-shift* "SHIFT" "shift")) (:del "del") (:sym "?#+") (:abc "abc")
-        (:enter "enter") (:space "space") (t k)))
-
-(defun kd-rows ()
-  (cond ((eq *kd-layer* :sym) +kd-rows-sym+) (*kd-shift* +kd-rows-shift+) (t +kd-rows-abc+)))
-
-(defun kd-draw-key (x y w h k pressed)
-  (let ((g 4))
-    (kd-fill (+ x g) (+ y g) (- w g g) (- h g g) (if pressed 0 255))
-    (kd-frame (+ x g) (+ y g) (- w g g) (- h g g) 3 (if pressed 0 96))
-    (let* ((label (kd-key-label k))
-           (tw (kd-text-width label))
-           (ch (kfont-ch *kd-font*)))
-      (kd-text (+ x (floor (- w tw) 2)) (+ y (floor (- h ch) 2)) label pressed))))
-
-(defun kd-draw-keyboard ()
-  (kd-fill 0 (- *kd-kb-top* 8) *kd-w* (- *kd-h* (- *kd-kb-top* 8)) 255)
-  (kd-fill 0 (- *kd-kb-top* 8) *kd-w* 2 128)
-  (setq *kd-keys* '())
-  (let ((y *kd-kb-top*) (avail (- *kd-w* (* 2 *kd-margin*))))
-    (dolist (row (kd-rows))
-      (let* ((units (reduce #'+ (mapcar #'kd-key-units row)))
-             (x *kd-margin*) (acc 0))
-        (dolist (k row)
-          (incf acc (kd-key-units k))
-          (let* ((x1 (+ *kd-margin* (round (* avail acc) units)))
-                 (w (- x1 x)))
-            (kd-draw-key x y w *kd-key-h* k nil)
-            (push (list x y w *kd-key-h* k) *kd-keys*)
-            (setq x x1))))
-      (incf y *kd-key-h*)))
-  (when *kd-fake*
-    (dolist (e (reverse *kd-keys*))
-      (destructuring-bind (x y w h k) e
-        (kd-log "KINDLE-KEY ~A ~D ~D ~D ~D" (if (stringp k) k (string-downcase (symbol-name k))) x y w h)))
-    (destructuring-bind (x y w h) *kd-exit-box*
-      (kd-log "KINDLE-KEY exit ~D ~D ~D ~D" x y w h))))
-
-(defun kd-key-at (px py)
-  (dolist (e *kd-keys* nil)
+(defun kd-log-keys (keys)
+  "The harness's map (host/kindle/harness.py): a fresh layout's mark, each key's rectangle, and
+   the exit box."
+  (kd-log "KINDLE-KEYS-BEGIN")
+  (dolist (e keys)
     (destructuring-bind (x y w h k) e
-      (when (and (<= x px) (< px (+ x w)) (<= y py) (< py (+ y h)))
-        (return e)))))
+      (kd-log "KINDLE-KEY ~A ~D ~D ~D ~D" (if (stringp k) k (string-downcase (symbol-name k))) x y w h)))
+  (destructuring-bind (x y w h) *kd-exit-box*
+    (kd-log "KINDLE-KEY exit ~D ~D ~D ~D" x y w h)))
 
 ;;; ---- header, transcript, input line -----------------------------------------
 
@@ -369,40 +318,7 @@
           (kd-update-all)
           (kd-update 0 *kd-trans-y* *kd-w* (- (+ *kd-input-y* (kfont-ch *kd-font*) 8) *kd-trans-y*))))))
 
-;;; ---- keys -------------------------------------------------------------------
-(defvar *kd-pressed* nil "The key held down: (x y w h key).")
-
-(defun kd-press-key (e)
-  (destructuring-bind (x y w h k) e
-    (setq *kd-pressed* e)
-    (kd-draw-key x y w h k t)
-    (kd-update x y w h :wf +kd-wf-du+)))
-
-(defun kd-release-key ()
-  (let ((e *kd-pressed*))
-    (setq *kd-pressed* nil)
-    (when e
-      (destructuring-bind (x y w h k) e
-        (let ((relayout nil))
-          (cond ((stringp k)
-                 (setq *kd-line* (concatenate 'string *kd-line* k))
-                 (when *kd-shift* (setq *kd-shift* nil relayout t)))
-                ((eq k :space) (setq *kd-line* (concatenate 'string *kd-line* " ")))
-                ((eq k :del)
-                 (when (plusp (length *kd-line*))
-                   (setq *kd-line* (subseq *kd-line* 0 (1- (length *kd-line*))))))
-                ((eq k :shift) (setq *kd-shift* (not *kd-shift*) relayout t))
-                ((eq k :sym) (setq *kd-layer* :sym *kd-shift* nil relayout t))
-                ((eq k :abc) (setq *kd-layer* :abc *kd-shift* nil relayout t)))
-          (if relayout
-              (progn (kd-draw-keyboard)
-                     (kd-update 0 (- *kd-kb-top* 8) *kd-w* (- *kd-h* (- *kd-kb-top* 8)) :wf +kd-wf-du+))
-              (progn (kd-draw-key x y w h k nil)
-                     (kd-update x y w h :wf +kd-wf-du+)))
-          (if (eq k :enter)
-              (kd-enter)
-              (progn (kd-draw-input) (kd-update-input))))))))
-
+;;; ---- taps --------------------------------------------------------------------
 (defun kd-tap-down (px py)
   (let ((e (kd-key-at px py)))
     (cond (e (kd-press-key e))
@@ -508,7 +424,8 @@
   (kd-layout)
   (kd-open-input)
   (setq *kd-quit* nil *kd-line* "" *kd-pending* "" *kd-layer* :abc *kd-shift* nil
-        *kd-pressed* nil *kd-down* nil *kd-was-down* nil))
+        *kd-pressed* nil *kd-down* nil *kd-was-down* nil
+        *kd-key-report* (and *kd-fake* #'kd-log-keys)))
 
 (defun kd-draw-all ()
   (kd-fill 0 0 *kd-w* *kd-h* 255)

@@ -99,7 +99,11 @@
           *kd-clock-y* (+ *kd-header-h* 12)
           *kd-panel-h* (+ *kd-clock-size* 24)
           *kd-trans-y* (+ *kd-header-h* *kd-panel-h* 12)
-          *kd-input-y* (- *kd-h* ch *kd-margin*)
+          ;; the on-screen keyboard (kindle-keys.lisp) at the bottom, five rows; the line being
+          ;; typed just above it
+          *kd-key-h* (max 64 (floor (* *kd-h* 13) 200))
+          *kd-kb-top* (- *kd-h* (* 5 *kd-key-h*) *kd-margin*)
+          *kd-input-y* (- *kd-kb-top* ch 20)
           *kd-trans-rows* (floor (- *kd-input-y* 8 *kd-trans-y*) ch)
           *kd-cols* (floor (- *kd-w* (* 2 *kd-margin*)) (kfont-cw *kd-font*)))))
 
@@ -116,13 +120,57 @@
     (kd-fill 0 (- *kd-input-y* 4) *kd-w* (+ (kfont-ch *kd-font*) 8) 255)
     (kd-text *kd-margin* *kd-input-y* shown)))
 
+(defvar *kb-keyq* '() "Characters typed on the screen's keyboard or a USB keyboard, oldest first.")
+
+(defun kd-key-typed (k)
+  "kindle-keys.lisp's seam: a typed key becomes characters for the REPL's line editor, which echoes
+   them (and so draws them, through %CONSOLE-WRITE-CHAR)."
+  (setq *kb-keyq*
+        (append *kb-keyq*
+                (cond ((stringp k) (map 'list #'char-code k))
+                      ((eq k :space) (list 32))
+                      ((eq k :del) (list 127))
+                      ((eq k :enter) (list 10))
+                      (t '())))))
+
+(defun kb-input-tick ()
+  "The USB devices' reports (the simulator's tablet and keyboard: kindle-usb.lisp) into taps and
+   characters."
+  (when +kb-usb-p+
+    (kbu-poll)
+    (loop while *kbu-chars* do (setq *kb-keyq* (append *kb-keyq* (list (pop *kbu-chars*)))))
+    (loop while *kbu-taps*
+          do (let ((tap (pop *kbu-taps*)))
+               (if (eq (first tap) :down)
+                   (let ((e (kd-key-at (second tap) (third tap))))
+                     (when e (kd-press-key e)))
+                   (kd-release-key))))))
+
+;;; THE KEY TABLE, for the harness (tools/kindle/bare-harness.py taps keys by where they are):
+;;; +KB-KEYTAB+ holds a count, a serial (one more each layout), then per key X Y W H CODE, u32s; CODE
+;;; is a string's characters (first + 256 * second) or 1001.. for SHIFT DEL SYM ABC ENTER SPACE.
+(defconstant +kb-keytab+ #x0E2F4000)
+
+(defun kb-report-keys (keys)
+  (let ((a (+ +kb-keytab+ 8)))
+    (dolist (e keys)
+      (destructuring-bind (x y w h k) e
+        (kb-put32 a x) (kb-put32 (+ a 4) y) (kb-put32 (+ a 8) w) (kb-put32 (+ a 12) h)
+        (kb-put32 (+ a 16)
+                  (if (stringp k)
+                      (+ (char-code (char k 0)) (if (> (length k) 1) (* 256 (char-code (char k 1))) 0))
+                      (+ 1001 (position k '(:shift :del :sym :abc :enter :space)))))
+        (incf a 20)))
+    (kb-put32 +kb-keytab+ (length keys))
+    (kb-put32 (+ +kb-keytab+ 4) (1+ (kd-u32-at (+ +kb-keytab+ 4))))))
+
 (defun kb-redraw-console ()
   (setq *kb-dirty* nil)
   (kd-draw-transcript)
   (kb-draw-current)
   (if (>= *kd-updates* 24)
       (kd-update-all)
-      (kd-update 0 *kd-trans-y* *kd-w* (- *kd-h* *kd-trans-y*))))
+      (kd-update 0 *kd-trans-y* *kd-w* (- (kd-keyboard-top) *kd-trans-y*))))
 
 (defun kb-console-char (code)
   (cond ((= code 10)
@@ -187,6 +235,9 @@
     (when (> rtc 1000000000)
       (set-universal-time (+ rtc 2208988800))))
   (kb-layout)
+  (setq *kb-keyq* '() *kd-layer* :abc *kd-shift* nil *kd-pressed* nil
+        *kd-key-report* #'kb-report-keys)
+  (kb-put32 (+ +kb-keytab+ 4) 0)
   (kd-fill 0 0 *kd-w* *kd-h* 255)
   ;; the EPDC: reset, programmed, the panel flashed white -- or, with no waveform or panel table,
   ;; said so on the console and the desk drawn all the same (the frame is still photographable)
@@ -196,10 +247,17 @@
   (kd-add-output "Modus on a Kindle, bare metal.  The REPL is on UART1.")
   (kd-draw-transcript)
   (kb-draw-current)
+  (kd-draw-keyboard)
   (kd-clock-start)
   (kd-clock-tick t)
   (kd-update-all)
   (kb-irq-init)
+  ;; the simulator's touch and keyboard: USB devices (kindle-usb.lisp), found and polled
+  (when +kb-usb-p+
+    (handler-case (progn (kbu-init)
+                         (dolist (m (reverse *kbu-log*)) (kd-add-output m))
+                         (setq *kb-dirty* t))
+      (error (c) (kd-add-output (format nil "usb: ~A" c)))))
   (setf (mem-ref +kb-on-addr+ :u16) #x5A5A
         (mem-ref (+ +kb-on-addr+ 2) :u16) #xC10C)
   t)
@@ -210,14 +268,19 @@
   (when (kb-on-p) (kb-console-char code)))
 
 (defun %console-read-char ()
-  "A byte from UART1 (USR2.RDR, bit 0), the desk running while none waits.  Return arrives as
-   13, which the REPL's line reader wants as 10."
+  "A character for the REPL: one typed on the screen's keyboard or the USB keyboard (queued), else a
+   byte from UART1 (USR2.RDR, bit 0) -- the desk running while none waits: taps, the console, the
+   clock, the e-ink queue, then WFI.  Return arrives as 13, which the REPL's line reader wants as 10."
   (loop
+    (when *kb-keyq*
+      (return (pop *kb-keyq*)))
     (when (kb-rx-ready-p)
       (let ((c (logand (mem-ref +kb-uart+ :u16) 255)))
         (return (if (= c 13) 10 c))))
     (when (kb-on-p)
-      (when *kb-dirty* (kb-redraw-console))
-      (kd-clock-tick)
-      (let ((busy (kb-epdc-pump)))
-        (kb-sleep (if busy 20 (kb-ms-to-next-minute)))))))
+      (kb-input-tick)
+      (unless *kb-keyq*
+        (when *kb-dirty* (kb-redraw-console))
+        (kd-clock-tick)
+        (let ((busy (kb-epdc-pump)))
+          (kb-sleep (if busy 20 (kb-ms-to-next-minute))))))))
