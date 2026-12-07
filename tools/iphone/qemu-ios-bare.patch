@@ -1,3 +1,284 @@
+diff --git a/hw/arm/iphone4.c b/hw/arm/iphone4.c
+new file mode 100644
+index 0000000000..05c5ecbd99
+--- /dev/null
++++ b/hw/arm/iphone4.c
+@@ -0,0 +1,275 @@
++/*
++ * iPhone 4 (Apple A4, S5L8930X): a bare-metal machine for code that owns the SoC.
++ *
++ * No boot ROM, no iBoot: -kernel FILE is loaded raw at RAM + 0x10000 and entered there with
++ * the MMU off, as limera1n's DFU payload would be once DRAM is up.  Register map and behaviour
++ * follow openiBoot's plat-a4 (the iPhone 4 target):
++ *   0x40000000  DRAM, 512 MB                 0x84000000  SRAM (AMC0), 4 MB
++ *   0x82500000  UART0..6 (Samsung, +0x100000 each)
++ *   0xBF100000  PMGR: clock gates, power, and the 24 MHz tick counter (+0x2000 low, +0x2004 high)
++ *   0xBF200000  VIC0..3 (PL192, daisy-chained; 128 sources)
++ *   0x89000000  display pipe 0: window 0 at +0x4044 (frame buffer PA), +0x4048 (line bytes),
++ *               +0x4060 (width << 16 | height), +0x404C bit 0 on -- XRGB8888, scanned out here
++ *   0x89200000  CLCD, 0x89600000 RGBOUT: register files whose busy bits read clear
++ * Anything else in the peripheral space reads 0 and is logged (-d unimp).
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/units.h"
++#include "qemu/timer.h"
++#include "qemu/log.h"
++#include "hw/boards.h"
++#include "hw/loader.h"
++#include "hw/sysbus.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/arm/boot.h"
++#include "hw/arm/exynos4210.h"
++#include "hw/intc/pl192.h"
++#include "hw/misc/unimp.h"
++#include "sysemu/sysemu.h"
++#include "sysemu/reset.h"
++#include "chardev/char-fe.h"
++#include "ui/console.h"
++#include "ui/pixel_ops.h"
++#include "exec/address-spaces.h"
++#include "target/arm/cpu.h"
++
++#define A4_RAM_BASE      0x40000000
++#define A4_RAM_SIZE      (512 * MiB)
++#define A4_SRAM_BASE     0x84000000
++#define A4_SRAM_SIZE     (4 * MiB)
++#define A4_UART_BASE     0x82500000
++#define A4_UART_IRQ      0x16
++#define A4_PMGR_BASE     0xBF100000
++#define A4_VIC_BASE      0xBF200000
++#define A4_DPIPE_BASE    0x89000000
++#define A4_CLCD_BASE     0x89200000
++#define A4_RGBOUT_BASE   0x89600000
++#define A4_KERNEL_OFF    0x10000
++#define A4_TICK_HZ       24000000ULL
++#define A4_SCREEN_W      640
++#define A4_SCREEN_H      960
++
++/* ---------------------------------------------------------------- a register file */
++/* 64 KB of plain registers; a read of an offset in CLEAR[] drops those bits first, a read
++ * of one in SET[] adds those (a busy bit that finishes, a done bit that is up). */
++typedef struct A4Regs {
++    MemoryRegion mr;
++    uint32_t r[0x4000];
++    const uint32_t (*clear)[2];
++    const uint32_t (*set)[2];
++    uint64_t (*special)(struct A4Regs *, hwaddr, bool *);
++    void *opaque;
++} A4Regs;
++
++static uint64_t a4regs_read(void *opaque, hwaddr off, unsigned size)
++{
++    A4Regs *s = opaque;
++    bool handled = false;
++    if (s->special) {
++        uint64_t v = s->special(s, off, &handled);
++        if (handled) return v;
++    }
++    if (off >= sizeof(s->r)) return 0;
++    uint32_t i = off >> 2;
++    for (int k = 0; s->clear && s->clear[k][1]; k++)
++        if (s->clear[k][0] == (off & ~3)) s->r[i] &= ~s->clear[k][1];
++    uint32_t v = s->r[i];
++    for (int k = 0; s->set && s->set[k][1]; k++)
++        if (s->set[k][0] == (off & ~3)) v |= s->set[k][1];
++    return (v >> ((off & 3) * 8)) & (size == 4 ? 0xFFFFFFFFu : (1u << (size * 8)) - 1);
++}
++
++static void a4regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    A4Regs *s = opaque;
++    if (off >= sizeof(s->r)) return;
++    if (size == 4) { s->r[off >> 2] = val; return; }
++    uint32_t sh = (off & 3) * 8, m = ((1u << (size * 8)) - 1) << sh;
++    s->r[off >> 2] = (s->r[off >> 2] & ~m) | ((val << sh) & m);
++}
++
++static const MemoryRegionOps a4regs_ops = {
++    .read = a4regs_read, .write = a4regs_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static A4Regs *a4regs_new(Object *owner, const char *name, hwaddr base, uint64_t size)
++{
++    A4Regs *s = g_new0(A4Regs, 1);
++    memory_region_init_io(&s->mr, owner, &a4regs_ops, s, name, size);
++    memory_region_add_subregion_overlap(get_system_memory(), base, &s->mr, 1);
++    return s;
++}
++
++/* PMGR: the tick counter, 24 MHz on the virtual clock */
++static uint64_t a4_pmgr_special(A4Regs *s, hwaddr off, bool *handled)
++{
++    if (off == 0x2000 || off == 0x2004) {
++        uint64_t t = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), A4_TICK_HZ,
++                              NANOSECONDS_PER_SECOND);
++        *handled = true;
++        return off == 0x2000 ? (uint32_t)t : (uint32_t)(t >> 32);
++    }
++    return 0;
++}
++
++/* CLCD: +0x00 bit 8 (reset) and RGBOUT +0x08 bit 0 finish at once; CLCD +0x50 bit 1 (stopped) */
++static const uint32_t a4_clcd_clear[][2] = { { 0x00, 0x100 }, { 0, 0 } };
++static const uint32_t a4_clcd_set[][2]   = { { 0x50, 0x2 }, { 0, 0 } };
++static const uint32_t a4_rgbout_clear[][2] = { { 0x08, 0x1 }, { 0, 0 } };
++
++/* ---------------------------------------------------------------- the screen */
++typedef struct A4Display {
++    A4Regs *pipe;
++    QemuConsole *con;
++    int w, h;
++    uint8_t *line;
++} A4Display;
++
++static void a4_display_update(void *opaque)
++{
++    A4Display *d = opaque;
++    uint32_t *r = d->pipe->r;
++    uint32_t fb = r[0x4044 >> 2], stride = r[0x4048 >> 2] & ~0x3Fu, wh = r[0x4060 >> 2];
++    int w = wh >> 16, h = wh & 0xFFFF;
++    if (!fb || !(r[0x404C >> 2] & 1) || w <= 0 || h <= 0 || w > 4096 || h > 4096) {
++        w = A4_SCREEN_W; h = A4_SCREEN_H; fb = 0;
++    }
++    if (!stride) stride = w * 4;
++    if (w != d->w || h != d->h) {
++        d->w = w; d->h = h;
++        qemu_console_resize(d->con, w, h);
++        g_free(d->line);
++        d->line = g_malloc(stride > (uint32_t)w * 4 ? stride : (uint32_t)w * 4);
++    }
++    DisplaySurface *surf = qemu_console_surface(d->con);
++    uint8_t *dst = surface_data(surf);
++    int dstride = surface_stride(surf);
++    for (int y = 0; y < h; y++) {
++        uint32_t *out = (uint32_t *)(dst + y * dstride);
++        if (!fb) { memset(out, 0, w * 4); continue; }
++        cpu_physical_memory_read(fb + (hwaddr)y * stride, d->line, w * 4);
++        for (int x = 0; x < w; x++) out[x] = ldl_le_p(d->line + x * 4) & 0xFFFFFF;
++    }
++    dpy_gfx_update(d->con, 0, 0, w, h);
++}
++
++static void a4_display_invalidate(void *opaque) { }
++
++static const GraphicHwOps a4_display_ops = {
++    .gfx_update = a4_display_update,
++    .invalidate = a4_display_invalidate,
++};
++
++/* ---------------------------------------------------------------- the machine */
++#define TYPE_IPHONE4_MACHINE MACHINE_TYPE_NAME("iPhone4")
++OBJECT_DECLARE_SIMPLE_TYPE(IPhone4MachineState, IPHONE4_MACHINE)
++
++struct IPhone4MachineState {
++    MachineState parent;
++    ARMCPU *cpu;
++    PL192State *vic[4];
++    qemu_irq irq[4][32];
++    hwaddr entry;
++};
++
++static void iphone4_cpu_reset(void *opaque)
++{
++    IPhone4MachineState *s = opaque;
++    CPUState *cs = CPU(s->cpu);
++    cpu_reset(cs);
++    if (s->entry) cpu_set_pc(cs, s->entry);
++}
++
++static void iphone4_init(MachineState *machine)
++{
++    IPhone4MachineState *s = IPHONE4_MACHINE(machine);
++    MemoryRegion *sysmem = get_system_memory();
++
++    Object *cpuobj = object_new(machine->cpu_type);
++    object_property_set_link(cpuobj, "memory", OBJECT(sysmem), &error_abort);
++    object_property_set_bool(cpuobj, "has_el3", false, NULL);
++    object_property_set_bool(cpuobj, "realized", true, &error_fatal);
++    s->cpu = ARM_CPU(cpuobj);
++    object_unref(cpuobj);
++
++    MemoryRegion *ram = g_new(MemoryRegion, 1);
++    memory_region_init_ram(ram, NULL, "iphone4.dram", A4_RAM_SIZE, &error_fatal);
++    memory_region_add_subregion(sysmem, A4_RAM_BASE, ram);
++    MemoryRegion *sram = g_new(MemoryRegion, 1);
++    memory_region_init_ram(sram, NULL, "iphone4.sram", A4_SRAM_SIZE, &error_fatal);
++    memory_region_add_subregion(sysmem, A4_SRAM_BASE, sram);
++
++    /* everything not modelled: reads 0, logged */
++    create_unimplemented_device("a4.periph-low", 0x38000000, 0x08000000);
++    create_unimplemented_device("a4.periph", 0x80000000, 0x40000000);
++
++    /* VIC0..3, each chained to the one before it */
++    for (int v = 0; v < 4; v++) {
++        char name[8];
++        snprintf(name, sizeof(name), "vic%d", v);
++        DeviceState *dev = v == 0
++            ? pl192_manual_init(g_strdup(name), qdev_get_gpio_in(DEVICE(s->cpu), ARM_CPU_IRQ),
++                                qdev_get_gpio_in(DEVICE(s->cpu), ARM_CPU_FIQ), NULL)
++            : pl192_manual_init(g_strdup(name), NULL);
++        s->vic[v] = PL192(dev);
++        memory_region_add_subregion_overlap(sysmem, A4_VIC_BASE + v * 0x10000, &s->vic[v]->iomem, 1);
++        for (int i = 0; i < 32; i++) s->irq[v][i] = qdev_get_gpio_in(dev, i);
++        if (v) s->vic[v]->daisy = s->vic[v - 1];
++    }
++
++    /* UART0 on the first serial port, the others on the next ones (or none) */
++    for (int u = 0; u < 7; u++) {
++        int irq = A4_UART_IRQ + u;
++        exynos4210_uart_create(A4_UART_BASE + u * 0x100000, 256, u, serial_hd(u),
++                               s->irq[irq / 32][irq % 32]);
++    }
++
++    A4Regs *pmgr = a4regs_new(OBJECT(machine), "a4.pmgr", A4_PMGR_BASE, 0x100000);
++    pmgr->special = a4_pmgr_special;
++    A4Regs *clcd = a4regs_new(OBJECT(machine), "a4.clcd", A4_CLCD_BASE, 0x10000);
++    clcd->clear = a4_clcd_clear; clcd->set = a4_clcd_set;
++    A4Regs *rgb = a4regs_new(OBJECT(machine), "a4.rgbout", A4_RGBOUT_BASE, 0x10000);
++    rgb->clear = a4_rgbout_clear;
++    A4Regs *chipid = a4regs_new(OBJECT(machine), "a4.chipid", 0xBF500000, 0x1000);
++
++    A4Display *d = g_new0(A4Display, 1);
++    d->pipe = a4regs_new(OBJECT(machine), "a4.display-pipe0", A4_DPIPE_BASE, 0x10000);
++    d->con = graphic_console_init(NULL, 0, &a4_display_ops, d);
++    d->w = A4_SCREEN_W; d->h = A4_SCREEN_H;
++    d->line = g_malloc(A4_SCREEN_W * 4);
++    qemu_console_resize(d->con, d->w, d->h);
++
++    if (machine->kernel_filename) {
++        hwaddr at = A4_RAM_BASE + A4_KERNEL_OFF;
++        int n = load_image_targphys(machine->kernel_filename, at, A4_RAM_SIZE - A4_KERNEL_OFF);
++        if (n < 0) {
++            error_report("iPhone4: could not load %s", machine->kernel_filename);
++            exit(1);
++        }
++        s->entry = at;
++    }
++    qemu_register_reset(iphone4_cpu_reset, s);
++}
++
++static void iphone4_class_init(ObjectClass *oc, void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++    mc->desc = "iPhone 4 (Apple A4), bare metal";
++    mc->init = iphone4_init;
++    mc->max_cpus = 1;
++    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a8");
++    mc->default_ram_size = A4_RAM_SIZE;
++}
++
++static const TypeInfo iphone4_info = {
++    .name = TYPE_IPHONE4_MACHINE,
++    .parent = TYPE_MACHINE,
++    .instance_size = sizeof(IPhone4MachineState),
++    .class_init = iphone4_class_init,
++};
++
++static void iphone4_types(void) { type_register_static(&iphone4_info); }
++type_init(iphone4_types)
 diff --git a/hw/arm/ipod_touch.c b/hw/arm/ipod_touch.c
 index cbfe127c0b..8dafdfe40d 100644
 --- a/hw/arm/ipod_touch.c
@@ -318,6 +599,17 @@ index 0de5a7bf5c..e59a7a5ce7 100644
  
      return dev;
  }
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index b03bd7d42a..f181773475 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -59,5 +59,6 @@ arm_ss.add(when: 'CONFIG_ARM_SMMUV3', if_true: files('smmu-common.c', 'smmuv3.c'
+ arm_ss.add(when: 'CONFIG_FSL_IMX6UL', if_true: files('fsl-imx6ul.c', 'mcimx6ul-evk.c'))
+ arm_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_soc.c'))
+ arm_ss.add(when: 'CONFIG_IPOD_TOUCH', if_true: files('ipod_touch.c', 'ipod_touch_spi.c', 'ipod_touch_sysic.c', 'ipod_touch_aes.c', 'ipod_touch_sha1.c', 'ipod_touch_usb_otg.c', 'ipod_touch_8900_engine.c', 'ipod_touch_nand.c', 'ipod_touch_nand_ecc.c', 'ipod_touch_pcf50633_pmu.c', 'ipod_touch_adm.c', 'ipod_touch_chipid.c', 'ipod_touch_tvout.c', 'ipod_touch_lcd_panel.c', 'ipod_touch_multitouch.c', 'ipod_touch_lcd.c', 'ipod_touch_lis302dl.c', 'ipod_touch_aes.c', 'ipod_touch_sha1.c', 'ipod_touch_timer.c', 'ipod_touch_clock.c', 'ipod_touch_gpio.c', 'ipod_touch_sdio.c'))
++arm_ss.add(when: 'CONFIG_IPOD_TOUCH', if_true: files('iphone4.c'))
+ 
+ hw_arch += {'arm': arm_ss}
 diff --git a/include/hw/arm/ipod_touch.h b/include/hw/arm/ipod_touch.h
 index 21e0969c40..229ad857b3 100644
 --- a/include/hw/arm/ipod_touch.h
