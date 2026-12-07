@@ -454,6 +454,14 @@
        (:j ,call :record)
        (:j ,jmp :def)
        (:label :after)
+       ;; a dark menu bar (+#x838 its brush; 0: Windows draws it): the undocumented UAH messages Windows sends a
+       ;; themed window to draw its bar and each item, and the line it draws under the bar after a frame
+       #x48 #x83 #xBB #x38 #x08 #x00 #x00 #x00 (:j ,je :after2)   ; cmp qword [rbx+0x838],0
+       #x81 #xFA #x91 #x00 #x00 #x00 (:j ,je :uahbar)     ; WM_UAHDRAWMENU
+       #x81 #xFA #x92 #x00 #x00 #x00 (:j ,je :uahitem)    ; WM_UAHDRAWMENUITEM
+       #x81 #xFA #x85 #x00 #x00 #x00 (:j ,je :ncline)     ; WM_NCPAINT
+       #x81 #xFA #x86 #x00 #x00 #x00 (:j ,je :ncline)     ; WM_NCACTIVATE
+       (:label :after2)
        #x48 #x3B #x4B #x10 (:j ,jne :ctl?)   ; cmp rcx,[rbx+0x10]: not the main window
        #x83 #xFA #x14 (:j ,je :one)          ; WM_ERASEBKGND
        #x83 #xFA #x0F (:j ,je :paint)        ; WM_PAINT
@@ -488,6 +496,98 @@
        #xFF #x53 #x18                        ; call DefWindowProcW
        (:label :ret)
        #x48 #x83 #xC4 #x30 #x5B #xC3         ; add rsp,0x30; pop rbx; ret
+       ;; WM_UAHDRAWMENU: lParam a UAHMENU (hmenu, hdc); the bar's rectangle filled
+       (:label :uahbar)
+       (:j ,call :barinfo)
+       #x48 #x8B #x44 #x24 #x58              ; mov rax,[rsp+0x58]   the UAHMENU
+       #x48 #x8B #x48 #x08                   ; mov rcx,[rax+8]      its DC
+       #x48 #x8D #x93 #xC0 #x08 #x00 #x00    ; lea rdx,[rbx+0x8C0]  the bar, in window coordinates
+       #x4C #x8B #x83 #x38 #x08 #x00 #x00    ; mov r8,[rbx+0x838]
+       #xFF #x93 #x10 #x08 #x00 #x00         ; call FillRect
+       (:j ,jmp :one)
+       ;; WM_UAHDRAWMENUITEM: lParam a DRAWITEMSTRUCT (state +16, DC +32, rect +40), then the UAHMENU (+64 the
+       ;; menu) and the item's position (+88): its background (hot or pressed: lighter), its text
+       (:label :uahitem)
+       #x48 #x8B #x44 #x24 #x58              ; mov rax,[rsp+0x58]
+       #x48 #x8B #x48 #x40                   ; mov rcx,[rax+64]     the menu
+       #x8B #x50 #x58                        ; mov edx,[rax+88]     the position
+       #x4C #x8D #x83 #x00 #x09 #x00 #x00    ; lea r8,[rbx+0x900]   the text
+       #x41 #xB9 #xFF #x00 #x00 #x00         ; mov r9d,255
+       #x48 #xC7 #x44 #x24 #x20 #x00 #x04 #x00 #x00   ; mov qword [rsp+0x20],MF_BYPOSITION
+       #xFF #x93 #x18 #x08 #x00 #x00         ; call GetMenuStringW
+       #x48 #x8B #x44 #x24 #x58              ; mov rax,[rsp+0x58]
+       #x4C #x8B #x83 #x38 #x08 #x00 #x00    ; mov r8,[rbx+0x838]   the bar's brush
+       #xF7 #x40 #x10 #x41 #x00 #x00 #x00 (:j ,je :itembg)   ; test [rax+16],ODS_HOTLIGHT|ODS_SELECTED
+       #x4C #x8B #x83 #x40 #x08 #x00 #x00    ; mov r8,[rbx+0x840]   the hot brush
+       (:label :itembg)
+       #x48 #x8B #x48 #x20                   ; mov rcx,[rax+32]
+       #x48 #x8D #x50 #x28                   ; lea rdx,[rax+40]
+       #xFF #x93 #x10 #x08 #x00 #x00         ; call FillRect
+       #x48 #x8B #x44 #x24 #x58 #x48 #x8B #x48 #x20   ; rcx = the DC
+       #x48 #x8B #x93 #x48 #x08 #x00 #x00    ; mov rdx,[rbx+0x848]  the menu font
+       #xFF #x93 #x30 #x08 #x00 #x00         ; call SelectObject
+       #x48 #x8B #x44 #x24 #x58 #x48 #x8B #x48 #x20
+       #xBA #x01 #x00 #x00 #x00              ; mov edx,TRANSPARENT
+       #xFF #x93 #x20 #x08 #x00 #x00         ; call SetBkMode
+       #x48 #x8B #x44 #x24 #x58 #x48 #x8B #x48 #x20
+       #x8B #x93 #x50 #x08 #x00 #x00         ; mov edx,[rbx+0x850]  the text's colour
+       #xF7 #x40 #x10 #x06 #x00 #x00 #x00 (:j ,je :itemtc)   ; ODS_GRAYED|ODS_DISABLED?
+       #x8B #x93 #x54 #x08 #x00 #x00         ; mov edx,[rbx+0x854]  the disabled colour
+       (:label :itemtc)
+       #xFF #x53 #x20                        ; call SetTextColor
+       #x48 #x8B #x44 #x24 #x58 #x48 #x8B #x48 #x20
+       #x48 #x8D #x93 #x00 #x09 #x00 #x00    ; lea rdx,[rbx+0x900]
+       #x41 #xB8 #xFF #xFF #xFF #xFF         ; mov r8d,-1
+       #x4C #x8D #x48 #x28                   ; lea r9,[rax+40]
+       #x48 #xC7 #x44 #x24 #x20 #x25 #x00 #x00 #x00   ; DT_CENTER|DT_VCENTER|DT_SINGLELINE
+       #xF7 #x40 #x10 #x00 #x01 #x00 #x00 (:j ,je :itemdt)   ; ODS_NOACCEL: no underlines
+       #x81 #x4C #x24 #x20 #x00 #x00 #x10 #x00   ; or dword [rsp+0x20],DT_HIDEPREFIX
+       (:label :itemdt)
+       #xFF #x93 #x28 #x08 #x00 #x00         ; call DrawTextW
+       (:j ,jmp :one)
+       ;; WM_NCPAINT, WM_NCACTIVATE: Windows' frame, then the light line it leaves under the bar painted over
+       (:label :ncline)
+       #x48 #x8B #x4C #x24 #x40 #x8B #x54 #x24 #x48 #x4C #x8B #x44 #x24 #x50 #x4C #x8B #x4C #x24 #x58
+       #xFF #x53 #x18                        ; call DefWindowProcW
+       #x48 #x89 #x44 #x24 #x28              ; mov [rsp+0x28],rax   its answer
+       (:j ,call :barinfo)
+       #x85 #xC0 (:j ,je :ncdone)            ; no bar
+       #x8B #x83 #xCC #x08 #x00 #x00         ; mov eax,[rbx+0x8CC]  the bar's bottom
+       #x89 #x83 #xC4 #x08 #x00 #x00         ; mov [rbx+0x8C4],eax  as the line's top
+       #xFF #x83 #xCC #x08 #x00 #x00         ; inc dword [rbx+0x8CC]
+       #x48 #x8B #x4C #x24 #x40              ; mov rcx,[rsp+0x40]
+       #xFF #x93 #x58 #x08 #x00 #x00         ; call GetWindowDC
+       #x48 #x89 #x44 #x24 #x20              ; mov [rsp+0x20],rax
+       #x48 #x89 #xC1                        ; mov rcx,rax
+       #x48 #x8D #x93 #xC0 #x08 #x00 #x00    ; lea rdx,[rbx+0x8C0]
+       #x4C #x8B #x83 #x38 #x08 #x00 #x00    ; mov r8,[rbx+0x838]
+       #xFF #x93 #x10 #x08 #x00 #x00         ; call FillRect
+       #x48 #x8B #x4C #x24 #x40              ; mov rcx,[rsp+0x40]
+       #x48 #x8B #x54 #x24 #x20              ; mov rdx,[rsp+0x20]
+       #xFF #x93 #x60 #x08 #x00 #x00         ; call ReleaseDC
+       (:label :ncdone)
+       #x48 #x8B #x44 #x24 #x28 (:j ,jmp :ret)
+       ;; the bar's rectangle in window coordinates at +#x8C0 (GetMenuBarInfo less GetWindowRect); eax 0 if no bar.
+       ;; Called with the frame above it: the window is at [rsp+0x48] here.
+       (:label :barinfo)
+       #x48 #x83 #xEC #x28                   ; sub rsp,0x28
+       #xC7 #x83 #x80 #x08 #x00 #x00 #x30 #x00 #x00 #x00   ; mov dword [rbx+0x880],48  cbSize
+       #x48 #x8B #x4C #x24 #x70              ; mov rcx,[rsp+0x70]   the window (0x40 + 8 + 0x28)
+       #xBA #xFD #xFF #xFF #xFF              ; mov edx,OBJID_MENU
+       #x45 #x31 #xC0                        ; xor r8d,r8d
+       #x4C #x8D #x8B #x80 #x08 #x00 #x00    ; lea r9,[rbx+0x880]
+       #xFF #x93 #x00 #x08 #x00 #x00         ; call GetMenuBarInfo
+       #x85 #xC0 (:j ,je :bidone)
+       #x48 #x8B #x4C #x24 #x70              ; mov rcx,[rsp+0x70]
+       #x48 #x8D #x93 #xB0 #x08 #x00 #x00    ; lea rdx,[rbx+0x8B0]
+       #xFF #x93 #x08 #x08 #x00 #x00         ; call GetWindowRect
+       #x8B #x83 #x84 #x08 #x00 #x00 #x2B #x83 #xB0 #x08 #x00 #x00 #x89 #x83 #xC0 #x08 #x00 #x00   ; left
+       #x8B #x83 #x88 #x08 #x00 #x00 #x2B #x83 #xB4 #x08 #x00 #x00 #x89 #x83 #xC4 #x08 #x00 #x00   ; top
+       #x8B #x83 #x8C #x08 #x00 #x00 #x2B #x83 #xB0 #x08 #x00 #x00 #x89 #x83 #xC8 #x08 #x00 #x00   ; right
+       #x8B #x83 #x90 #x08 #x00 #x00 #x2B #x83 #xB4 #x08 #x00 #x00 #x89 #x83 #xCC #x08 #x00 #x00   ; bottom
+       #xB8 #x01 #x00 #x00 #x00              ; mov eax,1
+       (:label :bidone)
+       #x48 #x83 #xC4 #x28 #xC3              ; add rsp,0x28; ret
        (:label :record)                      ; append [rbx+0x150..0x168] to the ring, under its lock
        #x48 #x83 #xEC #x28                   ; sub rsp,0x28
        #x48 #x8D #x8B #x00 #x01 #x00 #x00    ; lea rcx,[rbx+0x100]
@@ -531,6 +631,13 @@
     (poke64 (+ page #x28) *set-bk-color*)
     (poke64 (+ page #x30) *set-cursor*)
     (poke64 (+ page #x38) *validate-rect*)
+    ;; the dark menu bar's calls (+#x800); its brushes, font and colours are THEME-MENU-BAR's
+    (loop for (dll name) in '(("user32.dll" "GetMenuBarInfo") ("user32.dll" "GetWindowRect") ("user32.dll" "FillRect")
+                              ("user32.dll" "GetMenuStringW") ("gdi32.dll" "SetBkMode") ("user32.dll" "DrawTextW")
+                              ("gdi32.dll" "SelectObject") (nil nil) (nil nil) (nil nil) (nil nil)
+                              ("user32.dll" "GetWindowDC") ("user32.dll" "ReleaseDC"))
+          for slot from #x800 by 8
+          when dll do (poke64 (+ page slot) (modus-int::w32-proc dll name)))
     (dolist (msg *recorded*)
       (let ((a (+ page #x60 (floor msg 8))))
         (poke8 a (logior (peek8 a) (ash 1 (mod msg 8))))))
@@ -3899,9 +4006,51 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
        (zerop (peek32 (cell 8)))))
 
 (defun theme-frame (hwnd)
-  (poke32 (cell 10) (if (dark-p) 1 0))
-  (c *dwm-set-attribute* hwnd 20 (cell 10) 4)
+  (let ((dark (dark-p)))
+    (poke32 (cell 10) (if dark 1 0))
+    (c *dwm-set-attribute* hwnd 20 (cell 10) 4)
+    (when (and (= hwnd *hwnd*) (plusp *page*)) (theme-menu-bar dark)))
   0)
+
+;;; THE MENU BAR, AS THE TITLE BAR.  Windows darkens a title bar it is asked to (DWMWA_USE_IMMERSIVE_DARK_MODE) and a
+;;; process's popup menus once it prefers dark (uxtheme's SetPreferredAppMode, ordinal 135, then FlushMenuThemes, 136
+;;; -- unnamed, there since 1809), but never a menu bar: the window procedure draws it (WM_UAHDRAWMENU and
+;;; WM_UAHDRAWMENUITEM, as Notepad++ and others do) when its page holds a brush at +#x838.  The colours are dark
+;;; mode's title bar's (#202020), a hot item's #353535, text white, disabled #6D6D6D.
+
+(defvar *menu-dark* nil "(bar-brush hot-brush font), made once.")
+(defvar *uxtheme-mode* nil "(SetPreferredAppMode FlushMenuThemes), or :none.")
+
+(defun uxtheme-mode-procs ()
+  (or *uxtheme-mode*
+      (setf *uxtheme-mode*
+            (let* ((lib (modus-int::w32-call* :ptr "kernel32.dll!LoadLibraryW" "uxtheme.dll"))
+                   (set (if (zerop lib) 0 (modus-int::w32-call* :ptr "kernel32.dll!GetProcAddress" lib 135)))
+                   (flush (if (zerop lib) 0 (modus-int::w32-call* :ptr "kernel32.dll!GetProcAddress" lib 136))))
+              (if (or (zerop set) (zerop flush)) :none (list set flush))))))
+
+(defun theme-menu-bar (dark)
+  (unless (or (not dark) *menu-dark*)
+    (let ((ncm (modus-int::w32-alloc 512)))
+      (zero ncm 512)
+      (poke32 ncm 504)                                                ; NONCLIENTMETRICSW, with iPaddedBorderWidth
+      (modus-int::w32-call* :bool "user32.dll!SystemParametersInfoW" #x29 504 ncm 0)   ; SPI_GETNONCLIENTMETRICS
+      (setf *menu-dark* (list (c *create-brush* #x202020) (c *create-brush* #x353535)
+                              (modus-int::w32-call* :ptr "gdi32.dll!CreateFontIndirectW" (+ ncm 224))))  ; lfMenuFont
+      (modus-int::w32-free ncm 512)))
+  (let ((procs (uxtheme-mode-procs)))
+    (when (consp procs)
+      (c (first procs) (if dark 2 3))                                 ; ForceDark / ForceLight
+      (c (second procs))))
+  (if dark
+      (destructuring-bind (bar hot font) *menu-dark*
+        (poke64 (+ *page* #x840) hot)
+        (poke64 (+ *page* #x848) font)
+        (poke32 (+ *page* #x850) #xFFFFFF)
+        (poke32 (+ *page* #x854) #x6D6D6D)
+        (poke64 (+ *page* #x838) bar))
+      (poke64 (+ *page* #x838) 0))
+  (u *draw-menu-bar* *hwnd*))
 
 (defun clipboard-open ()
   "Open the clipboard, owned by a window of ours (with no owner, EmptyClipboard leaves it ownerless and
