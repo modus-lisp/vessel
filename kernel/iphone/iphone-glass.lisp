@@ -313,6 +313,9 @@
   (let ((n (modus-int::%jit-eager-all)))
     (modus-int::write-string-serial "glass: translated ") (modus-int::print-dec n)
     (modus-int::write-string-serial " modules") (modus-int::write-char-serial 10)))
+;; A lean payload (the Palm's) is not translated whole: its heap cannot hold every module's
+;; bytecode and translation at once.  The warm-up below translates what the desk runs, on first
+;; call; a saved core keeps that native and drops its bytecode (the freeze's NARM-PRUNE).
 
 (defun desk-warm-up ()
   "The desk made (once: its fonts are parsed then), its root menu opened, every application
@@ -338,3 +341,8 @@
 (handler-case (progn (desk-warm-up)
                      (modus-int::write-string-serial "glass: warmed up") (modus-int::write-char-serial 10))
   (error (c) (modus-int::write-string-serial "glass: warm-up: ") (princ c) (modus-int::write-char-serial 10)))
+
+;; A LEAN payload's saved core (the Palm's: no serial line on the device to type (DESK) at)
+;; comes up as the desk with the Station Clock open; Ctrl-] on a console leaves it for the REPL.
+(when *lean*
+  (setq modus-int::*core-restart-hook* (lambda () (desk "Station Clock"))))
