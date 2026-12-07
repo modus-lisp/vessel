@@ -19,6 +19,9 @@
    universal time (the harness's loader writes it), +#x10000 the synchronisation arena.")
 (defconstant +ip-uart+ #x0E400000 "VA of UART0, PA #x82500000 (UTRSTAT +#x10, URXH +#x24).")
 (defconstant +ip-ram-pa+ #x40000000 "The RAM's base: a DMA address is VA + this.")
+(defconstant +ip-touch-spi+  #x0E700000 "VA of SPI1, the touch screen's under qemu-ios, PA #x82100000.")
+(defconstant +ip-touch-intc+ #x0E800000
+  "VA of the touch screen's interrupt status under qemu-ios (3G-style: +#xA0 + 4 x group), PA #xBFA00000.")
 
 ;; For code outside this package, or loaded at run time (glass.wm's desk, the USB driver): a
 ;; constant does not reach either -- it is the compiler's, inlined here.

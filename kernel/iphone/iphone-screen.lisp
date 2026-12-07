@@ -16,6 +16,8 @@
    universal time (the harness's loader writes it), +#x10000 the synchronisation arena.")
 (defconstant +ip-uart+ #x0E200000 "VA of UART0, PA #x3CC00000 (UTRSTAT +#x10, URXH +#x24).")
 (defconstant +ip-ram-pa+ #x08000000 "The RAM's base: a DMA address is VA + this.")
+(defconstant +ip-touch-spi+  #x0E300000 "VA of SPI2, the touch screen's, PA #x3D200000.")
+(defconstant +ip-touch-intc+ #x0E400000 "VA of the system interrupt controller, PA #x39A00000.")
 
 ;; For code outside this package, or loaded at run time (glass.wm's desk, the USB driver): a
 ;; constant does not reach either -- it is the compiler's, inlined here.

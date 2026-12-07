@@ -1,9 +1,9 @@
 diff --git a/hw/arm/iphone4.c b/hw/arm/iphone4.c
 new file mode 100644
-index 0000000000..e40a94ddac
+index 0000000000..f0ea93728c
 --- /dev/null
 +++ b/hw/arm/iphone4.c
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,315 @@
 +/*
 + * iPhone 4 (Apple A4, S5L8930X): a bare-metal machine for code that owns the SoC.
 + *
@@ -19,6 +19,10 @@ index 0000000000..e40a94ddac
 + *   0x89200000  CLCD, 0x89600000 RGBOUT: register files whose busy bits read clear
 + *   0x86100000  USB OTG (Synopsys, the 3G's model and its built-in CDC-ECM host: -nic
 + *               user,model=usb-ecm,...), interrupt 0xE; 0x86000000 its PHY
++ *   0x82100000  SPI1 with the touch screen: the 3G's Zephyr model and SPI controller, its
++ *               frame-ready bit in a 3G-style GPIO interrupt block at 0xBFA00000 (group 4 bit 27)
++ *               -- this machine's convention; the A4's real touch wiring is not modelled.
++ *               QEMU's absolute pointer drives it, as on the iPod touch.
 + * Anything else in the peripheral space reads 0 and is logged (-d unimp).
 + */
 +#include "qemu/osdep.h"
@@ -34,6 +38,9 @@ index 0000000000..e40a94ddac
 +#include "hw/arm/boot.h"
 +#include "hw/arm/exynos4210.h"
 +#include "hw/arm/ipod_touch_usb_otg.h"
++#include "hw/arm/ipod_touch_spi.h"
++#include "hw/arm/ipod_touch_sysic.h"
++#include "hw/arm/ipod_touch_multitouch.h"
 +#include "hw/intc/pl192.h"
 +#include "hw/misc/unimp.h"
 +#include "sysemu/sysemu.h"
@@ -184,6 +191,20 @@ index 0000000000..e40a94ddac
 +    hwaddr entry;
 +};
 +
++static void iphone4_touch_event(void *opaque, int x, int y, int z, int buttons)
++{
++    IPodTouchMultitouchState *mt = opaque;
++    mt->prev_touch_x = mt->touch_x;
++    mt->prev_touch_y = mt->touch_y;
++    mt->touch_x = x / 32768.0;
++    mt->touch_y = 1 - y / 32768.0;
++    if (buttons && !mt->touch_down) {
++        ipod_touch_multitouch_on_touch(mt);
++    } else if (!buttons && mt->touch_down) {
++        ipod_touch_multitouch_on_release(mt);
++    }
++}
++
 +static void iphone4_cpu_reset(void *opaque)
 +{
 +    IPhone4MachineState *s = opaque;
@@ -256,6 +277,16 @@ index 0000000000..e40a94ddac
 +    DeviceState *otg = ipod_touch_init_usb_otg(s->irq[0][0xE], a4_usb_hwcfg);
 +    memory_region_add_subregion_overlap(sysmem, 0x86100000, &S5L8900USBOTG(otg)->iomem, 1);
 +    a4regs_new(OBJECT(machine), "a4.usb-phy", 0x86000000, 0x1000);
++
++    /* the touch screen */
++    DeviceState *sysic = qdev_new("ipodtouch.sysic");
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(sysic), &error_fatal);
++    memory_region_add_subregion_overlap(sysmem, 0xBFA00000, &IPOD_TOUCH_SYSIC(sysic)->iomem, 1);
++    set_spi_base(2);                       /* the model's index for "the one with the touch screen" */
++    DeviceState *spi = sysbus_create_simple("s5l8900spi", 0x82100000, NULL);
++    IPodTouchMultitouchState *mt = S5L8900SPI(spi)->mt;
++    mt->sysic = IPOD_TOUCH_SYSIC(sysic);
++    qemu_add_mouse_event_handler(iphone4_touch_event, mt, 1, "iPhone 4 touch screen");
 +
 +    if (machine->kernel_filename) {
 +        hwaddr at = A4_RAM_BASE + A4_KERNEL_OFF;

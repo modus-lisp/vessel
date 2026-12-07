@@ -204,6 +204,8 @@
     (desk-warm-up)
     (setq *rewarmed* t))
   (unless *wm* (desk-make))
+  ;; the screen on (the 4's display pipe is off out of reset; the 3G's window is re-aimed)
+  (modus-int::iphone-lcd-init 0)
   ;; the board's own desk stops drawing the REPL's output over the screen
   (setf (modus-int::mem-ref +scratch+ :u16) 0)
   (glass.wm:wm-redraw *wm*)
@@ -251,6 +253,7 @@
       (desk-warm-up)
       (setq *rewarmed* t))
     (unless *wm* (desk-make))
+    (modus-int::iphone-lcd-init 0)
     (setf (modus-int::mem-ref +scratch+ :u16) 0)
     (glass.wm:wm-redraw *wm*)
     (desk-turn)

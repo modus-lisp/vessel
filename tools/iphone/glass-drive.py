@@ -16,6 +16,7 @@ a = ap.parse_args()
 shutil.rmtree(a.out, ignore_errors=True); os.makedirs(a.out)
 mon = f'{a.out}/mon.sock'
 ut = calendar.timegm(time.gmtime()) + 2208988800
+SW, SH = (640, 960) if a.machine == 'iphone4' else (320, 480)   # the screen, touch coordinates' frame
 cmd = [f'{D}/qemu-ios/build/qemu-system-arm']
 if a.shift: cmd += ['-icount', f'shift={a.shift},align=on']
 if a.nic: cmd += ['-nic', a.nic]
@@ -42,8 +43,8 @@ def qmp_events(evs):
     try: q.recv(65536)
     except BlockingIOError: pass
 def tpos(x, y):
-    qmp_events([{"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / 320)}},
-                {"type": "abs", "data": {"axis": "y", "value": int(y * 32767 / 480)}}])
+    qmp_events([{"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / SW)}},
+                {"type": "abs", "data": {"axis": "y", "value": int(y * 32767 / SH)}}])
 def tbtn(down): qmp_events([{"type": "btn", "data": {"down": down, "button": "left"}}])
 t0 = time.time(); n = 0; px, py, mask = 160, 240, 0
 def hmp(c):
