@@ -15,7 +15,7 @@
 ;;;;     kernel prologue zeroes both (Device RAM survives a reset).
 ;;;;   - With one thread a lock is a flag: lock and unlock are stores.
 ;;;;   - A wait with a timeout waits; a wait with NONE fails loudly -- nothing
-;;;;     could ever signal it.  Signal and wake have nobody to wake.
+;;;;     could ever signal it.  Signal, broadcast and wake have nobody to wake.
 ;;;;   - Making a thread fails loudly.
 ;;;;   - Time is approximate: a busy-wait millisecond and a call-counting
 ;;;;     monotonic clock, enough for the shim's timeout loops to terminate.
@@ -100,6 +100,13 @@
               nothing could ever wake it")))
 (declaim (overridable %cond-bump))
 (defun %cond-bump (cv) (declare (ignore cv)) 0)
+;; CONDITION-NOTIFY / -BROADCAST's: nobody to wake (bare-threads.lisp's replace these).  Without
+;; them a library that broadcasts as it hands data over -- conch's channels do, on every packet --
+;; died with UNDEFINED-FUNCTION on a bare image with no threads (the T420's x64 desk).
+(declaim (overridable %cond-signal))
+(defun %cond-signal (cv) (declare (ignore cv)) 0)
+(declaim (overridable %cond-broadcast))
+(defun %cond-broadcast (cv) (declare (ignore cv)) 0)
 (declaim (overridable %futex-wake))
 (defun %futex-wake (addr n) (declare (ignore addr n)) 0)
 

@@ -126,6 +126,12 @@
     ;; the date: SNTP with an address, the CMOS clock without (t420.lisp)
     (t4-set-clock (and (integerp (first ip)) (plusp (first ip))))
     (%t4-phase "clock"))
+  ;; this boot's randomness (t420-entropy.lisp: the disk's seed and timing jitter; no RDRAND
+  ;; on a Sandy Bridge), before anything asks natrium for a key
+  (when (fboundp 't4-entropy-boot)
+    (handler-case (t4-entropy-boot)
+      (error (e) (t4-log "entropy: ~A" e))))
+  (%t4-phase "entropy")
   (unless (%t4-screen-up max-w max-h)
     (return-from kiln-t420-main :no-vbe))
   (%t4-phase "screen")

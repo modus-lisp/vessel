@@ -450,7 +450,8 @@
 ;;; zero --with=conch puts it in the desk); the board's key and host-key checks are
 ;;; kiln-zero-ssh's.  Without a pty the remote shell prompts and echoes nothing, so the terminal
 ;;; shows what you typed itself.  conch reads block, so a core-0 thread reads the session and
-;;; hands text to the window, which takes it each frame.
+;;; hands text to the window, which takes it each frame -- or, with no threads, the window pumps
+;;; the session itself each frame (%KILN-SSH-READER).
 (defvar *kiln-terminal-takeover* nil
   "Bound while a Terminal evaluates: a function of (conn chan host) that turns it into a session.")
 (defvar *kiln-terminal-pty* nil
@@ -462,6 +463,46 @@
     (unless (and sym (fboundp sym))
       (error "no SSH client in this desk (kiln zero --with=conch installs conch)"))
     (symbol-function sym)))
+
+(defun %kiln-ssh-poll-fn ()
+  "The SSH transport's look for waiting bytes that does not block (kiln-zero-ssh:SSH-POLL), or NIL."
+  (let* ((zs (or (find-package "KILN-IOS-SSH") (find-package "KILN-ZERO-SSH")))
+         (s (and zs (find-symbol "SSH-POLL" zs))))
+    (and s (fboundp s) (symbol-function s))))
+
+(defun %kiln-ssh-reader (chan box convert)
+  "Read the session on CHAN into BOX: each piece, through CONVERT, pushed onto its CAR, and :EOF
+   when the session ends.  On a thread where the image can start one (it reads block); NIL then.
+   An image with no threads (the T420's bare x64) cannot, so the answer is a PUMP for the window
+   to call each frame: it reads only while the transport says bytes are waiting (SSH-POLL), so
+   the desk goes on between packets."
+  (flet ((done-p () (or (funcall (%kiln-c "CHAN-EOF") chan) (funcall (%kiln-c "CHAN-CLOSED") chan)))
+         (take () (let ((n (funcall (%kiln-c "CHAN-AVAIL") chan)))
+                    (when (plusp n)
+                      (push (funcall convert (funcall (%kiln-c "CHAN-READ-EXACT") chan n)) (car box))))))
+    (handler-case
+        ;; ON CORE 0, the default for a thread nothing pinned: the inbox is the desk's (main's)
+        ;; object, and a thread on cores 1..3 may not store into it
+        (progn (sb-thread:make-thread
+                (lambda ()
+                  (handler-case (loop (when (done-p) (return))
+                                      (funcall (%kiln-c "CHAN-PUMP") chan)
+                                      (take))
+                    (error () nil))
+                  (push :eof (car box)))
+                :name "ssh reader")
+               nil)
+      (error (no-thread)
+        (let ((poll (or (%kiln-ssh-poll-fn) (error no-thread))) (over nil))
+          (lambda ()
+            (unless over
+              (handler-case
+                  ;; a few packets a frame at most: a flood of output must not stop the desk
+                  (loop repeat 32
+                        do (cond ((done-p) (setq over t) (push :eof (car box)) (return))
+                                 ((funcall poll) (funcall (%kiln-c "CHAN-PUMP") chan) (take))
+                                 (t (return))))
+                (error () (setq over t) (push :eof (car box)))))))))))
 
 (defun %kiln-ssh-shell (conn chan)
   "Ask for a shell on CHAN (the request carries no argument, which conch's CHAN-REQUEST-1 adds)."
@@ -633,7 +674,7 @@
         (ctrl nil) (super nil)
         ;; an SSH session in this window: (conn chan host), its reader's inbox (strings, newest
         ;; first, :EOF at the end), and the unfinished last line of what it printed
-        (remote nil) (inbox (list nil)) (partial "")
+        (remote nil) (inbox (list nil)) (partial "") (pump nil)
         (font (or *kiln-mono-font* (glass:default-font))) (size 14) (lh 18) (margin 8)
         (ink #xe8e8e8) (dim #x9aa0a6) (paper #x16181c) (caret #xe0a800))
     (labels ((add (l) (setf lines (append lines (list l)))
@@ -642,24 +683,9 @@
              (take-over (conn chan host)
                (setf remote (list conn chan host) inbox (list nil) partial "")
                (add (format nil "[connected to ~A -- ~~. on a line of its own ends it]" host))
-               (let ((box inbox) (c chan))
-                 ;; ON CORE 0, the default for a thread nothing pinned: the inbox is the desk's
-                 ;; (main's) object, and a thread on cores 1..3 may not store into it
-                 (sb-thread:make-thread
-                  (lambda ()
-                    (handler-case
-                        (loop
-                          (when (or (funcall (%kiln-c "CHAN-EOF") c) (funcall (%kiln-c "CHAN-CLOSED") c))
-                            (return))
-                          (funcall (%kiln-c "CHAN-PUMP") c)
-                          (let ((n (funcall (%kiln-c "CHAN-AVAIL") c)))
-                            (when (plusp n)
-                              (let ((b (funcall (%kiln-c "CHAN-READ-EXACT") c n)))
-                                (push (map 'string #'code-char b) (car box))))))
-                      (error () nil))
-                    (push :eof (car box)))
-                  :name "ssh reader")))
+               (setf pump (%kiln-ssh-reader chan inbox (lambda (b) (map 'string #'code-char b)))))
              (take-remote ()
+               (when pump (funcall pump))
                ;; what the reader brought, oldest first, into lines
                (let ((got (nreverse (shiftf (car inbox) nil))))
                  (dolist (x got)

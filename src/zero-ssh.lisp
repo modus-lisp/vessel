@@ -21,7 +21,7 @@
 
 (defpackage #:kiln-zero-ssh
   (:use #:cl)
-  (:export #:ssh-install #:ssh-run #:ssh-pubkey #:net-up #:*ssh-identity*))
+  (:export #:ssh-install #:ssh-run #:ssh-pubkey #:ssh-poll #:net-up #:*ssh-identity*))
 (in-package #:kiln-zero-ssh)
 
 (defvar *ssh-identity* nil "(SECRET-32 PUBLIC-32), made on first use.")
@@ -36,7 +36,7 @@
 (defun %on-usb (fn)
   "FN (no arguments) on the USB thread when there is one, else here."
   (if *usb-executor*
-      (funcall (%kernel "BT-CALL") *usb-executor* fn)
+      (funcall (%kfn "BT-CALL") *usb-executor* fn)
       (funcall fn)))
 
 (defun %service-p ()
@@ -47,7 +47,9 @@
         (and s (boundp s) (symbol-value s) t))))
 
 (defun %sym (name pkg) (or (find-symbol name pkg) (error "kiln-zero-ssh: no ~a::~a" pkg name)))
-(defun %kernel (name)
+(defun %kfn (name)
+  ;; (Not %KERNEL: the x64 compiler takes that name for its own intrinsic, whatever the
+  ;; package, and refused every form that called it.)
   ;; INTERN, not FIND-SYMBOL: a kernel function nobody has typed has no symbol yet, and the
   ;; symbol, once made, names the image's function by its name.  In MODUS-INT: the kernel's
   ;; functions are not CL-USER's.
@@ -63,41 +65,66 @@
 
 (defun %connect (host port)
   (setf *rx-start* 0 *rx-end* 0)
-  (unless (eql 1 (let ((f (%kernel "TCP-CONNECT")) (ip (%ip host)))
+  (unless (eql 1 (let ((f (%kfn "TCP-CONNECT")) (ip (%ip host)))
                    (%on-usb (lambda () (funcall f ip port)))))
     (error "kiln-zero-ssh: TCP connect to ~a:~d failed" host port))
   (values :modus-tcp :modus-tcp))
 
-(defun %send (conn bytes)
+(defun %send (conn bytes &optional (end (length bytes)))
   (declare (ignore conn))
-  ;; segments of at most 1024 bytes: well inside the MSS and the peer's window
-  (let ((n (length bytes)) (send (%kernel "TCP-SEND")))
+  ;; segments of at most 1024 bytes: well inside the MSS and the peer's window.  END: conch sends
+  ;; the first END bytes of a buffer it keeps (SEND-RAW's optional argument)
+  (let ((n end) (send (%kfn "TCP-SEND")))
     (do ((off 0 (+ off 1024))) ((>= off n))
       (let* ((len (min 1024 (- n off)))
              (chunk (make-array len)))
         (dotimes (i len) (setf (aref chunk i) (aref bytes (+ off i))))
         (%on-usb (lambda () (funcall send chunk len) 0))))))
 
+(defun %fill-once (tries)
+  "One receive (up to TRIES polls of the NIC): the payload of the next in-order TCP segment
+   appended to *RX*.  Its length, or 0."
+  (let* ((recv (%kfn "TCP-RECEIVE")) (rxbuf (function modus.net:nic-rx-buf))
+         ;; ONE receive attempt per call: between calls the USB thread polls the keyboard and
+         ;; mouse.  The segment stays in the NIC's buffer until the next receive, and only a
+         ;; call makes one, so it is copied here, after the call.
+         (n (%on-usb (lambda () (funcall recv tries)))))
+    (if (> n 0)
+        (let* ((buf (funcall rxbuf))
+               (hdr (ash (logand (cl-user::mem-ref (+ buf 46) :u8) #xF0) -2))
+               (data (+ buf 34 hdr)))
+          (when (> (+ *rx-end* n) (length *rx*))   ; slide what is unread to the front
+            (replace *rx* *rx* :start2 *rx-start* :end2 *rx-end*)
+            (setf *rx-end* (- *rx-end* *rx-start*) *rx-start* 0))
+          (dotimes (i n) (setf (aref *rx* (+ *rx-end* i)) (cl-user::mem-ref (+ data i) :u8)))
+          (incf *rx-end* n)
+          n)
+        0)))
+
 (defun %fill ()
   "Wait for the next in-order TCP segment and append its payload to *RX*."
-  (let ((t0 (get-internal-real-time)) (recv (%kernel "TCP-RECEIVE")) (rxbuf (function modus.net:nic-rx-buf)))
+  (let ((t0 (get-internal-real-time)))
     (loop
-      ;; ONE receive attempt per call: between calls the USB thread polls the keyboard and
-      ;; mouse.  The segment stays in the NIC's buffer until the next receive, and only a
-      ;; call makes one, so it is copied here, after the call.
-      (let ((n (%on-usb (lambda () (funcall recv 2000)))))
-        (when (> n 0)
-          (let* ((buf (funcall rxbuf))
-                 (hdr (ash (logand (cl-user::mem-ref (+ buf 46) :u8) #xF0) -2))
-                 (data (+ buf 34 hdr)))
-            (when (> (+ *rx-end* n) (length *rx*))   ; slide what is unread to the front
-              (replace *rx* *rx* :start2 *rx-start* :end2 *rx-end*)
-              (setf *rx-end* (- *rx-end* *rx-start*) *rx-start* 0))
-            (dotimes (i n) (setf (aref *rx* (+ *rx-end* i)) (cl-user::mem-ref (+ data i) :u8)))
-            (incf *rx-end* n)
-            (return n))))
+      (let ((n (%fill-once 2000)))
+        (when (> n 0) (return n)))
       (when (> (- (get-internal-real-time) t0) (* 30 internal-time-units-per-second))
         (error "kiln-zero-ssh: no data for 30 s")))))
+
+(defun ssh-poll ()
+  "Whether the session has bytes waiting, without waiting for any: what is buffered, else one
+   look at the NIC.  For a desk with no thread to block on the session's reads (the T420's bare
+   x64): app.lisp's %KILN-SSH-READER pumps the session only while this says so.  With modus's
+   network service (sockets) there is a thread, and this is not asked."
+  (or (> *rx-end* *rx-start*) (plusp (%fill-once 1))))
+
+(defun %read-exact-into (conn buf start end)
+  "BUF[START,END) filled from the session (conch's READ-EXACT-INTO, which reads packets in place)."
+  (declare (ignore conn))
+  (let ((n (- end start)))
+    (loop while (< (- *rx-end* *rx-start*) n) do (%fill))
+    (replace buf *rx* :start1 start :end1 end :start2 *rx-start*)
+    (incf *rx-start* n)
+    buf))
 
 (defun %read-exact (conn n)
   (declare (ignore conn))
@@ -144,7 +171,7 @@
       (values (coerce (nreverse out) '(simple-array (unsigned-byte 8) (*))) hrp))))
 
 (defun %bootarg (name)
-  (ignore-errors (funcall (%kernel "%CLI-GETENV") name)))
+  (ignore-errors (funcall (%kfn "%CLI-GETENV") name)))
 
 (defun %identity ()
   (or *ssh-identity*
@@ -217,7 +244,11 @@
   (unless (%service-p)
     (setf (symbol-function (%sym "TCP-CONNECT" "CONCH")) #'%connect
           (symbol-function (%sym "SEND-RAW" "CONCH")) #'%send
-          (symbol-function (%sym "READ-EXACT" "CONCH")) #'%read-exact))
+          (symbol-function (%sym "READ-EXACT" "CONCH")) #'%read-exact)
+    ;; a conch that reads packets in place (READ-EXACT-INTO) reads through this too
+    (let ((into (find-symbol "READ-EXACT-INTO" "CONCH")))
+      (when (and into (fboundp into))
+        (setf (symbol-function into) #'%read-exact-into))))
   t)
 
 (defun %base64 (bytes)
@@ -265,7 +296,7 @@
 
 (defvar *net-up* nil)
 
-(defun %k (name &rest args) (apply (%kernel name) args))
+(defun %k (name &rest args) (apply (%kfn name) args))
 
 (defun %hub ()
   "The hub's address, as the HID layer recorded it (1 after modus's own bring-up)."
@@ -447,8 +478,12 @@
 ;;; Put the three in front of the NIC.  MODUS.NET's NIC interface is a seam: every caller, the
 ;;; kernel's TCP included, now reaches these, which reach the driver through *NIC-RECEIVE* and
 ;;; *NIC-SEND* (taken above, once) and %NIC-RX-BUF.  NOT with modus's network service: it owns
-;;; the NIC, and nothing overrides the OS's network stack.
-(unless (%service-p)
+;;; the NIC, and nothing overrides the OS's network stack.  Nor on a PC (*KZ-LEAVE-NIC*).
+(defvar cl-user::*kz-leave-nic* nil
+  "T in a desk whose NIC is not the Zero's USB one (the T420's E1000: t420-entropy.lisp sets it,
+   loaded first): the NIC interface is left as it is.")
+
+(unless (or (%service-p) cl-user::*kz-leave-nic*)
   (setf (fdefinition 'modus.net:nic-receive) #'%kz-nic-receive)
   (setf (fdefinition 'modus.net:nic-rx-buf) #'%kz-nic-rx-buf)
   (setf (fdefinition 'modus.net:nic-send) #'%kz-nic-send))

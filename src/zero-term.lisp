@@ -64,7 +64,7 @@
   (let* ((font (or *kiln-mono-font* (glass:default-font)))
          (tm nil) (session nil) (history (quill:make-history))
          (qo (make-string-output-stream))
-         (remote nil) (inbox (list nil)) (line-start t) (tilde nil)
+         (remote nil) (inbox (list nil)) (pump nil) (line-start t) (tilde nil)
          (esc-held nil))
     (labels ((feed (string)                       ; text for the screen (LF as CR LF, as a tty)
                (loop for ch across string
@@ -79,27 +79,14 @@
              (take-over (conn chan host)
                (setf remote (list conn chan host) inbox (list nil) line-start t tilde nil)
                (feed (format nil "[connected to ~A -- ~~. at the start of a line ends it]~%" host))
-               (let ((box inbox) (c chan))
-                 ;; ON CORE 0, as app.lisp's reader: the inbox is the desk's object
-                 (sb-thread:make-thread
-                  (lambda ()
-                    (handler-case
-                        (loop
-                          (when (or (funcall (%kiln-c "CHAN-EOF") c) (funcall (%kiln-c "CHAN-CLOSED") c))
-                            (return))
-                          (funcall (%kiln-c "CHAN-PUMP") c)
-                          (let ((n (funcall (%kiln-c "CHAN-AVAIL") c)))
-                            (when (plusp n)
-                              (push (funcall (%kiln-c "CHAN-READ-EXACT") c n) (car box)))))
-                      (error () nil))
-                    (push :eof (car box)))
-                  :name "ssh reader")))
+               (setf pump (%kiln-ssh-reader chan inbox #'identity)))
              (hang-up (why)
                (ignore-errors (funcall (%kiln-c "DISCONNECT") (first remote)))
                (feed (format nil "~%[~A]~%" why))
                (setf remote nil)
                (prompt))
              (take-remote ()
+               (when pump (funcall pump))
                (dolist (x (nreverse (shiftf (car inbox) nil)))
                  (if (eq x :eof)
                      (progn (hang-up (format nil "~A closed the connection" (third remote)))
