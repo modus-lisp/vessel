@@ -233,7 +233,10 @@
   (%console-ring-byte code)
   ;; not once a VBE graphics mode is set (pc-vbe.lisp's #x1B078): text memory is no longer the screen
   (if (= (mem-ref #x1B078 :u32) 1) (%fb-console-char code) (vga-write-char code))
-  (when (fb-on-p) (fb-write-char code)))
+  ;; nor on GOP's framebuffer once something else owns the screen (2: kiln's T420 desk,
+  ;; t420-x64.lisp).  It drew there anyway: every line the network code printed during an
+  ;; SSH connect left a strip of 8x8 cells on the desk, at the boot console's cursor.
+  (when (and (fb-on-p) (/= (mem-ref #x1B078 :u32) 2)) (fb-write-char code)))
 
 (defun %console-read-char ()
   (let ((c 0))
