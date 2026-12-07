@@ -78,11 +78,57 @@
       (modus-int::wrt-send (modus-int::wrt-get grid "Children") "Append" element)
       (modus-int::wrt-set src "Content" grid)
       (c *set-window-pos* island 0 0 0 (px w) (px h) #x54)                             ; NOZORDER NOACTIVATE SHOW
-      (values host (list :element element :source src :native native :grid grid :island island)))))
+      (values host (list :element element :source src :native native :grid grid :island island
+                         ;; IDesktopWindowXamlSourceNative2, for PreTranslateMessage
+                         :native2 (modus-int::w32-com-query src "e3dcd8c7-3057-4692-99c3-7b7720afda31"))))))
 
 (defun xaml-new (kind element x y w h &optional value)
   (multiple-value-bind (host data) (xaml-island element x y w h)
-    (new-handle (make-ctl :kind :xaml :hwnd host :value value :data (list* :kind kind data)))))
+    (let ((hd (new-handle (make-ctl :kind :xaml :hwnd host :value value :data (list* :kind kind data)))))
+      ;; Tab past its last element: the island asks to give focus away (XAML-PASS-FOCUS)
+      (modus-int::wrt-on (getf data :source) "TakeFocusRequested" (list :take-focus hd))
+      hd)))
+
+;;; ---- Tab from island to island -------------------------------------------------------------------------------------
+;;;
+;;; Each control is an island of its own, and Tab stays inside one: at its edge XAML raises TakeFocusRequested, its
+;;; request saying First (Tab: the next one's first element) or Last (Shift+Tab: the one before's last).  The request
+;;; goes to the next island along, in the order the controls were made, of those on show.
+
+(defvar *is-window-visible* (modus-int::w32-proc "user32.dll" "IsWindowVisible"))
+
+(defun xaml-pretranslated-p (msg)
+  "True when an island took the key message at MSG (PreTranslateMessage: slot 5)."
+  (maphash (lambda (h ctl)
+             (declare (ignore h))
+             (when (and (eq (ctl-kind ctl) :xaml) (/= 0 (ctl-hwnd ctl)))
+               (let ((n2 (getf (ctl-data ctl) :native2)))
+                 (when (and n2 (/= n2 0)
+                            (/= 0 (logand (nth-value 2 (modus-int::w32-com-call n2 5 msg '(:out :ptr))) #xFFFFFFFF)))
+                   (return-from xaml-pretranslated-p t)))))
+           *ctls*)
+  nil)
+
+(defun xaml-focus-order ()
+  (let ((hs nil))
+    (maphash (lambda (h ctl)
+               (when (and (eq (ctl-kind ctl) :xaml) (/= 0 (ctl-hwnd ctl))
+                          (not (member (getf (ctl-data ctl) :kind) '(:label :progress :spinner)))  ; nothing to focus
+                          (/= 0 (logand (c *is-window-visible* (ctl-hwnd ctl)) #xFFFFFFFF)))
+                 (push h hs)))
+             *ctls*)
+    (sort hs #'<)))
+
+(defun xaml-pass-focus (h args)
+  (let* ((request (modus-int::wrt-get args "Request"))
+         (reason (modus-int::wrt-get request "Reason"))
+         (back (member reason '(4 :last)))                                  ; XamlSourceFocusNavigationReason.Last
+         (order (xaml-focus-order))
+         (at (position h order)))
+    (when (and at (> (length order) 1))
+      (let ((next (nth (mod (+ at (if back -1 1)) (length order)) order)))
+        (ignore-errors (modus-int::wrt-unref (modus-int::wrt-send (xd next :source) "NavigateFocus" request)))))
+    (modus-int::wrt-unref request)))
 
 (defun xd (h key) (getf (ctl-data (ctl-of h)) key))
 (defun xel (h) (xd h :element))
@@ -589,6 +635,7 @@
     (when (zerop (ctl-hwnd ctl)) (return-from xaml-remove nil))
     (ignore-errors (modus-int::wrt-send (xd h :source) "Close"))
     (modus-int::w32-com-release (xd h :native))
+    (unless (eql (xd h :native2) 0) (modus-int::w32-com-release (xd h :native2)))
     (modus-int::wrt-unref (xd h :source))
     (remhash (ctl-hwnd ctl) *by-hwnd*)
     (c *destroy-window* (ctl-hwnd ctl))
@@ -619,10 +666,12 @@
   "The XAML controls' events since the last frame, as the Win32 ones' (PUMP calls this each frame)."
   (dolist (e (modus-int::wrt-ui-events))
     (destructuring-bind (id sender args) e
-      (declare (ignore args))
       (modus-int::wrt-unref sender)
       (let ((h (second id)))
-        (when (gethash h *ctls*)
+        (when (and (gethash h *ctls*) (eq (first id) :take-focus))
+          (xaml-pass-focus h args))
+        (modus-int::wrt-unref args)
+        (when (and (gethash h *ctls*) (not (eq (first id) :take-focus)))
           (ecase (first id)
             (:tap (ui-event (list :tap h)))
             (:text (ui-event (list :text h)))

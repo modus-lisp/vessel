@@ -1057,8 +1057,10 @@
   "Run the window's messages, then turn what they said into events."
   (let ((msg (msg-area)))
     (loop while (/= 0 (logand (c *peek-message* msg 0 0 0 1) #xFFFFFFFF))
-          do (c *translate-message* msg)
-             (c *dispatch-message* msg)))
+          ;; a key goes to the XAML islands first: Tab, the arrows and accelerators move inside them only so
+          unless (and *xaml* (<= #x100 (peek32 (+ msg 8)) #x109) (xaml-pretranslated-p msg))
+            do (c *translate-message* msg)
+               (c *dispatch-message* msg)))
   (dolist (page *pages*)
     (dolist (e (take-ring page))
       (apply #'handle-message e)))
