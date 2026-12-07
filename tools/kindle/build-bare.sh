@@ -5,6 +5,8 @@
 #   kindle            the PW4 itself (i.MX6SLL, RAM at #x80000000, the SNVS RTC read)
 #   kindle-kt3        a Kindle 8th gen (KT3: i.MX6SL, 600 x 800), the same map
 # MODUS_KINDLE_PANEL (kt3 or pw4, default kt3) is the simulator's panel and fonts.
+# MODUS_ARM32_JIT (default 1): the image carries arm32's native tier, so a DEFUN typed at the desk
+# runs as machine code from its first call (modus docs/arm32.md); 0 leaves it interpreted.
 #   then:  tools/kindle/bare-harness.py OUTDIR/modus-kindle-bare.bin RUNDIR --form '(+ 1 2)'
 # Run from a vessel checkout; modus is MODUS_DIR (default ../modus beside vessel), glass
 # MODUS_GLASS_DIR (default ../glass), scribe MODUS_SCRIBE_DIR (host/kindle/make-font.lisp).
@@ -30,7 +32,7 @@ case $PANEL in pw4) SMALL=40 BIG=64 ;; *) SMALL=24 BIG=40 ;; esac
 TTF=$GLASS/fonts/IosevkaTerm-Regular.ttf
 sbcl --script "$VESSEL/host/kindle/make-font.lisp" "$TTF" $SMALL "$OUT/kindle-font.kfnt"
 sbcl --script "$VESSEL/host/kindle/make-font.lisp" "$TTF" $BIG "$OUT/kindle-font-big.kfnt"
-( cd "$MODUS" && env MODUS_VESSEL="$VESSEL" MODUS_GLASS_DIR="$GLASS" MODUS_ARM32_BOARD=$BOARD MODUS_KINDLE_PANEL=$PANEL $RAMENV \
+( cd "$MODUS" && env MODUS_VESSEL="$VESSEL" MODUS_GLASS_DIR="$GLASS" MODUS_ARM32_BOARD=$BOARD MODUS_KINDLE_PANEL=$PANEL MODUS_ARM32_JIT=${MODUS_ARM32_JIT:-1} $RAMENV \
     MODUS_KINDLE_FONT="$OUT/kindle-font.kfnt" MODUS_KINDLE_BIG_FONT="$OUT/kindle-font-big.kfnt" \
     MODUS_CL_REPL_OUT="$OUT/modus-kindle-bare.bin" \
     sbcl --dynamic-space-size 12288 --script mvm/build-arm32-cl-repl.lisp > "$OUT/build.log" 2>&1 ) \

@@ -15,6 +15,8 @@
 # Run from a vessel checkout; modus is MODUS_DIR (default ../modus beside vessel), glass
 # MODUS_GLASS_DIR (default ../glass), scribe MODUS_SCRIBE_DIR (make-font.lisp).
 # MODUS_KINDLE_SKIP_IMAGE=1 reuses OUTDIR/modus-kindle (fonts and packaging only).
+# MODUS_ARM32_JIT (default 1): the image carries arm32's native tier, so a DEFUN typed at the desk
+# runs as machine code from its first call (modus docs/arm32.md); 0 leaves it interpreted.
 set -eu
 OUT=$1
 VESSEL=$(cd "$(dirname "$0")/../.." && pwd)
@@ -40,7 +42,7 @@ OUT=$(cd "$OUT" && pwd)
 } > "$OUT/kindle-extra.lisp"
 
 if [ "${MODUS_KINDLE_SKIP_IMAGE:-}" != 1 ]; then
-  ( cd "$MODUS" && MODUS_VESSEL="$VESSEL" MODUS_EXTRA_SOURCE="$OUT/kindle-extra.lisp" MODUS_CLI_OUT="$OUT/modus-kindle" \
+  ( cd "$MODUS" && MODUS_ARM32_JIT=${MODUS_ARM32_JIT:-1} MODUS_VESSEL="$VESSEL" MODUS_EXTRA_SOURCE="$OUT/kindle-extra.lisp" MODUS_CLI_OUT="$OUT/modus-kindle" \
       sbcl --dynamic-space-size 12288 --script mvm/build-arm32-cli.lisp > "$OUT/build.log" 2>&1 ) \
     || { tail -30 "$OUT/build.log"; exit 1; }
   echo "image: $OUT/modus-kindle"
