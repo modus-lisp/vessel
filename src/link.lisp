@@ -112,8 +112,9 @@
           (kiln-c:objc-send (%session) "sendMessageData:replyHandler:errorHandler:" :void data 0 0)))
       t)))
 
-(defvar *link* nil "The link's handle, once open: its events come from it.")
 )   ; #+kiln-c
+
+(defvar *link* nil "The link's handle, once open: its events come from it.")
 
 (defun %call (name &rest args)
   (and (find-package "KILN-SWIFT") (apply #'kiln-swift:swift-call name args)))
