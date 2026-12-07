@@ -14,7 +14,9 @@ OUTDIR/frame-NN.png.  The console goes to OUTDIR/console.log.  The desk's last e
 import argparse, os, socket, struct, subprocess, sys, threading, time
 from PIL import Image
 
-FRAME_PA, W, H, STRIDE = 0x9F000000, 1072, 1448, 1088
+FRAME_PA = 0x9F000000
+PANELS = {'pw4': (1072, 1448, 1088), 'kt3': (600, 800, 608)}
+W, H, STRIDE = PANELS['kt3']          # main() sets them from --panel
 UPD_PA = 0x9F1FF010
 KEYTAB_PA = 0x9F1F4000          # kindle-bare.lisp +KB-KEYTAB+ (VA #x0E2F4000)
 KEYWORDS = {1001: 'shift', 1002: 'del', 1003: 'sym', 1004: 'abc', 1005: 'enter', 1006: 'space'}
@@ -279,7 +281,10 @@ def main():
                     help='start the clock at this second of the minute (57: the minute turns early in the watch)')
     ap.add_argument('--qemu', default='qemu-system-arm')
     ap.add_argument('--dtb', default=None, help="the sabrelite's device tree (imx6q-sabrelite.dtb)")
+    ap.add_argument('--panel', default='kt3', choices=sorted(PANELS), help='the image\'s panel (build-bare.sh)')
     a = ap.parse_args()
+    global W, H, STRIDE
+    W, H, STRIDE = PANELS[a.panel]
     t0 = time.time()
     b = Bare(a)
     b.wait_for('\n> ', 0, 900)

@@ -45,9 +45,7 @@
 (defvar *kb-irq-ready* nil "T once the GIC, UART1's receive interrupt and the GPT are set up.")
 (defvar *kb-sleeps* 0)
 (defconstant +kb-frame+ #x0E100000 "The frame: PA #x9F000000 (kindle-epdc.lisp MEMORY).")
-(defconstant +kb-w+ 1072)
-(defconstant +kb-h+ 1448)
-(defconstant +kb-stride+ 1088)
+;;; +KB-W+, +KB-H+, +KB-STRIDE+: the panel, from the build (the PW4's 1072 x 1448, the KT3's 600 x 800).
 (defconstant +kb-on-addr+ #x0E2FF000 "Two u16s, #x5A5A #xC10C, once the desk is up.")
 (defconstant +kb-upd+ #x0E2FF010
   "The last update, u32s: count, x, y, w, h, waveform, full -- for the harness.")
@@ -94,7 +92,12 @@
 (defun kb-layout ()
   (let ((ch (kfont-ch *kd-font*)))
     (setq *kd-header-h* (+ ch 24)
-          *kd-clock-size* 412
+          ;; the dial: two-fifths of the width on a big panel (412 on the PW4), a fifth of the height
+          ;; on a small one (160 on the KT3, whose keyboard then still leaves the console room)
+          *kd-clock-size* (* 2 (floor (if (< *kd-h* 1000)
+                                          (floor *kd-h* 5)
+                                          (min (floor (* *kd-w* 2) 5) (floor (* *kd-h* 2) 7)))
+                                      2))
           *kd-clock-x* *kd-margin*
           *kd-clock-y* (+ *kd-header-h* 12)
           *kd-panel-h* (+ *kd-clock-size* 24)
