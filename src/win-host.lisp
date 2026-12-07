@@ -3983,7 +3983,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
                            (plusp (setf bmp (peek64 (cell 0))))
                            (not (failed-p (m wic 14 (out0)))) (plusp (setf stream (peek64 (cell 0))))
                            (not (failed-p (m stream 15 (wide1 (substitute #\\ #\/ path)) #x40000000)))
-                           (not (failed-p (m wic 8 (guid-at (area 4) "19E4A5AA-5662-4FC5-A0C0-1758028E1057") 0 (out0))))
+                           (not (failed-p (m wic 8 (guid-at (area 2) "19E4A5AA-5662-4FC5-A0C0-1758028E1057") 0 (out0))))
                            (plusp (setf enc (peek64 (cell 0))))
                            (not (failed-p (m enc 3 stream 2)))                 ; WICBitmapEncoderNoCache
                            (progn (poke64 (cell 1) 0)
