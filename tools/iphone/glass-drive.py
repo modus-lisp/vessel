@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""glass-drive.py ROM OUTDIR SCRIPT [--video FPS] [--shift N] [--nic NIC] [--machine iphone3g|iphone4] -- drive glass.wm on qemu-ios.
+"""glass-drive.py ROM OUTDIR SCRIPT [--video FPS] [--shift N] [--nic NIC] [--machine iphone3g|iphone4|palmte2]
+[--payload FILE] [--qemu PATH] -- drive glass.wm on qemu-ios, or on QEMU's tosa as the Palm Tungsten|E2
+(palmte2: ROM is the image, -kernel; --payload, tools/iphone/iphone-payload.py's, goes to the flash at PA 0).
 SCRIPT lines:  waitfor TEXT | line TEXT (typed + Return) | type TEXT | key NAME (ret bs tab esc)
   | move X Y [SECS] (pointer glides there, buttons as they are) | down | up | tap X Y
   | wait SECS | shot NAME | leave (Ctrl-]: back to the REPL)
@@ -11,16 +13,23 @@ D = '/mnt/data-fast/claude/iphone3g'
 ap = argparse.ArgumentParser(); ap.add_argument('rom'); ap.add_argument('out'); ap.add_argument('script')
 ap.add_argument('--video', type=float, default=0); ap.add_argument('--shift', default=None)
 ap.add_argument('--nic', default=None)
-ap.add_argument('--machine', default='iphone3g', help='iphone3g (ROM via psion-rom) or iphone4 (the image, -kernel)')
+ap.add_argument('--machine', default='iphone3g', help='iphone3g (ROM via psion-rom), iphone4 or palmte2 (the image, -kernel)')
+ap.add_argument('--payload', default=None, help='palmte2: the boot payload (tools/iphone/iphone-payload.py)')
+ap.add_argument('--qemu', default=None, help='the QEMU binary (palmte2: qemu-system-arm)')
 a = ap.parse_args()
 shutil.rmtree(a.out, ignore_errors=True); os.makedirs(a.out)
 mon = f'{a.out}/mon.sock'
 ut = calendar.timegm(time.gmtime()) + 2208988800
-SW, SH = (640, 960) if a.machine == 'iphone4' else (320, 480)   # the screen, touch coordinates' frame
-cmd = [f'{D}/qemu-ios/build/qemu-system-arm']
+SW, SH = {'iphone4': (640, 960), 'palmte2': (320, 320)}.get(a.machine, (320, 480))   # the screen
+cmd = [a.qemu or ('qemu-system-arm' if a.machine == 'palmte2' else f'{D}/qemu-ios/build/qemu-system-arm')]
 if a.shift: cmd += ['-icount', f'shift={a.shift},align=on']
 if a.nic: cmd += ['-nic', a.nic]
-if a.machine == 'iphone4':   # ROM is the image itself: -kernel; the host time past the pixels
+if a.machine == 'palmte2':   # QEMU's tosa (a PXA255): the image, the payload, the host time past the frame
+    cmd += ['-M', 'tosa', '-kernel', a.rom, '-device', f'loader,addr=0xA3F40010,data={ut + 1:#x},data-len=4',
+        '-display', 'none', '-serial', 'stdio', '-monitor', f'unix:{mon},server,nowait',
+        '-qmp', f'unix:{a.out}/qmp.sock,server,nowait', '-no-reboot']
+    if a.payload: cmd += ['-device', f'loader,file={a.payload},addr=0x0,force-raw=on']
+elif a.machine == 'iphone4':   # ROM is the image itself: -kernel; the host time past the pixels
     cmd += ['-M', 'iPhone4', '-kernel', a.rom, '-device', f'loader,addr=0x5F960010,data={ut + 1:#x},data-len=4',
         '-display', 'none', '-serial', 'stdio', '-monitor', f'unix:{mon},server,nowait',
         '-qmp', f'unix:{a.out}/qmp.sock,server,nowait']
@@ -70,7 +79,7 @@ def ptr(x, y, m):
     global px, py, mask
     px, py, mask = int(x), int(y), m
     send(bytes([0x10]) + struct.pack('<HHB', px, py, m))
-def waitfor(text, limit=900):
+def waitfor(text, limit=3600):
     global seen
     end = time.time() + limit
     while text.encode() not in seen:
@@ -139,6 +148,6 @@ for line in open(a.script).read().splitlines():
 p.kill(); time.sleep(0.5)
 if a.video:
     subprocess.run(['ffmpeg', '-loglevel', 'error', '-y', '-framerate', str(a.video), '-i', f'{a.out}/f%05d.ppm',
-                    '-vf', 'scale=640:960:flags=neighbor,format=yuv420p', f'{a.out}/glass.mp4'], check=True)
+                    '-vf', f'scale={2 * SW}:{2 * SH}:flags=neighbor,format=yuv420p', f'{a.out}/glass.mp4'], check=True)
     print(f'{n} frames, {time.time() - t0:.0f} s -> {a.out}/glass.mp4')
 print('done')

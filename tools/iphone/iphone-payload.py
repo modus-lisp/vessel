@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""iphone-payload.py OUT [EXTRA ...] -- the iPhone 3G's boot payload: glass/wm-core, its
+"""iphone-payload.py [--lean] OUT [EXTRA ...] -- the iPhone 3G's boot payload: glass/wm-core, its
 dependencies and glass's desk applications, in the order ASDF loads them (modus
 scripts/ppcmac-glass-payload.lisp's list), the fonts, then EXTRA files (the device glue).
 Repositories are found beside this vessel checkout, or as $GLASS $SCRIBE $CRAM $BROTLI_PURE
-$CL_TRANSPORT.  The format is boot-ppcmac's "MDPL" little-endian: "MDPL", a count, then per
-entry a u32 name length, the name (padded to 4), a u32 data length, the data (padded to 4).
+$CL_TRANSPORT.  --lean, for a small heap (the Palm Tungsten|E2's 64 MB, of which the image takes
+16): no RFB, no compressors, no brotli (woff.lisp stays: OPEN-FONT calls it), no terminal, REPL
+window or Media radio, no TrueType hinting (scribe's *HINTING* is off by default; hint.lisp alone
+held 4 MB), no terminal font -- and glass's station clock.  The format is boot-ppcmac's "MDPL"
+little-endian: "MDPL", a count, then per entry a u32 name length, the name (padded to 4), a u32 data length, the data (padded to 4).
 QEMU's loader puts it at PA #x0EE00000; kernel/iphone/iphone-payload.lisp evaluates it."""
 import os, struct, sys
 FILES = """glass/src/packages.lisp glass/src/wordlist.lisp glass/src/record.lisp glass/src/framebuffer.lisp
@@ -23,6 +26,16 @@ glass/src/desk-apps.lisp glass/src/media-radio.lisp glass/src/wm/package.lisp gl
 glass/src/wm/wm.lisp glass/src/wm/rack.lisp glass/src/term.lisp glass/src/repl.lisp""".split()
 FONTS = ["scribe/fonts/LiberationSans-Regular.ttf", "scribe/fonts/LiberationSans-Bold.ttf",
          "glass/fonts/IosevkaTerm-Regular.ttf"]
+LEAN_DROP = ("cram/", "brotli-pure/")
+LEAN_OUT = """glass/src/rfb.lisp glass/src/zrle.lisp glass/src/media-radio.lisp
+glass/src/term.lisp glass/src/repl.lisp scribe/src/hint.lisp""".split()
+LEAN = len(sys.argv) > 1 and sys.argv[1] == "--lean"
+if LEAN:
+    del sys.argv[1]
+    FILES = [f for f in FILES if f not in LEAN_OUT
+             and not (f.startswith(LEAN_DROP) and not f.endswith("/packages.lisp"))]
+    FILES.insert(FILES.index("glass/src/desk-apps.lisp") + 1, "glass/src/station-clock.lisp")
+    FONTS = FONTS[:2]
 HERE = os.path.dirname(os.path.abspath(__file__))
 def repo_path(rel):
     repo, rest = rel.split("/", 1)

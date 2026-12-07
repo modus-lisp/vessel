@@ -1,0 +1,47 @@
+;;;; palm-screen.lisp -- the Palm Tungsten|E2's screen: where it is and how it is turned on (board
+;;;; palmte2: a PXA255; under QEMU, -M tosa, whose PXA LCD controller is the same).
+;;;; kernel/palm/palm-lcd.lisp (the blit, the station clock) draws on it.
+;;;;
+;;;; 320 x 320, 16 bits a pixel (RGB565: the PXA255's LCD controller has no 24- or 32-bit mode).  The
+;;;; frame buffer is RAM's top megabyte (PA #xA3F00000), out of the heap's reach; the controller
+;;;; fetches it through one DMA descriptor that points at itself, just past the pixels.  The timing
+;;;; and mode registers are what Linux's palmte2 (arch/arm/mach-pxa/palmte2.c, pxafb) sets, read
+;;;; under QEMU: LCCR0 #x003008F9, LCCR1 #x1B060D3F, LCCR2 #x0705013F, LCCR3 #x04700007.  All mapped
+;;;; low (the board's :LOW-MAPS), where MEM-REF reaches.
+
+(defconstant +ip-fb+    #x0E000000 "VA of the frame buffer, PA #xA3F00000.")
+(defconstant +ip-fb-pa+ #xA3F00000)
+(defconstant +ip-lcd+   #x0E100000 "VA of the LCD controller, PA #x44000000.")
+(defconstant +ip-w+ 320)
+(defconstant +ip-h+ 320)
+(defconstant +pm-desc+ #x0E032000 "VA of the frame's DMA descriptor (PA #xA3F32000), past the pixels.")
+(defconstant +pm-desc-pa+ #xA3F32000)
+(defconstant +ip-scratch+ #x0E040000
+  "VA of the words past the descriptor (PA #xA3F40000): +0 the board desk's flag, +#x10 the host's
+   universal time (the harness's loader writes it), +#x10000 the synchronisation arena.")
+(defconstant +ip-uart+ #x0E300000 "VA of FFUART, PA #x40100000 (RBR +0, LSR +#x14: DR bit 0).")
+(defconstant +ip-ram-pa+ #xA0000000 "The RAM's base: a DMA address is VA + this.")
+(defconstant +pm-gpio+ #x0E200000 "VA of the GPIO block, PA #x40E00000 (the buttons: GPLR0 +0).")
+
+;; For code outside this package, or loaded at run time (glass.wm's desk): a constant does not
+;; reach either -- it is the compiler's, inlined here.
+(defun iphone-screen-geometry ()
+  "(FB W H UART SCRATCH RAM-PA FORMAT): the board's screen and the rest, as the constants above;
+   FORMAT says how its pixels and console differ from the iPhones' (kernel/iphone/iphone-glass.lisp)."
+  (list +ip-fb+ +ip-w+ +ip-h+ +ip-uart+ +ip-scratch+ +ip-ram-pa+ '(:pixel :rgb565 :uart :pxa)))
+(defun %ip-ram-pa () +ip-ram-pa+)
+
+(defun iphone-lcd-init (&optional (bg 0))
+  "The controller off, the descriptor written (itself next, the frame, its bytes), the mode as
+   Linux sets it, the descriptor's address, the controller on; the frame cleared to BG (#xRRGGBB)."
+  (iphone-lcd-fill 0 0 +ip-w+ +ip-h+ bg)
+  (%ip-out32 +ip-lcd+ 0)                                       ; LCCR0: off
+  (%ip-out32 +pm-desc+ +pm-desc-pa+)                           ; FDADR: this descriptor again
+  (%ip-out32 (+ +pm-desc+ 4) +ip-fb-pa+)                       ; FSADR: the frame
+  (%ip-out32 (+ +pm-desc+ 8) 0)                                ; FIDR
+  (%ip-out32 (+ +pm-desc+ 12) (* 2 +ip-w+ +ip-h+))             ; LDCMD: the frame's bytes
+  (%ip-out32 (+ +ip-lcd+ 4) #x1B060D3F)                        ; LCCR1: 320 pixels a line
+  (%ip-out32 (+ +ip-lcd+ 8) #x0705013F)                        ; LCCR2: 320 lines
+  (%ip-out32 (+ +ip-lcd+ 12) #x04700007)                       ; LCCR3: 16 bits a pixel
+  (%ip-out32 (+ +ip-lcd+ #x200) +pm-desc-pa+)                  ; FDADR0
+  (%ip-out32 +ip-lcd+ #x003008F9))                             ; LCCR0: active, on

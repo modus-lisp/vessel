@@ -25,6 +25,21 @@
 (defconstant +uart+ (fourth (modus-int::iphone-screen-geometry)))
 (defconstant +scratch+ (fifth (modus-int::iphone-screen-geometry))
   "Past the pixels: +0 the board desk's flag, +#x10 the host's universal time.")
+;; a board whose screen or console is not the iPhones' says so (the Palm Tungsten|E2's
+;; kernel/palm/palm-screen.lisp: (:PIXEL :RGB565 :UART :PXA)); the iPhones' is a word a pixel,
+;; #x00RRGGBB, and a Samsung UART
+(defparameter *rgb565* (eq (getf (seventh (modus-int::iphone-screen-geometry)) :pixel) :rgb565))
+(defparameter *pxa-uart* (eq (getf (seventh (modus-int::iphone-screen-geometry)) :uart) :pxa))
+;; a lean payload (vessel tools/iphone/iphone-payload.py --lean, the Tungsten|E2's) has no terminal
+;; and no REPL window, and the station clock: the names are looked up, not read
+(defun %glass-sym (name package)
+  "PACKAGE's NAME when it names a function (glass's packages.lisp makes every package, so a
+   symbol can be there with its file left out of the payload), else NIL."
+  (let* ((p (find-package package)) (s (and p (find-symbol name p))))
+    (and s (fboundp s) s)))
+(defparameter *lean* (null (%glass-sym "REPL-APP" "GLASS-REPL"))
+  "No REPL window in this payload: a small heap.  Nothing is translated ahead (the first call
+   translates), and the warm-up opens the clocks alone.")
 
 (defun desk-fonts ()
   "glass's faces from the payload's bytes (glass/text would read them from scribe's
@@ -34,17 +49,22 @@
         (m (modus-int::iphone-file "IosevkaTerm-Regular.ttf")))
     (when r (setf glass::*font-regular* (scribe:open-font r)))
     (when b (setf glass::*font-bold* (scribe:open-font b)))
-    (when m (setf glass-term::*term-fonts* (list (scribe:open-font m))))
+    (let ((fonts (and (find-package "GLASS-TERM") (find-symbol "*TERM-FONTS*" "GLASS-TERM"))))
+      (when (and m fonts (boundp fonts)) (setf (symbol-value fonts) (list (scribe:open-font m)))))
     (and r b t)))
 
 (defun desk-blit (fb x0 y0 x1 y1)
   "FB's pixels [X0, X1) x [Y0, Y1) to the screen, a row a BULK-MOVE."
   (let* ((px (glass::fb-pixels fb)) (w (glass::fb-width fb))
-         (x0 (max 0 x0)) (x1 (min x1 +screen-w+)) (n (- x1 x0)))
-    (when (> n 0)
-      (loop for y from (max 0 y0) below (min y1 +screen-h+)
-            do (modus-int::%bulk-move (+ +screen+ (* 4 (+ (* y +screen-w+) x0))) 0
-                                      px (+ (* y w) x0) n 2)))))
+         (x0 (max 0 x0)) (x1 (min x1 +screen-w+)) (n (- x1 x0))
+         (y0 (max 0 y0)) (y1 (min y1 +screen-h+)))
+    (when (and (> n 0) (> y1 y0))
+      (if *rgb565*
+          ;; 16 bits a pixel: each converted (kernel/palm/palm-lcd.lisp)
+          (modus-int::palm-blit-pixels px w 0 0 x0 y0 (1- x1) (1- y1))
+          (loop for y from y0 below y1
+                do (modus-int::%bulk-move (+ +screen+ (* 4 (+ (* y +screen-w+) x0))) 0
+                                          px (+ (* y w) x0) n 2))))))
 
 ;;; --- the pointer -------------------------------------------------------------------
 (defparameter *arrow*
@@ -56,11 +76,16 @@
 (defvar *px* 160)
 (defvar *py* 240)
 
-(defun %spx (x y) (+ +screen+ (* 4 (+ (* y +screen-w+) x))))
-(defun %sget (a) (+ (* 65536 (modus-int::mem-ref (+ a 2) :u16)) (modus-int::mem-ref a :u16)))
+(defun %spx (x y) (+ +screen+ (* (if *rgb565* 2 4) (+ (* y +screen-w+) x))))
+(defun %sget (a)
+  (if *rgb565*
+      (modus-int::mem-ref a :u16)
+      (+ (* 65536 (modus-int::mem-ref (+ a 2) :u16)) (modus-int::mem-ref a :u16))))
 (defun %sput (a v)
-  (setf (modus-int::mem-ref a :u16) (logand v #xFFFF)
-        (modus-int::mem-ref (+ a 2) :u16) (ash v -16)))
+  (if *rgb565*
+      (setf (modus-int::mem-ref a :u16) v)
+      (setf (modus-int::mem-ref a :u16) (logand v #xFFFF)
+            (modus-int::mem-ref (+ a 2) :u16) (ash v -16))))
 
 (defun pointer-hide ()
   (when *under-at*
@@ -82,7 +107,7 @@
               (setf (svref *under* (+ (* r 11) c)) (%sget a))
               (case (char line c)
                 (#\2 (%sput a #x000000))
-                (#\1 (%sput a #xFFFFFF)))))))))
+                (#\1 (%sput a (if *rgb565* #xFFFF #xFFFFFF))))))))))
   (setq *under-at* (cons x y)))
 
 ;;; --- input ---------------------------------------------------------------------------
@@ -92,9 +117,12 @@
 (defvar *leave* nil)
 
 (defun %uart-byte ()
-  "A byte from UART0, or NIL."
-  (unless (zerop (logand (modus-int::mem-ref (+ +uart+ #x10) :u8) 1))
-    (modus-int::mem-ref (+ +uart+ #x24) :u8)))
+  "A byte from UART0 (a PXA's FFUART: LSR +#x14 bit 0, RBR +0), or NIL."
+  (if *pxa-uart*
+      (unless (zerop (logand (modus-int::mem-ref (+ +uart+ #x14) :u8) 1))
+        (modus-int::mem-ref +uart+ :u8))
+      (unless (zerop (logand (modus-int::mem-ref (+ +uart+ #x10) :u8) 1))
+        (modus-int::mem-ref (+ +uart+ #x24) :u8))))
 
 (defun %key (keysym)
   (setq *events* (append *events* (list (list :key t keysym) (list :key nil keysym)))))
@@ -143,7 +171,14 @@
       (glass.wm:wm-register-app *wm* (first a) (second a)
                                 :width (min 300 (getf (cddr a) :width 400))
                                 :height (min 300 (getf (cddr a) :height 300)))))
-  (glass.wm:wm-register-app *wm* "Lisp" 'glass-repl:repl-app :width 304 :height 300)
+  (let ((repl (%glass-sym "REPL-APP" "GLASS-REPL")))
+    (when repl (glass.wm:wm-register-app *wm* "Lisp" repl :width 304 :height 300)))
+  ;; glass's railway station clock, where the payload has it (the kiln desk's registration)
+  (let ((clock (%glass-sym "STATION-CLOCK-APP" "GLASS.DESK")))
+    (when clock
+      (let ((side (min 300 (- +screen-w+ 20) (- +screen-h+ 40))))
+        (glass.wm:wm-register-app *wm* "Station Clock" (lambda (fb) (funcall clock fb :zone 0))
+                                  :width side :height side :density-aware t))))
   (glass.wm:wm-redraw *wm*)
   *wm*)
 
@@ -194,8 +229,9 @@
          (ut (+ (* 65536 (modus-int::mem-ref (+ a 2) :u16)) (modus-int::mem-ref a :u16))))
     (when (> ut 0) (modus-int::set-universal-time ut))))
 
-(defun desk ()
-  "glass.wm on the screen until Ctrl-] on the console.  The first time after a core's
+(defun desk (&optional open)
+  "glass.wm on the screen until Ctrl-] on the console, with the application labelled OPEN
+   (\"Station Clock\") opened on it if given.  The first time after a core's
    restore it goes once more through what the desk does (DESK-WARM-UP), off screen: the
    first window after a restore cost ~3 s under qemu-ios (caches remade) and 20 ms after."
   (desk-host-time)
@@ -204,6 +240,7 @@
     (desk-warm-up)
     (setq *rewarmed* t))
   (unless *wm* (desk-make))
+  (when open (glass.wm:wm-open *wm* open))
   ;; the screen on (the 4's display pipe is off out of reset; the 3G's window is re-aimed)
   (modus-int::iphone-lcd-init 0)
   ;; the board's own desk stops drawing the REPL's output over the screen
@@ -267,9 +304,10 @@
 ;; saved, so the core carries it native) -- and then once through what the desk does: the
 ;; first root menu took 20 s under qemu-ios (glyphs rasterized, caches filled, dispatch set
 ;; up) and 3 ms after.  Done here, all of that is in the core.
-(let ((n (modus-int::%jit-eager-all)))
-  (modus-int::write-string-serial "glass: translated ") (modus-int::print-dec n)
-  (modus-int::write-string-serial " modules") (modus-int::write-char-serial 10))
+(unless *lean*
+  (let ((n (modus-int::%jit-eager-all)))
+    (modus-int::write-string-serial "glass: translated ") (modus-int::print-dec n)
+    (modus-int::write-string-serial " modules") (modus-int::write-char-serial 10)))
 
 (defun desk-warm-up ()
   "The desk made (once: its fonts are parsed then), its root menu opened, every application
@@ -277,8 +315,8 @@
   (unless *wm* (desk-make))
   (flet ((ptr (m x y) (glass.wm:wm-pointer *wm* m x y) (glass.wm:wm-tick *wm*))
          (ticks (n) (dotimes (i n) (glass.wm:wm-tick *wm*))))
-    (ptr 1 160 400) (ptr 0 160 400) (ptr 1 5 5) (ptr 0 5 5)
-    (dolist (app '("Clock" "Notes" "Paint" "Lisp"))
+    (ptr 1 160 (- +screen-h+ 80)) (ptr 0 160 (- +screen-h+ 80)) (ptr 1 5 5) (ptr 0 5 5)
+    (dolist (app (if *lean* '("Clock" "Station Clock") '("Clock" "Notes" "Paint" "Lisp")))
       (glass.wm:wm-open *wm* app)
       (ticks 3)
       (dolist (k '(40 43 32 49 32 50 41 #xFF0D))
@@ -286,6 +324,8 @@
       (ticks 3))
     (dolist (w (copy-list (glass.wm::wm-surfaces *wm*)))
       (glass.wm:wm-close *wm* w))
+    ;; and no menu left open by the presses (a short screen's root menu opens at the second)
+    (setf (glass.wm::wm-menu *wm*) nil)
     (ticks 2)
     (glass:fb-take-frame *fb*)
     t))
