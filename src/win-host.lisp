@@ -2214,9 +2214,93 @@
     (check (m *ctx* 14 b 0 4 0 mapped) "Map")    ; WRITE_DISCARD
     (c *memcpy* (peek64 mapped) (native-of addr (min n 4096)) (min n 4096))
     (m *ctx* 15 b 0)
-    (unless (= stage 1) (m *ctx* 7 index 1 (ptr-cell 6 b)))
-    (unless (= stage 0) (m *ctx* 16 index 1 (ptr-cell 6 b)))
+    (if (= stage 3)                                ; a compute pass's
+        (m *ctx* 71 index 1 (ptr-cell 6 b))
+        (progn (unless (= stage 1) (m *ctx* 7 index 1 (ptr-cell 6 b)))
+               (unless (= stage 0) (m *ctx* 16 index 1 (ptr-cell 6 b)))))
     0))
+
+;;; COMPUTE (gpu.lisp's GPU-COMPUTE, GPU-STORAGE, WITH-GPU-COMPUTE, GPU-DISPATCH, GPU-READ): compute shaders on the same
+;;; device, cs_5_0, made without a window (GPU-INIT needs none).  A storage buffer is a raw buffer with an unordered
+;;; access view too: a shader's RWByteAddressBuffer at register(uN), N the index it is bound at; a GPU-BUFFER bound in
+;;; a compute pass is a ByteAddressBuffer at register(tN); constants are cbuffers at register(bN).  Dispatches in a
+;;; pass are ordered on the device (Direct3D 11 puts a barrier between two that share a UAV).  A read waits for what
+;;; was submitted before it: the bytes are copied to a staging buffer, mapped, and copied out.
+;;; ID3D11Device 8 CreateUnorderedAccessView, 18 CreateComputeShader.  ID3D11DeviceContext 41 Dispatch, 46
+;;; CopySubresourceRegion, 67 CSSetShaderResources, 68 CSSetUnorderedAccessViews, 69 CSSetShader, 71
+;;; CSSetConstantBuffers, 111 Flush.
+
+(defvar *cs-bound* 0 "How many UAV slots a compute pass bound, to clear when it ends.")
+(defvar *readback* 0)
+(defvar *readback-size* 0)
+
+(defun compute-new (shader faddr fn)
+  (gpu-init)
+  (destructuring-bind (src n) (gpu-data shader)
+    (let ((cb (compile-hlsl src n (utf8-text faddr fn) "cs_5_0")))
+      (if (zerop cb)
+          0
+          (let ((cs (created (m *dev* 18 (m cb 3) (m cb 4) 0 (out0)) "CreateComputeShader")))
+            (release cb)
+            (gpu-handle :compute cs))))))
+
+(defun storage-new (addr n)
+  (gpu-init)
+  (let* ((size (max 16 (* 16 (ceiling n 16))))
+         (d (area 0)))
+    (zero d 24)
+    (poke32 d size) (poke32 (+ d 8) #x88) (poke32 (+ d 16) #x20)                  ; SHADER_RESOURCE|UNORDERED_ACCESS, RAW
+    (let ((buf (created (m *dev* 3 d 0 (out0)) "CreateBuffer (storage)")))
+      (when (and (/= addr 0) (plusp n)) (buffer-write buf 0 addr n))
+      (let ((v (area 1)))
+        (zero v 24)
+        (poke32 v 39) (poke32 (+ v 4) 11) (poke32 (+ v 12) (floor size 4)) (poke32 (+ v 16) 1)   ; R32_TYPELESS BUFFEREX RAW
+        (let ((srv (created (m *dev* 7 buf v (out0)) "CreateShaderResourceView (storage)")))
+          (zero v 24)
+          (poke32 v 39) (poke32 (+ v 4) 1) (poke32 (+ v 12) (floor size 4)) (poke32 (+ v 16) 1)  ; BUFFER, RAW
+          (gpu-handle :buffer buf srv size (created (m *dev* 8 buf v (out0)) "CreateUnorderedAccessView")))))))
+
+(defun compute-end ()
+  (let ((nulls (area 3)))
+    (zero nulls (* 8 (max 1 *cs-bound*)))
+    (unless (zerop *cs-bound*) (m *ctx* 68 0 *cs-bound* nulls 0))
+    (setf *cs-bound* 0)
+    (m *ctx* 111)
+    0))
+
+(defun compute-bind (b index)
+  (destructuring-bind (buf srv size &optional uav) (gpu-data b)
+    (declare (ignore buf size))
+    (if uav
+        (progn (m *ctx* 68 index 1 (ptr-cell 7 uav) 0)
+               (setf *cs-bound* (max *cs-bound* (1+ index))))
+        (m *ctx* 67 index 1 (ptr-cell 7 srv))))
+  0)
+
+(defun buffer-read (b offset addr n)
+  "N bytes of buffer B from OFFSET into the vector ADDR names (bytes, or singles a lane each), or to an address."
+  (let ((buf (first (gpu-data b))))
+    (when (< *readback-size* n)
+      (release *readback*)
+      (setf *readback-size* (max n (* 2 *readback-size*) 65536))
+      (let ((d (area 0)))
+        (zero d 24)
+        (poke32 d *readback-size*) (poke32 (+ d 4) 3) (poke32 (+ d 12) #x20000)     ; STAGING, CPU READ
+        (setf *readback* (created (m *dev* 3 d 0 (out0)) "CreateBuffer (readback)"))))
+    (let ((box (area 2)) (mapped (area 3)))
+      (poke32 box offset) (poke32 (+ box 4) 0) (poke32 (+ box 8) 0)
+      (poke32 (+ box 12) (+ offset n)) (poke32 (+ box 16) 1) (poke32 (+ box 20) 1)
+      (m *ctx* 46 *readback* 0 0 0 0 buf 0 box)
+      (zero mapped 16)
+      (check (m *ctx* 14 *readback* 0 1 0 mapped) "Map (read)")                   ; D3D11_MAP_READ: waits
+      (let ((from (peek64 mapped)) (arr (token-array addr)))
+        (cond ((null arr) (c *memcpy* addr from n))
+              ((subtypep (array-element-type arr) 'single-float)
+               (dotimes (i (min (length arr) (floor n 4)))
+                 (setf (aref arr i) (modus-int::%bits->single (peek32 (+ from (* 4 i)))))))
+              (t (dotimes (i (min (length arr) n)) (setf (aref arr i) (peek8 (+ from i)))))))
+      (m *ctx* 15 *readback* 0)
+      0)))
 
 ;;; HIGH DYNAMIC RANGE (gpu_view_hdr, gpu_headroom): gpu.lisp's contract is WebGPU's 'extended' mode -- a shader writes
 ;;; extended sRGB, as before, and past 1.0 is brighter than white.  Windows' HDR is scRGB: linear, half floats, 1.0 = 80
@@ -4677,6 +4761,24 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 (defswift "gpu_buffer_write" (b off a n) (buffer-write (first (gpu-data b)) off a n))
 (defswift "gpu_pass_begin" (view clear) (pass-begin view clear))
 (defswift "gpu_pass_end" (pass) (pass-end pass))
+(defswift "gpu_compute_new" (s fa fn) (compute-new s fa fn))
+(defswift "gpu_storage_new" (a n) (storage-new a n))
+(defswift "gpu_compute_begin" () (gpu-init) 1)
+(defswift "gpu_compute_end" (pass) (compute-end))
+(defswift "gpu_compute_pipeline" (pass p) (m *ctx* 69 (first (gpu-data p)) 0 0) 0)
+(defswift "gpu_compute_buffer" (pass b index) (compute-bind b index))
+(defswift "gpu_compute_bytes" (pass a n index) (set-bytes a n index 3))
+(defswift "gpu_dispatch" (pass x y z) (m *ctx* 41 x y z) 0)
+(defswift "gpu_buffer_read" (b off a n) (buffer-read b off a n))
+(defswift "gpu_buffer_free" (b)                     ; a buffer's views and itself; Direct3D keeps what a frame still uses
+  (let ((ctl (gethash b *ctls*)))
+    (when (and ctl (eq (ctl-kind ctl) :buffer))
+      (destructuring-bind (buf srv size &optional uav) (ctl-data ctl)
+        (declare (ignore size))
+        (when uav (release uav))
+        (release srv) (release buf))
+      (remhash b *ctls*)))
+  0)
 (defswift "gpu_set_pipeline" (pass p)
   (destructuring-bind (vs ps) (gpu-data p)
     (m *ctx* 11 vs 0 0)

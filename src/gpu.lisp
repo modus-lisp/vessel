@@ -27,6 +27,17 @@
 ;;;;   (gpu-bind-texture pass texture index)    and a linear, repeating sampler at the same index
 ;;;;   (gpu-indices list-or-vector)             an index buffer of 16-bit indices
 ;;;;   (gpu-draw-indexed pass indices count)
+;;;;
+;;;; COMPUTE, as WebGPU's compute passes: a shader's kernel run over a grid of thread groups, reading and writing
+;;;; storage buffers, then read back.  (Direct3D 11 so far: HLSL's [numthreads] kernels, a storage buffer a
+;;;; RWByteAddressBuffer at register(uN), a GPU-BUFFER a ByteAddressBuffer at register(tN), constants register(bN).)
+;;;;   (gpu-compute shader "kernel")            a compute pipeline
+;;;;   (gpu-storage data)                       a buffer kernels read and write: DATA a vector, a size, or
+;;;;                                            (:address A N), N bytes of native memory at A (a mapped file's)
+;;;;   (with-gpu-compute (pass) (gpu-use pass pipeline) (gpu-bind pass buffer 0) (gpu-constants pass data 0)
+;;;;     (gpu-dispatch pass groups-x groups-y groups-z))    submitted when it ends; the GPU runs it while Lisp goes on
+;;;;   (gpu-read buffer into &optional offset)  INTO (a single-float or byte vector) filled from BUFFER at OFFSET:
+;;;;                                            waits for the GPU to finish what was submitted before
 
 (defpackage #:kiln-gpu
   (:use #:cl)
@@ -34,7 +45,9 @@
            #:gpu-pass-begin #:gpu-pass-end #:with-gpu-pass #:gpu-use #:gpu-bind #:gpu-draw #:floats
            #:gpu-view-size #:gpu-depth #:gpu-cull #:gpu-constants #:gpu-texture #:gpu-bind-texture
            #:gpu-indices #:gpu-draw-indexed #:gpu-print #:gpu-free #:gpu-view-hdr #:gpu-headroom
-           #:gpu-language))
+           #:gpu-language
+           #:gpu-compute #:gpu-storage #:gpu-compute-begin #:gpu-compute-end #:with-gpu-compute #:gpu-dispatch
+           #:gpu-read))
 
 (in-package #:kiln-gpu)
 
@@ -460,9 +473,12 @@
 (defun %call (name &rest args) (apply #'kiln-swift:swift-call name args))
 
 (defun %data (data)
-  "DATA as (values address bytes): a single-float vector's lanes are 4 bytes, a byte vector's 1."
-  (values (kiln-swift::%addr data)
-          (if (eq (array-element-type data) 'single-float) (* 4 (length data)) (length data))))
+  "DATA as (values address bytes): a single-float vector's lanes are 4 bytes, a byte vector's 1; (:address A N) is
+   N bytes of native memory at A."
+  (if (consp data)
+      (destructuring-bind (tag a n) data (assert (eq tag :address)) (values a n))
+      (values (kiln-swift::%addr data)
+              (if (eq (array-element-type data) 'single-float) (* 4 (length data)) (length data)))))
 
 (defun floats (&rest xs)
   "A single-float vector of XS: vertex data or uniforms."
@@ -551,13 +567,63 @@
        (unwind-protect (progn ,@body) (gpu-pass-end ,pass))
        t)))
 
+(defstruct (%cpass (:constructor %cpass (host))) host)
+
+(defun %no-compute () (error "kiln-gpu: compute runs on Direct3D so far, not on this platform's GPU"))
+
 (defun gpu-use (pass pipeline)
-  (if (%darwin-p) (%d-use pass pipeline) (%call "gpu_set_pipeline" pass pipeline)))
+  (cond ((%cpass-p pass) (%call "gpu_compute_pipeline" (%cpass-host pass) pipeline))
+        ((%darwin-p) (%d-use pass pipeline))
+        (t (%call "gpu_set_pipeline" pass pipeline))))
 
 (defun gpu-bind (pass buffer index &key (stage :vertex))
-  "BUFFER at INDEX for the vertex function, the fragment function, or :BOTH."
-  (let ((st (ecase stage (:vertex 0) (:fragment 1) (:both 2))))
-    (if (%darwin-p) (%d-bind pass buffer index st) (%call "gpu_set_buffer" pass buffer index st))))
+  "BUFFER at INDEX for the vertex function, the fragment function, or :BOTH; in a compute pass, for the kernel."
+  (if (%cpass-p pass)
+      (%call "gpu_compute_buffer" (%cpass-host pass) buffer index)
+      (let ((st (ecase stage (:vertex 0) (:fragment 1) (:both 2))))
+        (if (%darwin-p) (%d-bind pass buffer index st) (%call "gpu_set_buffer" pass buffer index st)))))
+
+;;; ---- compute -------------------------------------------------------------------------------------------------
+
+(defun gpu-compute (shader kernel)
+  "A compute pipeline: SHADER's KERNEL; NIL if it does not compile (the log says why)."
+  (when (%darwin-p) (%no-compute))
+  (and shader
+       (let* ((k (kiln-swift::%octets kernel))
+              (h (%call "gpu_compute_new" shader (kiln-swift::%addr k) (length k))))
+         (and (plusp h) h))))
+
+(defun gpu-storage (data)
+  "A storage buffer holding DATA (a vector, (:address A N)), or SIZE zero bytes when DATA is an integer."
+  (when (%darwin-p) (%no-compute))
+  (let ((h (if (integerp data)
+               (%call "gpu_storage_new" 0 data)
+               (multiple-value-bind (a n) (%data data) (%call "gpu_storage_new" a n)))))
+    (and (plusp h) h)))
+
+(defun gpu-compute-begin ()
+  (when (%darwin-p) (%no-compute))
+  (%cpass (%call "gpu_compute_begin")))
+
+(defun gpu-compute-end (pass)
+  "Submit PASS: the GPU runs its dispatches, in order."
+  (%call "gpu_compute_end" (%cpass-host pass)))
+
+(defmacro with-gpu-compute ((pass) &body body)
+  "Record BODY into a compute pass and submit it."
+  `(let ((,pass (gpu-compute-begin)))
+     (unwind-protect (progn ,@body) (gpu-compute-end ,pass))))
+
+(defun gpu-dispatch (pass x &optional (y 1) (z 1))
+  "The pipeline in use run over X x Y x Z thread groups."
+  (%call "gpu_dispatch" (%cpass-host pass) x y z))
+
+(defun gpu-read (buffer into &optional (offset 0))
+  "INTO filled from BUFFER at byte OFFSET (as many bytes as INTO holds); INTO.  Waits for the GPU."
+  (when (%darwin-p) (%no-compute))
+  (multiple-value-bind (a n) (%data into)
+    (%call "gpu_buffer_read" buffer offset a n))
+  into)
 
 (defun gpu-draw (pass count &key (start 0) (primitive :triangles))
   (let ((p (ecase primitive (:triangles 0) (:triangle-strip 1) (:lines 2) (:points 3))))
@@ -585,10 +651,12 @@
 (defun gpu-constants (pass data index &key (stage :both))
   "DATA (a single-float vector, at most 4 KB) as constants at INDEX for the draws that follow: copied now, so the
    next draw's may differ (a model matrix each)."
-  (if (%darwin-p)
-      (%d-constants pass data index (%stage stage))
-      (multiple-value-bind (a n) (%data data)
-        (%call "gpu_set_bytes" pass a n index (%stage stage)))))
+  (cond ((%cpass-p pass)
+         (multiple-value-bind (a n) (%data data)
+           (%call "gpu_compute_bytes" (%cpass-host pass) a n index)))
+        ((%darwin-p) (%d-constants pass data index (%stage stage)))
+        (t (multiple-value-bind (a n) (%data data)
+             (%call "gpu_set_bytes" pass a n index (%stage stage))))))
 
 (defun gpu-texture (rgba width height)
   "An RGBA8 texture of WIDTH x HEIGHT pixels from RGBA (an (unsigned-byte 8) vector, 4 bytes a pixel), with its
