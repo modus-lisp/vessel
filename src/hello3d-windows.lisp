@@ -18,7 +18,7 @@
 ;; seal: the UTF-8 the Swift bridge's calls carry text in; pigment: a picture dropped on the window becomes the cubes'
 ;; faces.  The same repos the Mac world puts on the registry.
 (dolist (repo '("seal" "natrium" "cl-transport" "pigment" "scribe" "stencil" "webp-pure" "png-pure" "cram"
-                "brotli-pure" "gesso" "reel"))
+                "brotli-pure" "gesso" "reel" "modus"))                ; modus: modus-winrt, for XAML's controls
   (push (workspace-file (concatenate 'string repo "/")) asdf:*central-registry*))
 (asdf:load-system "seal")
 (asdf:load-system "pigment")
@@ -47,6 +47,7 @@
 
 (load (workspace-file "vessel/src/ios-swift.lisp"))
 (vessel-windows:install-bridge)          ; its calls straight to win-host.lisp, no vector reached by address
+(vessel-windows:load-widgets)            ; the controls Windows' own (XAML) where it hosts them, as the storybook's
 (dolist (f '("mac-window" "gpu" "gamepad" "sound" "notify" "location" "motion" "link" "hello3d"))
   (load (workspace-file (concatenate 'string "vessel/src/" f ".lisp"))))
 
