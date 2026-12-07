@@ -45,7 +45,7 @@
                     ((search "gear" name) #xE713)
                     ((search "tray" name) #xE715)
                     ((search "archivebox" name) #xE7B8)
-                    ((search "folder" name) #xE8B7)
+                    ((search "folder" name) #xF12B)
                     ((search "doc" name) #xE8A5)
                     ((search "bubble" name) #xE8BD)
                     ((search "person" name) #xE77B)
@@ -69,29 +69,51 @@
 
 ;;; ---- the navigation -------------------------------------------------------------------------------------------------
 
-(defstruct xnav handle island root back left right title content (screens '()) home)
-(defstruct xscreen nav handle (title "") root (left '()) (right '()) table compose)
-(defstruct xtable handle screen list empty (rows '()) (actions '()) flyout empty-spec (right-row nil))
+(defstruct xnav handle island root back left right title subtitle content (screens '()) home status (status-cancel nil))
+(defstruct xscreen nav handle (title "") (subtitle "") root (left '()) (right '()) table compose browser)
+(defstruct xtable handle screen list empty (rows '()) (actions '()) flyout empty-spec (right-row nil)
+  grid header info filter options options-flyout menu-flyout footer
+  (filter-text "") order placeholder readme (loading nil) (refresh nil))
 
 (defvar *xa-navs* '())
 
 (defun xa-of (h kind) (let ((ctl (gethash h *ctls*))) (and ctl (eq (ctl-kind ctl) kind) (ctl-data ctl))))
 
 (defun xa-nav-present (title)
-  (let* ((root (xload "<Grid ~a><Grid.RowDefinitions><RowDefinition Height='48'/><RowDefinition/></Grid.RowDefinitions>
+  (let* ((root (xload "<Grid ~a><Grid.RowDefinitions><RowDefinition Height='48'/><RowDefinition/><RowDefinition Height='Auto'/></Grid.RowDefinitions>
   <Grid Padding='4,0,4,0' BorderBrush='{ThemeResource SystemControlForegroundBaseLowBrush}' BorderThickness='0,0,0,1'>
     <Grid.ColumnDefinitions><ColumnDefinition Width='Auto'/><ColumnDefinition Width='Auto'/><ColumnDefinition/><ColumnDefinition Width='Auto'/></Grid.ColumnDefinitions>
     <Button x:Name='back' Style='{StaticResource NavigationBackButtonNormalStyle}' Visibility='Collapsed' VerticalAlignment='Center'/>
     <StackPanel x:Name='left' Grid.Column='1' Orientation='Horizontal' VerticalAlignment='Center'/>
-    <TextBlock x:Name='title' Grid.Column='2' VerticalAlignment='Center' Margin='8,0' FontSize='18' TextTrimming='CharacterEllipsis'/>
+    <StackPanel Grid.Column='2' VerticalAlignment='Center' Margin='8,0'>
+      <TextBlock x:Name='title' FontSize='18' TextTrimming='CharacterEllipsis'/>
+      <TextBlock x:Name='subtitle' FontSize='12' Opacity='0.7' TextTrimming='CharacterEllipsis' Visibility='Collapsed'/>
+    </StackPanel>
     <StackPanel x:Name='right' Grid.Column='3' Orientation='Horizontal' VerticalAlignment='Center'/>
   </Grid>
-  <Grid x:Name='content' Grid.Row='1'/></Grid>" +xa-ns+))
+  <Grid x:Name='content' Grid.Row='1'/>
+  <Grid x:Name='status' Grid.Row='2' Padding='12,6' Visibility='Collapsed'
+        BorderBrush='{ThemeResource SystemControlForegroundBaseLowBrush}' BorderThickness='0,1,0,0'>
+    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width='Auto'/></Grid.ColumnDefinitions>
+    <StackPanel VerticalAlignment='Center'>
+      <TextBlock x:Name='status-text' TextTrimming='CharacterEllipsis'/>
+      <ProgressBar x:Name='status-bar' Maximum='1000' Margin='0,4,0,0' Visibility='Collapsed'/>
+    </StackPanel>
+    <Button x:Name='status-button' Grid.Column='1' Margin='12,0,0,0' Visibility='Collapsed'/>
+  </Grid></Grid>" +xa-ns+))
          (island (xaml-cover :app-nav nil root))
          (nav (make-xnav :island island :root root :back (xf root "back") :left (xf root "left")
-                         :right (xf root "right") :title (xf root "title") :content (xf root "content"))))
+                         :right (xf root "right") :title (xf root "title") :subtitle (xf root "subtitle")
+                         :content (xf root "content") :status (xf root "status"))))
     (setf (xnav-handle nav) (xa-part :xa-nav nav))
     (xon (xnav-back nav) "Click" (lambda (args nav) (declare (ignore args)) (xa-pop nav)) nav)
+    (let ((b (xf root "status-button")))
+      (xon b "Click" (lambda (args nav) (declare (ignore args))
+                       (if (xnav-status-cancel nav)
+                           (ui-event (list :statuscancel (xnav-handle nav)))
+                           (xshow (xnav-status nav) nil)))
+           nav)
+      (xu b))
     (push nav *xa-navs*)
     (c *set-focus* (xd island :island))
     (setf (xnav-home nav) (xa-screen-new nav title))
@@ -106,9 +128,12 @@
     (xclear (xnav-left nav)) (xclear (xnav-right nav))
     (when s
       (xs (xnav-title nav) "Text" (xscreen-title s))
+      (xs (xnav-subtitle nav) "Text" (xscreen-subtitle s))
+      (xshow (xnav-subtitle nav) (plusp (length (xscreen-subtitle s))))
       (dolist (b (reverse (xscreen-left s))) (xadd (xnav-left nav) b))
       (dolist (b (xscreen-right s)) (xadd (xnav-right nav) b))
-      (xshow (xnav-back nav) (rest (xnav-screens nav)))
+      (xshow (xnav-back nav) (or (rest (xnav-screens nav))
+                                 (and (xscreen-browser s) (rest (xbrowser-pages (xscreen-browser s))))))
       (xclear (xnav-content nav))
       (xadd (xnav-content nav) (xscreen-root s)))))
 
@@ -128,7 +153,11 @@
   0)
 
 (defun xa-pop (nav)
-  "The top screen goes, the one under it shows: (:pop screen)."
+  "The top screen goes, the one under it shows: (:pop screen).  A browser's page goes first: (:pop table)."
+  (let ((b (xscreen-browser (xa-top nav))))
+    (when (and b (rest (xbrowser-pages b)))
+      (xb-pop-page b)
+      (return-from xa-pop 0)))
   (when (rest (xnav-screens nav))
     (let ((s (pop (xnav-screens nav))))
       (xa-bar nav)
@@ -136,9 +165,22 @@
       (ui-event (list :pop (xscreen-handle s)))))
   0)
 
+(defun xa-table-drop (tb)
+  (remhash (xtable-handle tb) *ctls*)
+  (mapc #'xu (list (xtable-list tb) (xtable-empty tb) (xtable-flyout tb) (xtable-header tb) (xtable-info tb)
+                   (xtable-filter tb) (xtable-options tb) (xtable-options-flyout tb) (xtable-menu-flyout tb)
+                   (xtable-footer tb) (xtable-grid tb))))
+
 (defun xa-screen-drop (s)
   (let ((tb (xscreen-table s)))
-    (when tb (remhash (xtable-handle tb) *ctls*) (xu (xtable-list tb)) (xu (xtable-empty tb)) (xu (xtable-flyout tb))))
+    (when tb (xa-table-drop tb)))
+  (let ((b (xscreen-browser s)))
+    (when b
+      (dolist (pg (xbrowser-pages b)) (xa-table-drop (first pg)) (xu (third pg)))
+      (xb-preview-close b nil)
+      (dolist (o (list (xbrowser-list-host b) (xbrowser-pane b) (xbrowser-pane-title b) (xbrowser-pane-body b)
+                       (xbrowser-pane-views b)))
+        (xu o))))
   (dolist (b (append (xscreen-left s) (xscreen-right s))) (xu b))
   (when (xscreen-compose s) (remhash (xscreen-compose s) *ctls*))
   (xu (xscreen-root s))
@@ -150,8 +192,8 @@
       (setf *xa-navs* (remove nav *xa-navs*))
       (dolist (s (xnav-screens nav)) (xa-screen-drop s))
       (xaml-uncover (xnav-island nav))
-      (dolist (o (list (xnav-back nav) (xnav-left nav) (xnav-right nav) (xnav-title nav) (xnav-content nav)
-                       (xnav-root nav)))
+      (dolist (o (list (xnav-back nav) (xnav-left nav) (xnav-right nav) (xnav-title nav) (xnav-subtitle nav)
+                       (xnav-content nav) (xnav-status nav) (xnav-root nav)))
         (xu o))
       (remhash h *ctls*)))
   0)
@@ -182,8 +224,8 @@
           (when (eq s (xa-top (xscreen-nav s))) (xa-bar (xscreen-nav s)))
           hd))))
 
-(defun xa-menu-items (flyout hd items)
-  "FLYOUT's items: ITEMS (plists :id :title :on :group), a separator between groups; a choice (:menu HD id)."
+(defun xa-menu-items (flyout hd items &optional (kind :menu) (value #'identity))
+  "FLYOUT's items: ITEMS (plists :id :title :on :group), a separator between groups; a choice (KIND HD (VALUE id))."
   (xkids-items flyout (lambda (k) (xc k "Clear")))
   (let ((group nil))
     (dolist (it items)
@@ -195,8 +237,8 @@
                                         "Windows.UI.Xaml.Controls.MenuFlyoutItem"))))
         (xs mi "Text" (or (getf it :title) ""))
         (when (member :on it) (xs mi "IsChecked" (and (getf it :on) t)))
-        (xon mi "Click" (lambda (args d) (declare (ignore args)) (ui-event (list :menu (car d) (cdr d))))
-             (cons hd (getf it :id)))
+        (xon mi "Click" (lambda (args d) (declare (ignore args)) (ui-event (list (first d) (second d) (third d))))
+             (list kind hd (funcall value (getf it :id))))
         (xkids-items flyout (lambda (k) (xc k "Append" mi)))
         (xu mi)))))
 
@@ -229,21 +271,56 @@
 
 ;;; ---- tables ---------------------------------------------------------------------------------------------------------
 
+(defun xa-table-make (s parent)
+  "A table on screen S in the panel PARENT: its info lines, filter and options (out of sight until set), its list
+   (a readme and a loading line under the rows), and its empty view."
+  (let* ((grid (xload "<Grid ~a><Grid.RowDefinitions><RowDefinition Height='Auto'/><RowDefinition/></Grid.RowDefinitions>
+  <StackPanel x:Name='header' Padding='12,8,12,4' Visibility='Collapsed'>
+    <TextBlock x:Name='info' FontSize='12' Opacity='0.7' TextWrapping='Wrap' Visibility='Collapsed' Margin='0,0,0,6'/>
+    <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width='Auto'/></Grid.ColumnDefinitions>
+      <TextBox x:Name='filter' PlaceholderText='Filter'/>
+      <Button x:Name='options' Grid.Column='1' Margin='6,0,0,0' Background='Transparent' BorderThickness='0' MinWidth='36' Height='32'
+              Visibility='Collapsed' ToolTipService.ToolTip='Sort and View'><FontIcon FontFamily='Segoe MDL2 Assets' FontSize='14' Glyph='&#xE8CB;'/></Button>
+    </Grid>
+  </StackPanel>
+  <ListView x:Name='list' Grid.Row='1' SelectionMode='None' IsItemClickEnabled='True'>
+    <ListView.ItemContainerStyle><Style TargetType='ListViewItem'><Setter Property='HorizontalContentAlignment' Value='Stretch'/></Style></ListView.ItemContainerStyle>
+    <ListView.Footer><StackPanel x:Name='footer' Padding='12,8'/></ListView.Footer>
+  </ListView>
+  <StackPanel x:Name='empty' Grid.Row='1' VerticalAlignment='Center' HorizontalAlignment='Center' Margin='24' Visibility='Collapsed'>
+    <ProgressRing x:Name='ring' Width='32' Height='32' Margin='0,0,0,12' Visibility='Collapsed'/>
+    <FontIcon x:Name='icon' FontFamily='Segoe MDL2 Assets' FontSize='40' Opacity='0.5' Margin='0,0,0,12'/>
+    <TextBlock x:Name='title' FontSize='20' TextAlignment='Center' TextWrapping='Wrap'/>
+    <TextBlock x:Name='message' Opacity='0.7' TextAlignment='Center' TextWrapping='Wrap' Margin='0,4,0,0'/>
+    <Button x:Name='button' HorizontalAlignment='Center' Margin='0,16,0,0' Style='{StaticResource AccentButtonStyle}' Visibility='Collapsed'/>
+  </StackPanel></Grid>" +xa-ns+))
+         (tb (make-xtable :screen s :grid grid :list (xf grid "list") :empty (xf grid "empty") :header (xf grid "header")
+                          :info (xf grid "info") :filter (xf grid "filter") :options (xf grid "options")
+                          :footer (xf grid "footer"))))
+    (xadd parent grid)
+    (setf (xtable-handle tb) (xa-part :xa-table tb))
+    (xon (xtable-filter tb) "TextChanged"
+         (lambda (args tb) (declare (ignore args))
+           (setf (xtable-filter-text tb) (or (xg (xtable-filter tb) "Text") ""))
+           (xa-table-fill tb))
+         tb)
+    (let ((button (xf (xtable-empty tb) "button")))
+      (xon button "Click" (lambda (args tb) (declare (ignore args)) (ui-event (list :placeholder (xtable-handle tb)))) tb)
+      (xu button))
+    (xon (xtable-list tb) "KeyDown"
+         (lambda (args tb)
+           (when (and (xtable-refresh tb) (member (xg args "Key") '(116 :f5)))
+             (xs args "Handled" t)
+             (ui-event (list :refresh (xtable-handle tb)))))
+         tb)
+    tb))
+
 (defun xa-table (h)
   (let ((s (xa-of h :xa-screen)))
-    (if (or (null s) (xscreen-table s))
-        (if s (xtable-handle (xscreen-table s)) 0)
-        (let* ((list (xload "<ListView ~a SelectionMode='None' IsItemClickEnabled='True'>
-  <ListView.ItemContainerStyle><Style TargetType='ListViewItem'><Setter Property='HorizontalContentAlignment' Value='Stretch'/></Style></ListView.ItemContainerStyle></ListView>" +xa-ns+))
-               (empty (xload "<StackPanel ~a VerticalAlignment='Center' HorizontalAlignment='Center' Margin='24' Visibility='Collapsed'>
-  <FontIcon x:Name='icon' FontFamily='Segoe MDL2 Assets' FontSize='40' Opacity='0.5' Margin='0,0,0,12'/>
-  <TextBlock x:Name='title' FontSize='20' TextAlignment='Center' TextWrapping='Wrap'/>
-  <TextBlock x:Name='message' Opacity='0.7' TextAlignment='Center' TextWrapping='Wrap' Margin='0,4,0,0'/></StackPanel>" +xa-ns+))
-               (tb (make-xtable :screen s :list list :empty empty)))
-          (xadd (xscreen-root s) list)
-          (xadd (xscreen-root s) empty)
-          (setf (xscreen-table s) tb
-                (xtable-handle tb) (xa-part :xa-table tb))))))
+    (cond ((null s) 0)
+          ((xscreen-table s) (xtable-handle (xscreen-table s)))
+          (t (setf (xscreen-table s) (xa-table-make s (xscreen-root s)))
+             (xtable-handle (xscreen-table s))))))
 
 (defun xa-row-element (tb row index)
   "ROW (a plist) as a ListView row."
@@ -274,11 +351,73 @@
            (cons tb index)))
     el))
 
+(defun xa-row-key (row key)
+  (let ((keys (getf row :keys)))
+    (loop for (k v) on keys by #'cddr when (string-equal (string k) key) return v)))
+
+(defun xa-before-p (a b)
+  "Whether A goes before B, as the Finder orders: numbers, then text, case aside."
+  (cond ((and (realp a) (realp b)) (< a b))
+        ((realp a) t) ((realp b) nil)
+        (t (string-lessp (princ-to-string (or a "")) (princ-to-string (or b ""))))))
+
+(defun xa-table-shown (tb)
+  "TB's rows as shown, (index . row) each: those the filter passes, in its order."
+  (let* ((text (xtable-filter-text tb))
+         (rows (loop for row in (xtable-rows tb) for i from 0
+                     when (or (zerop (length text)) (search text (or (getf row :title) "") :test #'char-equal))
+                       collect (cons i row)))
+         (order (xtable-order tb)))
+    (if (or order (some (lambda (r) (getf (cdr r) :sort)) rows))
+        (let ((key (getf order :key)) (down (getf order :descending)) (groups (getf order :groups-first t)))
+          (stable-sort rows
+                       (lambda (a b)
+                         (let ((ga (getf (cdr a) :group 0)) (gb (getf (cdr b) :group 0)))
+                           (cond ((and groups (/= ga gb)) (< ga gb))
+                                 (t (let ((ka (if key (xa-row-key (cdr a) key) (getf (cdr a) :sort)))
+                                          (kb (if key (xa-row-key (cdr b) key) (getf (cdr b) :sort))))
+                                      (cond ((equal ka kb) (xa-before-p (getf (cdr a) :sort) (getf (cdr b) :sort)))
+                                            (down (xa-before-p kb ka))
+                                            (t (xa-before-p ka kb))))))))))
+        rows)))
+
+(defun xa-md-plain (text)
+  "Markdown as plain lines: headings, emphasis and code marks dropped, a list's items bulleted."
+  (with-output-to-string (o)
+    (with-input-from-string (in text)
+      (loop for line = (read-line in nil) while line
+            do (let* ((l (string-left-trim " " line))
+                      (l (cond ((and (plusp (length l)) (char= (char l 0) #\#)) (string-left-trim "# " l))
+                               ((and (> (length l) 1) (member (char l 0) '(#\- #\* #\+)) (char= (char l 1) #\Space))
+                                (concatenate 'string (string (code-char #x2022)) (subseq l 1)))
+                               (t l))))
+                 (write-string (remove-if (lambda (c) (member c '(#\* #\` #\_))) l) o)
+                 (terpri o))))))
+
+(defun xa-table-footer (tb)
+  "Under the rows: the count while more are coming, then the readme."
+  (xclear (xtable-footer tb))
+  (when (and (xtable-loading tb) (xtable-rows tb))
+    (let ((el (xload "<StackPanel ~a Orientation='Horizontal' HorizontalAlignment='Center' Margin='0,4'>
+  <ProgressRing IsActive='True' Width='16' Height='16' Margin='0,0,8,0'/>
+  <TextBlock Text=\"~:d so far\" FontSize='12' Opacity='0.7'/></StackPanel>" +xa-ns+ (length (xtable-rows tb)))))
+      (xadd (xtable-footer tb) el) (xu el)))
+  (let ((rm (xtable-readme tb)))
+    (when (and rm (plusp (length (second rm))))
+      (destructuring-bind (title text markdown) rm
+        (let ((el (xload "<StackPanel ~a Margin='0,12,0,0' Padding='12' BorderBrush='{ThemeResource SystemControlForegroundBaseLowBrush}' BorderThickness='1' CornerRadius='4'>
+  <TextBlock Text=\"~a\" FontWeight='SemiBold' Margin='0,0,0,8'/><TextBlock x:Name='text' TextWrapping='Wrap' IsTextSelectionEnabled='True'/></StackPanel>"
+                         +xa-ns+ (xaml-esc (or title "")))))
+          (let ((tx (xf el "text")))
+            (xs tx "Text" (string-right-trim '(#\Newline) (if (eql markdown 1) (xa-md-plain text) text)))
+            (xu tx))
+          (xadd (xtable-footer tb) el) (xu el))))))
+
 (defun xa-table-fill (tb)
   "TB's ListView: its rows, a header where the section changes; the empty view while there are none."
-  (let ((items (xg (xtable-list tb) "Items")) (section nil))
+  (let ((items (xg (xtable-list tb) "Items")) (section nil) (shown (xa-table-shown tb)))
     (xc items "Clear")
-    (loop for row in (xtable-rows tb) for i from 0
+    (loop for (i . row) in shown
           do (let ((sec (getf row :section)))
                (when (and sec (not (equal sec section)))
                  (let ((head (xload "<TextBlock ~a Text=\"~a\" FontWeight='SemiBold' Opacity='0.7' Margin='0,12,0,4' IsHitTestVisible='False'/>"
@@ -287,31 +426,106 @@
                (setf section sec))
              (let ((el (xa-row-element tb row i)))
                (xc items "Append" el) (xu el)))
-    (xu items))
-  (xa-table-empty-show tb))
+    (xu items)
+    (xa-table-footer tb)
+    (xa-table-empty-show tb (null shown))))
 
-(defun xa-table-empty-show (tb)
-  (let ((none (and (null (xtable-rows tb)) (xtable-empty-spec tb))))
-    (xshow (xtable-empty tb) none)
-    (xshow (xtable-list tb) (not none))))
+(defun xa-table-empty-show (tb &optional (none (null (xtable-rows tb))))
+  "The empty view while no row shows: what the placeholder says, the spinner while loading, No Results when the
+   filter passes none, else the table's empty message."
+  (let* ((e (xtable-empty tb))
+         (spec (cond ((not none) nil)
+                     ((and (xtable-rows tb) (plusp (length (xtable-filter-text tb))))
+                      (list :title "No Results" :message (format nil "Nothing matches ~s." (xtable-filter-text tb))
+                            :image "magnifyingglass"))
+                     ((xtable-placeholder tb))
+                     ((xtable-loading tb) (list :loading t))
+                     (t (xtable-empty-spec tb)))))
+    (when spec
+      (let ((ring (xf e "ring")) (icon (xf e "icon")) (title (xf e "title")) (message (xf e "message"))
+            (button (xf e "button")))
+        (xshow ring (getf spec :loading)) (xs ring "IsActive" (and (getf spec :loading) t))
+        (xs icon "Glyph" (or (xa-glyph (getf spec :image)) "")) (xshow icon (getf spec :image))
+        (xs title "Text" (or (getf spec :title) ""))
+        (xs message "Text" (or (getf spec :message) ""))
+        (xs button "Content" (xaml-text (or (getf spec :button) ""))) (xshow button (getf spec :button))
+        (mapc #'xu (list ring icon title message button))))
+    (xshow e spec)
+    (xshow (xtable-list tb) (not spec))))
 
 (defun xa-table-set (h rows)
   (let ((tb (xa-of h :xa-table)))
-    (when tb (setf (xtable-rows tb) (if (listp rows) rows '())) (xa-table-fill tb)))
+    (when tb (setf (xtable-rows tb) (if (listp rows) rows '()) (xtable-loading tb) nil) (xa-table-fill tb)))
   0)
 
 (defun xa-table-empty (h spec)
   (let ((tb (xa-of h :xa-table)))
     (when tb
       (setf (xtable-empty-spec tb) spec)
-      (let ((e (xtable-empty tb)))
-        (let ((icon (xf e "icon")) (title (xf e "title")) (message (xf e "message")))
-          (xs icon "Glyph" (or (xa-glyph (getf spec :image)) ""))
-          (xs title "Text" (or (getf spec :title) ""))
-          (xs message "Text" (or (getf spec :message) ""))
-          (xu icon) (xu title) (xu message)))
       (xa-table-empty-show tb)))
   0)
+
+(defmacro with-xtable ((tb h) &body body)
+  `(let ((,tb (xa-of ,h :xa-table)))
+     (when ,tb ,@body)
+     0))
+
+(defun xa-symbols-plain (text)
+  "TEXT without its [[sf.symbol]] marks."
+  (let ((out (make-string-output-stream)) (i 0))
+    (loop while (< i (length text))
+          do (let ((open (search "[[" text :start2 i)))
+               (if (null open)
+                   (progn (write-string text out :start i) (setf i (length text)))
+                   (let ((close (search "]]" text :start2 open)))
+                     (write-string text out :start i :end open)
+                     (setf i (if close (+ close 2) (length text)))))))
+    (string-trim " " (get-output-stream-string out))))
+
+(defun xa-table-info (h text)
+  (with-xtable (tb h)
+    (xs (xtable-info tb) "Text" (xa-symbols-plain text))
+    (xshow (xtable-info tb) (plusp (length text)))
+    (xshow (xtable-header tb) t)))
+
+(defun xa-table-options (h items)
+  (with-xtable (tb h)
+    (let ((flyout (or (xtable-options-flyout tb)
+                      (setf (xtable-options-flyout tb) (modus-int::wrt-new "Windows.UI.Xaml.Controls.MenuFlyout")))))
+      (xa-menu-items flyout (xtable-handle tb) (if (listp items) items '()) :options)
+      (xs (xtable-options tb) "Flyout" flyout)
+      (xshow (xtable-options tb) (and (listp items) items))
+      (xshow (xtable-header tb) t))))
+
+(defun xa-table-menu (h items)
+  "The menu of a right click where there is no row: (:menu table (-1 id))."
+  (with-xtable (tb h)
+    (let ((flyout (or (xtable-menu-flyout tb)
+                      (setf (xtable-menu-flyout tb) (modus-int::wrt-new "Windows.UI.Xaml.Controls.MenuFlyout")))))
+      (xa-menu-items flyout (xtable-handle tb) (if (listp items) items '()) :menu (lambda (id) (list -1 id)))
+      (xs (xtable-list tb) "ContextFlyout" flyout))))
+
+(defun xa-table-order (h spec)
+  (with-xtable (tb h) (setf (xtable-order tb) (if (listp spec) spec '())) (xa-table-fill tb)))
+
+(defun xa-table-readme (h spec)
+  (with-xtable (tb h) (setf (xtable-readme tb) spec) (xa-table-footer tb)))
+
+(defun xa-table-append (h rows)
+  (with-xtable (tb h)
+    (setf (xtable-rows tb) (append (xtable-rows tb) (if (listp rows) rows '())))
+    (xa-table-fill tb)))
+
+(defun xa-table-loading (h on)
+  (with-xtable (tb h)
+    (setf (xtable-loading tb) (/= on 0))
+    (xa-table-footer tb)
+    (xa-table-empty-show tb)))
+
+(defun xa-table-placeholder (h spec)
+  (with-xtable (tb h)
+    (setf (xtable-placeholder tb) (and (listp spec) spec))
+    (xa-table-empty-show tb)))
 
 (defun xa-table-actions (h actions)
   "A row's actions (plists :title :destructive): its context menu; a choice is (:rowaction table (action row))."
@@ -380,6 +594,349 @@
     (when (plusp (length text))
       (ui-event (list :compose hd text)))
     (xs text-box "Text" "")))
+
+;;; ---- the browser ------------------------------------------------------------------------------------------------------
+;;;
+;;; ios-native.lisp's APP-BROWSER: one screen whose bar holds still while its pages -- tables, a file browser's
+;;; folders -- take each other's place beneath it, the bar's title the page's path.  Back goes up a page (a :pop for
+;;; its table), and from the first leaves (a :pop for the browser).  A file opens in a pane over the list's right
+;;; side (all of it, in a narrow window), headed by its name, with Open (its own app, Windows' choice), the view
+;;; menu when there are views to choose, and Close (a :previewed event).  Text, a log and Markdown are shown as text
+;;; (a log's end); an image as an image; :hex as a dump of the part the app wrote to the local file; Quick Look by
+;;; what the file is: a picture, text, or else its name and size and Open.
+
+(defstruct xbrowser screen (pages '()) list-host pane pane-title pane-body pane-views views-flyout
+  (preview nil) (hex-total 0) (hex-start 0))               ; preview: (path name kind)
+
+(defparameter +xb-path-sep+ (format nil " ~a " (code-char #x203A)))
+
+(defun xb-path-text (path)
+  (format nil (concatenate 'string "~{~a~^" +xb-path-sep+ "~}") (if (listp path) path (list path))))
+
+(defun xa-browser-new ()
+  (let* ((root (xload "<Grid ~a><Grid.RowDefinitions><RowDefinition/><RowDefinition Height='Auto'/></Grid.RowDefinitions>
+  <Grid>
+    <Grid x:Name='list'/>
+    <Grid x:Name='pane' HorizontalAlignment='Right' MinWidth='320' MaxWidth='440' Visibility='Collapsed'
+          Background='~a'
+          BorderBrush='{ThemeResource SystemControlForegroundBaseLowBrush}' BorderThickness='1,0,0,0'>
+      <Grid.RowDefinitions><RowDefinition Height='Auto'/><RowDefinition/></Grid.RowDefinitions>
+      <Grid Padding='12,4,4,4' BorderBrush='{ThemeResource SystemControlForegroundBaseLowBrush}' BorderThickness='0,0,0,1'>
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width='Auto'/><ColumnDefinition Width='Auto'/><ColumnDefinition Width='Auto'/></Grid.ColumnDefinitions>
+        <TextBlock x:Name='name' VerticalAlignment='Center' FontWeight='SemiBold' TextTrimming='CharacterEllipsis'/>
+        <Button x:Name='views' Grid.Column='1' Background='Transparent' BorderThickness='0' Height='36' MinWidth='36' Visibility='Collapsed'
+                ToolTipService.ToolTip='View as'><FontIcon FontFamily='Segoe MDL2 Assets' FontSize='14' Glyph='&#xE8A9;'/></Button>
+        <Button x:Name='open' Grid.Column='2' Background='Transparent' BorderThickness='0' Height='36' MinWidth='36'
+                ToolTipService.ToolTip='Open'><FontIcon FontFamily='Segoe MDL2 Assets' FontSize='14' Glyph='&#xE8A7;'/></Button>
+        <Button x:Name='close' Grid.Column='3' Background='Transparent' BorderThickness='0' Height='36' MinWidth='36'
+                ToolTipService.ToolTip='Close'><FontIcon FontFamily='Segoe MDL2 Assets' FontSize='14' Glyph='&#xE711;'/></Button>
+      </Grid>
+      <Border x:Name='body' Grid.Row='1'/>
+    </Grid>
+  </Grid></Grid>" +xa-ns+ (xa-hex *xaml-window-rgb*)))
+         (s (make-xscreen :root root))
+         (b (make-xbrowser :screen s :list-host (xf root "list") :pane (xf root "pane")
+                           :pane-title (xf root "name") :pane-body (xf root "body") :pane-views (xf root "views"))))
+    (setf (xscreen-browser s) b
+          (xscreen-handle s) (xa-part :xa-screen s))
+    (let ((open (xf root "open")) (close (xf root "close")) (h (xscreen-handle s)))
+      (xon open "Click" (lambda (args b) (declare (ignore args))
+                          (let ((p (xbrowser-preview b))) (when p (xb-shell-open (first p)))))
+           b)
+      (xon close "Click" (lambda (args b) (declare (ignore args)) (xb-preview-close b t)) b)
+      (xu open) (xu close)
+      h)))
+
+(defun xb-of (h) (let ((s (xa-of h :xa-screen))) (and s (xscreen-browser s))))
+
+(defun xb-show-page (b)
+  "B's top page in its list, its path the bar's title."
+  (let ((s (xbrowser-screen b)) (pg (first (xbrowser-pages b))))
+    (xclear (xbrowser-list-host b))
+    (when pg
+      (xadd (xbrowser-list-host b) (third pg))
+      (setf (xscreen-title s) (xb-path-text (second pg))))
+    (when (and (xscreen-nav s) (eq s (xa-top (xscreen-nav s))))
+      (xa-bar (xscreen-nav s)))))
+
+(defun xa-browser-push (h path)
+  (let ((b (xb-of h)))
+    (if (null b)
+        0
+        (let* ((page (xload "<Grid ~a/>" +xa-ns+))
+               (tb (xa-table-make (xbrowser-screen b) page)))
+          (push (list tb path page) (xbrowser-pages b))
+          (xb-show-page b)
+          (xtable-handle tb)))))
+
+(defun xb-pop-page (b)
+  "B's top page goes: (:pop table)."
+  (let ((pg (pop (xbrowser-pages b))))
+    (xb-show-page b)
+    (let ((h (xtable-handle (first pg))))
+      (xa-table-drop (first pg)) (xu (third pg))
+      (ui-event (list :pop h)))))
+
+(defun xa-browser-pop-to (h table)
+  (let ((b (xb-of h)))
+    (when (and b (find table (xbrowser-pages b) :key (lambda (pg) (xtable-handle (first pg)))))
+      (loop until (eql table (xtable-handle (first (first (xbrowser-pages b)))))
+            do (xb-pop-page b))))
+  0)
+
+(defun xa-browser-set-path (h table path)
+  (let* ((b (xb-of h))
+         (pg (and b (find table (xbrowser-pages b) :key (lambda (pg) (xtable-handle (first pg)))))))
+    (when pg
+      (setf (second pg) path)
+      (when (eq pg (first (xbrowser-pages b))) (xb-show-page b))))
+  0)
+
+(defun xa-subtitle (h text)
+  (let ((s (xa-of h :xa-screen)))
+    (when s
+      (setf (xscreen-subtitle s) text)
+      (when (and (xscreen-nav s) (eq s (xa-top (xscreen-nav s)))) (xa-bar (xscreen-nav s)))))
+  0)
+
+(defun xa-path-title (h parts) (xa-set-title h (xb-path-text parts)))
+
+;;; the pane
+
+(defun xb-shell-open (path)
+  "PATH opened by its own app, as Explorer opens it."
+  (c (modus-int::w32-proc "shell32.dll" "ShellExecuteW") 0 (wide1 "open") (wide2 (substitute #\\ #\/ path)) 0 0 1))
+
+(defun xb-read (path &key (limit 262144) tail)
+  "The first (or, TAIL, the last) LIMIT bytes of PATH as text; NIL if it cannot be read."
+  (ignore-errors
+   (with-open-file (in path :element-type '(unsigned-byte 8))
+     (let* ((size (file-length in))
+            (n (min size limit))
+            (v (make-array n :element-type '(unsigned-byte 8))))
+       (when (and tail (> size n)) (file-position in (- size n)))
+       (read-sequence v in)
+       (values (seal:utf8-decode v :replacement #\?) size)))))
+
+(defun xb-text-p (path)
+  "Whether PATH reads as text: no NUL in its first 4 KB."
+  (ignore-errors
+   (with-open-file (in path :element-type '(unsigned-byte 8))
+     (let ((v (make-array (min 4096 (file-length in)) :element-type '(unsigned-byte 8))))
+       (read-sequence v in)
+       (not (find 0 v))))))
+
+(defun xb-image-p (name)
+  (let ((dot (position #\. name :from-end t)))
+    (and dot (member (string-downcase (subseq name (1+ dot))) '("png" "jpg" "jpeg" "gif" "bmp" "tif" "tiff" "ico" "heic" "webp")
+                     :test #'string=))))
+
+(defun xb-hex-dump (path start)
+  "The bytes of PATH (a part of the file, from offset START) as lines of offset, hex and text."
+  (let ((v (ignore-errors (with-open-file (in path :element-type '(unsigned-byte 8))
+                            (let ((v (make-array (min 65536 (file-length in)) :element-type '(unsigned-byte 8))))
+                              (read-sequence v in) v)))))
+    (with-output-to-string (o)
+      (when v
+        (loop for line from 0 below (length v) by 16
+              do (format o "~8,'0x  " (+ start line))
+                 (loop for i from line below (+ line 16)
+                       do (if (< i (length v)) (format o "~2,'0x " (aref v i)) (write-string "   " o))
+                          (when (= i (+ line 7)) (write-char #\Space o)))
+                 (write-char #\Space o)
+                 (loop for i from line below (min (length v) (+ line 16))
+                       do (let ((c (aref v i))) (write-char (if (<= 32 c 126) (code-char c) #\.) o)))
+                 (terpri o))))))
+
+(defun xb-text-view (text mono)
+  (let ((el (xload "<ScrollViewer ~a HorizontalScrollBarVisibility='Auto' Padding='12'>
+  <TextBlock x:Name='t' IsTextSelectionEnabled='True' TextWrapping='~:[Wrap~;NoWrap~]' FontFamily='~:[Segoe UI~;Consolas~]' FontSize='~:[14~;13~]'/></ScrollViewer>"
+                   +xa-ns+ mono mono mono)))
+    (let ((tb (xf el "t"))) (xs tb "Text" text) (xu tb))
+    el))
+
+(defun xb-image-view (path)
+  (xload "<ScrollViewer ~a ZoomMode='Enabled' HorizontalScrollBarVisibility='Auto' VerticalScrollBarVisibility='Auto' MinZoomFactor='0.25' MaxZoomFactor='8'>
+  <Image Source=\"file:///~a\" Stretch='Uniform' Margin='12'/></ScrollViewer>" +xa-ns+ (xaml-esc (substitute #\/ #\\ path))))
+
+(defun xb-card-view (path name)
+  (let ((size (ignore-errors (with-open-file (in path :element-type '(unsigned-byte 8)) (file-length in)))))
+    (xload "<StackPanel ~a VerticalAlignment='Center' HorizontalAlignment='Center' Margin='24'>
+  <FontIcon FontFamily='Segoe MDL2 Assets' FontSize='48' Opacity='0.6' Glyph='&#xE8A5;' Margin='0,0,0,12'/>
+  <TextBlock Text=\"~a\" FontSize='16' TextAlignment='Center' TextWrapping='Wrap'/>
+  ~@[<TextBlock Text=\"~a\" Opacity='0.7' TextAlignment='Center' Margin='0,4,0,0'/>~]
+  <TextBlock Text='Open shows it in its own app.' Opacity='0.7' TextAlignment='Center' Margin='0,12,0,0'/></StackPanel>"
+           +xa-ns+ (xaml-esc name) (and size (format nil "~:d bytes" size)))))
+
+(defun xb-view (b path name kind)
+  "The pane's body for PATH shown as KIND."
+  (case kind
+    ((1 4) (xb-text-view (or (xb-read path) "") (= kind 1)))
+    (5 (xb-text-view (or (xb-read path :tail t) "") t))
+    (2 (xb-image-view path))
+    (3 (xb-text-view (xb-hex-dump path (if b (xbrowser-hex-start b) 0)) t))
+    (t (cond ((xb-image-p name) (xb-image-view path))
+             ((xb-text-p path) (xb-text-view (or (xb-read path) "") t))
+             (t (xb-card-view path name))))))
+
+(defun xa-browser-preview (h path name kind)
+  (let ((b (xb-of h)))
+    (when b
+      (setf (xbrowser-preview b) (list path name kind))
+      (when (= kind 3) (setf (xbrowser-hex-start b) 0))
+      (xs (xbrowser-pane-title b) "Text" name)
+      (xb-refresh b)
+      (xshow (xbrowser-pane b) t)))
+  0)
+
+(defun xb-refresh (b)
+  (let ((p (xbrowser-preview b)))
+    (when p
+      (let ((view (apply #'xb-view b p)))
+        (xs (xbrowser-pane-body b) "Child" view)
+        (xu view)))))
+
+(defun xb-preview-close (b event)
+  "The pane closed; EVENT: a :previewed event for the browser."
+  (when (xbrowser-preview b)
+    (setf (xbrowser-preview b) nil)
+    (ignore-errors (xs (xbrowser-pane-body b) "Child" nil))
+    (xshow (xbrowser-pane b) nil)
+    (when event (ui-event (list :previewed (xscreen-handle (xbrowser-screen b)))))))
+
+(defun xa-browser-preview-views (h spec)
+  "SPEC: (title symbol) each, then the index of the one shown: the view menu (none with fewer than two); a choice is
+   (:viewas browser index)."
+  (let ((b (xb-of h)))
+    (when b
+      (let* ((views (butlast spec)) (current (car (last spec)))
+             (button (xbrowser-pane-views b)))
+        (xu (xbrowser-views-flyout b))
+        (setf (xbrowser-views-flyout b) nil)
+        (xshow button (> (length views) 1))
+        (when (> (length views) 1)
+          (let ((flyout (modus-int::wrt-new "Windows.UI.Xaml.Controls.MenuFlyout")))
+            (loop for (title) in views for i from 0
+                  do (let ((mi (modus-int::wrt-new "Windows.UI.Xaml.Controls.ToggleMenuFlyoutItem")))
+                       (xs mi "Text" (or title ""))
+                       (xs mi "IsChecked" (eql i current))
+                       (xon mi "Click" (lambda (args d) (declare (ignore args)) (ui-event (list :viewas (car d) (cdr d))))
+                            (cons h i))
+                       (xkids-items flyout (lambda (k) (xc k "Append" mi)))
+                       (xu mi)))
+            (xs button "Flyout" flyout)
+            (setf (xbrowser-views-flyout b) flyout))))))
+  0)
+
+(defun xa-browser-hex-part (h mode start)
+  "The :hex preview's local file holds the part from START now (MODE 3: an edit saved there): shown again."
+  (declare (ignore mode))
+  (let ((b (xb-of h)))
+    (when (and b (xbrowser-preview b))
+      (setf (xbrowser-hex-start b) start)
+      (xb-refresh b)))
+  0)
+
+
+;;; ---- the status bar --------------------------------------------------------------------------------------------------
+;;;
+;;; APP-STATUS: a line along the navigation's bottom -- TEXT, a progress bar when PROGRESS is given (0 to 1000; 1001
+;;; none), Cancel when CANCEL (a :statuscancel event), else OK to put a result away.  "" hides it.
+
+(defun xa-status (h text progress cancel)
+  (let ((nav (xa-of h :xa-nav)))
+    (when nav
+      (let* ((st (xnav-status nav))
+             (tx (xf st "status-text")) (bar (xf st "status-bar")) (b (xf st "status-button")))
+        (xs tx "Text" text)
+        (xshow bar (<= progress 1000))
+        (when (<= progress 1000) (xs bar "Value" (float progress 1d0)))
+        (setf (xnav-status-cancel nav) (/= cancel 0))
+        (xs b "Content" (xaml-text (if (/= cancel 0) "Cancel" "OK")))
+        (xshow b (or (/= cancel 0) (> progress 1000)))
+        (xshow st (plusp (length text)))
+        (mapc #'xu (list tx bar b)))))
+  0)
+
+;;; ---- Quick Look ------------------------------------------------------------------------------------------------------
+;;;
+;;; APP-PREVIEW: a file over the app, as the browser's pane shows one (by what it is), headed by its name, with Open
+;;; and Close; Close is a :previewed event.
+
+(defun xa-quick-look (path)
+  (let* ((h (xa-part :xa-preview nil))
+         (name (let ((slash (position-if (lambda (c) (member c '(#\/ #\\))) path :from-end t)))
+                 (if slash (subseq path (1+ slash)) path)))
+         (panel (xload "<Grid ~a Background='~a'><Grid.RowDefinitions><RowDefinition Height='Auto'/><RowDefinition/></Grid.RowDefinitions>
+  <Grid Padding='12,4,4,4' BorderBrush='{ThemeResource SystemControlForegroundBaseLowBrush}' BorderThickness='0,0,0,1'>
+    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width='Auto'/><ColumnDefinition Width='Auto'/></Grid.ColumnDefinitions>
+    <TextBlock Text=\"~a\" VerticalAlignment='Center' FontWeight='SemiBold' TextTrimming='CharacterEllipsis'/>
+    <Button x:Name='open' Grid.Column='1' Background='Transparent' BorderThickness='0' Height='36' MinWidth='36'
+            ToolTipService.ToolTip='Open'><FontIcon FontFamily='Segoe MDL2 Assets' FontSize='14' Glyph='&#xE8A7;'/></Button>
+    <Button x:Name='close' Grid.Column='2' Background='Transparent' BorderThickness='0' Height='36' MinWidth='36'
+            ToolTipService.ToolTip='Close'><FontIcon FontFamily='Segoe MDL2 Assets' FontSize='14' Glyph='&#xE711;'/></Button>
+  </Grid><Border x:Name='body' Grid.Row='1'/></Grid>" +xa-ns+ (xa-hex *xaml-window-rgb*) (xaml-esc name)))
+         (island (xaml-cover :app-preview nil)))
+    (let ((body (xf panel "body")) (view (xb-view nil path name 0)))
+      (xs body "Child" view) (xu view) (xu body))
+    (xadd (xd island :grid) panel)
+    (let ((open (xf panel "open")) (close (xf panel "close")))
+      (xon open "Click" (lambda (args path) (declare (ignore args)) (xb-shell-open path)) path)
+      (xon close "Click" (lambda (args d) (declare (ignore args))
+                           (destructuring-bind (h island panel) d
+                             (xu panel) (xaml-uncover island) (remhash h *ctls*)
+                             (ui-event (list :previewed h))))
+           (list h island panel))
+      (xu open) (xu close))
+    h))
+
+;;; ---- a Lightning invoice ---------------------------------------------------------------------------------------------
+;;;
+;;; APP-INVOICE: the amount, the invoice's text (selectable; no QR code -- Windows draws none and nothing here encodes
+;;; one), Copy and Open in Wallet (its lightning: link, to whichever wallet Windows has for it), and a status line
+;;; (APP-INVOICE-STATUS).  Done closes it: an :invoice event.
+
+(defun xa-invoice (spec)
+  (let* ((h (xa-part :xa-invoice nil))
+         (bolt11 (or (getf spec :bolt11) ""))
+         (panel (xload "<Border ~a HorizontalAlignment='Center' VerticalAlignment='Center' MaxWidth='480' Margin='24' Padding='24'
+        Background='~a' BorderBrush='{ThemeResource SystemControlForegroundBaseLowBrush}' BorderThickness='1' CornerRadius='8'><StackPanel>
+  <Grid Margin='0,0,0,12'><TextBlock Text=\"~a\" FontSize='18' FontWeight='SemiBold'/>
+    <Button x:Name='done' Content='Done' HorizontalAlignment='Right' Style='{StaticResource AccentButtonStyle}'/></Grid>
+  <TextBlock Text=\"~a\" FontSize='28' TextAlignment='Center' Margin='0,8,0,12'/>
+  <TextBlock Text=\"~a\" FontFamily='Consolas' FontSize='11' Opacity='0.7' TextWrapping='Wrap' IsTextSelectionEnabled='True'/>
+  <StackPanel Orientation='Horizontal' HorizontalAlignment='Center' Margin='0,16,0,0'>
+    <Button x:Name='copy' Content='Copy' Margin='0,0,8,0'/>
+    <Button x:Name='wallet' Content='Open in Wallet' Style='{StaticResource AccentButtonStyle}'/></StackPanel>
+  <TextBlock x:Name='status' Text='Waiting for payment...' Opacity='0.7' TextAlignment='Center' TextWrapping='Wrap' Margin='0,12,0,0'/>
+</StackPanel></Border>" +xa-ns+ (xa-hex *xaml-window-rgb*) (xaml-esc (or (getf spec :title) "Invoice"))
+                       (xaml-esc (or (getf spec :amount) "")) (xaml-esc bolt11)))
+         (island (xaml-cover :app-invoice t))
+         (status (xf panel "status")))
+    (xadd (xd island :grid) panel)
+    (setf (ctl-data (ctl-of h)) (list island panel status))
+    (let ((done (xf panel "done")) (copy (xf panel "copy")) (wallet (xf panel "wallet")))
+      (xon done "Click" (lambda (args h) (declare (ignore args)) (xa-invoice-close h)) h)
+      (xon copy "Click" (lambda (args d) (declare (ignore args))
+                          (clipboard-set (cdr d)) (xs (third (ctl-data (ctl-of (car d)))) "Text" "Copied"))
+           (cons h bolt11))
+      (xon wallet "Click" (lambda (args b) (declare (ignore args)) (xb-shell-open (concatenate 'string "lightning:" b)))
+           bolt11)
+      (mapc #'xu (list done copy wallet)))
+    h))
+
+(defun xa-invoice-close (h)
+  (let ((d (and (gethash h *ctls*) (ctl-data (ctl-of h)))))
+    (when d
+      (destructuring-bind (island panel status) d
+        (xu status) (xu panel) (xaml-uncover island))
+      (setf (ctl-data (ctl-of h)) nil)
+      (ui-event (list :invoice h)))))
+
+(defun xa-invoice-status (h spec)
+  (let ((d (and (gethash h *ctls*) (ctl-data (ctl-of h)))))
+    (when d (xs (third d) "Text" (or (getf spec :text) ""))))
+  0)
 
 ;;; ---- forms ----------------------------------------------------------------------------------------------------------
 ;;;
@@ -469,6 +1026,8 @@
 
 (when *xaml*
   (defswift "app_nav_present" (a n) (xa-nav-present (utf8-text a n)))
+  ;; the window's root navigation: on a desktop window, the same as one over it
+  (defswift "app_nav_new" (a n quiet) (declare (ignore quiet)) (xa-nav-present (utf8-text a n)))
   (defswift "app_nav_root" (nav) (let ((v (xa-of nav :xa-nav))) (if v (xnav-home v) 0)))
   (defswift "app_nav_dismiss" (nav) (xa-nav-dismiss nav))
   (defswift "app_push" (nav a n)
@@ -494,4 +1053,29 @@
   (defswift "app_table_actions" (table a n) (xa-table-actions table (term-arg a n)))
   (defswift "app_table_scroll_end" (table animated) (declare (ignore animated)) (xa-table-scroll-end table))
   (defswift "app_compose" (h a n) (xa-compose h (utf8-text a n)))
-  (defswift "app_form_show" (f) (xa-form-show f)))
+  (defswift "app_form_show" (f) (xa-form-show f))
+  (defswift "app_table_info" (table a n) (xa-table-info table (utf8-text a n)))
+  (defswift "app_table_options" (table a n) (xa-table-options table (term-arg a n)))
+  (defswift "app_table_menu" (table a n) (xa-table-menu table (term-arg a n)))
+  (defswift "app_table_order" (table a n) (xa-table-order table (term-arg a n)))
+  (defswift "app_table_readme" (table a n) (xa-table-readme table (term-arg a n)))
+  (defswift "app_table_append" (table a n) (xa-table-append table (term-arg a n)))
+  (defswift "app_table_loading" (table on) (xa-table-loading table on))
+  (defswift "app_table_placeholder" (table a n) (xa-table-placeholder table (term-arg a n)))
+  (defswift "app_table_refresh" (table) (with-xtable (tb table) (setf (xtable-refresh tb) t)))
+  (defswift "app_table_refresh_end" (table) (declare (ignore table)) 0)
+  (defswift "app_status" (nav a n progress cancel) (xa-status nav (utf8-text a n) progress cancel))
+  (defswift "app_preview" (a n) (xa-quick-look (utf8-text a n)))
+  (defswift "app_invoice" (zero a n) (declare (ignore zero)) (xa-invoice (term-arg a n)))
+  (defswift "app_invoice_status" (h a n) (xa-invoice-status h (term-arg a n)))
+  (defswift "app_browser" () (xa-browser-new))
+  (defswift "app_browser_push" (h a n plain) (declare (ignore plain)) (xa-browser-push h (term-arg a n)))
+  (defswift "app_browser_pop_to" (h table) (xa-browser-pop-to h table))
+  (defswift "app_browser_set_path" (h table a n) (xa-browser-set-path h table (term-arg a n)))
+  (defswift "app_browser_subtitle" (h a n) (xa-subtitle h (utf8-text a n)))
+  (defswift "app_browser_preview" (h pa pn na nn kind) (xa-browser-preview h (utf8-text pa pn) (utf8-text na nn) kind))
+  (defswift "app_browser_preview_close" (h) (let ((b (xb-of h))) (when b (xb-preview-close b nil)) 0))
+  (defswift "app_browser_preview_views" (h a n) (xa-browser-preview-views h (term-arg a n)))
+  (defswift "app_browser_hex_total" (h size) (let ((b (xb-of h))) (when b (setf (xbrowser-hex-total b) size)) 0))
+  (defswift "app_browser_hex_part" (h mode start target) (declare (ignore target)) (xa-browser-hex-part h mode start))
+  (defswift "app_path_title" (h a n) (xa-path-title h (term-arg a n))))
