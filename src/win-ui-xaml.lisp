@@ -725,7 +725,9 @@
             ((:alert-closed :alert-key) nil))))))                                        ; read before ARGS went
   (loop for h being the hash-keys of *xaml-alerts* using (hash-value a)
         unless (getf a :shown) do (xaml-alert-show h))
-  (dolist (island *xaml-full*) (xaml-alert-fit island)))
+  (dolist (island *xaml-full*) (xaml-alert-fit island))
+  (loop for h being the hash-keys of *xaml-alerts* using (hash-value a)
+        when (and (getf a :dialog) (getf a :shown)) do (xaml-dialog-fit h)))
 
 ;;; ---- alerts ---------------------------------------------------------------------------------------------------------
 ;;;
@@ -943,6 +945,20 @@
       (unless (and (= w iw) (= hh ih))
         (c *set-window-pos* (ctl-hwnd (ctl-of island)) 0 0 0 w hh #x14)              ; NOZORDER NOACTIVATE
         (c *set-window-pos* (xd island :island) 0 0 0 w hh #x14)))))
+
+(defun xaml-dialog-fit (h)
+  "A ContentDialog sizes its popup to the XamlRoot only as it opens: once alert H's root has another size (the window
+   resized), the dialog takes it (it is its popup's child, as wide as the root), and it is centered again."
+  (let* ((a (gethash h *xaml-alerts*))
+         (root (modus-int::wrt-get (xd (getf a :island) :grid) "XamlRoot")))
+    (when (and root (not (eql root 0)))
+      (let ((size (modus-int::wrt-get root "Size")))                               ; (width height) in points
+        (unless (equal size (getf a :root-size))
+          (when (getf a :root-size)                         ; the size it opened at needs none
+            (modus-int::wrt-set (getf a :dialog) "Width" (float (first size) 1d0))     ; it is its popup's child
+            (modus-int::wrt-set (getf a :dialog) "Height" (float (second size) 1d0)))
+          (setf (getf (gethash h *xaml-alerts*) :root-size) size)))
+      (modus-int::wrt-unref root))))
 
 (defun xaml-alert-send (h a index)
   "Alert H's :alert event: INDEX, or for an app alert (INDEX text ...), its fields' text."
