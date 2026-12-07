@@ -4,8 +4,8 @@
 ;;;; Windows' current controls are XAML.  modus-winrt (modus/net/win32-winrt-bridge.lisp) calls any of them by name,
 ;;;; and this file makes the Swift calls' label, button, slider, switch, text field, text view, search bar, progress
 ;;;; bar, spinner, segmented control, picker, menu button, list, toolbar, grid, collection, tab bar, stepper, date
-;;;; picker and calendar XAML ones: the same handles, frames and events (:tap, :slider, :switch, :text, :select, :menu,
-;;;; :rowaction, :delete, :refresh, :step, :date), so ios-swift.lisp and the apps above it do not change.  The other kinds stay Win32.  Loaded last by LOAD-WIDGETS; VESSEL_WIN_UI=win32
+;;;; picker, calendar, colour well and page control XAML ones: the same handles, frames and events (:tap, :slider, :switch, :text, :select, :menu,
+;;;; :rowaction, :delete, :refresh, :step, :date, :color, :page), so ios-swift.lisp and the apps above it do not change.  The other kinds stay Win32.  Loaded last by LOAD-WIDGETS; VESSEL_WIN_UI=win32
 ;;;; keeps everything Win32, and so does a Windows (or an exe without a manifest saying maxversiontested) that cannot
 ;;;; host XAML.
 ;;;;
@@ -393,6 +393,66 @@
                       (* 86400 (floor (xaml-seconds (modus-int::wrt-send dates "GetAt" 0)) 86400)))
             (modus-int::wrt-unref dates))))))
 
+;;; ---- colour well: a swatch whose flyout is Windows' colour picker ------------------------------------------------------
+
+(defun xaml-swatch (button rgb)
+  (let ((brush (modus-int::wrt-new "Windows.UI.Xaml.Media.SolidColorBrush" (xaml-color rgb))))
+    (modus-int::wrt-set button "Background" brush)
+    (modus-int::wrt-unref brush)))
+
+(defun xaml-color-well-new (rgb x y w h)
+  (let* ((v (logand rgb #xFFFFFF))
+         (b (xaml-stretch (xaml-new-of "Button")))
+         (fly (xaml-new-of "Flyout"))
+         (picker (xaml-new-of "ColorPicker")))
+    (xaml-swatch b v)
+    (modus-int::wrt-set picker "Color" (xaml-color v))
+    (modus-int::wrt-set fly "Content" picker)
+    ;; a Flyout stays inside its island unless told not to (a MenuFlyout and a ComboBox's list do not)
+    (modus-int::wrt-set fly "ShouldConstrainToRootBounds" nil)
+    (modus-int::wrt-set b "Flyout" fly)
+    (modus-int::wrt-unref fly)
+    (let ((hd (xaml-new :color-well b x y w h v)))
+      (setf (getf (ctl-data (ctl-of hd)) :picker) picker)
+      (modus-int::wrt-on picker "ColorChanged" (list :color hd))
+      hd)))
+
+(defun xaml-color-well-set (h rgb)
+  (let ((v (logand rgb #xFFFFFF)))
+    (setf (ctl-value (ctl-of h)) v)
+    (xaml-swatch (xel h) v)
+    (modus-int::wrt-set (xd h :picker) "Color" (xaml-color v))))
+
+;;; ---- page control: a row of dots, the current one filled ---------------------------------------------------------------
+
+(defun xaml-page-new (pages current x y)
+  (let* ((n (max 1 pages))
+         (row (xaml-new-of "StackPanel"))
+         (kids (modus-int::wrt-get row "Children"))
+         (clear (modus-int::wrt-new "Windows.UI.Xaml.Media.SolidColorBrush" '(0 0 0 0)))
+         (dots (loop repeat n
+                     collect (let ((b (xaml-new-of "Button")))
+                               (modus-int::wrt-set b "Background" clear)
+                               (modus-int::wrt-set b "BorderThickness" '(0d0 0d0 0d0 0d0))
+                               (modus-int::wrt-set b "Padding" '(0d0 0d0 0d0 0d0))
+                               (modus-int::wrt-set b "Width" 20d0)
+                               (modus-int::wrt-set b "Height" 22d0)
+                               (modus-int::wrt-send kids "Append" b)
+                               b))))
+    (modus-int::wrt-unref clear)
+    (modus-int::wrt-unref kids)
+    (modus-int::wrt-set row "Orientation" :horizontal)
+    (let ((hd (xaml-new :page row x y (* 20 n) 22 current)))
+      (setf (getf (ctl-data (ctl-of hd)) :dots) dots)
+      (xaml-page-light hd current)
+      (loop for b in dots for i from 0 do (modus-int::wrt-on b "Click" (list :page hd i)))
+      hd)))
+
+(defun xaml-page-light (h i)
+  (setf (ctl-value (ctl-of h)) i)
+  (loop for b in (xd h :dots) for j from 0
+        do (modus-int::wrt-set b "Content" (xaml-text (string (code-char (if (eql j i) #x25CF #x25CB)))))))
+
 ;;; ---- list ---------------------------------------------------------------------------------------------------------
 ;;;
 ;;; A ListView: a row is its title over its subtitle.  Its row menu (a right click; a flyout on the list) holds the
@@ -510,11 +570,15 @@
       (:stepper (xaml-stepper-show h (clamp-percent v)))
       (:date (modus-int::wrt-set el "Date" (xaml-datetime v)))
       (:calendar (xaml-calendar-set h v))
+      (:color-well (xaml-color-well-set h v))
+      (:page (xaml-page-light h (max 0 (or v 0))))
       (:spinner (modus-int::wrt-set el "IsActive" (and v (/= v 0)))))))
 
 (defun xaml-frame (h x y w hh)
   (let ((ctl (ctl-of h)))
-    (case (xd h :kind) (:switch (setf w 52 hh 32)) (:stepper (setf w 130 hh 32)) (:date (setf w 300 hh 32)))
+    (case (xd h :kind)
+      (:switch (setf w 52 hh 32)) (:stepper (setf w 130 hh 32)) (:date (setf w 300 hh 32))
+      (:page (setf w (* 20 (length (xd h :dots))) hh 22)))
     (c *set-window-pos* (ctl-hwnd ctl) 0 (px x) (px y) (px w) (px hh) #x14)            ; NOZORDER NOACTIVATE
     (c *set-window-pos* (xd h :island) 0 0 0 (px w) (px hh) #x14)))
 
@@ -578,6 +642,14 @@
                       (ui-event (list :select h (third id))))
             (:menu (ui-event (list :menu h (third id))))
             (:tile (ui-event (list :select h (third id))))
+            (:page (xaml-page-light h (third id))
+                   (ui-event (list :page h (third id))))
+            (:color (let* ((c (modus-int::wrt-get (xd h :picker) "Color"))
+                           (v (logior (ash (second c) 16) (ash (third c) 8) (fourth c))))
+                      (unless (eql v (ctl-value (ctl-of h)))
+                        (setf (ctl-value (ctl-of h)) v)
+                        (xaml-swatch (xel h) v)
+                        (ui-event (list :color h v)))))
             (:step (let ((v (clamp-percent (+ (or (ctl-value (ctl-of h)) 0) (third id)))))
                      (unless (eql v (ctl-value (ctl-of h)))
                        (xaml-stepper-show h v)
@@ -614,6 +686,8 @@
   (defswift "ui_stepper_new" (value x y) (xaml-stepper-new value x y))
   (defswift "ui_date_new" (seconds x y) (xaml-date-new seconds x y))
   (defswift "ui_calendar_new" (seconds x y w h) (xaml-calendar-new seconds x y w h))
+  (defswift "ui_color_well_new" (rgb x y w h) (xaml-color-well-new rgb x y w h))
+  (defswift "ui_page_new" (pages current x y) (xaml-page-new pages current x y))
   ;; a list's other calls: a XAML list's, else the Win32 one's as before
   (flet ((also (name xaml)
            (let ((win32 (gethash name *swift*)))
@@ -635,6 +709,17 @@
         (gethash :xaml *set-value-handlers*) #'xaml-set-value
         (gethash :xaml *frame-handlers*) #'xaml-frame
         (gethash :xaml *remove-handlers*) #'xaml-remove)
+  ;; the scroll, paging and zoom views stay Win32 windows: their scroll bars in Windows' dark style (1809 and later),
+  ;; on the windows' thread, when the paper behind them is dark
+  (let ((theme (modus-int::w32-proc "uxtheme.dll" "SetWindowTheme")))
+    (dolist (name '("ui_scroll_new" "ui_paging_new" "ui_zoom_scroll_new"))
+      (let ((make (gethash name *swift*)))
+        (setf (gethash name *swift*)
+              (lambda (&rest args)
+                (let* ((h (apply make args)) (ctl (gethash h *ctls*)))
+                  (when (and ctl (/= 0 (ctl-hwnd ctl)) (/= 0 theme) (xaml-dark-p *xaml-window-rgb*))
+                    (u theme (ctl-hwnd ctl) (wide1 "DarkMode_Explorer") 0))
+                  h))))))
   ;; a container removed: the XAML controls in it closed first
   (let ((remove (gethash "ui_remove" *swift*)))
     (setf (gethash "ui_remove" *swift*)
