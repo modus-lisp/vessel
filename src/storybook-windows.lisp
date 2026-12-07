@@ -15,7 +15,7 @@
 
 (defun workspace-file (rel) (concatenate 'string *workspace* rel))
 
-(dolist (repo '("seal" "natrium" "cl-transport"))
+(dolist (repo '("seal" "natrium" "cl-transport" "modus"))      ; modus: modus-winrt, for XAML's controls
   (push (workspace-file (concatenate 'string repo "/")) asdf:*central-registry*))
 (asdf:load-system "seal")
 

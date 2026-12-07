@@ -16,7 +16,7 @@
 ;;;; A test may also post messages to a control (PostMessageW) to stand in for a click, a keystroke, a selection.
 
 (defvar *workspace* "C:/Users/xbox/Documents/modus-lisp/")
-(dolist (repo '("seal" "natrium" "cl-transport"))
+(dolist (repo '("seal" "natrium" "cl-transport" "modus"))      ; modus: modus-winrt, for XAML's controls
   (push (concatenate 'string *workspace* repo "/") asdf:*central-registry*))
 (asdf:load-system "seal")
 

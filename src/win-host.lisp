@@ -17,8 +17,10 @@
 ;;;;                     scRGB swap chain, the extended sRGB a pass draws converted before each Present; the headroom
 ;;;;                     is the display's peak over Windows' SDR white while Windows' HDR is on
 ;;;;   trackpad          a pinch is Ctrl+wheel to a Win32 window, and arrives as a :pinch gesture (type 15)
-;;;;   controls          labels, buttons and a slider as Win32 child windows; a panel (glass_new) of the window's
-;;;;                     own class, rounded, so its children's notifications reach the same ring
+;;;;   controls          child windows: the basic ones Windows' own XAML controls, each in an island, where Windows
+;;;;                     hosts them (win-ui-xaml.lisp), the rest -- and all of them otherwise -- Win32's; a panel
+;;;;                     (glass_new) of the window's own class, rounded, so its children's notifications reach the
+;;;;                     same ring
 ;;;;   menus             the window's menu bar; Ctrl+KEY for a Mac's Command+KEY
 ;;;;   the status item   an icon in the notification area: its tooltip the title, its menu on a click;
 ;;;;                     notifications are toasts (an App User Model ID registered per user, on a Start menu
@@ -224,6 +226,7 @@
   (*create-window* "user32.dll" "CreateWindowExW")
   (*def-window-proc* "user32.dll" "DefWindowProcW")
   (*show-window* "user32.dll" "ShowWindow")
+  (*get-parent* "user32.dll" "GetParent")
   (*update-window* "user32.dll" "UpdateWindow")
   (*set-foreground* "user32.dll" "SetForegroundWindow")
   (*peek-message* "user32.dll" "PeekMessageW")
@@ -656,10 +659,14 @@
       (when (zerop *call-hwnd*) (error "vessel-windows: the UI thread did not start")))))
 
 (defun u (f &rest args)
-  "F called with ARGS on the windows' thread; its result.  Waits."
+  "F called with ARGS on the windows' thread; its result.  Waits -- answering, meanwhile, what Windows sends to this
+   thread's own windows (win-ui-xaml.lisp's hosts): the windows' thread may be sending one, and waiting too, as a
+   minimize does; else both would wait for good."
   (let ((r (fill-request *ui-req* f args)))
     (c *post-message* *call-hwnd* #x8014 r 0)
-    (loop until (/= 0 (peek64 (+ r 120))) do (c *switch-thread*))
+    (loop until (/= 0 (peek64 (+ r 120)))
+          do (c *peek-message* (msg-area) 0 0 0 #x400000)                     ; PM_NOREMOVE | PM_QS_SENDMESSAGE
+             (c *switch-thread*))
     (peek64 (+ r 112))))
 
 (defvar *posted* (make-hash-table) "An asynchronous request's id -> (function of its result . its memory).")
@@ -1044,6 +1051,8 @@
        (when *debug* (format t "~&vessel-windows: snapshot of ~D asked for~%" hwnd))
        (setf *snapshot-next* hwnd)))))    ; WM_APP+2: a snapshot of that window's next frame
 
+(defvar *xaml* nil "True when the basic controls are XAML's (win-ui-xaml.lisp).")
+
 (defun pump ()
   "Run the window's messages, then turn what they said into events."
   (let ((msg (msg-area)))
@@ -1052,7 +1061,8 @@
              (c *dispatch-message* msg)))
   (dolist (page *pages*)
     (dolist (e (take-ring page))
-      (apply #'handle-message e))))
+      (apply #'handle-message e)))
+  (when *xaml* (xaml-poll)))
 
 (defun quit-now ()
   (tray-remove)
@@ -4315,5 +4325,6 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 (defvar *src-dir* (make-pathname :name nil :type nil :defaults *load-truename*))
 
 (defun load-widgets ()
-  (dolist (f '("win-ui-controls" "win-ui-choices" "win-ui-containers" "win-ui-nav" "win-ui-gestures" "win-ui-app"))
+  (dolist (f '("win-ui-controls" "win-ui-choices" "win-ui-containers" "win-ui-nav" "win-ui-gestures" "win-ui-app"
+               "win-ui-xaml"))
     (load (merge-pathnames (concatenate 'string f ".lisp") *src-dir*))))
