@@ -54,4 +54,9 @@
 ;; waveOut keeps more of its own latency than the Mac's AudioQueue: 100 ms queued ahead, not 50
 (setf kiln-sound:*cushion* 4800)
 
+;; HELLO3D_CHROME=transparent (or none, full-bleed, hidden-title): the window's chrome, as window-chrome's styles
+(let ((style (modus-int::%cli-getenv "HELLO3D_CHROME")))
+  (when (and style (plusp (length style)))
+    (kiln-mac:window-chrome (intern (string-upcase style) :keyword))))
+
 (hello3d:main)

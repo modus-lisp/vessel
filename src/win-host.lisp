@@ -251,6 +251,11 @@
   (*create-popup-menu* "user32.dll" "CreatePopupMenu")
   (*append-menu* "user32.dll" "AppendMenuW")
   (*set-menu* "user32.dll" "SetMenu")
+  (*is-zoomed* "user32.dll" "IsZoomed")
+  (*get-menu-item-count* "user32.dll" "GetMenuItemCount")
+  (*remove-menu* "user32.dll" "RemoveMenu")
+  (*destroy-menu* "user32.dll" "DestroyMenu")
+  (*client-to-screen* "user32.dll" "ClientToScreen")
   (*draw-menu-bar* "user32.dll" "DrawMenuBar")
   (*check-menu-item* "user32.dll" "CheckMenuItem")
   (*enable-menu-item* "user32.dll" "EnableMenuItem")
@@ -370,11 +375,13 @@
 ;;; +#x20 SetTextColor  +#x28 SetBkColor  +#x30 SetCursor  +#x38 ValidateRect  +#x40..#x58 as above
 ;;; +#x60 the bitmap (128 bytes)  +#xE0 EnterCriticalSection  +#xE8 LeaveCriticalSection  +#xF0 GetRawInputData
 ;;; +#x100 the ring's lock (a CRITICAL_SECTION: the window procedure runs on the UI thread, TAKE-RING on the app's)
-;;; +#x150 what to record next (msg hwnd wParam lParam)  +#x178 a size  +#x180 a RAWINPUT  +#x200 the code
-;;; +#x1000 the ring, 32 bytes an entry.  WM_INPUT is read where it arrives (GetRawInputData: DefWindowProcW frees
+;;; +#x150 what to record next (msg hwnd wParam lParam)  +#x178 a size  +#x180 a RAWINPUT  +#x800 the dark menu
+;;; bar's  +#xB00 custom chrome's  +#x1000 the code  +#x2000 the ring, 32 bytes an entry.  WM_INPUT is read where it arrives (GetRawInputData: DefWindowProcW frees
 ;;; it) and recorded as (WM_INPUT hwnd dx dy), the mouse's own motion.
 
 (defconstant +ring-capacity+ 4096)
+(defconstant +code-at+ #x1000)
+(defconstant +ring-at+ #x2000)
 
 (defun assemble (items)
   "Bytes from ITEMS: bytes, (:label K), (:j (OPCODE-BYTES) K) with a 32-bit displacement to K, (:u64 V)."
@@ -462,6 +469,122 @@
        #x81 #xFA #x85 #x00 #x00 #x00 (:j ,je :ncline)     ; WM_NCPAINT
        #x81 #xFA #x86 #x00 #x00 #x00 (:j ,je :ncline)     ; WM_NCACTIVATE
        (:label :after2)
+       ;; custom chrome (+#xB00 its style; 0: Windows' frame): the client area takes the title bar's strip
+       ;; (WM_NCCALCSIZE: Windows' frame computed, then its top put back -- less, maximized, the frame that hangs
+       ;; off the screen), and WM_NCHITTEST answers where the frame was: the edges' resize bands (+#xB08 wide, a
+       ;; table at +#xB50 by row and column), the strip (+#xB04 tall, window coordinates) or anywhere with Alt
+       ;; held the caption, so it drags.  With no menu bar, Alt alone (SC_KEYMENU, lParam 0) would put the window
+       ;; in a menu mode that eats the next keys: answered 0 here (Lisp opens the app's menus instead), unless the
+       ;; Alt was a drag's (+#xB3C: a press in the frame since Alt went down)
+       #x83 #xBB #x00 #x0B #x00 #x00 #x00          ; cmp [rbx+0xb00],0x0
+       (:j (#x0F #x84) :after3)
+       #x48 #x3B #x4B #x10                         ; cmp rcx,[rbx+0x10]
+       (:j (#x0F #x85) :after3)
+       #x81 #xFA #x83 #x00 #x00 #x00               ; cmp edx,0x83
+       (:j (#x0F #x84) :nccalc)
+       #x81 #xFA #x84 #x00 #x00 #x00               ; cmp edx,0x84
+       (:j (#x0F #x84) :nchit)
+       #x81 #xFA #x04 #x01 #x00 #x00               ; cmp edx,0x104
+       (:j (#x0F #x84) :syskeydown)
+       #x81 #xFA #xA1 #x00 #x00 #x00               ; cmp edx,0xa1
+       (:j (#x0F #x84) :ncldown)
+       #x81 #xFA #x12 #x01 #x00 #x00               ; cmp edx,0x112
+       (:j (#x0F #x84) :syscmd)
+       (:j (#xE9) :after3)
+       (:label :syskeydown)
+       #x41 #x83 #xF8 #x12                         ; cmp r8d,0x12
+       (:j (#x0F #x85) :after3)
+       #xC6 #x83 #x3C #x0B #x00 #x00 #x00          ; mov [rbx+0xb3c],0x0
+       (:j (#xE9) :after3)
+       (:label :ncldown)
+       #xC6 #x83 #x3C #x0B #x00 #x00 #x01          ; mov [rbx+0xb3c],0x1
+       (:j (#xE9) :after3)
+       (:label :syscmd)
+       #x44 #x89 #xC0                              ; mov eax,r8d
+       #x25 #xF0 #xFF #x00 #x00                    ; and eax,0xfff0
+       #x3D #x00 #xF1 #x00 #x00                    ; cmp eax,0xf100
+       (:j (#x0F #x85) :after3)
+       #x4D #x85 #xC9                              ; test r9,r9
+       (:j (#x0F #x85) :after3)
+       #x31 #xC0                                   ; xor eax,eax
+       (:j (#xE9) :ret)
+       (:label :nccalc)
+       #x41 #x8B #x41 #x04                         ; mov eax,[r9+0x4]
+       #x89 #x83 #x30 #x0B #x00 #x00               ; mov [rbx+0xb30],eax
+       #x41 #x8B #x01                              ; mov eax,[r9]
+       #x89 #x83 #x34 #x0B #x00 #x00               ; mov [rbx+0xb34],eax
+       #xFF #x53 #x18                              ; call [rbx+0x18]
+       #x48 #x89 #x44 #x24 #x28                    ; mov [rsp+0x28],rax
+       #x48 #x8B #x4C #x24 #x40                    ; mov rcx,[rsp+0x40]
+       #xFF #x93 #x10 #x0B #x00 #x00               ; call [rbx+0xb10]
+       #x4C #x8B #x4C #x24 #x58                    ; mov r9,[rsp+0x58]
+       #x8B #x8B #x30 #x0B #x00 #x00               ; mov ecx,[rbx+0xb30]
+       #x85 #xC0                                   ; test eax,eax
+       (:j (#x0F #x84) :ncset)
+       #x41 #x03 #x09                              ; add ecx,[r9]
+       #x2B #x8B #x34 #x0B #x00 #x00               ; sub ecx,[rbx+0xb34]
+       (:label :ncset)
+       #x41 #x89 #x49 #x04                         ; mov [r9+0x4],ecx
+       #x48 #x8B #x44 #x24 #x28                    ; mov rax,[rsp+0x28]
+       (:j (#xE9) :ret)
+       (:label :nchit)
+       #x48 #x8B #x4C #x24 #x40                    ; mov rcx,[rsp+0x40]
+       #x48 #x8D #x93 #x40 #x0B #x00 #x00          ; lea rdx,[rbx+0xb40]
+       #xFF #x93 #x08 #x08 #x00 #x00               ; call [rbx+0x808]
+       #x48 #x8B #x44 #x24 #x58                    ; mov rax,[rsp+0x58]
+       #x0F #xBF #xC8                              ; movsx ecx,ax
+       #xC1 #xE8 #x10                              ; shr eax,0x10
+       #x0F #xBF #xD0                              ; movsx edx,ax
+       #x2B #x8B #x40 #x0B #x00 #x00               ; sub ecx,[rbx+0xb40]
+       #x2B #x93 #x44 #x0B #x00 #x00               ; sub edx,[rbx+0xb44]
+       #x89 #x93 #x38 #x0B #x00 #x00               ; mov [rbx+0xb38],edx
+       #x44 #x8B #x83 #x48 #x0B #x00 #x00          ; mov r8d,[rbx+0xb48]
+       #x44 #x2B #x83 #x40 #x0B #x00 #x00          ; sub r8d,[rbx+0xb40]
+       #x44 #x8B #x8B #x4C #x0B #x00 #x00          ; mov r9d,[rbx+0xb4c]
+       #x44 #x2B #x8B #x44 #x0B #x00 #x00          ; sub r9d,[rbx+0xb44]
+       #x44 #x8B #x93 #x08 #x0B #x00 #x00          ; mov r10d,[rbx+0xb08]
+       #x41 #xBB #x01 #x00 #x00 #x00               ; mov r11d,0x1
+       #x44 #x39 #xD2                              ; cmp edx,r10d
+       (:j (#x0F #x8D) :row1)
+       #x45 #x31 #xDB                              ; xor r11d,r11d
+       (:j (#xE9) :rowdone)
+       (:label :row1)
+       #x45 #x29 #xD1                              ; sub r9d,r10d
+       #x44 #x39 #xCA                              ; cmp edx,r9d
+       (:j (#x0F #x8C) :rowdone)
+       #x41 #xBB #x02 #x00 #x00 #x00               ; mov r11d,0x2
+       (:label :rowdone)
+       #xB8 #x01 #x00 #x00 #x00                    ; mov eax,0x1
+       #x44 #x39 #xD1                              ; cmp ecx,r10d
+       (:j (#x0F #x8D) :col1)
+       #x31 #xC0                                   ; xor eax,eax
+       (:j (#xE9) :coldone)
+       (:label :col1)
+       #x45 #x29 #xD0                              ; sub r8d,r10d
+       #x44 #x39 #xC1                              ; cmp ecx,r8d
+       (:j (#x0F #x8C) :coldone)
+       #xB8 #x02 #x00 #x00 #x00                    ; mov eax,0x2
+       (:label :coldone)
+       #x45 #x6B #xDB #x03                         ; imul r11d,r11d,0x3
+       #x44 #x01 #xD8                              ; add eax,r11d
+       #x83 #xF8 #x04                              ; cmp eax,0x4
+       (:j (#x0F #x85) :edge)
+       #xB9 #x12 #x00 #x00 #x00                    ; mov ecx,0x12
+       #xFF #x93 #x20 #x0B #x00 #x00               ; call [rbx+0xb20]
+       #x66 #x85 #xC0                              ; test ax,ax
+       (:j (#x0F #x88) :cap)
+       #x8B #x83 #x38 #x0B #x00 #x00               ; mov eax,[rbx+0xb38]
+       #x3B #x83 #x04 #x0B #x00 #x00               ; cmp eax,[rbx+0xb04]
+       (:j (#x0F #x8C) :cap)
+       #xB8 #x01 #x00 #x00 #x00                    ; mov eax,0x1
+       (:j (#xE9) :ret)
+       (:label :cap)
+       #xB8 #x02 #x00 #x00 #x00                    ; mov eax,0x2
+       (:j (#xE9) :ret)
+       (:label :edge)
+       #x0F #xB6 #x84 #x03 #x50 #x0B #x00 #x00     ; movzx eax,[rbx+rax*1+0xb50]
+       (:j (#xE9) :ret)
+       (:label :after3)
        #x48 #x3B #x4B #x10 (:j ,jne :ctl?)   ; cmp rcx,[rbx+0x10]: not the main window
        #x83 #xFA #x14 (:j ,je :one)          ; WM_ERASEBKGND
        #x83 #xFA #x0F (:j ,je :paint)        ; WM_PAINT
@@ -595,7 +718,7 @@
        #x8B #x03                             ; mov eax,[rbx]      count
        #x3B #x43 #x08 (:j ,jae :rec-unlock)  ; cmp eax,[rbx+8]    full: dropped
        #x48 #xC1 #xE0 #x05                   ; shl rax,5
-       #x4C #x8D #x94 #x03 #x00 #x10 #x00 #x00   ; lea r10,[rbx+rax+0x1000]
+       #x4C #x8D #x94 #x03 #x00 #x20 #x00 #x00   ; lea r10,[rbx+rax+0x2000]
        #x48 #x8B #x83 #x50 #x01 #x00 #x00 #x49 #x89 #x02         ; [r10]    <- msg
        #x48 #x8B #x83 #x58 #x01 #x00 #x00 #x49 #x89 #x42 #x08    ; [r10+8]  <- hwnd
        #x48 #x8B #x83 #x60 #x01 #x00 #x00 #x49 #x89 #x42 #x10    ; [r10+16] <- wParam
@@ -607,7 +730,7 @@
        #x48 #x83 #xC4 #x28 #xC3))))          ; add rsp,0x28; ret
 
 (defparameter *recorded*
-  (append '(#x05 #x07 #x08 #x10 #x1A #x1C #x4E #x111 #x114 #x115 #x233)
+  (append '(#x05 #x07 #x08 #x10 #x1A #x1C #x4E #x111 #x112 #x114 #x115 #x233 #x2A3)
           (loop for m from #x100 to #x10F collect m)
           (loop for m from #x200 to #x20E collect m))
   "The messages the ring keeps: size, focus, close, the app's activation, a command (a menu, a button), a
@@ -617,10 +740,10 @@
 (defvar *pages* '() "Every window procedure page: the main window's, then one a window_new.")
 
 (defun make-page ()
-  (let ((page (modus-int::w32-alloc (+ #x1000 (* 32 +ring-capacity+)) t)))
+  (let ((page (modus-int::w32-alloc (+ +ring-at+ (* 32 +ring-capacity+)) t)))
     (when (zerop page) (error "vessel-windows: no memory for the window procedure"))
     (let ((code (wndproc-code page)))
-      (loop for b in code for i from 0 do (poke8 (+ page #x200 i) b)))
+      (loop for b in code for i from 0 do (poke8 (+ page +code-at+ i) b)))
     (poke64 (+ page #xE0) *enter-cs*)
     (poke64 (+ page #xE8) *leave-cs*)
     (poke64 (+ page #xF0) *get-raw-input*)
@@ -638,6 +761,10 @@
                               ("user32.dll" "GetWindowDC") ("user32.dll" "ReleaseDC"))
           for slot from #x800 by 8
           when dll do (poke64 (+ page slot) (modus-int::w32-proc dll name)))
+    ;; custom chrome's calls (+#xB10), and its hit table: HTTOPLEFT HTTOP HTTOPRIGHT, HTLEFT - HTRIGHT, the bottom's
+    (poke64 (+ page #xB10) (modus-int::w32-proc "user32.dll" "IsZoomed"))
+    (poke64 (+ page #xB20) (modus-int::w32-proc "user32.dll" "GetKeyState"))
+    (loop for code in '(13 12 14 10 1 11 16 15 17) for i from 0 do (poke8 (+ page #xB50 i) code))
     (dolist (msg *recorded*)
       (let ((a (+ page #x60 (floor msg 8))))
         (poke8 a (logior (peek8 a) (ash 1 (mod msg 8))))))
@@ -651,7 +778,7 @@
   (when (zerop *ring-copy*) (setf *ring-copy* (modus-int::w32-alloc (* 32 +ring-capacity+))))
   (c *enter-cs* (+ page #x100))
   (let ((n (peek32 page)))
-    (unless (zerop n) (c *memcpy* *ring-copy* (+ page #x1000) (* 32 n)))
+    (unless (zerop n) (c *memcpy* *ring-copy* (+ page +ring-at+) (* 32 n)))
     (poke32 page 0)
     (c *leave-cs* (+ page #x100))
     (let ((out '()))
@@ -820,7 +947,7 @@
   (let ((wc (area 0)))
     (zero wc 80)
     (poke32 wc 80)
-    (poke64 (+ wc 8) (+ page #x200))
+    (poke64 (+ wc 8) (+ page +code-at+))
     (poke64 (+ wc 24) *hinst*)
     (let ((icon (c *load-icon* 0 32512)))                  ; IDI_APPLICATION
       (poke64 (+ wc 32) icon)
@@ -1089,14 +1216,20 @@
            (progn
              (when *minimized* (setf *minimized* nil) (ui-event (list :appstate 0 "shown")))
              (setf *w* (lo16 lp) *h* (hi16 lp))
+             (unless (zerop *caps*) (caps-place))                 ; the buttons at the right end; restore or maximize
              (push-event (logior (ash 6 40) (ash *h* 20) *w*)))))
       ((and main (= msg #x1A))                              ; WM_SETTINGCHANGE: light or dark, maybe
        (theme-frame *hwnd*)
+       (unless (zerop *caps*) (caps-place t))
        (maphash (lambda (h ctl) (declare (ignore h)) (when (eq (ctl-kind ctl) :window) (theme-frame (ctl-hwnd ctl))))
                 *ctls*))
+      ((and main (= msg #x112) (= (logand wp #xFFF0) #xF100) (zerop lp) (>= *chrome* 2))   ; SC_KEYMENU: Alt alone
+       (if (zerop (peek8 (+ *page* #xB3C))) (menu-popup) (poke8 (+ *page* #xB3C) 0)))
       ((and main (= msg #x08))                              ; WM_KILLFOCUS
        (release-keys) (unlock-pointer))
       ((and main (= msg #x1C))                              ; WM_ACTIVATEAPP
+       (setf *app-active* (/= wp 0))
+       (unless (zerop *caps*) (caps-place t))
        (if (zerop wp)
            (progn (release-keys) (unlock-pointer) (lb-mark :inactive) (ui-event (list :appstate 0 "inactive")))
            (progn (lb-mark :active) (ui-event (list :appstate 0 "active")))))
@@ -1338,6 +1471,29 @@
 ;;; ---- menus, the notification area, alerts --------------------------------------------------------------------------
 
 (defvar *menu-bar* 0)
+(defvar *chrome* 0 "The main window's chrome, as window_chrome's styles: 0 standard ... 4 full bleed.")
+(defvar *bar-menus* '() "The menu bar's menus, (popup . title), last first.")
+(defvar *bar-popup* 0 "The menu bar as one menu, for a window with no bar (custom chrome); remade as menus come.")
+
+(defun menu-popup ()
+  "The menu bar's menus, as a menu under the title bar's strip at the content's left (the one menu itself, if there is
+   one): Alt with custom chrome.  Down picks the first item, as in any menu opened from the keyboard."
+  (when *bar-menus*
+    (unless (and (plusp *bar-popup*) (= (logand (c *get-menu-item-count* *bar-popup*) #xFFFFFFFF) (length *bar-menus*)))
+      (unless (zerop *bar-popup*)                         ; its menus are the bar's: taken out before it goes
+        (loop repeat (length *bar-menus*) do (c *remove-menu* *bar-popup* 0 #x400))
+        (c *destroy-menu* *bar-popup*))
+      (setf *bar-popup* (c *create-popup-menu*))
+      (loop for (popup . title) in (reverse *bar-menus*)
+            do (c *append-menu* *bar-popup* #x10 popup (wide1 title))))
+    (let ((p (point-area)))
+      (poke32 p 0) (poke32 (+ p 4) (chrome-top))
+      (c *client-to-screen* *hwnd* p)
+      (ui-post *track-popup-menu* (list (if (rest *bar-menus*) *bar-popup* (car (first *bar-menus*))) #x100 (s32 (peek32 p)) (s32 (peek32 (+ p 4))) 0 *hwnd* 0)
+               (lambda (id mem)
+                 (declare (ignore mem))
+                 (let ((item (gethash (logand id #xFFFFFFFF) *menu-ids*)))
+                   (when item (ui-event (list :menu item)))))))))
 (defvar *next-id* 100)
 
 (defun menu-new (addr n in-bar)
@@ -1345,8 +1501,10 @@
     (when (/= in-bar 0)
       (when (zerop *menu-bar*) (setf *menu-bar* (c *create-menu*)))
       (c *append-menu* *menu-bar* #x10 popup (wide1 (utf8-text addr n)))                  ; MF_POPUP
-      (u *set-menu* *hwnd* *menu-bar*)
-      (u *draw-menu-bar* *hwnd*))
+      (push (cons popup (utf8-text addr n)) *bar-menus*)
+      (when (< *chrome* 2)                                  ; custom chrome has no bar: Alt opens it
+        (u *set-menu* *hwnd* *menu-bar*)
+        (u *draw-menu-bar* *hwnd*)))
     (new-handle (make-ctl :kind :menu :data popup))))
 
 (defun key-label (key)
@@ -4052,6 +4210,203 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
       (poke64 (+ *page* #x838) 0))
   (u *draw-menu-bar* *hwnd*))
 
+;;; CUSTOM CHROME, as a Mac's window_chrome styles: 1 no title and no icon (the theme's caption and icon not drawn);
+;;; 2 the content under the title bar, the caption buttons over it (the DWM's, the frame extended down over the
+;;; strip); 3 the same without the buttons; 4 full bleed, no bar at all (Alt-drag moves the window).  From 2 on the
+;;; window procedure takes the strip into the client area and answers what is where (+#xB00); the menu bar comes off
+;;; the frame, Alt (or F10) opening it as a menu instead.  Query 3 is the strip's height in the content, for an app
+;;; to keep its controls below.
+
+(defun metric (index)
+  (modus-int::w32-call* :u32 "user32.dll!GetSystemMetricsForDpi" index (max 96 *dpi*)))
+
+(defun chrome-band () (+ (metric 33) (metric 92)))           ; SM_CYSIZEFRAME + SM_CXPADDEDBORDER: the resize band
+(defun chrome-strip () (+ (chrome-band) (metric 4)))         ; and SM_CYCAPTION: the title bar, in window coordinates
+
+(defun chrome-top ()
+  "How much of the content's top the title bar's strip covers, in pixels (styles 2 and 3; 0 else)."
+  (if (member *chrome* '(2 3))
+      (if (zerop (c *is-zoomed* *hwnd*)) (chrome-strip) (metric 4))    ; maximized, the band is off the screen
+      0))
+
+(defvar *chrome-buf* 0)
+
+(defun set-chrome (style)
+  "The main window's chrome STYLE."
+  (setf *chrome* style)
+  (when (zerop *chrome-buf*) (setf *chrome-buf* (modus-int::w32-alloc 32 t)))
+  (let ((m *chrome-buf*))
+    (poke32 m (if (= style 1) 7 0)) (poke32 (+ m 4) 7)            ; WTNCA_NODRAWCAPTION|NODRAWICON|NOSYSMENU (the icon's)
+    (modus-int::w32-call* :hresult "uxtheme.dll!SetWindowThemeAttribute" *hwnd* 1 m 8))  ; WTA_NONCLIENT
+  (poke32 (+ *page* #xB04) (if (member style '(2 3)) (chrome-strip) 0))
+  (poke32 (+ *page* #xB08) (chrome-band))
+  (poke32 (+ *page* #xB00) (if (>= style 2) style 0))
+  (unless (zerop *menu-bar*)
+    (u *set-menu* *hwnd* (if (>= style 2) 0 *menu-bar*)))
+  (u *set-window-pos* *hwnd* 0 0 0 0 0 #x37)                   ; FRAMECHANGED NOMOVE NOSIZE NOZORDER NOACTIVATE
+  (setf *caps-resample* 30)                                    ; the content drawn by then: its colour again
+  (caps-place t))
+
+;;; The caption buttons of style 2.  The DWM draws its own in a frame extended over the client area, but Direct3D's
+;;; swap chain covers them (and, unseen, they still take the clicks); so they are a layered child window of our own over the strip's right end (a child window
+;;; shows over the swap chain, as the XAML islands do), drawn as Windows draws them: Segoe MDL2's glyphs, a hover
+;;; 10% of the text's colour (close: red, the glyph white), the glyphs fainter while the app is inactive.
+
+(defvar *caps* 0 "The caption buttons' window, or 0.")
+(defvar *app-active* t)
+(defvar *caps-hot* nil)
+(defvar *caps-pressed* nil)
+(defvar *caps-tracking* nil)
+(defvar *caps-dib* nil "(dc dib bits w h font) the buttons are drawn in.")
+(defvar *caps-procs* nil)
+
+(defun caps-proc (name) (getf *caps-procs* name))
+
+(defvar *caps-fg* nil "The glyphs' grey, 255 or 0: what reads over the content under them.")
+(defvar *caps-resample* 0 "Frames until the glyphs' colour is sampled again (0: not).")
+
+(defun caps-tick ()
+  (when (and (plusp *caps-resample*) (zerop (decf *caps-resample*)) (/= *caps* 0))
+    (caps-place t)))
+
+(defun caps-sample (w h)
+  "White glyphs over dark content, black over light: the mean luma of the W x H at the window's top right."
+  (let ((luma (call-with-window-pixels
+               *hwnd*
+               (lambda (bits ww wh)
+                 (let ((sum 0) (n 0))
+                   (loop for y from 0 below (min h wh) by 2
+                         do (loop for x from (max 0 (- ww w)) below ww by 3
+                                  do (let ((p (peek32 (+ bits (* 4 (+ x (* y ww)))))))
+                                       (incf sum (+ (* 2 (ldb (byte 8 16) p)) (* 5 (ldb (byte 8 8) p))
+                                                    (ldb (byte 8 0) p)))
+                                       (incf n))))
+                   (and (plusp n) (/ sum (* 8 n))))))))
+    (setf *caps-fg* (if luma (if (< luma 140) 255 0) (if (dark-p) 255 0)))))
+
+(defun caps-place (&optional sample)
+  "The buttons where style 2 has them (made the first time), or hidden; with SAMPLE, their glyphs' colour chosen
+   again from the content under them."
+  (if (/= *chrome* 2)
+      (unless (zerop *caps*) (u *show-window* *caps* 0))
+      (let* ((bw (round (* 46 (max 96 *dpi*)) 96)) (w (* 3 bw)) (h (chrome-top)))
+        (when (null *caps-procs*)
+          (setf *caps-procs*
+                (loop for (key dll name) in '((:update "user32.dll" "UpdateLayeredWindow")
+                                              (:track "user32.dll" "TrackMouseEvent")
+                                              (:capture "user32.dll" "SetCapture")
+                                              (:release "user32.dll" "ReleaseCapture")
+                                              (:font "gdi32.dll" "CreateFontW")
+                                              (:text "user32.dll" "DrawTextW")
+                                              (:color "gdi32.dll" "SetTextColor")
+                                              (:mode "gdi32.dll" "SetBkMode"))
+                      append (list key (modus-int::w32-proc dll name))))
+          (register-class "VesselCaps" *arrow* 0))
+        (when (zerop *caps*)
+          (setf *caps* (u *create-window* #x80000 (wide1 "VesselCaps") (wide2 "") #x44000000   ; LAYERED; CHILD CLIPSIBLINGS
+                          0 0 w h *hwnd* 0 *hinst* 0)))
+        (client-size)
+        (when (or sample (null *caps-fg*)) (caps-sample w h))
+        (u *set-window-pos* *caps* 0 (- *w* w) 0 w h #x50)            ; HWND_TOP; NOACTIVATE SHOWWINDOW
+        (caps-draw w h))))
+
+(defun caps-message (msg hwnd wp lp)
+  "The buttons' mouse: hover, press, and on a release over the pressed one, what it does."
+  (declare (ignore wp))
+  (when (and (/= hwnd 0) (= hwnd *caps*))
+    (let* ((bw (round (* 46 (max 96 *dpi*)) 96))
+           (x (s16 (lo16 lp))) (y (s16 (hi16 lp)))
+           (over (and (<= 0 x) (< x (* 3 bw)) (<= 0 y) (< y (chrome-top)) (floor x bw))))
+      (case msg
+        (#x200 (unless *caps-tracking*                     ; WM_MOUSEMOVE: a WM_MOUSELEAVE wanted, once
+                 (setf *caps-tracking* t)
+                 (track-leave))
+               (unless (eql over *caps-hot*) (setf *caps-hot* over) (caps-place)))
+        (#x2A3 (setf *caps-tracking* nil *caps-hot* nil *caps-pressed* nil) (caps-place))   ; WM_MOUSELEAVE
+        (#x201 (setf *caps-pressed* over) (u (caps-proc :capture) *caps*) (caps-place))    ; WM_LBUTTONDOWN
+        (#x202 (let ((pressed *caps-pressed*))                                            ; WM_LBUTTONUP
+                 (setf *caps-pressed* nil)
+                 (u (caps-proc :release))
+                 (caps-place)
+                 (when (and pressed (eql pressed over))
+                   (case pressed
+                     (0 (u *show-window* *hwnd* 6))                                        ; SW_MINIMIZE
+                     (1 (u *show-window* *hwnd* (if (zerop (c *is-zoomed* *hwnd*)) 3 9)))  ; MAXIMIZE / RESTORE
+                     (2 (c *post-message* *hwnd* #x112 #xF060 0)))))))                     ; SC_CLOSE
+      t)))
+
+(defvar *caps-track-buf* 0)
+(defun track-leave ()
+  "TrackMouseEvent(TME_LEAVE) for the buttons, on their thread: a WM_MOUSELEAVE when the pointer goes."
+  (when (zerop *caps-track-buf*) (setf *caps-track-buf* (modus-int::w32-alloc 32 t)))
+  (let ((m *caps-track-buf*))
+    (poke32 m 24) (poke32 (+ m 4) 2) (poke64 (+ m 8) *caps*) (poke32 (+ m 16) 0)
+    (u (caps-proc :track) m)))
+
+(pushnew 'caps-message *message-hooks*)
+(pushnew 'caps-tick *tick-hooks*)
+
+(defun caps-dib (w h)
+  "The DIB the buttons are drawn in, W x H (remade at another size)."
+  (unless (and *caps-dib* (= (fourth *caps-dib*) w) (= (fifth *caps-dib*) h))
+    (when *caps-dib*
+      (destructuring-bind (dc dib bits ow oh font) *caps-dib*
+        (declare (ignore bits ow oh))
+        (c *delete-dc* dc) (c *delete-object* dib) (c *delete-object* font)))
+    (when (zerop *create-dib-section*)
+      (setf *create-compatible-dc* (modus-int::w32-proc "gdi32.dll" "CreateCompatibleDC")
+            *create-dib-section* (modus-int::w32-proc "gdi32.dll" "CreateDIBSection")
+            *select-object* (modus-int::w32-proc "gdi32.dll" "SelectObject")
+            *delete-object* (modus-int::w32-proc "gdi32.dll" "DeleteObject")))
+    (let* ((screen (c *get-dc* 0)) (dc (c *create-compatible-dc* screen)) (bmi (modus-int::w32-alloc 64)))
+      (zero bmi 40)
+      (poke32 bmi 40) (poke32 (+ bmi 4) w) (poke32 (+ bmi 8) (- h)) (poke16 (+ bmi 12) 1) (poke16 (+ bmi 14) 32)
+      (poke64 (cell 0) 0)
+      (let* ((dib (c *create-dib-section* dc bmi 0 (cell 0) 0 0)) (bits (peek64 (cell 0)))
+             (font (c (caps-proc :font) (- (round (* 10 (max 96 *dpi*)) 96)) 0 0 0 400 0 0 0 1 0 0 4 0
+                      (wide1 "Segoe MDL2 Assets"))))                        ; ANTIALIASED_QUALITY: gray, not ClearType
+        (c *select-object* dc dib)
+        (c *select-object* dc font)
+        (c (caps-proc :mode) dc 1)                                           ; TRANSPARENT
+        (c (caps-proc :color) dc #xFFFFFF)
+        (setf *caps-dib* (list dc dib bits w h font)))
+      (modus-int::w32-free bmi 64)
+      (c *release-dc* 0 screen)))
+  *caps-dib*)
+
+(defun caps-draw (w h)
+  (destructuring-bind (dc dib bits dw dh font) (caps-dib w h)
+    (declare (ignore dib dw dh font))
+    (let* ((bw (floor w 3))
+           (fg (or *caps-fg* (if (dark-p) 255 0)))
+           (faint (if *app-active* 1.0 0.45))
+           (r (rect-area)))
+      (zero bits (* 4 w h))
+      (loop for glyph in (list #xE921 (if (zerop (c *is-zoomed* *hwnd*)) #xE922 #xE923) #xE8BB) for i from 0
+            do (poke32 r (* i bw)) (poke32 (+ r 4) 0) (poke32 (+ r 8) (* (1+ i) bw)) (poke32 (+ r 12) h)
+               (c (caps-proc :text) dc (wide2 (string (code-char glyph))) 1 r #x25))   ; CENTER VCENTER SINGLELINE
+      ;; coverage (white drawn on black) to premultiplied BGRA, over each button's background
+      (dotimes (y h)
+        (dotimes (x w)
+          (let* ((a (+ bits (* 4 (+ x (* y w)))))
+                 (cov (/ (logand (peek32 a) #xFF) 255.0))
+                 (i (min 2 (floor x bw)))
+                 (hot (eql i *caps-hot*)) (pressed (and hot (eql i *caps-pressed*)))
+                 (close (and hot (= i 2))))
+            (multiple-value-bind (br bg bb ba)
+                (cond (close (if pressed (values #xC4 #x2B #x1C 0.8) (values #xC4 #x2B #x1C 1.0)))
+                      (pressed (values fg fg fg 0.2))
+                      (hot (values fg fg fg 0.1))
+                      (t (values 0 0 0 (/ 1 255.0))))                 ; not 0: a layered window's 0 takes no clicks
+              (let* ((tc (if close 255 fg)) (ca (* cov (if close 1.0 faint)))
+                     (oa (+ ca (* ba (- 1 ca))))
+                     (ch (lambda (c0 b0) (min 255 (round (+ (* c0 ca) (* b0 ba (- 1 ca))))))))
+                (poke32 a (logior (ash (min 255 (round (* 255 oa))) 24)
+                                  (ash (funcall ch tc br) 16) (ash (funcall ch tc bg) 8) (funcall ch tc bb))))))))
+      (let ((m *chrome-buf*))                                            ; SIZE, POINT, BLENDFUNCTION
+        (poke32 m w) (poke32 (+ m 4) h) (poke32 (+ m 8) 0) (poke32 (+ m 12) 0) (poke32 (+ m 16) #x01FF0000)
+        (c (caps-proc :update) *caps* 0 0 m dc (+ m 8) 0 (+ m 16) 2)))))      ; AC_SRC_ALPHA; ULW_ALPHA
+
 (defun clipboard-open ()
   "Open the clipboard, owned by a window of ours (with no owner, EmptyClipboard leaves it ownerless and
    SetClipboardData fails); another program -- a clipboard monitor, a remote desktop -- may hold it a moment, so a
@@ -4086,7 +4441,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 
 ;; the window
 (defswift "window_title" (a n) (c *set-window-text* *hwnd* (wide1 (utf8-text a n))) 0)
-(defswift "window_chrome" (style) 0)
+(defswift "window_chrome" (style) (when (<= 0 style 4) (set-chrome style)) 0)
 (defswift "window_size" (w h)
   (let ((r (rect-area)))
     (zero r 16) (poke32 (+ r 8) (px w)) (poke32 (+ r 12) (px h))
@@ -4403,7 +4758,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 
 (defun sys (n a b cc)
   (case n
-    (1001 (case a (0 (client-size) *w*) (1 (client-size) *h*) (2 (ui-scale)) ((3 4 5 6) 0) (t -22)))
+    (1001 (case a (0 (client-size) *w*) (1 (client-size) *h*) (2 (ui-scale)) (3 (chrome-top)) ((4 5 6) 0) (t -22)))
     ((1002 1003 1005 1006 1007) 0)                  ; the framebuffer calls: Direct3D draws this window
     (1004 (next-event))
     (1008 (wait-frame a))
