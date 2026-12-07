@@ -9,11 +9,9 @@
 ;;;; Both are mapped low (the board's :LOW-MAPS), where MEM-REF reaches; a register is written
 ;;;; whole through %IP-OUT32.
 
-(defconstant +ip-fb+   #x0E000000 "VA of the frame buffer, PA #x0FE00000.")
-(defconstant +ip-fb-pa+ #x0FE00000)
-(defconstant +ip-lcd+  #x0E100000 "VA of the display controller, PA #x38900000.")
-(defconstant +ip-w+ 320)
-(defconstant +ip-h+ 480)
+;; The screen itself -- +IP-FB+ +IP-FB-PA+ +IP-LCD+ +IP-W+ +IP-H+ and IPHONE-LCD-INIT -- is the
+;; board's: kernel/iphone/iphone-screen.lisp (the 3G), kernel/iphone4/iphone4-screen.lisp (the 4),
+;; spliced before this file.
 
 (defun %ip-out32 (va value)
   "One 32-bit store of VALUE to the device register at VA: a :U32 MEM-REF store is two 16-bit
@@ -28,11 +26,6 @@
     (let ((a (+ +ip-fb+ (* 4 (+ (* (+ y r) +ip-w+) x)))))
       (declare (fixnum a))
       (dotimes (i w) (setf (mem-ref (+ a (* 4 i)) :u32) rgb)))))
-
-(defun iphone-lcd-init (&optional (bg 0))
-  "Window 1 onto the frame buffer, cleared to BG."
-  (%ip-out32 (+ +ip-lcd+ #x60) +ip-fb-pa+)
-  (iphone-lcd-fill 0 0 +ip-w+ +ip-h+ bg))
 
 ;;; glass's framebuffer, as much of it as the station clock uses (psion-lcd.lisp's shims)
 (defun psfb-make (w h &optional (bg 0))
@@ -66,7 +59,7 @@
                  (%bulk-move dst 0 px src n 2))))
     fb))
 
-(defun iphone-station-clock (&key (size 300) (zone 0) frames)
+(defun iphone-station-clock (&key (size (- +ip-w+ 20)) (zone 0) frames)
   "glass's railway station clock on the iPhone's screen, SIZE pixels square, centred, in ZONE
    (hours west of Greenwich).  Runs for FRAMES redraws, or for ever.  Prints the frame count every
    ten frames on the console."
