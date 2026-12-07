@@ -259,7 +259,7 @@
 
 ;;; ---- forms -----------------------------------------------------------------------------------------------------------
 
-(defstruct ap-form title save (fields '()) (notes '()) handle (views '()) (controls '()))
+(defstruct ap-form title save (fields '()) (notes '()) handle (views '()) (controls '()) (buttons '()))
 
 (defun ap-form-new (title save)
   (let ((f (make-ap-form :title title :save save)))
@@ -386,6 +386,19 @@
 (defswift "app_form_field" (f a n) (ap-form-field f (term-arg a n)))
 (defswift "app_form_note" (f a n) (ap-form-note f (utf8-text a n)))
 (defswift "app_form_show" (f) (ap-form-show f))
+(defswift "app_form_button" (f a n)
+  ;; a button in the form (XAML's, win-ui-xaml-app.lisp); its tap a :tap.  The Win32 form does not show it yet.
+  (let ((form (ap-form-of f)))
+    (if form
+        (let ((hd (new-handle (make-ctl :kind :app-form-button))))
+          (setf (ap-form-buttons form) (append (ap-form-buttons form) (list (cons (utf8-text a n) hd))))
+          hd)
+        0)))
+;; not here in Win32 yet (XAML's are win-ui-xaml-app.lisp's): no-ops, so an app's handler goes on past them
+(defswift "app_table_actions" (table a n) 0)
+(defswift "app_status" () 0)
+(defswift "app_screen" (a n) 0)
+(defswift "app_show" (nav screen) 0)
 ;; alerts with fields: XAML's dialog (win-ui-xaml.lisp) where Windows hosts it, else a message box -- OK the first
 ;; choice that is not the cancel, Cancel the cancel, the fields as they were
 (defswift "app_alert" (ta tn ma mn sheet)

@@ -114,7 +114,7 @@
   (let ((hs nil))
     (maphash (lambda (h ctl)
                (when (and (eq (ctl-kind ctl) :xaml) (/= 0 (ctl-hwnd ctl))
-                          (not (member (getf (ctl-data ctl) :kind) '(:label :progress :spinner :alert-dialog)))  ; nothing to focus
+                          (not (member (getf (ctl-data ctl) :kind) '(:label :progress :spinner :alert-dialog :app-nav :app-form)))  ; nothing to focus
                           (/= 0 (logand (c *is-window-visible* (ctl-hwnd ctl)) #xFFFFFFFF)))
                  (push h hs)))
              *ctls*)
@@ -666,6 +666,8 @@
 (defvar *xaml-alerts* (make-hash-table) "An alert's handle -> (:island H :dialog D :list-p B :shown B).")
 (defvar *xaml-alert-queue* nil "Alerts presented while one is up: shown after it, in order.")
 
+(defvar *xaml-full* '() "Islands over the whole window (alerts, forms, navigations): kept so as the window resizes.")
+
 (defun xaml-poll ()
   "The XAML controls' events since the last frame, as the Win32 ones' (PUMP calls this each frame)."
   (dolist (e (modus-int::wrt-ui-events))
@@ -676,7 +678,8 @@
           (xaml-pass-focus h args))
         (case (first id)
           (:alert-closed (xaml-alert-closed h args))
-          (:alert-key (xaml-alert-key h args)))
+          (:alert-key (xaml-alert-key h args))
+          (:fn (funcall (third id) args (fourth id))))                  ; (:fn 0 FUNCTION DATA): FUNCTION ARGS DATA
         (modus-int::wrt-unref args)
         (when (and (gethash h *ctls*) (not (eq (first id) :take-focus)))
           (ecase (first id)
@@ -721,7 +724,8 @@
             (:alert-pick (xaml-alert-pick h (third id)))
             ((:alert-closed :alert-key) nil))))))                                        ; read before ARGS went
   (loop for h being the hash-keys of *xaml-alerts* using (hash-value a)
-        do (if (getf a :shown) (xaml-alert-fit (getf a :island)) (xaml-alert-show h))))
+        unless (getf a :shown) do (xaml-alert-show h))
+  (dolist (island *xaml-full*) (xaml-alert-fit island)))
 
 ;;; ---- alerts ---------------------------------------------------------------------------------------------------------
 ;;;
@@ -790,22 +794,34 @@
                (values (first others) (second others) (first cancels)
                        (if (and cancels (every (lambda (i) (= 2 (cdr (nth i actions)))) others)) :close :primary)))))))
 
+(defun xaml-cover (kind smoke-p &optional (element (xaml-stretch (modus-int::wrt-new "Windows.UI.Xaml.Controls.Border"))))
+  "An island of KIND over the whole window, holding ELEMENT: with SMOKE-P, under it a picture of the window as it was,
+   darkened as a dialog's smoke darkens what is under it (an island cannot be clear)."
+  (let* ((backdrop (and smoke-p (xaml-backdrop)))                     ; before the island covers the window
+         (island (multiple-value-bind (w hh) (hwnd-size *hwnd*)
+                   (xaml-new kind element 0 0 (round (* w 96) *dpi*) (round (* hh 96) *dpi*)))))
+    (when smoke-p
+      (when backdrop
+        (modus-int::wrt-send (modus-int::wrt-get (xd island :grid) "Children") "InsertAt" 0 backdrop)
+        (modus-int::wrt-unref backdrop))
+      ;; the dialog's smoke (SystemControlPageBackgroundMediumAltMediumBrush), which it does not draw over an island
+      (let ((brush (modus-int::wrt-new "Windows.UI.Xaml.Media.SolidColorBrush"
+                                       (if (xaml-dark-p *xaml-window-rgb*) '(153 0 0 0) '(153 255 255 255)))))
+        (modus-int::wrt-set element "Background" brush)
+        (modus-int::wrt-unref brush)))
+    (push island *xaml-full*)
+    island))
+
+(defun xaml-uncover (island)
+  (setf *xaml-full* (remove island *xaml-full*))
+  (xaml-remove island)
+  (remhash island *ctls*))
+
 (defun xaml-alert-make (h)
   (multiple-value-bind (title message actions fields sheet app) (xaml-alert-spec h)
     (multiple-value-bind (primary secondary close default) (xaml-alert-roles actions sheet app)
-      (let* ((backdrop (xaml-backdrop))                               ; before the island covers the window
-             (smoke (xaml-stretch (modus-int::wrt-new "Windows.UI.Xaml.Controls.Border")))
-             (island (multiple-value-bind (w hh) (hwnd-size *hwnd*)
-                       (xaml-new :alert-dialog smoke 0 0 (round (* w 96) *dpi*) (round (* hh 96) *dpi*))))
+      (let* ((island (xaml-cover :alert-dialog t))
              (dark (xaml-dark-p *xaml-window-rgb*)))
-        (when backdrop                                                   ; under the smoke
-          (modus-int::wrt-send (modus-int::wrt-get (xd island :grid) "Children") "InsertAt" 0 backdrop)
-          (modus-int::wrt-unref backdrop))
-        ;; the dialog's smoke (SystemControlPageBackgroundMediumAltMediumBrush), which it does not draw over an island
-        (let ((brush (modus-int::wrt-new "Windows.UI.Xaml.Media.SolidColorBrush"
-                                         (if dark '(153 0 0 0) '(153 255 255 255)))))
-          (modus-int::wrt-set smoke "Background" brush)
-          (modus-int::wrt-unref brush))
         (when (string= title "") (rotatef title message))               ; the message alone: as a title
         (setf (gethash h *xaml-alerts*)
               (list* :island island :shown nil :app app :list-p (eq primary :list)
@@ -944,8 +960,7 @@
       (dolist (f (getf a :fields)) (modus-int::wrt-unref (car f)))
       (when (getf a :dialog) (modus-int::wrt-unref (getf a :dialog)))
       (when (getf a :panel) (modus-int::wrt-unref (getf a :panel)))
-      (xaml-remove (getf a :island))
-      (remhash (getf a :island) *ctls*)
+      (xaml-uncover (getf a :island))
       (let ((next (pop *xaml-alert-queue*)))
         (when next (xaml-alert-make next))))))
 

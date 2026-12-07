@@ -4339,5 +4339,5 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 
 (defun load-widgets ()
   (dolist (f '("win-ui-controls" "win-ui-choices" "win-ui-containers" "win-ui-nav" "win-ui-gestures" "win-ui-app"
-               "win-ui-xaml"))
+               "win-ui-xaml" "win-ui-xaml-app"))
     (load (merge-pathnames (concatenate 'string f ".lisp") *src-dir*))))
