@@ -229,10 +229,15 @@
    time counts from boot here): the desk can come up long after boot -- a Palm's payload is a
    quarter of an hour under QEMU -- and the word alone set the clock back by that."
   (let* ((a (+ +scratch+ #x10))
+         (board (%glass-sym "BOARD-UNIVERSAL-TIME" "MODUS-INT"))
+         (now (and board (funcall board)))
          (ut (+ (* 65536 (modus-int::mem-ref (+ a 2) :u16)) (modus-int::mem-ref a :u16))))
-    (when (> ut 0)
-      (modus-int::set-universal-time
-       (+ ut (floor (get-internal-real-time) internal-time-units-per-second))))))
+    ;; a board with its own clock (the Palm's RTC, kernel/palm/palm-screen.lisp) says: the word
+    ;; past the pixels is the harness's only under QEMU, and on the device is anything
+    (cond (now (modus-int::set-universal-time now))
+          ((> ut 0)
+           (modus-int::set-universal-time
+            (+ ut (floor (get-internal-real-time) internal-time-units-per-second)))))))
 
 (defun desk (&optional open)
   "glass.wm on the screen until Ctrl-] on the console, with the application labelled OPEN

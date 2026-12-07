@@ -15,6 +15,16 @@
   "The frame buffer's PA: the end of the RAM the boot stub uses (its variables' first word, at VA
    #x1000), where the reserved top megabyte starts -- known only at boot, from the ATAGs."
   (+ (* 65536 (modus-int::mem-ref #x1002 :u16)) (modus-int::mem-ref #x1000 :u16)))
+(defun board-universal-time ()
+  "Now, from the PXA's RTC as Palm OS keeps it -- local seconds since 1904-01-01, which the boot
+   stub read at boot (its variables +168, VA #x10A8) -- plus the seconds run since: universal time
+   with no zone, a wall clock's (1904 is 1460 days after 1900).  NIL when the RTC read 0.  The
+   desk takes it over the harness's word (kernel/iphone/iphone-glass.lisp DESK-HOST-TIME), which on
+   the device is whatever Palm OS left there; under QEMU, tools/iphone/glass-drive.py starts the
+   RTC (-rtc base=) where Palm OS would have it."
+  (let ((rc (+ (* 65536 (modus-int::mem-ref #x10AA :u16)) (modus-int::mem-ref #x10A8 :u16))))
+    (when (> rc 0)
+      (+ rc 126144000 (floor (get-internal-real-time) internal-time-units-per-second)))))
 (defconstant +ip-lcd+   #x0E100000 "VA of the LCD controller, PA #x44000000.")
 (defconstant +ip-w+ 320)
 (defconstant +ip-h+ 320)

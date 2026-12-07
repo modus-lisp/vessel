@@ -46,6 +46,11 @@ if a.machine == 'palmte2':   # QEMU's tosa (a PXA255): the image, the payload, t
     cmd += ['-M', 'tosa'] + boot + ['-device', f'loader,addr={top + 0x40010:#x},data={ut + 1:#x},data-len=4',
         '-display', 'none', '-serial', 'stdio', '-monitor', f'unix:{mon},server,nowait',
         '-qmp', f'unix:{a.out}/qmp.sock,server,nowait', '-no-reboot']
+    # the RTC where Palm OS keeps it: local seconds since 1904 (QEMU's PXA RTC starts at -rtc base's
+    # seconds since 1970, so that date 66 years on), which the desk takes over the word above
+    # (kernel/palm/palm-screen.lisp BOARD-UNIVERSAL-TIME)
+    palm = int(time.time() + time.localtime().tm_gmtoff) + 2082844800
+    cmd += ['-rtc', 'base=' + time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(palm))]
     if a.payload: cmd += ['-device', f'loader,file={a.payload},addr=0x0,force-raw=on']
     if a.ram_mb < 64:   # the RAM past what the guest was told, filled, to check at the end
         guard = f'{a.out}/guard.bin'
