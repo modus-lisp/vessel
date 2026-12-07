@@ -35,6 +35,7 @@
 (load (workspace-file "vessel/src/ios-swift.lisp"))
 (vessel-windows:install-bridge)
 (vessel-windows:load-widgets)
+(load (workspace-file "vessel/src/ios-native.lisp"))   ; kiln-native: the stories of page 10 (alerts, forms, screens)
 
 ;; THE VOICE PROTOCOL, a stand-in.  speech.lisp puts the platform's voice and ear behind glass's voice protocol
 ;; (glass.desk's VOICE-SAY, EAR-START ...), which is not part of this checkout of glass; the storybook's speech story

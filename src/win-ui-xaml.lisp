@@ -674,8 +674,9 @@
       (let ((h (second id)))
         (when (and (gethash h *ctls*) (eq (first id) :take-focus))
           (xaml-pass-focus h args))
-        (when (eq (first id) :alert-closed)
-          (xaml-alert-closed h args))
+        (case (first id)
+          (:alert-closed (xaml-alert-closed h args))
+          (:alert-key (xaml-alert-key h args)))
         (modus-int::wrt-unref args)
         (when (and (gethash h *ctls*) (not (eq (first id) :take-focus)))
           (ecase (first id)
@@ -718,7 +719,7 @@
                           (setf (ctl-value (ctl-of h)) (third id))         ; the row of a right click is no choice
                           (modus-int::wrt-set (xel h) "SelectedIndex" (third id))))
             (:alert-pick (xaml-alert-pick h (third id)))
-            (:alert-closed nil))))))                                        ; read before ARGS went
+            ((:alert-closed :alert-key) nil))))))                                        ; read before ARGS went
   (loop for h being the hash-keys of *xaml-alerts* using (hash-value a)
         do (if (getf a :shown) (xaml-alert-fit (getf a :island)) (xaml-alert-show h))))
 
@@ -764,66 +765,159 @@
        (modus-int::wrt-set image "VerticalAlignment" :top)
        image))))
 
+(defun xaml-alert-spec (h)
+  "Alert H as (values TITLE MESSAGE ACTIONS FIELDS SHEET APP), ACTIONS as (title . style): style 0 default, 1 cancel,
+   2 destructive.  APP: kiln-native's (app_alert), whose event carries the fields' text."
+  (destructuring-bind (title message actions &optional sheet fields app) (ctl-data (ctl-of h))
+    (values (or title "") (or message "") (mapcar (lambda (a) (if (consp a) a (cons a 0))) actions)
+            fields sheet app)))
+
+(defun xaml-alert-roles (actions sheet app)
+  "Which of ACTIONS are the dialog's buttons: (values PRIMARY SECONDARY CLOSE DEFAULT), indices or NIL; PRIMARY :LIST
+   for a column of buttons (every action but CLOSE).  UIKit's alert puts its cancel first and its choice last; an
+   app alert says which is the cancel, and, as on a Mac, the cancel is the default where the only other choice
+   destroys something."
+  (let* ((n (length actions))
+         (cancels (if app
+                      (loop for (nil . style) in actions for i from 0 when (= style 1) collect i)
+                      (and (not sheet) (plusp n) (list 0))))
+         (others (loop for i below n unless (member i cancels) collect i)))
+    (cond ((or sheet (> (length cancels) 1) (> (length others) 2))
+           (values :list nil (and app (first cancels)) nil))
+          ((null others) (values nil nil (first cancels) nil))
+          ((and (null cancels) (= (length others) 1)) (values nil nil (first others) nil))
+          (t (let ((others (if app others (reverse others))))      ; UIKit's: the last is the choice
+               (values (first others) (second others) (first cancels)
+                       (if (and cancels (every (lambda (i) (= 2 (cdr (nth i actions)))) others)) :close :primary)))))))
+
 (defun xaml-alert-make (h)
-  (destructuring-bind (title message actions &optional sheet) (ctl-data (ctl-of h))
-    (let* ((n (length actions))
-           (list-p (or sheet (> n 3)))
-           (dialog (xaml-new-of "ContentDialog"))
-           (backdrop (xaml-backdrop))                                 ; before the island covers the window
-           (smoke (xaml-stretch (modus-int::wrt-new "Windows.UI.Xaml.Controls.Border")))
-           (island (multiple-value-bind (w hh) (hwnd-size *hwnd*)
-                     (xaml-new :alert-dialog smoke 0 0 (round (* w 96) *dpi*) (round (* hh 96) *dpi*)))))
-      (when backdrop                                                     ; under the smoke
-        (modus-int::wrt-send (modus-int::wrt-get (xd island :grid) "Children") "InsertAt" 0 backdrop)
-        (modus-int::wrt-unref backdrop))
-      ;; the dialog's smoke (SystemControlPageBackgroundMediumAltMediumBrush), which it does not draw over an island
-      (let ((brush (modus-int::wrt-new "Windows.UI.Xaml.Media.SolidColorBrush"
-                                       (if (xaml-dark-p *xaml-window-rgb*) '(153 0 0 0) '(153 255 255 255)))))
-        (modus-int::wrt-set smoke "Background" brush)
-        (modus-int::wrt-unref brush))
-      (modus-int::wrt-set dialog "RequestedTheme" (if (xaml-dark-p *xaml-window-rgb*) :dark :light))
-      (modus-int::wrt-set dialog "Title" (xaml-text title))
-      (if list-p
-          (let ((stack (xaml-new-of "StackPanel")))
-            (modus-int::wrt-set stack "Spacing" 8d0)
-            (flet ((add (el) (modus-int::wrt-send (modus-int::wrt-get stack "Children") "Append" el)
-                     (modus-int::wrt-unref el)))
-              (unless (string= message "")
-                (let ((tb (xaml-new-of "TextBlock")))
-                  (modus-int::wrt-set tb "Text" message)
-                  (modus-int::wrt-set tb "TextWrapping" :wrap)
-                  (add tb)))
-              (loop for a in actions for i from 0
+  (multiple-value-bind (title message actions fields sheet app) (xaml-alert-spec h)
+    (multiple-value-bind (primary secondary close default) (xaml-alert-roles actions sheet app)
+      (let* ((backdrop (xaml-backdrop))                               ; before the island covers the window
+             (smoke (xaml-stretch (modus-int::wrt-new "Windows.UI.Xaml.Controls.Border")))
+             (island (multiple-value-bind (w hh) (hwnd-size *hwnd*)
+                       (xaml-new :alert-dialog smoke 0 0 (round (* w 96) *dpi*) (round (* hh 96) *dpi*))))
+             (dark (xaml-dark-p *xaml-window-rgb*)))
+        (when backdrop                                                   ; under the smoke
+          (modus-int::wrt-send (modus-int::wrt-get (xd island :grid) "Children") "InsertAt" 0 backdrop)
+          (modus-int::wrt-unref backdrop))
+        ;; the dialog's smoke (SystemControlPageBackgroundMediumAltMediumBrush), which it does not draw over an island
+        (let ((brush (modus-int::wrt-new "Windows.UI.Xaml.Media.SolidColorBrush"
+                                         (if dark '(153 0 0 0) '(153 255 255 255)))))
+          (modus-int::wrt-set smoke "Background" brush)
+          (modus-int::wrt-unref brush))
+        (when (string= title "") (rotatef title message))               ; the message alone: as a title
+        (setf (gethash h *xaml-alerts*)
+              (list* :island island :shown nil :app app :list-p (eq primary :list)
+                     :roles (list primary secondary close) :default default
+                     (if fields
+                         (xaml-alert-panel h island title message actions fields primary secondary close default dark)
+                         (xaml-alert-dialog h title message actions primary secondary close default dark))))
+        (xaml-alert-show h)))))
+
+(defun xaml-alert-dialog (h title message actions primary secondary close default dark)
+  "A ContentDialog for alert H: (:dialog D)."
+  (let ((dialog (xaml-new-of "ContentDialog")))
+    (modus-int::wrt-set dialog "RequestedTheme" (if dark :dark :light))
+    (modus-int::wrt-set dialog "Title" (xaml-text title))
+    (if (eq primary :list)
+        (let ((stack (xaml-new-of "StackPanel")))
+          (modus-int::wrt-set stack "Spacing" 8d0)
+          (flet ((add (el) (modus-int::wrt-send (modus-int::wrt-get stack "Children") "Append" el)
+                   (modus-int::wrt-unref el)))
+            (unless (string= message "")
+              (let ((tb (xaml-new-of "TextBlock")))
+                (modus-int::wrt-set tb "Text" message)
+                (modus-int::wrt-set tb "TextWrapping" :wrap)
+                (add tb)))
+            (loop for (a) in actions for i from 0
+                  unless (eql i close)
                     do (let ((b (xaml-new-of "Button")))
                          (modus-int::wrt-set b "Content" (xaml-text a))
                          (modus-int::wrt-set b "HorizontalAlignment" :stretch)
                          (modus-int::wrt-on b "Click" (list :alert-pick h i))
                          (add b))))
-            (modus-int::wrt-set dialog "Content" stack)
-            (modus-int::wrt-unref stack))
-          (progn
-            (modus-int::wrt-set dialog "Content" (xaml-text message))
-            (case n
-              (0 (modus-int::wrt-set dialog "CloseButtonText" "OK"))
-              (1 (modus-int::wrt-set dialog "CloseButtonText" (first actions)))
-              (t (modus-int::wrt-set dialog "PrimaryButtonText" (car (last actions)))
-                 (when (= n 3) (modus-int::wrt-set dialog "SecondaryButtonText" (second actions)))
-                 (modus-int::wrt-set dialog "CloseButtonText" (first actions))
-                 (modus-int::wrt-set dialog "DefaultButton" :primary)))))
-      (modus-int::wrt-on dialog "Closed" (list :alert-closed h))
-      (setf (gethash h *xaml-alerts*) (list :island island :dialog dialog :list-p list-p :shown nil))
-      (xaml-alert-show h))))
+          (modus-int::wrt-set dialog "Content" stack)
+          (modus-int::wrt-unref stack))
+        (modus-int::wrt-set dialog "Content" (xaml-text message)))
+    (flet ((label (i) (car (nth i actions))))
+      (when (integerp primary) (modus-int::wrt-set dialog "PrimaryButtonText" (label primary)))
+      (when secondary (modus-int::wrt-set dialog "SecondaryButtonText" (label secondary)))
+      (cond (close (modus-int::wrt-set dialog "CloseButtonText" (label close)))
+            ((null actions) (modus-int::wrt-set dialog "CloseButtonText" "OK")))
+      (when default (modus-int::wrt-set dialog "DefaultButton" default)))
+    (modus-int::wrt-on dialog "Closed" (list :alert-closed h))
+    (list :dialog dialog)))
+
+;;; A dialog with fields is drawn here, in the island, as ContentDialog draws itself (its size, padding, colours,
+;;; title and buttons): a TextBox in ContentDialog's popup takes no typing in an island (Server 2022, 20348).
+
+(defun xaml-esc (s)
+  (with-output-to-string (o)
+    (loop for ch across s
+          do (case ch (#\& (write-string "&amp;" o)) (#\< (write-string "&lt;" o)) (#\> (write-string "&gt;" o))
+                      (#\" (write-string "&quot;" o)) (t (write-char ch o))))))
+
+(defun xaml-alert-panel (h island title message actions fields primary secondary close default dark)
+  "Alert H's dialog drawn in ISLAND: (:panel P :fields ((box . secure) ...))."
+  (let* ((buttons (if (eq primary :list)
+                      (loop for i below (length actions) unless (eql i close) collect i)
+                      (remove nil (list primary secondary close))))
+         (accent (case default (:primary primary) (:close close)))
+         (k (length buttons))
+         (text (with-output-to-string (o)
+                 (format o "<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' ~
+                             xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' RequestedTheme='~a' ~
+                             HorizontalAlignment='Center' VerticalAlignment='Center' MinWidth='320' MaxWidth='548' ~
+                             Background='~a' BorderBrush='~a' BorderThickness='1' Padding='24'><StackPanel>"
+                         (if dark "Dark" "Light") (if dark "#FF000000" "#FFFFFFFF") (if dark "#FF3A3B3C" "#FFCCCCCC"))
+                 (format o "<TextBlock Text=\"~a\" FontSize='20' TextWrapping='Wrap' Margin='0,0,0,12'/>" (xaml-esc title))
+                 (unless (string= message "")
+                   (format o "<TextBlock Text=\"~a\" TextWrapping='Wrap' Margin='0,0,0,8'/>" (xaml-esc message)))
+                 (loop for (placeholder value secure) in fields for i from 0
+                       do (format o "<~a x:Name='f~d' PlaceholderText=\"~a\" ~a=\"~a\" Margin='0,0,0,8'/>"
+                                  (if secure "PasswordBox" "TextBox") i (xaml-esc placeholder)
+                                  (if secure "Password" "Text") (xaml-esc value)))
+                 (if (eq primary :list)
+                     (format o "<StackPanel Spacing='8' Margin='0,16,0,0'>")
+                     (format o "<Grid Margin='0,16,0,0'><Grid.ColumnDefinitions>~{~a~}</Grid.ColumnDefinitions>"
+                             (make-list (max 1 k) :initial-element "<ColumnDefinition/>")))
+                 (loop for i in buttons for c from 0
+                       do (format o "<Button x:Name='b~d' Content=\"~a\" HorizontalAlignment='Stretch'~@[ Grid.Column='~d'~]~
+                                     ~@[ Margin='~a'~]~:[~; Style='{StaticResource AccentButtonStyle}'~]/>"
+                                  i (xaml-esc (car (nth i actions)))
+                                  (and (not (eq primary :list)) c)
+                                  (and (not (eq primary :list)) (> k 1)
+                                       (cond ((= c 0) "0,0,2,0") ((= c (1- k)) "2,0,0,0") (t "2,0,2,0")))
+                                  (eql i accent)))
+                 (format o (if (eq primary :list) "</StackPanel>" "</Grid>"))
+                 (format o "</StackPanel></Border>")))
+         (panel (modus-int::xaml-load text)))
+    (dolist (i buttons)
+      (let ((b (modus-int::xaml-find panel (format nil "b~d" i))))
+        (modus-int::wrt-on b "Click" (list :alert-pick h i))
+        (modus-int::wrt-unref b)))
+    (modus-int::wrt-on panel "KeyDown" (list :alert-key h))
+    (modus-int::wrt-send (modus-int::wrt-get (xd island :grid) "Children") "Append" panel)
+    (list :panel panel
+          :fields (loop for f in fields for i from 0
+                        collect (cons (modus-int::xaml-find panel (format nil "f~d" i)) (third f))))))
 
 (defun xaml-alert-show (h)
-  "ShowAsync, once the island's tree has a XamlRoot to show the dialog over (XAML-POLL tries again each frame)."
+  "Once the island's tree has a XamlRoot (XAML-POLL tries again each frame): the dialog shown over it, or the panel's
+   first field focused."
   (let* ((a (gethash h *xaml-alerts*))
          (island (getf a :island))
          (root (modus-int::wrt-get (xd island :grid) "XamlRoot")))
     (when (and root (not (eql root 0)))
-      (modus-int::wrt-set (getf a :dialog) "XamlRoot" root)
-      (modus-int::wrt-unref root)
-      (ignore-errors (modus-int::wrt-unref (modus-int::wrt-send (getf a :dialog) "ShowAsync")))
       (c *set-focus* (xd island :island))
+      (if (getf a :dialog)
+          (progn (modus-int::wrt-set (getf a :dialog) "XamlRoot" root)
+                 (ignore-errors (modus-int::wrt-unref (modus-int::wrt-send (getf a :dialog) "ShowAsync"))))
+          (let ((first (car (first (getf a :fields)))))
+            (ignore-errors (modus-int::wrt-send first "Focus" :programmatic)
+                           (modus-int::wrt-send first "SelectAll"))))            ; typing replaces it, as a Mac's
+      (modus-int::wrt-unref root)
       (setf (getf (gethash h *xaml-alerts*) :shown) t))))
 
 (defun xaml-alert-fit (island)
@@ -834,30 +928,62 @@
         (c *set-window-pos* (ctl-hwnd (ctl-of island)) 0 0 0 w hh #x14)              ; NOZORDER NOACTIVATE
         (c *set-window-pos* (xd island :island) 0 0 0 w hh #x14)))))
 
-(defun xaml-alert-closed (h args)
-  "The dialog of alert H closed: its choice an :alert event (a column's was sent as picked), its island gone, the
-   next alert up."
+(defun xaml-alert-send (h a index)
+  "Alert H's :alert event: INDEX, or for an app alert (INDEX text ...), its fields' text."
+  (ui-event (list :alert h (if (getf a :app)
+                               (cons index (mapcar (lambda (f)
+                                                     (or (modus-int::wrt-get (car f) (if (cdr f) "Password" "Text")) ""))
+                                                   (getf a :fields)))
+                               index))))
+
+(defun xaml-alert-done (h)
+  "Alert H's island gone, and the next alert up."
   (let ((a (gethash h *xaml-alerts*)))
     (when a
-      (unless (getf a :list-p)
-        (let ((n (length (third (ctl-data (ctl-of h)))))
-              (r (modus-int::wrt-get args "Result")))        ; ContentDialogResult: None 0, Primary 1, Secondary 2
-          (ui-event (list :alert h (case r
-                                     ((1 :primary) (max 0 (- n 1)))
-                                     ((2 :secondary) 1)
-                                     (t 0))))))
       (remhash h *xaml-alerts*)
-      (modus-int::wrt-unref (getf a :dialog))
+      (dolist (f (getf a :fields)) (modus-int::wrt-unref (car f)))
+      (when (getf a :dialog) (modus-int::wrt-unref (getf a :dialog)))
+      (when (getf a :panel) (modus-int::wrt-unref (getf a :panel)))
       (xaml-remove (getf a :island))
       (remhash (getf a :island) *ctls*)
       (let ((next (pop *xaml-alert-queue*)))
         (when next (xaml-alert-make next))))))
 
-(defun xaml-alert-pick (h i)
+(defun xaml-alert-closed (h args)
+  "The ContentDialog of alert H closed: its choice an :alert event (a column's was sent as picked)."
   (let ((a (gethash h *xaml-alerts*)))
     (when a
-      (ui-event (list :alert h i))
-      (ignore-errors (modus-int::wrt-send (getf a :dialog) "Hide")))))
+      (destructuring-bind (primary secondary close) (getf a :roles)
+        (let* ((r (modus-int::wrt-get args "Result"))                ; ContentDialogResult: None 0, Primary 1, Secondary 2
+               (index (case r
+                        ((1 :primary) primary)
+                        ((2 :secondary) secondary)
+                        (t (or close (and (not (getf a :list-p)) 0))))))  ; Esc: the cancel; a column's, nothing
+          (when (and (integerp index) (not (getf a :picked)))
+            (xaml-alert-send h a index))))
+      (xaml-alert-done h))))
+
+(defun xaml-alert-pick (h i)
+  (let ((a (gethash h *xaml-alerts*)))
+    (when (and a (not (getf a :picked)))
+      (xaml-alert-send h a i)
+      (setf (getf (gethash h *xaml-alerts*) :picked) t)
+      (if (getf a :dialog)
+          (ignore-errors (modus-int::wrt-send (getf a :dialog) "Hide"))     ; then Closed
+          (xaml-alert-done h)))))
+
+(defun xaml-alert-key (h args)
+  "A key in alert H's panel: Enter its default button, Esc its cancel, as ContentDialog's."
+  (let ((a (gethash h *xaml-alerts*)) (key (modus-int::wrt-get args "Key")))
+    (when a
+      (destructuring-bind (primary secondary close) (getf a :roles)
+        (declare (ignore secondary))
+        (let ((i (cond ((member key '(13 :enter)) (case (getf a :default) (:primary primary) (:close close)
+                                                    (t (and (not (getf a :list-p)) close))))
+                       ((member key '(27 :escape)) close))))
+          (when (integerp i)
+            (modus-int::wrt-set args "Handled" t)
+            (xaml-alert-pick h i)))))))
 
 ;;; ---- taking over --------------------------------------------------------------------------------------------------
 
