@@ -36,6 +36,8 @@ local limit = tonumber(os.getenv("MAC_SECONDS") or "600")
 local state, t0, phase = "boot", 0, 0
 local tq, qx, qy = 0, -1, -1
 local lastpcl = -1
+local lastdrv = -1
+local lastreq = 0
 
 -- FLOP2: insert disk 2 into the first floppy drive as soon as disk 1 leaves it
 if os.getenv("FLOP2") then
@@ -121,6 +123,21 @@ emu.register_frame_done(function()
   end
   if os.getenv("SCREENROW") and t > 8.5 and mem:read_u16(0x106) ~= tonumber(os.getenv("SCREENROW")) then
     mem:write_u16(0x106, tonumber(os.getenv("SCREENROW")))
+  end
+  -- DRVSTAT=the cold-code driver's address (mac68k-lzdisk.s): its counters every 30 s
+  if os.getenv("DRVSTAT") and math.floor(t / 30) ~= lastdrv then
+    lastdrv = math.floor(t / 30)
+    local d = tonumber(os.getenv("DRVSTAT"))
+    out:write(string.format("[drv %.0f s: %d unpacks, %d reads, %d block requests; PC=%X]\n", t,
+      mem:read_u32(d + 8), mem:read_u32(d + 12), mem:read_u32(d + 272), cpu.state["PC"].value))
+    local n = mem:read_u32(d + 272)
+    if n > lastreq and n - lastreq <= 1024 then
+      local t = {}
+      for i = lastreq, n - 1 do t[#t + 1] = tostring(mem:read_u8(d + 276 + (i % 1024))) end
+      out:write("[drv blocks: " .. table.concat(t, " ") .. "]\n")
+    end
+    if n < 1024 * 1024 then lastreq = n end
+    out:flush()
   end
   if os.getenv("PCLOG") and t > tonumber(os.getenv("PCLOG")) and math.floor(t * 20) ~= lastpcl then
     lastpcl = math.floor(t * 20)
