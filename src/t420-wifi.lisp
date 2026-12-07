@@ -181,7 +181,9 @@
   (let* ((n *t4i-fw-bytes*) (v (make-array n :element-type '(unsigned-byte 8))))
     (loop for done from 0 below n by 32768
           for lba from *t4i-fw-lba* by 64
-          do (unless (%t4-disk-read lba 64)
+          ;; only the sectors the file reaches: a 64-sector read past the end of the disk fails
+          ;; (the file ends the disk kiln writes)
+          do (unless (%t4-disk-read lba (min 64 (ceiling (- n done) 512)))
                (%t4i-say "firmware: disk read at ~D failed" lba)
                (return-from t4i-read-firmware nil))
              (loop for i from 0 below (min 32768 (- n done))
