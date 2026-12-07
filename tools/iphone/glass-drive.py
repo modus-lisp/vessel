@@ -2,7 +2,8 @@
 """glass-drive.py ROM OUTDIR SCRIPT [--video FPS] [--shift N] -- drive glass.wm on qemu-ios.
 SCRIPT lines:  waitfor TEXT | line TEXT (typed + Return) | type TEXT | key NAME (ret bs tab esc)
   | move X Y [SECS] (pointer glides there, buttons as they are) | down | up | tap X Y
-  | wait SECS | shot NAME | leave (Ctrl-]: back to the REPL)
+  | wait SECS | shot NAME | leave (Ctrl-]: back to the REPL) | sh CMD (a host command, e.g. ssh in)
+--nic adds a QEMU -nic (user,model=usb-ecm,hostfwd=tcp::2241-:22 for a network build).
 Input goes to UART0 in kernel/iphone/iphone-glass.lisp's protocol.  With --video, the screen is
 dumped FPS times a wall second and made into OUTDIR/glass.mp4; --shift sets -icount (2: ~250
 MIPS, an ARM1176 at 412 MHz, align=on keeps virtual time with wall time)."""
@@ -10,12 +11,14 @@ import subprocess, sys, time, os, select, socket, calendar, random, shutil, stru
 D = '/mnt/data-fast/claude/iphone3g'
 ap = argparse.ArgumentParser(); ap.add_argument('rom'); ap.add_argument('out'); ap.add_argument('script')
 ap.add_argument('--video', type=float, default=0); ap.add_argument('--shift', default=None)
+ap.add_argument('--nic', default=None)
 a = ap.parse_args()
 shutil.rmtree(a.out, ignore_errors=True); os.makedirs(a.out)
 mon = f'{a.out}/mon.sock'
 ut = calendar.timegm(time.gmtime()) + 2208988800
 cmd = [f'{D}/qemu-ios/build/qemu-system-arm']
 if a.shift: cmd += ['-icount', f'shift={a.shift},align=on']
+if a.nic: cmd += ['-nic', a.nic]
 cmd += ['-M', f'iPod-Touch,bare=on,iboot={a.rom}', '-drive', f'if=pflash,format=raw,file={D}/nor.bin,readonly=on',
         '-device', f'loader,addr=0x0FEA0010,data={ut + 1:#x},data-len=4',
         '-display', 'none', '-serial', 'stdio', '-monitor', f'unix:{mon},server,nowait',
@@ -120,6 +123,11 @@ for line in open(a.script).read().splitlines():
             if m: pcs.append((m.group(1).decode(), r.group(1).decode() if r else '0'))
             pump(0.01)
         open(f'{a.out}/{fn}', 'w').write(''.join(f'{x} {y}\n' for x, y in pcs))
+    elif op == 'sh':   # a host command (ssh into the phone), run while the console is pumped
+        sp = subprocess.Popen(arg, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        while sp.poll() is None: pump(0.05)
+        out = sp.stdout.read().decode(errors='replace')
+        open(f'{a.out}/sh.txt', 'a').write(f'$ {arg}\n{out}\n'); print('sh:', out.strip()[-300:])
     else: sys.exit(f'bad line: {line}')
     pump(0.02)
 p.kill(); time.sleep(0.5)

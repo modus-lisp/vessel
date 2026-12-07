@@ -200,6 +200,52 @@
   (loop (desk-turn)
         (when *leave* (return))))
 
+;;; THE NETWORK (a build with MODUS_NET_BUILD + MODUS_SSH_BUILD, MODUS_NET_NOAUTO): (DESK-NET)
+;;; brings up the USB Ethernet (kernel/iphone/iphone-usb.lisp) and DHCP, makes the synchronous
+;;; SSH server's idle step (the kernel's YIELD seam) a desk turn, and gives the thread to the
+;;; server: the screen, touch and SSH sessions share it.  Done after a core's restore, never
+;;; before its save: the USB state lives in the controller, not in the core.
+(defun %kernel-fn (name) (let ((s (find-symbol name "MODUS-INT"))) (and s (fboundp s) s)))
+
+(defun desk-net-idle ()
+  (handler-case (desk-turn) (error () nil)))
+
+(defun desk-net-up ()
+  "The NIC probed and an address from DHCP: T, else NIL."
+  (let ((state (funcall (%kernel-fn "E1000-STATE-BASE"))) (dhcp (%kernel-fn "DHCP-CLIENT")))
+    (dotimes (i 1024) (setf (modus-int::mem-ref (+ state (* i 8)) :u64) 0))
+    (when (and dhcp (eql 1 (ignore-errors (modus.net:nic-probe))))
+      (dotimes (attempt 4)
+        (when (zerop (modus-int::mem-ref (+ state #x18) :u8))
+          (desk-turn)
+          (ignore-errors (funcall dhcp))))
+      (let ((a (modus-int::mem-ref (+ state #x18) :u8)))
+        (modus-int::write-string-serial "glass.wm: net ")
+        (dotimes (k 4)
+          (modus-int::print-dec (modus-int::mem-ref (+ state #x18 k) :u8))
+          (modus-int::write-char-serial (if (= k 3) 10 46)))
+        (not (zerop a))))))
+
+(defun desk-net ()
+  "The desk, with SSH: never returns while the server runs."
+  (let ((boot (%kernel-fn "SSH-BOOT"))
+        (yield (find-symbol "YIELD" "MODUS-INT"))
+        (cell (find-symbol "*YIELD-FN*" "MODUS-INT")))
+    (unless (and boot yield cell) (error "no SSH in this image"))
+    (unless *rewarmed*
+      (modus-int::write-string-serial "glass.wm: warming up") (modus-int::write-char-serial 10)
+      (desk-warm-up)
+      (setq *rewarmed* t))
+    (unless *wm* (desk-make))
+    (setf (modus-int::mem-ref (+ +screen+ #xA0000) :u16) 0)
+    (glass.wm:wm-redraw *wm*)
+    (desk-turn)
+    (unless (desk-net-up) (error "no network"))
+    (modus-int::%define-seam yield cell)
+    (setf (fdefinition yield) (lambda () (desk-net-idle)))
+    (modus-int::write-string-serial "glass.wm: up, ssh") (modus-int::write-char-serial 10)
+    (funcall boot)))
+
 ;; At load: everything glass will run, translated now (the payload runs before a core is
 ;; saved, so the core carries it native) -- and then once through what the desk does: the
 ;; first root menu took 20 s under qemu-ios (glyphs rasterized, caches filled, dispatch set
