@@ -4,8 +4,9 @@
 ;;;; Windows' current controls are XAML.  modus-winrt (modus/net/win32-winrt-bridge.lisp) calls any of them by name,
 ;;;; and this file makes the Swift calls' label, button, slider, switch, text field, text view, search bar, progress
 ;;;; bar, spinner, segmented control, picker, menu button, list, toolbar, grid, collection, tab bar, stepper, date
-;;;; picker, calendar, colour well and page control XAML ones: the same handles, frames and events (:tap, :slider, :switch, :text, :select, :menu,
-;;;; :rowaction, :delete, :refresh, :step, :date, :color, :page), so ios-swift.lisp and the apps above it do not change.  The other kinds stay Win32.  Loaded last by LOAD-WIDGETS; VESSEL_WIN_UI=win32
+;;;; picker, calendar, colour well and page control XAML ones, and its alerts ContentDialogs: the same handles, frames
+;;;; and events (:tap, :slider, :switch, :text, :select, :menu, :rowaction, :delete, :refresh, :step, :date, :color,
+;;;; :page, :alert), so ios-swift.lisp and the apps above it do not change.  The other kinds stay Win32.  Loaded last by LOAD-WIDGETS; VESSEL_WIN_UI=win32
 ;;;; keeps everything Win32, and so does a Windows (or an exe without a manifest saying maxversiontested) that cannot
 ;;;; host XAML.
 ;;;;
@@ -113,7 +114,7 @@
   (let ((hs nil))
     (maphash (lambda (h ctl)
                (when (and (eq (ctl-kind ctl) :xaml) (/= 0 (ctl-hwnd ctl))
-                          (not (member (getf (ctl-data ctl) :kind) '(:label :progress :spinner)))  ; nothing to focus
+                          (not (member (getf (ctl-data ctl) :kind) '(:label :progress :spinner :alert-dialog)))  ; nothing to focus
                           (/= 0 (logand (c *is-window-visible* (ctl-hwnd ctl)) #xFFFFFFFF)))
                  (push h hs)))
              *ctls*)
@@ -662,6 +663,9 @@
              (when (and ctl (eq (ctl-kind ctl) :panel)) (return-from xaml-behind *panel-rgb*))))
   *xaml-window-rgb*)
 
+(defvar *xaml-alerts* (make-hash-table) "An alert's handle -> (:island H :dialog D :list-p B :shown B).")
+(defvar *xaml-alert-queue* nil "Alerts presented while one is up: shown after it, in order.")
+
 (defun xaml-poll ()
   "The XAML controls' events since the last frame, as the Win32 ones' (PUMP calls this each frame)."
   (dolist (e (modus-int::wrt-ui-events))
@@ -670,6 +674,8 @@
       (let ((h (second id)))
         (when (and (gethash h *ctls*) (eq (first id) :take-focus))
           (xaml-pass-focus h args))
+        (when (eq (first id) :alert-closed)
+          (xaml-alert-closed h args))
         (modus-int::wrt-unref args)
         (when (and (gethash h *ctls*) (not (eq (first id) :take-focus)))
           (ecase (first id)
@@ -710,7 +716,148 @@
             (:list-menu (xaml-list-menu-picked h (third id)))
             (:row-right (when (< (third id) (length (choice-list-rows (xd h :state))))
                           (setf (ctl-value (ctl-of h)) (third id))         ; the row of a right click is no choice
-                          (modus-int::wrt-set (xel h) "SelectedIndex" (third id))))))))))
+                          (modus-int::wrt-set (xel h) "SelectedIndex" (third id))))
+            (:alert-pick (xaml-alert-pick h (third id)))
+            (:alert-closed nil))))))                                        ; read before ARGS went
+  (loop for h being the hash-keys of *xaml-alerts* using (hash-value a)
+        do (if (getf a :shown) (xaml-alert-fit (getf a :island)) (xaml-alert-show h))))
+
+;;; ---- alerts ---------------------------------------------------------------------------------------------------------
+;;;
+;;; An alert is a ContentDialog, its buttons titled as the app titled them (a MessageBox could say only OK and Cancel).
+;;; A dialog shows over the XamlRoot it is given, so it gets an island of its own over the whole window, its Grid
+;;; clear.  Its buttons as UIKit's: the last the accent one (Primary), the first the one Esc means (Close), a middle
+;;; one Secondary; a sheet, or more than three, a column of buttons in the dialog, and Esc no choice, as on an iPhone.
+
+(defun xaml-alert-present (h)
+  (unlock-pointer)
+  (if (plusp (hash-table-count *xaml-alerts*))
+      (setf *xaml-alert-queue* (append *xaml-alert-queue* (list h)))
+      (xaml-alert-make h))
+  0)
+
+(defvar *buffer-byte-access* "905a0fef-bc53-11df-8c49-001e4fc686da")
+
+(defun xaml-backdrop ()
+  "An Image of the window as it looks now, for under the island that will cover it: an island cannot be clear, so the
+   dialog's smoke darkens this picture of the app.  NIL if there is no picture."
+  (call-with-window-pixels
+   *hwnd*
+   (lambda (bits w h)
+     (let* ((wb (modus-int::wrt-new "Windows.UI.Xaml.Media.Imaging.WriteableBitmap" w h))
+            (buffer (modus-int::wrt-get wb "PixelBuffer"))
+            (access (modus-int::w32-com-query buffer *buffer-byte-access*))
+            (to (nth-value 2 (modus-int::w32-com-call access 3 '(:out :ptr))))          ; Buffer
+            (image (modus-int::wrt-new "Windows.UI.Xaml.Controls.Image")))
+       (c *memcpy* to bits (* 4 w h))
+       (loop for a from (+ to 3) below (+ to (* 4 w h)) by 4 do (poke8 a 255))          ; GDI left alpha 0
+       (modus-int::w32-com-release access)
+       (modus-int::wrt-unref buffer)
+       (modus-int::wrt-send wb "Invalidate")
+       (modus-int::wrt-set image "Source" wb)
+       (modus-int::wrt-unref wb)
+       ;; pixels, in points; top left, the window's own colour beyond it if the window grows
+       (modus-int::wrt-set image "Stretch" :fill)
+       (modus-int::wrt-set image "Width" (/ (* w 96d0) *dpi*))
+       (modus-int::wrt-set image "Height" (/ (* h 96d0) *dpi*))
+       (modus-int::wrt-set image "HorizontalAlignment" :left)
+       (modus-int::wrt-set image "VerticalAlignment" :top)
+       image))))
+
+(defun xaml-alert-make (h)
+  (destructuring-bind (title message actions &optional sheet) (ctl-data (ctl-of h))
+    (let* ((n (length actions))
+           (list-p (or sheet (> n 3)))
+           (dialog (xaml-new-of "ContentDialog"))
+           (backdrop (xaml-backdrop))                                 ; before the island covers the window
+           (smoke (xaml-stretch (modus-int::wrt-new "Windows.UI.Xaml.Controls.Border")))
+           (island (multiple-value-bind (w hh) (hwnd-size *hwnd*)
+                     (xaml-new :alert-dialog smoke 0 0 (round (* w 96) *dpi*) (round (* hh 96) *dpi*)))))
+      (when backdrop                                                     ; under the smoke
+        (modus-int::wrt-send (modus-int::wrt-get (xd island :grid) "Children") "InsertAt" 0 backdrop)
+        (modus-int::wrt-unref backdrop))
+      ;; the dialog's smoke (SystemControlPageBackgroundMediumAltMediumBrush), which it does not draw over an island
+      (let ((brush (modus-int::wrt-new "Windows.UI.Xaml.Media.SolidColorBrush"
+                                       (if (xaml-dark-p *xaml-window-rgb*) '(153 0 0 0) '(153 255 255 255)))))
+        (modus-int::wrt-set smoke "Background" brush)
+        (modus-int::wrt-unref brush))
+      (modus-int::wrt-set dialog "RequestedTheme" (if (xaml-dark-p *xaml-window-rgb*) :dark :light))
+      (modus-int::wrt-set dialog "Title" (xaml-text title))
+      (if list-p
+          (let ((stack (xaml-new-of "StackPanel")))
+            (modus-int::wrt-set stack "Spacing" 8d0)
+            (flet ((add (el) (modus-int::wrt-send (modus-int::wrt-get stack "Children") "Append" el)
+                     (modus-int::wrt-unref el)))
+              (unless (string= message "")
+                (let ((tb (xaml-new-of "TextBlock")))
+                  (modus-int::wrt-set tb "Text" message)
+                  (modus-int::wrt-set tb "TextWrapping" :wrap)
+                  (add tb)))
+              (loop for a in actions for i from 0
+                    do (let ((b (xaml-new-of "Button")))
+                         (modus-int::wrt-set b "Content" (xaml-text a))
+                         (modus-int::wrt-set b "HorizontalAlignment" :stretch)
+                         (modus-int::wrt-on b "Click" (list :alert-pick h i))
+                         (add b))))
+            (modus-int::wrt-set dialog "Content" stack)
+            (modus-int::wrt-unref stack))
+          (progn
+            (modus-int::wrt-set dialog "Content" (xaml-text message))
+            (case n
+              (0 (modus-int::wrt-set dialog "CloseButtonText" "OK"))
+              (1 (modus-int::wrt-set dialog "CloseButtonText" (first actions)))
+              (t (modus-int::wrt-set dialog "PrimaryButtonText" (car (last actions)))
+                 (when (= n 3) (modus-int::wrt-set dialog "SecondaryButtonText" (second actions)))
+                 (modus-int::wrt-set dialog "CloseButtonText" (first actions))
+                 (modus-int::wrt-set dialog "DefaultButton" :primary)))))
+      (modus-int::wrt-on dialog "Closed" (list :alert-closed h))
+      (setf (gethash h *xaml-alerts*) (list :island island :dialog dialog :list-p list-p :shown nil))
+      (xaml-alert-show h))))
+
+(defun xaml-alert-show (h)
+  "ShowAsync, once the island's tree has a XamlRoot to show the dialog over (XAML-POLL tries again each frame)."
+  (let* ((a (gethash h *xaml-alerts*))
+         (island (getf a :island))
+         (root (modus-int::wrt-get (xd island :grid) "XamlRoot")))
+    (when (and root (not (eql root 0)))
+      (modus-int::wrt-set (getf a :dialog) "XamlRoot" root)
+      (modus-int::wrt-unref root)
+      (ignore-errors (modus-int::wrt-unref (modus-int::wrt-send (getf a :dialog) "ShowAsync")))
+      (c *set-focus* (xd island :island))
+      (setf (getf (gethash h *xaml-alerts*) :shown) t))))
+
+(defun xaml-alert-fit (island)
+  "The alert's island over the whole window still, the window resized or not."
+  (multiple-value-bind (w hh) (hwnd-size *hwnd*)
+    (multiple-value-bind (iw ih) (hwnd-size (ctl-hwnd (ctl-of island)))
+      (unless (and (= w iw) (= hh ih))
+        (c *set-window-pos* (ctl-hwnd (ctl-of island)) 0 0 0 w hh #x14)              ; NOZORDER NOACTIVATE
+        (c *set-window-pos* (xd island :island) 0 0 0 w hh #x14)))))
+
+(defun xaml-alert-closed (h args)
+  "The dialog of alert H closed: its choice an :alert event (a column's was sent as picked), its island gone, the
+   next alert up."
+  (let ((a (gethash h *xaml-alerts*)))
+    (when a
+      (unless (getf a :list-p)
+        (let ((n (length (third (ctl-data (ctl-of h)))))
+              (r (modus-int::wrt-get args "Result")))        ; ContentDialogResult: None 0, Primary 1, Secondary 2
+          (ui-event (list :alert h (case r
+                                     ((1 :primary) (max 0 (- n 1)))
+                                     ((2 :secondary) 1)
+                                     (t 0))))))
+      (remhash h *xaml-alerts*)
+      (modus-int::wrt-unref (getf a :dialog))
+      (xaml-remove (getf a :island))
+      (remhash (getf a :island) *ctls*)
+      (let ((next (pop *xaml-alert-queue*)))
+        (when next (xaml-alert-make next))))))
+
+(defun xaml-alert-pick (h i)
+  (let ((a (gethash h *xaml-alerts*)))
+    (when a
+      (ui-event (list :alert h i))
+      (ignore-errors (modus-int::wrt-send (getf a :dialog) "Hide")))))
 
 ;;; ---- taking over --------------------------------------------------------------------------------------------------
 
@@ -737,6 +884,9 @@
   (defswift "ui_calendar_new" (seconds x y w h) (xaml-calendar-new seconds x y w h))
   (defswift "ui_color_well_new" (rgb x y w h) (xaml-color-well-new rgb x y w h))
   (defswift "ui_page_new" (pages current x y) (xaml-page-new pages current x y))
+  (defswift "ui_alert_new" (ta tn ma mn sheet)                     ; win-host's, and whether it is a sheet
+    (new-handle (make-ctl :kind :alert :data (list (utf8-text ta tn) (utf8-text ma mn) '() (not (eql sheet 0))))))
+  (defswift "ui_alert_present" (h) (xaml-alert-present h))
   ;; a list's other calls: a XAML list's, else the Win32 one's as before
   (flet ((also (name xaml)
            (let ((win32 (gethash name *swift*)))

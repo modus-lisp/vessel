@@ -4281,8 +4281,9 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 (defvar *delete-object* 0)
 (defvar *print-window* 0)
 
-(defun window-shot (hwnd path)
-  "HWND's client area, as a BMP at PATH: T, or NIL."
+(defun call-with-window-pixels (hwnd fn)
+  "FN called with the address, width and height of HWND's client area as it looks: 32-bit BGRA pixels, top row first,
+   good only during the call (PrintWindow, PW_CLIENTONLY | PW_RENDERFULLCONTENT).  FN's value, or NIL."
   (when (zerop *print-window*)
     (setf *create-compatible-dc* (modus-int::w32-proc "gdi32.dll" "CreateCompatibleDC")
           *create-dib-section* (modus-int::w32-proc "gdi32.dll" "CreateDIBSection")
@@ -4292,7 +4293,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
   (multiple-value-bind (w h) (hwnd-size hwnd)
     (when (and (plusp w) (plusp h))
       (let* ((screen (c *get-dc* 0)) (dc (c *create-compatible-dc* screen)) (bmi (modus-int::w32-alloc 64))
-             (bytes (* 4 w h)) (ok nil))
+             (result nil))
         (zero bmi 40)
         (poke32 bmi 40) (poke32 (+ bmi 4) w) (poke32 (+ bmi 8) (- h)) (poke16 (+ bmi 12) 1) (poke16 (+ bmi 14) 32)
         (poke64 (cell 0) 0)
@@ -4300,23 +4301,33 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
           (unless (or (zerop dib) (zerop bits))
             (let ((old (c *select-object* dc dib)))
               (c *print-window* hwnd dc 3)                                       ; PW_CLIENTONLY | PW_RENDERFULLCONTENT
-              (let ((hdr (modus-int::w32-alloc 64)) (f (w32-call-file path)))
-                (when f
-                  (zero hdr 54)
-                  (poke8 hdr (char-code #\B)) (poke8 (+ hdr 1) (char-code #\M))
-                  (poke32 (+ hdr 2) (+ 54 bytes)) (poke32 (+ hdr 10) 54)
-                  (c *memcpy* (+ hdr 14) bmi 40)
-                  (w32-write-all f hdr 54)
-                  (w32-write-all f bits bytes)
-                  (c *close-handle* f)
-                  (setf ok t))
-                (modus-int::w32-free hdr 64))
-              (c *select-object* dc old))
+              (unwind-protect (setf result (funcall fn bits w h))
+                (c *select-object* dc old)))
             (c *delete-object* dib)))
         (c *delete-dc* dc)
         (c *release-dc* 0 screen)
         (modus-int::w32-free bmi 64)
-        ok))))
+        result))))
+
+(defun window-shot (hwnd path)
+  "HWND's client area, as a BMP at PATH: T, or NIL."
+  (call-with-window-pixels
+   hwnd
+   (lambda (bits w h)
+     (let ((hdr (modus-int::w32-alloc 64)) (f (w32-call-file path)) (bytes (* 4 w h)) (ok nil))
+       (when f
+         (zero hdr 54)
+         (poke8 hdr (char-code #\B)) (poke8 (+ hdr 1) (char-code #\M))
+         (poke32 (+ hdr 2) (+ 54 bytes)) (poke32 (+ hdr 10) 54)
+         ;; the BITMAPINFOHEADER: 32-bit, top-down
+         (zero (+ hdr 14) 40)
+         (poke32 (+ hdr 14) 40) (poke32 (+ hdr 18) w) (poke32 (+ hdr 22) (- h)) (poke16 (+ hdr 26) 1) (poke16 (+ hdr 28) 32)
+         (w32-write-all f hdr 54)
+         (w32-write-all f bits bytes)
+         (c *close-handle* f)
+         (setf ok t))
+       (modus-int::w32-free hdr 64)
+       ok))))
 
 ;;; ---- the widgets ------------------------------------------------------------------------------------------------------
 ;;;
