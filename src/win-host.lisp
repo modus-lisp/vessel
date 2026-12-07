@@ -97,7 +97,10 @@
   (- (fill-pointer *tokens*)))
 
 (defun token-array (a)
-  (and (integerp a) (minusp a) (<= (- a) (fill-pointer *tokens*)) (aref *tokens* (- -1 a))))
+  "The vector A names: A itself (HOST-CALL passes SWIFT-CALL's vectors as they are), or the one its token is for."
+  (cond ((arrayp a) a)
+        ((and (integerp a) (minusp a) (<= (- a) (fill-pointer *tokens*))) (aref *tokens* (- -1 a)))
+        (t nil)))
 
 (defvar *stage* 0)
 (defvar *stage-size* 0)
