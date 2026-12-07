@@ -22,9 +22,8 @@
 ;;;; with BULK-MOVE kind 2, as the clock's blit is (a :U32 store a pixel is two generic halves).
 ;;;; The build defines IPDESK-FONT-BYTES (95 glyphs x 8 rows, MSB leftmost).
 
-(defconstant +ip-uart+ #x0E200000 "VA of UART0, PA #x3CC00000 (UTRSTAT +#x10, URXH +#x24).")
-(defconstant +ipdesk-on-addr+ (+ +ip-fb+ #xA0000) "u16 #x5A5A once the desk is up (beyond the 600 KB of pixels).")
-(defconstant +ipdesk-hosttime+ (+ +ip-fb+ #xA0010)
+(defconstant +ipdesk-on-addr+ +ip-scratch+ "u16 #x5A5A once the desk is up (past the pixels).")
+(defconstant +ipdesk-hosttime+ (+ +ip-scratch+ #x10)
   "u32: the universal time the emulator's harness put there (two u16 halves), or 0.")
 
 (defvar *ipdesk-font* nil) (defvar *ipdesk-row* nil)   (defvar *ipdesk-line* nil)

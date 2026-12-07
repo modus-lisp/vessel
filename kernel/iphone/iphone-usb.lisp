@@ -27,8 +27,7 @@
 (defconstant +ipu-tx+    #x03A01000 "Bulk IN: the frame being sent.")
 (defconstant +ipu-rx+    #x03A02000 "Bulk OUT: the frame being received.")
 
-(defun %ipu-pa (va) (+ va #x08000000))          ; R, the board's RAM base (literals: two constants
-                                               ; here collided in the build's global-package check)
+(defun %ipu-pa (va) (+ va (modus-int::%ip-ram-pa)))          ; R, the board's RAM base (its screen file)
 (defun %ipu-r (off) (%arm32-in32 (+ +ipu-core+ off)))
 (defun %ipu-w (off v) (%arm32-out32 (+ +ipu-core+ off) v))
 (defun %ipu-in (ep off) (+ #x900 (* 32 ep) off))

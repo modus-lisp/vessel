@@ -48,14 +48,14 @@
 
 ;;; THE SYNCHRONISATION ARENA: glass makes mutexes (bare-sync cells), and the bare default has
 ;;; none here.  64 KB in the frame buffer's megabyte past its pixels and the desk's words (VA
-;;; #x0E0B0000, PA #x0FEB0000), cells handed out round-robin as the PC's are: one thread, so a
+;;; +IP-SCRATCH+ + #x10000, the board's screen file), cells handed out round-robin as the PC's are: one thread, so a
 ;;; mutex is a flag store and two objects sharing a cell cannot block each other.
 (declaim (overridable %bare-sync-arena))
-(defun %bare-sync-arena () (values #x0E0B0000 #x0E0C0000))
+(defun %bare-sync-arena () (values (+ +ip-scratch+ #x10000) (+ +ip-scratch+ #x20000)))
 (declaim (overridable %sync-cell))
 (defun %sync-cell ()
-  (let* ((n (mem-ref #x0E0B0000 :u32))
-         (a (+ #x0E0B0000 64 (* (mod n 1000) 64))))
+  (let* ((n (mem-ref (+ +ip-scratch+ #x10000) :u32))
+         (a (+ +ip-scratch+ #x10000 64 (* (mod n 1000) 64))))
     (when (< n 1000) (dotimes (i 16) (setf (mem-ref (+ a (* i 4)) :u32) 0)))
-    (setf (mem-ref #x0E0B0000 :u32) (+ n 1))
+    (setf (mem-ref (+ +ip-scratch+ #x10000) :u32) (+ n 1))
     a))

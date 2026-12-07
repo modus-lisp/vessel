@@ -1,10 +1,11 @@
-;;;; iphone-glass.lisp -- glass.wm on the iPhone 3G's screen (board iphone3g).
+;;;; iphone-glass.lisp -- glass.wm on the iPhone's screen (boards iphone3g and iphone4).
 ;;;;
 ;;;; The boot payload's last entry (kernel/iphone/iphone-payload.lisp): glass, scribe and
 ;;;; glass/wm-core are loaded already, natively with the arm32 tier.  (DESK) runs the window
-;;;; manager on the 320 x 480 screen until Ctrl-] arrives on the console; the REPL follows.
+;;;; manager on the screen (the 3G's 320 x 480, the 4's 640 x 960) until Ctrl-] arrives on the
+;;;; console; the REPL follows.
 ;;;;
-;;;; THE SCREEN: the frame buffer at VA #x0E000000 (PA #x0FE00000), a word a pixel, #x00RRGGBB
+;;;; THE SCREEN: the frame buffer at VA #x0E000000 (the board's screen file), a word a pixel, #x00RRGGBB
 ;;;; -- glass's own -- so a damaged row is one BULK-MOVE of kind 2 (translate-arm32).
 ;;;; INPUT: the touch screen (kernel/iphone/iphone-touch.lisp), a finger as the first button;
 ;;;; and UART0 (the dock connector's serial pins; a harness under qemu-ios):
@@ -17,10 +18,13 @@
 
 (in-package :cl-user)
 
-(defconstant +screen+ #x0E000000)
-(defconstant +screen-w+ 320)
-(defconstant +screen-h+ 480)
-(defconstant +uart+ #x0E200000)
+;; the board's (kernel/iphone/iphone-screen.lisp, kernel/iphone4/iphone4-screen.lisp)
+(defconstant +screen+ (first (modus-int::iphone-screen-geometry)))
+(defconstant +screen-w+ (second (modus-int::iphone-screen-geometry)))
+(defconstant +screen-h+ (third (modus-int::iphone-screen-geometry)))
+(defconstant +uart+ (fourth (modus-int::iphone-screen-geometry)))
+(defconstant +scratch+ (fifth (modus-int::iphone-screen-geometry))
+  "Past the pixels: +0 the board desk's flag, +#x10 the host's universal time.")
 
 (defun desk-fonts ()
   "glass's faces from the payload's bytes (glass/text would read them from scribe's
@@ -99,7 +103,9 @@
   "The touch screen's frames (kernel/iphone/iphone-touch.lisp) as pointer events: a finger is
    the first button."
   (loop
-    (multiple-value-bind (ev x y) (modus-int::iphone-touch-poll)
+    (multiple-value-bind (ev x y) (if (fboundp 'modus-int::iphone-touch-poll)
+                                      (modus-int::iphone-touch-poll)
+                                      nil)
       (unless ev (return))
       (setq *px* x *py* y)
       (setq *events* (append *events* (list (list :pointer (if (eq ev :up) 0 1) x y)))))))
@@ -182,17 +188,24 @@
 
 (defvar *rewarmed* nil "This boot's warm-up done (NIL again in every restored core).")
 
+(defun desk-host-time ()
+  "The clock from the host's universal time, when the harness's loader left one past the pixels."
+  (let* ((a (+ +scratch+ #x10))
+         (ut (+ (* 65536 (modus-int::mem-ref (+ a 2) :u16)) (modus-int::mem-ref a :u16))))
+    (when (> ut 0) (modus-int::set-universal-time ut))))
+
 (defun desk ()
   "glass.wm on the screen until Ctrl-] on the console.  The first time after a core's
    restore it goes once more through what the desk does (DESK-WARM-UP), off screen: the
    first window after a restore cost ~3 s under qemu-ios (caches remade) and 20 ms after."
+  (desk-host-time)
   (unless *rewarmed*
     (modus-int::write-string-serial "glass.wm: warming up") (modus-int::write-char-serial 10)
     (desk-warm-up)
     (setq *rewarmed* t))
   (unless *wm* (desk-make))
   ;; the board's own desk stops drawing the REPL's output over the screen
-  (setf (modus-int::mem-ref (+ +screen+ #xA0000) :u16) 0)
+  (setf (modus-int::mem-ref +scratch+ :u16) 0)
   (glass.wm:wm-redraw *wm*)
   (setq *leave* nil)
   (modus-int::write-string-serial "glass.wm: up") (modus-int::write-char-serial 10)
@@ -232,12 +245,13 @@
         (yield (find-symbol "YIELD" "MODUS-INT"))
         (cell (find-symbol "*YIELD-FN*" "MODUS-INT")))
     (unless (and boot yield cell) (error "no SSH in this image"))
+    (desk-host-time)
     (unless *rewarmed*
       (modus-int::write-string-serial "glass.wm: warming up") (modus-int::write-char-serial 10)
       (desk-warm-up)
       (setq *rewarmed* t))
     (unless *wm* (desk-make))
-    (setf (modus-int::mem-ref (+ +screen+ #xA0000) :u16) 0)
+    (setf (modus-int::mem-ref +scratch+ :u16) 0)
     (glass.wm:wm-redraw *wm*)
     (desk-turn)
     (unless (desk-net-up) (error "no network"))

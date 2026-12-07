@@ -14,6 +14,18 @@
 (defconstant +ip-lcd+  #x0E300000 "VA of display pipe 0, PA #x89000000.")
 (defconstant +ip-w+ 640)
 (defconstant +ip-h+ 960)
+(defconstant +ip-scratch+ #x0E260000
+  "VA of the words past the pixels (PA #x5F960000): +0 the board desk's flag, +#x10 the host's
+   universal time (the harness's loader writes it), +#x10000 the synchronisation arena.")
+(defconstant +ip-uart+ #x0E400000 "VA of UART0, PA #x82500000 (UTRSTAT +#x10, URXH +#x24).")
+(defconstant +ip-ram-pa+ #x40000000 "The RAM's base: a DMA address is VA + this.")
+
+;; For code outside this package, or loaded at run time (glass.wm's desk, the USB driver): a
+;; constant does not reach either -- it is the compiler's, inlined here.
+(defun iphone-screen-geometry ()
+  "(FB W H UART SCRATCH RAM-PA): the board's screen and the rest, as the constants above."
+  (list +ip-fb+ +ip-w+ +ip-h+ +ip-uart+ +ip-scratch+ +ip-ram-pa+))
+(defun %ip-ram-pa () +ip-ram-pa+)
 
 (defun iphone-lcd-init (&optional (bg 0))
   "Window 0 onto the frame buffer, cleared to BG."

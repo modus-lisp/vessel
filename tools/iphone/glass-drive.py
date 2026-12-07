@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""glass-drive.py ROM OUTDIR SCRIPT [--video FPS] [--shift N] -- drive glass.wm on qemu-ios.
+"""glass-drive.py ROM OUTDIR SCRIPT [--video FPS] [--shift N] [--nic NIC] [--machine iphone3g|iphone4] -- drive glass.wm on qemu-ios.
 SCRIPT lines:  waitfor TEXT | line TEXT (typed + Return) | type TEXT | key NAME (ret bs tab esc)
   | move X Y [SECS] (pointer glides there, buttons as they are) | down | up | tap X Y
-  | wait SECS | shot NAME | leave (Ctrl-]: back to the REPL) | sh CMD (a host command, e.g. ssh in)
---nic adds a QEMU -nic (user,model=usb-ecm,hostfwd=tcp::2241-:22 for a network build).
+  | wait SECS | shot NAME | leave (Ctrl-]: back to the REPL)
 Input goes to UART0 in kernel/iphone/iphone-glass.lisp's protocol.  With --video, the screen is
 dumped FPS times a wall second and made into OUTDIR/glass.mp4; --shift sets -icount (2: ~250
 MIPS, an ARM1176 at 412 MHz, align=on keeps virtual time with wall time)."""
@@ -12,6 +11,7 @@ D = '/mnt/data-fast/claude/iphone3g'
 ap = argparse.ArgumentParser(); ap.add_argument('rom'); ap.add_argument('out'); ap.add_argument('script')
 ap.add_argument('--video', type=float, default=0); ap.add_argument('--shift', default=None)
 ap.add_argument('--nic', default=None)
+ap.add_argument('--machine', default='iphone3g', help='iphone3g (ROM via psion-rom) or iphone4 (the image, -kernel)')
 a = ap.parse_args()
 shutil.rmtree(a.out, ignore_errors=True); os.makedirs(a.out)
 mon = f'{a.out}/mon.sock'
@@ -19,7 +19,12 @@ ut = calendar.timegm(time.gmtime()) + 2208988800
 cmd = [f'{D}/qemu-ios/build/qemu-system-arm']
 if a.shift: cmd += ['-icount', f'shift={a.shift},align=on']
 if a.nic: cmd += ['-nic', a.nic]
-cmd += ['-M', f'iPod-Touch,bare=on,iboot={a.rom}', '-drive', f'if=pflash,format=raw,file={D}/nor.bin,readonly=on',
+if a.machine == 'iphone4':   # ROM is the image itself: -kernel; the host time past the pixels
+    cmd += ['-M', 'iPhone4', '-kernel', a.rom, '-device', f'loader,addr=0x5F960010,data={ut + 1:#x},data-len=4',
+        '-display', 'none', '-serial', 'stdio', '-monitor', f'unix:{mon},server,nowait',
+        '-qmp', f'unix:{a.out}/qmp.sock,server,nowait']
+else:
+    cmd += ['-M', f'iPod-Touch,bare=on,iboot={a.rom}', '-drive', f'if=pflash,format=raw,file={D}/nor.bin,readonly=on',
         '-device', f'loader,addr=0x0FEA0010,data={ut + 1:#x},data-len=4',
         '-display', 'none', '-serial', 'stdio', '-monitor', f'unix:{mon},server,nowait',
         '-qmp', f'unix:{a.out}/qmp.sock,server,nowait']

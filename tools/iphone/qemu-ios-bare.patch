@@ -1,9 +1,9 @@
 diff --git a/hw/arm/iphone4.c b/hw/arm/iphone4.c
 new file mode 100644
-index 0000000000..05c5ecbd99
+index 0000000000..e40a94ddac
 --- /dev/null
 +++ b/hw/arm/iphone4.c
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,284 @@
 +/*
 + * iPhone 4 (Apple A4, S5L8930X): a bare-metal machine for code that owns the SoC.
 + *
@@ -17,6 +17,8 @@ index 0000000000..05c5ecbd99
 + *   0x89000000  display pipe 0: window 0 at +0x4044 (frame buffer PA), +0x4048 (line bytes),
 + *               +0x4060 (width << 16 | height), +0x404C bit 0 on -- XRGB8888, scanned out here
 + *   0x89200000  CLCD, 0x89600000 RGBOUT: register files whose busy bits read clear
++ *   0x86100000  USB OTG (Synopsys, the 3G's model and its built-in CDC-ECM host: -nic
++ *               user,model=usb-ecm,...), interrupt 0xE; 0x86000000 its PHY
 + * Anything else in the peripheral space reads 0 and is logged (-d unimp).
 + */
 +#include "qemu/osdep.h"
@@ -31,6 +33,7 @@ index 0000000000..05c5ecbd99
 +#include "hw/qdev-properties.h"
 +#include "hw/arm/boot.h"
 +#include "hw/arm/exynos4210.h"
++#include "hw/arm/ipod_touch_usb_otg.h"
 +#include "hw/intc/pl192.h"
 +#include "hw/misc/unimp.h"
 +#include "sysemu/sysemu.h"
@@ -239,7 +242,7 @@ index 0000000000..05c5ecbd99
 +    clcd->clear = a4_clcd_clear; clcd->set = a4_clcd_set;
 +    A4Regs *rgb = a4regs_new(OBJECT(machine), "a4.rgbout", A4_RGBOUT_BASE, 0x10000);
 +    rgb->clear = a4_rgbout_clear;
-+    A4Regs *chipid = a4regs_new(OBJECT(machine), "a4.chipid", 0xBF500000, 0x1000);
++    a4regs_new(OBJECT(machine), "a4.chipid", 0xBF500000, 0x1000);
 +
 +    A4Display *d = g_new0(A4Display, 1);
 +    d->pipe = a4regs_new(OBJECT(machine), "a4.display-pipe0", A4_DPIPE_BASE, 0x10000);
@@ -247,6 +250,12 @@ index 0000000000..05c5ecbd99
 +    d->w = A4_SCREEN_W; d->h = A4_SCREEN_H;
 +    d->line = g_malloc(A4_SCREEN_W * 4);
 +    qemu_console_resize(d->con, d->w, d->h);
++
++    /* USB OTG, as the iPod touch's (its configuration words too), and the PHY's registers */
++    static uint32_t a4_usb_hwcfg[] = { 0, 0x7a8f60d0, 0x082000e8, 0x01f08024 };
++    DeviceState *otg = ipod_touch_init_usb_otg(s->irq[0][0xE], a4_usb_hwcfg);
++    memory_region_add_subregion_overlap(sysmem, 0x86100000, &S5L8900USBOTG(otg)->iomem, 1);
++    a4regs_new(OBJECT(machine), "a4.usb-phy", 0x86000000, 0x1000);
 +
 +    if (machine->kernel_filename) {
 +        hwaddr at = A4_RAM_BASE + A4_KERNEL_OFF;
