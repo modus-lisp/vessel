@@ -38,6 +38,8 @@ local tq, qx, qy = 0, -1, -1
 local lastpcl = -1
 local lastdrv = -1
 local lastreq = 0
+local lastfr = -1
+local retype = tonumber(os.getenv("RETYPE") or "8")
 
 -- FLOP2: insert disk 2 into the first floppy drive as soon as disk 1 leaves it
 if os.getenv("FLOP2") then
@@ -139,6 +141,18 @@ emu.register_frame_done(function()
     if n < 1024 * 1024 then lastreq = n end
     out:flush()
   end
+  -- FRAMES=seconds: the PC and the A6 chain's return addresses, each that often
+  if os.getenv("FRAMES") and math.floor(t / tonumber(os.getenv("FRAMES"))) ~= lastfr then
+    lastfr = math.floor(t / tonumber(os.getenv("FRAMES")))
+    local r = {string.format("%X", cpu.state["PC"].value)}
+    local fp = cpu.state["A6"].value; local n = 0
+    while fp > 0x1000 and fp < 0x800000 and n < 60 do
+      r[#r + 1] = string.format("%X", mem:read_u32(fp + 4))
+      local nx = mem:read_u32(fp); if nx <= fp then break end
+      fp = nx; n = n + 1
+    end
+    out:write(string.format("[fr %.1f: %s]\n", t, table.concat(r, " ")))
+  end
   if os.getenv("PCLOG") and t > tonumber(os.getenv("PCLOG")) and math.floor(t * 20) ~= lastpcl then
     lastpcl = math.floor(t * 20)
     out:write(string.format("[pc %.2f PC=%X SR=%X A7=%X A5=%X D0=%X A0=%X A1=%X]\n", t, cpu.state["PC"].value,
@@ -168,8 +182,9 @@ emu.register_frame_done(function()
     local kb = manager.machine.natkeyboard
     local empty = true
     pcall(function() empty = kb.empty end)
-    if at_prompt() and t - t0 > 8 then
+    if at_prompt() and empty and t - t0 > retype then
       -- nothing echoed: the keyboard was not listening yet; type it again
+      -- (RETYPE seconds: on a slow Mac the first key's echo can load cold code)
       out:write(string.format("[%.1f s: retyping]\n", t)); out:flush()
       kb:post(forms[i - 1]); t0 = t
     elseif not at_prompt() and empty and t - tq > 1.0 then
