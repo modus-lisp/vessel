@@ -89,6 +89,11 @@
     (finish-output)
     (sb-ext:exit :code 0)))
 
+;; STORYBOOK_TEST=FILE: FILE loaded once the storybook is open -- a suite that drives it (FRAMES runs the loop)
+(let ((test (modus-int::%cli-getenv "STORYBOOK_TEST")))
+  (when (and test (plusp (length test)))
+    (load test)))
+
 ;; the app's loop: the next refresh, then the frame hooks (SWIFT-PUMP delivers the components' events)
 (loop
   (cl-user::%kiln-sys 1008 34 0 0)
