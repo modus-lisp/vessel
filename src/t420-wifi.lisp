@@ -1,0 +1,333 @@
+;;;; t420-wifi.lisp -- the T420's Intel Centrino Advanced-N 6205 (8086:0085): bring-up to the
+;;;; firmware's ALIVE notification.
+;;;;
+;;;; THE SEQUENCE is Linux's iwlwifi for this card (gen1 PCIe transport, DVM firmware), step for
+;;;; step, from the register-level spec iwl6205-bringup-spec.md (Linux v6.1 file:line for every
+;;;; register): prepare the card (NIC_READY), software reset, power management init (MAC clock),
+;;;; the RX ring and the TX queue bases, then the firmware's sections uploaded by the FH service
+;;;; channel, CPU reset released, and ALIVE read from the first RX buffer.  Step names (H1, F8,
+;;;; X10, L7, Z4 ...) are the spec's.
+;;;;
+;;;; POLLED: no interrupt is taken.  CSR_INT latches whatever the mask says, so each wait polls it
+;;;; by the clock (%T4U-WAIT) and acknowledges what it saw.
+;;;;
+;;;; THE FIRMWARE (iwlwifi-6000g2a-6.ucode, 677296 bytes, Intel's redistributable licence) sits
+;;;; raw on the boot disk at *T4I-FW-LBA* (`kiln t420 --wifi-firmware=FILE' puts it there, past the
+;;;; log region); it is read whole and its TLVs give the INIT and runtime images.
+;;;;
+;;;; MEMORY: the card reads and writes host memory by physical address, so its rings and buffers
+;;;; live in the net block beside the USB controllers' (t420-usb.lisp): #x0F390000 .. #x0F3EFFFF.
+
+(in-package :cl-user)
+
+(defvar *t4i-fw-lba* nil
+  "Boot-disk sector of the firmware file, or NIL: `kiln t420 --wifi-firmware=FILE' writes the
+   file past the log region and sets this and *T4I-FW-BYTES* in the core.")
+(defvar *t4i-fw-bytes* nil "Its length in bytes.")
+
+(defvar *t4i* nil "The card in use: a plist (:bdf :base :phys), or NIL.")
+(defvar *t4i-fw* nil "The firmware file, read from the disk: an (unsigned-byte 8) vector.")
+(defvar *t4i-log* nil "What bring-up said, newest first.")
+(defvar *t4i-rx-read* 0 "The driver's RX read index.")
+(defvar *t4i-rx-write* 0 "The driver's RX write index (RBDs handed to the card).")
+
+(defun %t4i-say (fmt &rest args)
+  (let ((s (apply #'format nil fmt args)))
+    (push s *t4i-log*)
+    (when (fboundp 't4-log) (funcall 't4-log "wifi: ~A" s))
+    s))
+
+;;; ---- memory ------------------------------------------------------------------------------------
+
+(defconstant +t4i-area+ #x0F390000)
+(defun %t4i-rbd-ring () (+ +t4i-area+ #x0000))     ; 256 x 4, 256-aligned
+(defun %t4i-rb-stts () (+ +t4i-area+ #x0400))      ; 16, 16-aligned
+(defun %t4i-kw () (+ +t4i-area+ #x1000))           ; keep-warm, 4 KB
+(defun %t4i-bc () (+ +t4i-area+ #x2000))           ; scheduler byte counts (after ALIVE)
+(defun %t4i-txq (q) (+ +t4i-area+ #x8000 (if (= q 4) 0 #x8000)))   ; command ring; one shared
+(defconstant +t4i-nrb+ 16)
+(defun %t4i-rb (k) (+ +t4i-area+ #x10000 (* k #x1000)))            ; 16 RBs of 4 KB
+(defun %t4i-fwbuf () (+ +t4i-area+ #x30000))       ; 128 KB, the upload chunk
+
+(defun %t4i-pa (va) (%t4u-pa va))
+
+;;; ---- registers ---------------------------------------------------------------------------------
+
+(defun %t4i-r (off) (modus-int::%mmio-read32 (+ (getf *t4i* :base) off)))
+(defun %t4i-w (off v) (modus-int::%mmio-write32 (+ (getf *t4i* :base) off) (logand v #xFFFFFFFF)))
+(defun %t4i-set (off m) (%t4i-w off (logior (%t4i-r off) m)))
+(defun %t4i-clr (off m) (%t4i-w off (logand (%t4i-r off) (lognot m))))
+(defun %t4i-rmw (off mask v) (%t4i-w off (logior (logand (%t4i-r off) (lognot mask)) v)))
+(defun %t4i-poll (off mask want ms)
+  (%t4u-wait (lambda () (= (logand (%t4i-r off) mask) want)) ms))
+(defun %t4i-delay (ms) (%t4u-wait (lambda () nil) ms))
+
+;; NIC access (spec §2 GRAB / RELEASE)
+(defun %t4i-grab ()
+  (%t4i-set #x024 #x8)
+  (or (%t4i-poll #x024 #x11 #x1 15)
+      (progn (%t4i-say "no MAC access (GP_CNTRL ~8,'0X)" (%t4i-r #x024)) nil)))
+(defun %t4i-release () (%t4i-clr #x024 #x8))
+
+;; periphery window (PRPH-R / PRPH-W / -SET / -CLR / -RMW)
+(defun %t4i-prph-r (a)
+  (if (%t4i-grab)
+      (prog1 (progn (%t4i-w #x448 (logior (logand a #xFFFFF) #x03000000)) (%t4i-r #x450))
+        (%t4i-release))
+      #x5A5A5A5A))
+(defun %t4i-prph-w (a v)
+  (when (%t4i-grab)
+    (%t4i-w #x444 (logior (logand a #xFFFFF) #x03000000))
+    (%t4i-w #x44C v)
+    (%t4i-release)))
+(defun %t4i-prph-rmw (a keep bits)
+  (when (%t4i-grab)
+    (%t4i-w #x448 (logior (logand a #xFFFFF) #x03000000))
+    (let ((v (%t4i-r #x450)))
+      (%t4i-w #x444 (logior (logand a #xFFFFF) #x03000000))
+      (%t4i-w #x44C (logand (logior (logand v keep) bits) #xFFFFFFFF)))
+    (%t4i-release)))
+(defun %t4i-prph-set (a m) (%t4i-prph-rmw a #xFFFFFFFF m))
+(defun %t4i-direct-w (off v) (when (%t4i-grab) (%t4i-w off v) (%t4i-release)))
+
+;;; ---- the card ----------------------------------------------------------------------------------
+
+(defun %t4i-find ()
+  "The 6205's (bus dev fn), or NIL: buses 0-8, function 0."
+  (loop for bus from 0 to 8
+        do (loop for dev from 0 below 32
+                 do (when (= (modus-int::pci-config-read bus dev 0 0) #x00858086)
+                      (return-from %t4i-find (list bus dev 0))))))
+
+(defun %t4i-prepare ()
+  "PREPARE (spec §2): NIC_READY, else PREPARE and retry.  T when the card is ours."
+  (flet ((ready ()
+           (%t4i-set #x000 #x00400000)
+           (when (%t4i-poll #x000 #x00400000 #x00400000 1)
+             (%t4i-set #x088 #x20)              ; OS_ALIVE
+             t)))
+    (or (ready)
+        (progn
+          (%t4i-set #x250 #x80000000)
+          (%t4i-delay 2)
+          (dotimes (k 10 (progn (%t4i-say "could not prepare the card") nil))
+            (%t4i-set #x000 #x08000000)
+            (when (%t4u-wait #'ready 150) (return t))
+            (%t4i-delay 25))))))
+
+(defun %t4i-sw-reset ()
+  (%t4i-set #x020 #x80)
+  (%t4i-delay 6)
+  (%t4i-prepare))
+
+(defun %t4i-apm-init ()
+  "APM-INIT A1..A9: L0s/L1 workarounds, MAC clock up, DMA clock on."
+  (%t4i-set #x100 #x20000000)                   ; A1 DIS_L0S_EXIT_TIMER
+  (%t4i-set #x100 #x00800000)                   ; A2 L1A_NO_L0S_RX
+  (%t4i-set #x240 #xFFFF0000)                   ; A3 HPET
+  (%t4i-set #x000 #x00080000)                   ; A4 HAP_WAKE_L1A
+  (%t4i-set #x03C #x2)                          ; A5 L0S_DISABLED
+  (%t4i-set #x024 #x4)                          ; A7 INIT_DONE
+  (unless (%t4i-poll #x024 #x1 #x1 25)
+    (%t4i-say "MAC clock not ready (GP_CNTRL ~8,'0X)" (%t4i-r #x024))
+    (return-from %t4i-apm-init nil))
+  (%t4i-prph-w #x3004 #x200)                    ; A9 DMA clock request
+  (%t4i-delay 1)
+  (%t4i-prph-set #x3010 #x800)                  ; L1_ACT_DIS
+  (%t4i-prph-w #x301C #x10000000)               ; clear the RTC rfkill interrupt
+  t)
+
+(defun %t4i-disable-ints ()
+  (%t4i-w #x00C 0) (%t4i-w #x008 #xFFFFFFFF) (%t4i-w #x010 #xFFFFFFFF))
+
+(defun %t4i-rx-init ()
+  "RX init X1..X14: the RBD ring with +T4I-NRB+ buffers, rb_stts, channel 0 on."
+  (loop for o from 0 below 16 by 4 do (%t4u-w (+ (%t4i-rb-stts) o) 0))
+  (dotimes (k 256) (%t4u-w (+ (%t4i-rbd-ring) (* 4 k)) 0))
+  (dotimes (k +t4i-nrb+)
+    (%t4u-w (+ (%t4i-rbd-ring) (* 4 k)) (ash (%t4i-pa (%t4i-rb k)) -8)))
+  (setq *t4i-rx-read* 0 *t4i-rx-write* +t4i-nrb+)
+  (when (%t4i-grab)
+    (%t4i-w #x1C00 0) (%t4i-w #x1C08 0) (%t4i-w #x1C10 0) (%t4i-w #x1BCC 0) (%t4i-w #x1BC8 0)
+    (%t4i-w #x1BC4 (ash (%t4i-pa (%t4i-rbd-ring)) -8))
+    (%t4i-w #x1BC0 (ash (%t4i-pa (%t4i-rb-stts)) -4))
+    (%t4i-w #x1C00 #x80801114)                  ; enable, ignore RXF empty, int host, 4K RBs,
+    (%t4i-release)                               ; timeout 0x11, 256 RBDs
+    (%t4i-w #x1BC8 (logand *t4i-rx-write* (lognot 7)))
+    t))
+
+(defun %t4i-tx-init ()
+  "TX init T1..T4: scheduler off, keep-warm page, every queue's TFD ring base."
+  (%t4i-prph-w #xA02C10 0)
+  (dotimes (i 1024) (%t4u-w (+ (%t4i-kw) (* 4 i)) 0))
+  (%t4i-direct-w #x197C (ash (%t4i-pa (%t4i-kw)) -4))
+  (dotimes (q 20)
+    (%t4i-direct-w (if (< q 16) (+ #x19D0 (* 4 q)) (+ #x1BF0 (* 4 (- q 16))))
+                   (ash (%t4i-pa (%t4i-txq q)) -8)))
+  (%t4i-prph-set #xA02DA8 #x00040000)
+  t)
+
+;;; ---- the firmware ------------------------------------------------------------------------------
+
+(defun %t4i-fw-u32 (o)
+  (let ((v *t4i-fw*))
+    (logior (aref v o) (ash (aref v (+ o 1)) 8) (ash (aref v (+ o 2)) 16) (ash (aref v (+ o 3)) 24))))
+
+(defun t4i-read-firmware ()
+  "Read the firmware file from the boot disk into *T4I-FW*.  T when its header is right."
+  (unless (and *t4i-fw-lba* *t4i-fw-bytes*)
+    (%t4i-say "firmware: none on the disk (kiln t420 --wifi-firmware=FILE)")
+    (return-from t4i-read-firmware nil))
+  (let* ((n *t4i-fw-bytes*) (v (make-array n :element-type '(unsigned-byte 8))))
+    (loop for done from 0 below n by 32768
+          for lba from *t4i-fw-lba* by 64
+          do (unless (%t4-disk-read lba 64)
+               (%t4i-say "firmware: disk read at ~D failed" lba)
+               (return-from t4i-read-firmware nil))
+             (loop for i from 0 below (min 32768 (- n done))
+                   do (setf (aref v (+ done i)) (mem-ref (+ #x30000 i) :u8))))
+    (setq *t4i-fw* v)
+    (let ((magic (%t4i-fw-u32 4)))
+      (or (= magic #x0A4C5749)
+          (progn (%t4i-say "firmware: bad magic ~8,'0X" magic) (setq *t4i-fw* nil) nil)))))
+
+(defun %t4i-fw-tlvs ()
+  "The firmware's TLVs: a list of (type offset length)."
+  (let ((p 88) (n (length *t4i-fw*)) (acc nil))
+    (loop while (<= (+ p 8) n)
+          do (let ((type (logand (%t4i-fw-u32 p) #xFFFF)) (len (%t4i-fw-u32 (+ p 4))))
+               (push (list type (+ p 8) len) acc)
+               (incf p (+ 8 (logand (+ len 3) (lognot 3))))))
+    (nreverse acc)))
+
+(defun %t4i-image (which)
+  "WHICH (:init or :runtime): its sections in load order, ((sram-dest file-offset length) ...):
+   DATA to #x800000 first, then INST to 0 (spec §4.2)."
+  (let* ((tlvs (%t4i-fw-tlvs))
+         (inst (assoc (if (eq which :init) 3 1) tlvs))
+         (data (assoc (if (eq which :init) 4 2) tlvs)))
+    (and inst data
+         (list (list #x800000 (second data) (third data))
+               (list 0 (second inst) (third inst))))))
+
+(defun %t4i-load-chunk (dst off len)
+  "L1..L9: LEN bytes of the file at OFF to card SRAM DST through the service channel."
+  (let ((buf (%t4i-fwbuf)) (v *t4i-fw*))
+    (dotimes (i len) (setf (mem-ref (+ buf i) :u8) (aref v (+ off i))))
+    (let ((pa (%t4i-pa buf)))
+      (unless (%t4i-grab) (return-from %t4i-load-chunk nil))
+      (%t4i-w #x1E20 0)                          ; L2 pause
+      (%t4i-w #x19C8 dst)                        ; L3
+      (%t4i-w #x1948 (logand pa #xFFFFFFFF))     ; L4
+      (%t4i-w #x194C (logior (ash (logand (ash pa -32) #xF) 28) len))   ; L5
+      (%t4i-w #x1E28 #x00101003)                 ; L6
+      (%t4i-w #x1E20 #x80100000)                 ; L7 go
+      (%t4i-release))
+    (cond ((%t4i-poll #x008 #x08000000 #x08000000 5000)
+           (%t4i-w #x008 #x08000000) (%t4i-w #x010 #x3) t)
+          (t (%t4i-say "firmware chunk to ~6,'0X did not complete (INT ~8,'0X)" dst (%t4i-r #x008))
+             nil))))
+
+(defun %t4i-load-image (which)
+  (dolist (sec (%t4i-image which) t)
+    (destructuring-bind (dst off len) sec
+      (loop for o from 0 below len by #x20000
+            do (unless (%t4i-load-chunk (+ dst o) (+ off o) (min #x20000 (- len o)))
+                 (return-from %t4i-load-image nil))))))
+
+;;; ---- RX ------------------------------------------------------------------------------------------
+
+(defun %t4i-u32 (va) (%t4u-r va))
+(defun %t4i-u16 (va) (logior (mem-ref va :u8) (ash (mem-ref (+ va 1) :u8) 8)))
+
+(defun %t4i-rx-packets ()
+  "Z3..Z7: every packet the card has closed since the last call: a list of (cmd va len), and the
+   RBs handed back."
+  (let ((closed (logand (%t4i-u16 (%t4i-rb-stts)) #xFF)) (acc nil))
+    (loop until (= *t4i-rx-read* closed)
+          do (let* ((rbd (%t4i-u32 (+ (%t4i-rbd-ring) (* 4 *t4i-rx-read*))))
+                    (rb (ash rbd 8)) (off 0))
+               (loop while (< (+ off 8) 4096)
+                     do (let ((lnf (%t4i-u32 (+ rb off))))
+                          (when (= lnf #x55550000) (return))
+                          (let ((len (+ (logand lnf #x3FFF) 4)))
+                            (when (< len 8) (return))
+                            (push (list (mem-ref (+ rb off 4) :u8) (+ rb off) len) acc)
+                            (incf off (logand (+ len 63) (lognot 63))))))
+               ;; recycle: the same RB goes back at the write index
+               (%t4u-w (+ (%t4i-rbd-ring) (* 4 *t4i-rx-write*)) rbd)
+               (setq *t4i-rx-write* (logand (1+ *t4i-rx-write*) #xFF))
+               (setq *t4i-rx-read* (logand (1+ *t4i-rx-read*) #xFF))))
+    (%t4i-w #x1BC8 (logand *t4i-rx-write* (lognot 7)))
+    (nreverse acc)))
+
+(defun %t4i-alive (pkt)
+  "The REPLY_ALIVE packet PKT ((cmd va len)) as a plist."
+  (let ((va (second pkt)))
+    (list :major (mem-ref (+ va 9) :u8) :minor (mem-ref (+ va 8) :u8)
+          :subtype (mem-ref (+ va 21) :u8)
+          :log (%t4i-u32 (+ va 24)) :errlog (%t4i-u32 (+ va 28))
+          :valid (= (%t4i-u32 (+ va 36)) 1))))
+
+;;; ---- bring-up ----------------------------------------------------------------------------------
+
+(defun t4i-take ()
+  "Find the card and map it.  The plist for *T4I*, or NIL."
+  (let ((bdf (%t4i-find)))
+    (unless bdf (%t4i-say "no 6205 on the PCI bus") (return-from t4i-take nil))
+    (destructuring-bind (bus dev fn) bdf
+      (modus-int::pci-config-write bus dev fn 4 (logior (modus-int::pci-config-read bus dev fn 4) 6))
+      (let* ((lo (modus-int::pci-config-read bus dev fn #x10))
+             (hi (if (= (logand lo 6) 4) (modus-int::pci-config-read bus dev fn #x14) 0))
+             (phys (logior (ash hi 32) (logand lo (lognot #xF)))))
+        ;; MMIO is mapped 1:1 and only below 4 GB: a BAR above (QEMU's OVMF with a 64-bit
+        ;; window puts it there) would fault the desk at the first read
+        (when (or (zerop phys) (>= phys #x100000000))
+          (%t4i-say "6205 BAR0 ~X is not below 4 GB; not mapped" phys)
+          (return-from t4i-take nil))
+        (setq *t4i* (list :bdf bdf :phys phys :base (modus-int::pc-mmio-map phys #x2000)))
+        (%t4i-say "6205 at ~X:~X.~X, BAR0 ~X, HW_REV ~X" bus dev fn phys (%t4i-r #x028))
+        *t4i*))))
+
+(defun t4i-up (&optional (which :init))
+  "Bring the card from cold to the firmware's ALIVE with image WHICH (:init or :runtime).
+   The ALIVE plist, or NIL (see *T4I-LOG*)."
+  (unless (or *t4i* (t4i-take)) (return-from t4i-up nil))
+  (unless (or *t4i-fw* (t4i-read-firmware)) (return-from t4i-up nil))
+  (macrolet ((need (form msg) `(unless ,form (%t4i-say "~A failed" ,msg) (return-from t4i-up nil))))
+    (%t4i-disable-ints)                                       ; P2
+    ;; start_hw H1..H7
+    (need (%t4i-prepare) "prepare")
+    (need (%t4i-sw-reset) "software reset")
+    (need (%t4i-apm-init) "APM init")
+    (%t4i-w #x00C #x80)
+    (need (logbitp 27 (%t4i-r #x024)) "radio switch (it is off)")
+    ;; start_fw F1..F15
+    (need (%t4i-prepare) "prepare (start_fw)")
+    (%t4i-disable-ints)
+    (%t4i-w #x05C #x2) (%t4i-w #x05C #x4)                     ; F6
+    (%t4i-w #x008 #xFFFFFFFF)                                 ; F7
+    (need (%t4i-apm-init) "APM init (nic_init)")              ; F8.1
+    (%t4i-prph-rmw #x300C (lognot #x03000000) 0)              ; F8.2 VMAIN
+    (%t4i-rmw #x000 #xF (logand (%t4i-r #x028) #xF))          ; F8.3a
+    (%t4i-rmw #x000 #xFC00 #x8400)                            ; F8.3b radio 1-2-0 (typical 6205)
+    (%t4i-set #x000 #x300)                                    ; F8.3c
+    (%t4i-prph-rmw #x300C (lognot #x00400000) #x00400000)     ; F8.3d
+    (need (%t4i-rx-init) "RX init")                           ; F8.4
+    (need (%t4i-tx-init) "TX init")                           ; F8.5
+    (%t4i-w #x00C #x08000000)                                 ; F9
+    (%t4i-w #x05C #x2) (%t4i-w #x05C #x2)                     ; F10
+    (need (%t4i-load-image which) "firmware upload")          ; F11
+    (%t4i-w #x00C #xBA00008B)                                 ; F12
+    (%t4i-w #x020 0)                                          ; F13 the firmware runs
+    ;; Z1..Z7
+    (need (%t4u-wait (lambda () (logtest (%t4i-r #x008) #x80000008)) 1000) "ALIVE (none came)")
+    (let ((int (%t4i-r #x008)))
+      (%t4i-w #x008 int) (%t4i-w #x010 #x40030000)
+      (let* ((pkts (%t4i-rx-packets))
+             (alive (find 1 pkts :key #'first)))
+        (need alive "ALIVE (no packet)")
+        (let ((a (%t4i-alive alive)))
+          (%t4i-say "ALIVE: firmware ~D.~D subtype ~D, ~:[NOT valid~;valid~] (INT was ~8,'0X)"
+                    (getf a :major) (getf a :minor) (getf a :subtype) (getf a :valid) int)
+          (append a (list :scd-base (%t4i-prph-r #xA02C00))))))))
