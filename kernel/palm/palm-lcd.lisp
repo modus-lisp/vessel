@@ -57,16 +57,17 @@
       (palm-blit-pixels (psfb-fb-pixels fb) w x0 y0 bx0 by0 bx1 by1))
     fb))
 
-(defun iphone-station-clock (&key (size (- +ip-w+ 20)) (zone 0) frames)
+(defun iphone-station-clock (&key (size (- +ip-w+ 20)) (zone 0) frames lean)
   "glass's railway station clock on the screen, SIZE pixels square, centred, in ZONE (hours west
-   of Greenwich).  Runs for FRAMES redraws, or for ever."
+   of Greenwich).  Runs for FRAMES redraws, or for ever.  LEAN: the clock's two buffers, not three
+   (STATION-CLOCK-APP's :LEAN), for the device's heap."
   (iphone-lcd-init #xF2F2F2)
   (let ((fb (psfb-make size size 0))
         (x0 (floor (- +ip-w+ size) 2))
         (y0 (floor (- +ip-h+ size) 2))
         (n 0) (boxes '()))
     (multiple-value-bind (a b dirty)
-        (station-clock-app fb :zone zone
+        (station-clock-app fb :zone zone :lean lean
                               :damage (lambda (bx0 by0 bx1 by1) (push (list bx0 by0 bx1 by1) boxes)))
       (declare (ignore a b))
       (loop
@@ -76,3 +77,16 @@
           (incf n)
           (when (zerop (mod n 10)) (format t "~&clock: ~D frames~%" n))
           (when (and frames (>= n frames)) (return n)))))))
+
+(defun palm-clock-desk ()
+  "The Tungsten|E2's own desk when no boot payload is there (the device: its 16 MB holds the image
+   and a heap, not glass.wm): the date from the RTC Palm OS keeps (BOARD-UNIVERSAL-TIME), then
+   glass's station clock for ever.  NIL at once when a payload is there (QEMU's glass runs)."
+  (unless (and (= (mem-ref #x0C000000 :u16) #x444D) (= (mem-ref #x0C000002 :u16) #x4C50))   ; "MDPL"
+    ;; the boot stub's progress bands (:BOOT-MARKS) go on: 5 magenta, the Lisp here; 6 white,
+    ;; the time read
+    (iphone-lcd-fill 0 120 +ip-w+ 24 #xFF00FF)
+    (let ((ut (board-universal-time)))
+      (when ut (set-universal-time ut)))
+    (iphone-lcd-fill 0 144 +ip-w+ 24 #xFFFFFF)
+    (iphone-station-clock :lean t)))
