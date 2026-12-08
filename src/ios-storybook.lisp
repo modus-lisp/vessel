@@ -1010,10 +1010,10 @@
    (AVSpeechSynthesizer), transcribe the file (SFSpeechRecognizer), and show what was heard, normalized.
    \"speak aloud\" says the sentence through the speaker too."
   (let* ((sentence "the quick brown fox jumps over the lazy dog")
-         (said (kiln-swift:ui-label "said: nothing yet" 24 170 350 30))
-         (readout (kiln-swift:ui-label "heard: nothing yet" 24 200 350 60))
-         (trip (kiln-swift:ui-button "round trip" 24 270 160 40))
-         (aloud (kiln-swift:ui-button "speak aloud" 200 270 150 40)))
+         (said (kiln-swift:ui-label "said: nothing yet" 24 210 350 30))
+         (readout (kiln-swift:ui-label "heard: nothing yet" 24 240 350 60))
+         (trip (kiln-swift:ui-button "round trip" 24 310 160 40))
+         (aloud (kiln-swift:ui-button "speak aloud" 200 310 150 40)))
     (kiln-swift:on-tap trip
                        (lambda (value h)
                          (declare (ignore value h))
