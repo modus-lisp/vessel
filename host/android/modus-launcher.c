@@ -29,6 +29,9 @@
 // vector, so a pixel is word >> 1 (0xRRGGBB) and a sample is (int64)word >> 1 -- or, 4 bytes a pixel sent, a
 // packed (unsigned-byte 32) vector's raw word.
 //   1012 AUDIO-QUEUED            reply: samples queued and not yet played
+//   1013 MOTION op               how the device is held (its game rotation vector): op 1 follow, reply 1
+//                                where there is such a sensor; 0 stop; 2 read, reply the latest rotation
+//                                as four s16 (x y z w, *32767), x lowest -- 0 before the first report
 //   1030 JNI nbytes              Java by name, on the main thread: the request follows,
 //                                a u64 length and the reply come back (the JNI bridge, below);
 //                                1004's type 5 says a listener was called (its request q)
@@ -51,6 +54,7 @@
 #include <android/looper.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
+#include <android/sensor.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -870,6 +874,89 @@ static void bridge_init(ANativeActivity *act) {
     LOGI("JNI bridge ready");
 }
 
+// ---- motion (1013): the latest game rotation vector, from a thread of its own with a looper --------------------------
+static pthread_mutex_t mo_lk = PTHREAD_MUTEX_INITIALIZER;
+static float mo_q[4];               // x y z w, the latest report
+static int mo_have, mo_on, mo_started, mo_absent;
+static ASensorEventQueue *mo_queue;
+static const ASensor *mo_sensor;
+
+static void mo_apply(void) {        // on the motion thread, or under mo_lk before it runs: follow as mo_on says
+    if (!mo_queue || !mo_sensor) return;
+    if (mo_on) {
+        ASensorEventQueue_enableSensor(mo_queue, mo_sensor);
+        ASensorEventQueue_setEventRate(mo_queue, mo_sensor, 16667);       // 60 Hz
+    } else {
+        ASensorEventQueue_disableSensor(mo_queue, mo_sensor);
+        mo_have = 0;
+    }
+}
+
+static int mo_wake[2] = {-1, -1};   // a byte: mo_on changed
+
+static void *motion_thread(void *arg) {
+    (void)arg;
+    ALooper *looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);   // idents, not callbacks
+    ASensorManager *sm = ASensorManager_getInstanceForPackage("org.modus_lisp.modus");
+    mo_sensor = ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_GAME_ROTATION_VECTOR);
+    if (!mo_sensor) mo_sensor = ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_ROTATION_VECTOR);
+    pthread_mutex_lock(&mo_lk);
+    if (!mo_sensor) { mo_absent = 1; pthread_mutex_unlock(&mo_lk); return NULL; }
+    mo_queue = ASensorManager_createEventQueue(sm, looper, 1, NULL, NULL);
+    LOGI("motion: %s", ASensor_getName(mo_sensor));
+    ALooper_addFd(looper, mo_wake[0], 2, ALOOPER_EVENT_INPUT, NULL, NULL);
+    mo_apply();
+    pthread_mutex_unlock(&mo_lk);
+    for (;;) {
+        int id = ALooper_pollOnce(-1, NULL, NULL, NULL);
+        if (id == 2) { char c; read(mo_wake[0], &c, 1); pthread_mutex_lock(&mo_lk); mo_apply(); pthread_mutex_unlock(&mo_lk); }
+        ASensorEvent ev;
+        while (ASensorEventQueue_getEvents(mo_queue, &ev, 1) > 0) {
+            pthread_mutex_lock(&mo_lk);
+            if (mo_on) {
+                mo_q[0] = ev.data[0]; mo_q[1] = ev.data[1]; mo_q[2] = ev.data[2];
+                float w2 = 1 - mo_q[0] * mo_q[0] - mo_q[1] * mo_q[1] - mo_q[2] * mo_q[2];
+                mo_q[3] = ev.data[3] != 0 ? ev.data[3] : (w2 > 0 ? __builtin_sqrtf(w2) : 0);
+                mo_have = 1;
+            }
+            pthread_mutex_unlock(&mo_lk);
+        }
+    }
+    return NULL;
+}
+
+static uint64_t motion(int op) {
+    pthread_mutex_lock(&mo_lk);
+    uint64_t r = 0;
+    if (op == 2) {
+        if (mo_have)
+            for (int i = 0; i < 4; i++) {
+                int v = (int)(mo_q[i] * 32767.0f);
+                r |= (uint64_t)(uint16_t)(v < -32767 ? -32767 : v > 32767 ? 32767 : v) << (16 * i);
+            }
+    } else {
+        mo_on = op == 1;
+        if (!mo_started) {
+            mo_started = 1;
+            pipe(mo_wake);
+            pthread_t t; pthread_create(&t, NULL, motion_thread, NULL); pthread_detach(t);
+        } else if (mo_wake[1] >= 0) write(mo_wake[1], "m", 1);
+        r = op == 1 ? 1 : 0;
+    }
+    pthread_mutex_unlock(&mo_lk);
+    if (op == 1) {                  // where there is no sensor the thread says so at once: wait for its word
+        for (int i = 0; i < 100; i++) {
+            pthread_mutex_lock(&mo_lk);
+            int known = mo_absent || mo_queue;
+            int absent = mo_absent;
+            pthread_mutex_unlock(&mo_lk);
+            if (known) return absent ? 0 : 1;
+            usleep(2000);
+        }
+    }
+    return r;
+}
+
 // The child's requests, in order, until it closes its end.
 static void *serve(void *arg) {
     (void)arg;
@@ -927,6 +1014,10 @@ static void *serve(void *arg) {
         }
         case 1012:
             pthread_mutex_lock(&lk); reply = a_in - a_out; pthread_mutex_unlock(&lk);
+            write(sock, &reply, 8);
+            break;
+        case 1013:
+            reply = motion(rec[1]);
             write(sock, &reply, 8);
             break;
         case 1030:

@@ -280,6 +280,18 @@
            (or (and (eql r 1) (probe-file path)) (and (eql r -1) (eq vessel-android::*tts-state* :failed)))
            r)))
 
+;; motion: followed, then the turn since the neutral pose -- a phone lying still has not turned
+(checking "motion: followed"
+  (check "motion: followed" (kiln-motion:device-motion t))
+  (let ((m nil))
+    (loop repeat 120 until (setf m (kiln-motion:device-attitude)) do (vessel-android:frames 1))
+    (vessel-android:frames 60)
+    (setf m (kiln-motion:device-attitude))
+    (check "motion: still, so no turn"
+           (and m (> (aref m 0) 0.99) (> (aref m 4) 0.99) (> (aref m 8) 0.99))
+           (and m (coerce m 'list))))
+  (kiln-motion:device-motion nil))
+
 ;; the picker needs a finger in another app: storybook-test-pick (an asset) says one will come (the test script's)
 (when (cl-user::asset-text "storybook-test-pick")
   (checking "pick: a file"

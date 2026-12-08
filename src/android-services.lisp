@@ -86,3 +86,51 @@
 (defswift "ear_text" (buf cap) (answer-text "" buf cap))
 (defswift "ear_partial" (buf cap) (answer-text "" buf cap))
 (defswift "ear_level" () 0)
+
+;;; ---- motion (motion.lisp's device_* calls) ----------------------------------------------------------------------------
+;;; The device's game rotation vector, kept by the launcher (1013) and read when asked: its quaternion, the device's
+;;; axes to the world's.  As CoreMotion's way in motion.lisp: the first half second's reports settle the neutral pose,
+;;; and the turn is from it, in the screen's axes (the app is upright: the device's own).
+
+(defvar *motion-reference* nil "The neutral pose: the world to the device's axes, nine doubles in rows.")
+(defvar *motion-settle* 0 "Until this internal time, a report becomes the neutral pose.")
+
+(defun motion-matrix ()
+  "The latest report as a rotation, the world's axes to the device's (rows), or NIL before there is one."
+  (let ((w (cl-user::%kiln-sys 1013 2 0 0)))
+    (unless (zerop w)
+      (flet ((c (i) (let ((v (ldb (byte 16 (* 16 i)) w))) (/ (if (>= v 32768) (- v 65536) v) 32767d0))))
+        (let ((x (c 0)) (y (c 1)) (z (c 2)) (q (c 3)))
+          ;; R, the device's axes to the world's (Android's getRotationMatrixFromVector); the world's to the device's
+          ;; is its transpose
+          (let ((r (vector (- 1 (* 2 (+ (* y y) (* z z)))) (* 2 (- (* x y) (* z q))) (* 2 (+ (* x z) (* y q)))
+                           (* 2 (+ (* x y) (* z q))) (- 1 (* 2 (+ (* x x) (* z z)))) (* 2 (- (* y z) (* x q)))
+                           (* 2 (- (* x z) (* y q))) (* 2 (+ (* y z) (* x q))) (- 1 (* 2 (+ (* x x) (* y y)))))))
+            (let ((m (make-array 9)))
+              (dotimes (i 3) (dotimes (j 3) (setf (svref m (+ (* 3 i) j)) (svref r (+ (* 3 j) i)))))
+              m)))))))
+
+(defun motion-settle () (setf *motion-reference* nil *motion-settle* (+ (get-internal-real-time) (floor internal-time-units-per-second 2))))
+
+(defun motion-attitude (out)
+  "OUT (nine single-floats) := the device's turn from the neutral pose to now, REF . NOW^T (motion.lisp's); 1, or 0
+   while nothing is reported."
+  (let ((now (motion-matrix)))
+    (if (null now)
+        0
+        (progn
+          (when (or (null *motion-reference*) (< (get-internal-real-time) *motion-settle*))
+            (setf *motion-reference* now))
+          (let ((r *motion-reference*))
+            (dotimes (i 3)
+              (dotimes (j 3)
+                (setf (aref out (+ (* 3 i) j))
+                      (float (loop for k below 3 sum (* (svref r (+ (* 3 i) k)) (svref now (+ (* 3 j) k)))) 1.0)))))
+          1))))
+
+(defswift "device_motion" (on)
+  (if (eql on 1)
+      (progn (motion-settle) (if (eql 1 (cl-user::%kiln-sys 1013 1 0 0)) 1 0))
+      (progn (cl-user::%kiln-sys 1013 0 0 0) 1)))
+(defswift "device_attitude" (out) (let ((v (token-array out))) (if (vectorp v) (motion-attitude v) 0)))
+(defswift "device_recenter" () (motion-settle) 1)

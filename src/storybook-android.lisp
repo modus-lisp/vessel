@@ -76,7 +76,7 @@
                          glass.desk:ear-report glass.desk:ear-text glass.desk:ear-level))
               (eval `(defgeneric ,f (x)))))")))
 
-(dolist (f '("gpu" "camera" "microphone" "speech" "now-playing" "ios-storybook"))
+(dolist (f '("gpu" "camera" "microphone" "speech" "now-playing" "motion" "ios-storybook"))
   (handler-case (load (workspace-file (concatenate 'string "vessel/src/" f ".lisp")))
     (error (e) (format t "~&storybook: ~A.lisp: ~A~%" f e))))
 (ignore-errors (funcall (find-symbol "INSTALL-PLATFORM-SPEECH" "KILN-SPEECH")))
