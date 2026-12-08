@@ -5,6 +5,8 @@
 # (its roots, Downloads, the file), found by their text in uiautomator's dump.  Prints the suite's "== " lines.
 #
 #   ADB="adb -s SERIAL" host/android/pick-test.sh sb.apk
+#
+# TTS_APK=test-tts.apk (test-tts-apk.sh) installs that engine first and makes it the default, for a device without one.
 set -eu
 ADB=${ADB:-adb}
 APK=$1
@@ -32,6 +34,10 @@ PY
 
 printf 'picked by the test\nsecond line\n' > "$T/modus-pick.txt"
 $ADB push "$T/modus-pick.txt" /sdcard/Download/modus-pick.txt >/dev/null
+if [ -n "${TTS_APK:-}" ]; then
+  $ADB install -r "$TTS_APK" >/dev/null
+  $ADB shell settings put secure tts_default_synth org.modus_lisp.testtts
+fi
 $ADB shell am force-stop $PKG
 $ADB install -r "$APK" >/dev/null
 $ADB shell pm clear $PKG >/dev/null
