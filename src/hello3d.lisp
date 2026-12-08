@@ -149,9 +149,78 @@ float4 line_fragment(LineOut i) : SV_Target {
 }
 ")
 
-(defun shader-source ()
-  "The shaders in the language this platform's GPU takes."
-  (if (eq (kiln-gpu:gpu-language) :hlsl) *shader-hlsl* *shader*))
+(defparameter *shader-glsl* "
+// *SHADER*, for OpenGL ES 3.1 (Android): the same two pipelines.  The vertices are a storage block of floats, read
+// here as Metal's shader reads them from a device pointer; the matrices are column-major, as Metal's; the per-object
+// constants are one block, Object's or Lines' fields as each pipeline names them (Lines: model is the transform,
+// tint the colour).  gl_VertexID counts from the draw's first vertex, as Metal's vertex_id.
+layout(std430, binding = 0) readonly buffer Vertices { float v[]; };
+layout(std430, binding = 1) readonly buffer Frame { mat4 view_projection; vec4 light; vec4 eye; vec4 fog; vec4 fog_colour; };
+layout(std430, binding = 2) readonly buffer Object { mat4 model; vec4 tint; vec4 params; };
+
+vec3 at3(int i) { return vec3(v[i], v[i + 1], v[i + 2]); }
+
+#ifdef WORLD
+VARYING vec3 normal_; VARYING vec2 uv_; VARYING vec3 world_;
+#ifdef VERTEX
+void world_vertex() {
+    int at = gl_VertexID * 8;
+    vec4 world = model * vec4(at3(at), 1.0);
+    gl_Position = view_projection * world;
+    world_ = world.xyz;
+    normal_ = (model * vec4(at3(at + 3), 0.0)).xyz;
+    uv_ = vec2(v[at + 6], v[at + 7]);
+}
+#endif
+#ifdef FRAGMENT
+layout(binding = 0) uniform sampler2D picture;
+layout(location = 0) out vec4 frag;
+void world_fragment() {
+    vec3 n = normalize(normal_);
+    float sun = max(dot(n, -normalize(light.xyz)), 0.0);
+    float sky = 0.5 + 0.5 * n.y;
+    vec3 base = texture(picture, uv_).rgb * tint.rgb;
+    vec3 colour = base * (0.18 + 0.22 * sky + 0.75 * sun);
+    colour *= tint.a;
+    float d = distance(world_, eye.xyz);
+    float f = clamp((d - fog.x) / (fog.y - fog.x), 0.0, 1.0);
+    frag = vec4(mix(colour, fog_colour.rgb, f), 1.0);
+}
+#endif
+#endif
+
+#ifdef LINE
+VARYING float nearness;
+#ifdef VERTEX
+void line_vertex() {
+    int seg = gl_VertexID / 6, corner = gl_VertexID % 6;
+    vec4 a = model * vec4(at3(seg * 6), 1.0);
+    vec4 b = model * vec4(at3(seg * 6 + 3), 1.0);
+    vec2 half_view = params.yz;
+    vec2 d = normalize(b.xy / b.w * half_view - a.xy / a.w * half_view);
+    vec2 normal = vec2(-d.y, d.x) * params.x;
+    bool at_b = corner == 2 || corner == 4 || corner == 5;
+    float side = (corner == 1 || corner == 2 || corner == 4) ? 1.0 : -1.0;
+    vec4 q = at_b ? b : a;
+    float centre = (model * vec4(0.0, 0.0, 0.0, 1.0)).w;
+    gl_Position = vec4(q.xy + normal * side / half_view * q.w, q.z, q.w);
+    nearness = clamp(0.5 + (centre - q.w) * 0.8, 0.0, 1.0);
+}
+#endif
+#ifdef FRAGMENT
+layout(location = 0) out vec4 frag;
+void line_fragment() { frag = vec4(tint.rgb * mix(0.3, 1.0, nearness), tint.a); }
+#endif
+#endif
+")
+
+(defun shader-source (&optional (pipeline :world))
+  "The shaders in the language this platform's GPU takes.  GLSL's varyings belong to one pipeline: PIPELINE (:WORLD
+   or :LINE) says which its module is compiled for."
+  (case (kiln-gpu:gpu-language)
+    (:hlsl *shader-hlsl*)
+    (:glsl (format nil "#define ~:[LINE~;WORLD~] 1~%~A" (eq pipeline :world) *shader-glsl*))
+    (t *shader*)))
 
 ;;; ---- vectors and matrices: single-floats, the matrices column-major as Metal reads them ---------------------------
 
@@ -1022,7 +1091,7 @@ float4 line_fragment(LineOut i) : SV_Target {
     (let ((shader (kiln-gpu:gpu-shader (shader-source))))
       (setf (game-pipeline g) (and shader (kiln-gpu:gpu-pipeline shader "world_vertex" "world_fragment"))))
     (unless (game-pipeline g) (error "hello3d: the shader or its pipeline did not build (see the log)"))
-    (let ((shader (kiln-gpu:gpu-shader (shader-source))))
+    (let ((shader (kiln-gpu:gpu-shader (shader-source :line))))
       (setf (game-line-pipeline g) (and shader (kiln-gpu:gpu-pipeline shader "line_vertex" "line_fragment"))))
     (multiple-value-bind (egg steps) (egg-lines)
      (let ((nose (nose-lines)))
