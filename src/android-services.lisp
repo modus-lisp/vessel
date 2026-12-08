@@ -482,6 +482,30 @@
 (defswift "pad_light" (i rgb) (declare (ignore i rgb)) 0)
 (defswift "pad_rumble" (i strength ms) (pad-rumble i strength ms))
 
+;;; ---- what Android does not have ------------------------------------------------------------------------------------------
+;;; The watch's link (link.lisp: WatchConnectivity) is Google Play services' Wearable layer here, not the platform's:
+;;; no link.  Spatial sound (sound.lisp's spatial_*): Android's Spatializer makes multichannel sound binaural, but
+;;; places no sources in a scene -- no renderer, so sound.lisp pans in its own mix, as on Windows without a spatial
+;;; format.  A heart rate is a watch's.
+
+(defswift "link_open" () 0)
+(defswift "link_state" () 0)
+(defswift "link_send" (a n) (declare (ignore a n)) 0)
+(defswift "spatial_start" () 0)
+(defswift "spatial_sound" (addr n rate) (declare (ignore addr n rate)) 0)
+(defswift "spatial_voice" (sound loop) (declare (ignore sound loop)) 0)
+(defswift "spatial_place" (voice a) (declare (ignore voice a)) 0)
+(defswift "spatial_listener" (a) (declare (ignore a)) 0)
+(defswift "spatial_stop" (voice) (declare (ignore voice)) 0)
+(defswift "spatial_volume" (v) (declare (ignore v)) 0)
+(defswift "spatial_head" (on) (declare (ignore on)) 0)
+(defswift "spatial_head_permission" () 3)                                ; :not-needed
+(defswift "spatial_head_attitude" (a) (declare (ignore a)) 0)
+(defswift "spatial_head_recenter" () 0)
+(defswift "heart_start" () 0)
+(defswift "heart_state" () 0)
+(defswift "heart_rate" () 0)
+
 ;;; ---- motion (motion.lisp's device_* calls) ----------------------------------------------------------------------------
 ;;; The device's game rotation vector, kept by the launcher (1013) and read when asked: its quaternion, the device's
 ;;; axes to the world's.  As CoreMotion's way in motion.lisp: the first half second's reports settle the neutral pose,
