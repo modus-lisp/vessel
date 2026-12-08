@@ -363,11 +363,14 @@
 
 (defun xa-table-shown (tb)
   "TB's rows as shown, (index . row) each: those the filter passes, in its order."
-  (let* ((text (xtable-filter-text tb))
-         (rows (loop for row in (xtable-rows tb) for i from 0
+  (xa-rows-shown (xtable-rows tb) (xtable-order tb) (xtable-filter-text tb)))
+
+(defun xa-rows-shown (rows order text)
+  "ROWS as a table shows them, (index . row) each: those the filter TEXT passes, in ORDER (APP-TABLE-ORDER's plist)
+   -- the XAML table's and the Win32 one's (win-ui-app.lisp)."
+  (let* ((rows (loop for row in rows for i from 0
                      when (or (zerop (length text)) (search text (or (getf row :title) "") :test #'char-equal))
-                       collect (cons i row)))
-         (order (xtable-order tb)))
+                       collect (cons i row))))
     (if (or order (some (lambda (r) (getf (cdr r) :sort)) rows))
         (let ((key (getf order :key)) (down (getf order :descending)) (groups (getf order :groups-first t)))
           (stable-sort rows

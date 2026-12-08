@@ -39,7 +39,15 @@
 
 (defvar *choice-hwnds* (make-hash-table) "A choice's window -> (kind handle index).")
 
-(defstruct choice-list (rows '()) (actions '()) (editing nil) (refresh nil) (last nil))
+(defstruct choice-list (rows '()) (actions '()) (editing nil) (refresh nil) (last nil)
+  (map nil)          ; an app's table (win-ui-app.lisp): each row shown -> the app's index for it, NIL for a heading
+  (no-row-menu nil)) ; an app's table: called with the screen point of a right click on no row
+
+(defun list-original (st index)
+  "The index the app knows the row shown at INDEX by: INDEX itself, unless the list has a map (NIL: no row of the
+   app's, a heading)."
+  (let ((map (choice-list-map st)))
+    (if map (and index (< -1 index (length map)) (aref map index)) index)))
 
 (defun register-choice (hwnd kind h &optional (index 0))
   (setf (gethash hwnd *choice-hwnds*) (list kind h index)))
@@ -282,6 +290,14 @@
     (poke32 (+ it 12) 3) (poke32 (+ it 16) 3)
     (send-to (choice-window h) #x102B index it)))
 
+(defun list-select-none (h)
+  "No row of the list H selected (LVM_SETITEMSTATE on every row), so a tap on the row that was is a choice again."
+  (let ((it (area 2)))
+    (zero it 96)
+    (poke32 (+ it 16) 3)
+    (send-to (choice-window h) #x102B #xFFFFFFFF it)
+    (setf (choice-list-last (ctl-data (ctl-of h))) nil)))
+
 (defun list-new (x y w h)
   "A list: a ListView in report mode, one column as wide as the list, with no header."
   (let* ((hw (make-window-in *hwnd* "SysListView32" "" #xA0400D x y w h))   ; LVS_REPORT|SINGLESEL|SHOWSELALWAYS|NOCOLUMNHEADER
@@ -339,7 +355,10 @@
    Refresh is (:refresh h).  The action's row is not sent: the app's action is for the list."
   (let* ((st (ctl-data (ctl-of h)))
          (actions (length (choice-list-actions st))))
-    (cond ((< index actions) (ui-event (list :rowaction h index)))
+    (cond ((and (< index actions) (choice-list-map st))                ; an app's: the action and the row
+           (let ((row (list-original st (list-selected h))))
+             (when row (ui-event (list :rowaction h (list index row))))))
+          ((< index actions) (ui-event (list :rowaction h index)))
           ((and (choice-list-editing st) (= index actions))
            (let ((sel (list-selected h))) (when sel (list-delete-row h sel))))
           (t (ui-event (list :refresh h))))))
@@ -349,7 +368,7 @@
   (let* ((h (second e)) (st (ctl-data (ctl-of h))) (sel (list-selected h)))
     (unless (eql sel (choice-list-last st))
       (setf (choice-list-last st) sel)
-      (when sel (ui-event (list :select h sel))))))
+      (let ((row (list-original st sel))) (when row (ui-event (list :select h row)))))))
 
 (defun list-right-click (e)
   "NM_RCLICK: the row under the pointer, if any, is selected; the row menu is shown at the pointer."
@@ -360,10 +379,14 @@
           (zero hit 32)
           (poke32 hit cx) (poke32 (+ hit 4) cy)
           (let ((index (index-or-nil (send-to hw #x1012 0 hit))))      ; LVM_HITTEST: the item (iItem at +12)
-            (when index
-              (setf (choice-list-last st) index)                       ; the selection below is no new choice
-              (list-select-row h index))
-            (list-menu h sx sy)))))))
+            (if (and (choice-list-map st) (null (list-original st index)))
+                ;; an app's table, and no row of its there: the table's own menu
+                (when (choice-list-no-row-menu st) (funcall (choice-list-no-row-menu st) sx sy))
+                (progn
+                  (when index
+                    (setf (choice-list-last st) index)                 ; the selection below is no new choice
+                    (list-select-row h index))
+                  (list-menu h sx sy)))))))))
 
 (defun list-actions (h a n)
   (setf (choice-list-actions (ctl-data (ctl-of h))) (term-titles a n))
