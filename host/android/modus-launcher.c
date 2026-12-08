@@ -1609,6 +1609,7 @@ static int gpu_request(uint32_t sub, uint32_t n) {
         ARGS(2);
         struct gobj *v = gobj_new(a[0], G_VIEW);
         if (v) gpu_view_surface(v, a[1]);
+        LOGI("gpu: view %u: %s", a[0], v && v->surf != EGL_NO_SURFACE ? "on the screen" : "off it");
         break;
     }
     case 2: {                                                        // view id: its size, w * 65536 + h

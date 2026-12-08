@@ -211,7 +211,7 @@
                 (ui-write-all a (* e w h))
                 (dotimes (r h) (ui-write-all (+ a (* e r stride)) (* e w))))
             0))
-    (1008 (pump) (sleep (/ (min (max a 4) 34) 2000)) 0)
+    (1008 (pump) (sleep (/ (min (max a 4) 34) 2000)) (run-frame-hooks) 0)
     (1009 0)
     ((1010 1012 1013 1014 1016) (ui-send n a b c) (ui-reply))
     (1011 (ui-send 1011 b 0 0) (ui-write-all a (* 8 b)) 0)
@@ -221,10 +221,13 @@
   (sys n a b c d e))
 
 (defun frames (n)
-  "N turns of the app's loop: a refresh, then the frame hooks."
+  "N turns of the app's loop: a refresh, then the frame hooks (1008 runs them)."
   (dotimes (i n)
-    (cl-user::%kiln-sys 1008 34 0 0)
-    (dolist (hook cl-user::*kiln-frame-hooks*) (ignore-errors (funcall hook)))))
+    (cl-user::%kiln-sys 1008 34 0 0)))
+
+(defun run-frame-hooks ()
+  "The frame hooks, once a refresh: an app that calls 1008 itself (hello3d's loop) has them too."
+  (dolist (hook cl-user::*kiln-frame-hooks*) (ignore-errors (funcall hook))))
 
 ;;; ---- controls --------------------------------------------------------------------------------------------------------
 
