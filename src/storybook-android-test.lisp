@@ -401,6 +401,26 @@
           (check "notify: one for later, later" (and (null early) late) (list early late))
           (when late (jfree late)))))))
 
+;; a game controller: the test script plugs one in (uinput) at "== pad up", holds A and the left stick up and right,
+;; then lets go
+(when (cl-user::asset-text "storybook-test-pick")
+  (checking "pad"
+    (format t "~&== pad up~%") (finish-output)
+    (wait-while 20 (lambda () (zerop (kiln-pad:pad-count))))
+    (check "pad: plugged in" (plusp (kiln-pad:pad-count))
+           (and (plusp (kiln-pad:pad-count)) (kiln-pad:pad-name 0)))
+    (let ((st nil))
+      ;; the button and the stick come as two events: wait for both
+      (flet ((held-p () (setf st (kiln-pad:pad-read 0))
+               (and st (kiln-pad:pad-button st :a) (> (kiln-pad:pad-axis st :left-x) 0.9)
+                    (> (kiln-pad:pad-axis st :left-y) 0.9)))
+             (free-p () (setf st (kiln-pad:pad-read 0))
+               (and st (not (kiln-pad:pad-button st :a)) (< (abs (kiln-pad:pad-axis st :left-x)) 0.1))))
+        (wait-while 10 (lambda () (not (held-p))))
+        (check "pad: A held, the stick up and right" (held-p) (and st (coerce st 'list)))
+        (wait-while 10 (lambda () (not (free-p))))
+        (check "pad: let go" (free-p) (and st (coerce st 'list)))))))
+
 ;; the picker needs a finger in another app: storybook-test-pick (an asset) says one will come (the test script's)
 (when (cl-user::asset-text "storybook-test-pick")
   (checking "pick: a file"

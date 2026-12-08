@@ -11,7 +11,7 @@
 ;;;; launcher, so a view added to it would never draw.  The views live in a window of their own over it: a panel
 ;;;; (TYPE_APPLICATION_PANEL), full-screen and see-through, whose root is a FrameLayout.  A touch no view takes falls to
 ;;;; the root, whose listener hands it to the desk (the launcher's proxy -1), and so do keys (-2): the desk still works
-;;;; between the views.
+;;;; between the views.  A game controller's buttons and sticks go to the launcher's state of it (-2, -3: pad_*).
 ;;;;
 ;;;; POINTS.  A frame is in points, as on iOS; a point is Android's density-independent pixel (DisplayMetrics.density
 ;;;; pixels) -- or less, where a screen is under 400 dp across (apps are laid out for an iPhone's 400 points) -- and
@@ -109,6 +109,8 @@
            (jproxy "android.view.View$OnTouchListener" -1))
     (jcall *root* "setOnKeyListener" "(Landroid/view/View$OnKeyListener;)V"
            (jproxy "android.view.View$OnKeyListener" -2))
+    (jcall *root* "setOnGenericMotionListener" "(Landroid/view/View$OnGenericMotionListener;)V"   ; game controllers'
+           (jproxy "android.view.View$OnGenericMotionListener" -3))                             ; sticks (1015)
     (let* ((wm (jcall +activity+ "getWindowManager" "()Landroid/view/WindowManager;"))
            (decor (jcall (jcall +activity+ "getWindow" "()Landroid/view/Window;") "getDecorView" "()Landroid/view/View;"))
            (lp (jnew "android.view.WindowManager$LayoutParams" "()V"))

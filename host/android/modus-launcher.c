@@ -36,6 +36,10 @@
 //                                b Hz, reply 0, or < 0 where it cannot (the image asks RECORD_AUDIO first);
 //                                0 stop; 2 read, at most b samples: reply the count, then that many s16 follow;
 //                                3 waiting, 4 dropped since the start, 5 the level (RMS of full scale * 1e6)
+//   1015 PAD op b               game controllers, as their events say: op 1 the state of input device b: reply 9,
+//                                then nine s16 -- left x y, right x y, left and right trigger, d-pad x y (*32767,
+//                                up and right positive), and the buttons (bit 0 A, B, X, Y, L1, R1, left stick,
+//                                right stick, start, select, 10 mode)
 //   1030 JNI nbytes              Java by name, on the main thread: the request follows,
 //                                a u64 length and the reply come back (the JNI bridge, below);
 //                                1004's type 5 says a listener was called (its request q)
@@ -215,6 +219,63 @@ static void mic_close(void) {
     mstream = NULL;
     pthread_mutex_lock(&lk); m_level = 0; pthread_mutex_unlock(&lk);
 }
+
+// THE GAME CONTROLLERS: each one's state as its events left it, by input device (1015).  Events come to the activity's
+// input queue (on_input), or to the views' panel when it is up (its root's key and generic-motion listeners, -2 -3).
+#define NPAD 8
+struct pad { int32_t dev; uint32_t buttons; float ax[8]; };
+static struct pad pads[NPAD];
+static int n_pads;
+
+static struct pad *pad_of(int32_t dev) {         // under lk
+    for (int i = 0; i < n_pads; i++) if (pads[i].dev == dev) return &pads[i];
+    struct pad *p = &pads[n_pads < NPAD ? n_pads++ : NPAD - 1];
+    memset(p, 0, sizeof *p); p->dev = dev;
+    LOGI("game controller: input device %d", dev);
+    return p;
+}
+
+static int pad_source(int32_t source) {
+    return (source & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD
+        || (source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK;
+}
+
+// A controller's button (a key code), down or up: handled?
+static int pad_key(int32_t dev, int32_t source, int code, int down) {
+    if (!pad_source(source)) return 0;
+    static const int codes[] = { AKEYCODE_BUTTON_A, AKEYCODE_BUTTON_B, AKEYCODE_BUTTON_X, AKEYCODE_BUTTON_Y,
+        AKEYCODE_BUTTON_L1, AKEYCODE_BUTTON_R1, AKEYCODE_BUTTON_THUMBL, AKEYCODE_BUTTON_THUMBR,
+        AKEYCODE_BUTTON_START, AKEYCODE_BUTTON_SELECT, AKEYCODE_BUTTON_MODE };
+    int handled = 0;
+    pthread_mutex_lock(&lk);
+    struct pad *p = pad_of(dev);
+    for (int i = 0; i < 11; i++)
+        if (code == codes[i]) { p->buttons = down ? p->buttons | 1u << i : p->buttons & ~(1u << i); handled = 1; }
+    switch (code) {                               // a d-pad that sends keys
+    case AKEYCODE_DPAD_UP: p->ax[7] = down ? 1 : 0; handled = 1; break;
+    case AKEYCODE_DPAD_DOWN: p->ax[7] = down ? -1 : 0; handled = 1; break;
+    case AKEYCODE_DPAD_LEFT: p->ax[6] = down ? -1 : 0; handled = 1; break;
+    case AKEYCODE_DPAD_RIGHT: p->ax[6] = down ? 1 : 0; handled = 1; break;
+    }
+    pthread_mutex_unlock(&lk);
+    return handled;
+}
+
+static float larger(float a, float b) { return a > b ? a : b; }
+
+// A controller's axes, from AXIS(axis) -- AMotionEvent_getAxisValue's, or MotionEvent.getAxisValue's
+static void pad_axes(int32_t dev, float (*axis)(void *, int), void *ev) {
+    float v[8] = { axis(ev, AMOTION_EVENT_AXIS_X), -axis(ev, AMOTION_EVENT_AXIS_Y),
+                   axis(ev, AMOTION_EVENT_AXIS_Z), -axis(ev, AMOTION_EVENT_AXIS_RZ),
+                   larger(axis(ev, AMOTION_EVENT_AXIS_LTRIGGER), axis(ev, AMOTION_EVENT_AXIS_BRAKE)),
+                   larger(axis(ev, AMOTION_EVENT_AXIS_RTRIGGER), axis(ev, AMOTION_EVENT_AXIS_GAS)),
+                   axis(ev, AMOTION_EVENT_AXIS_HAT_X), -axis(ev, AMOTION_EVENT_AXIS_HAT_Y) };
+    pthread_mutex_lock(&lk);
+    memcpy(pad_of(dev)->ax, v, sizeof v);
+    pthread_mutex_unlock(&lk);
+}
+
+static float queue_axis(void *ev, int a) { return AMotionEvent_getAxisValue(ev, a, 0); }
 
 static int write_full(int fd, const void *p, size_t n) {
     for (size_t off = 0; off < n;) {
@@ -533,7 +594,8 @@ static struct px { jobject handler; int id; int ret; } *pxs;
 static int n_px, cap_px;
 static jmethodID m_method_name, m_method_ret, m_class_name, m_tostring, m_newproxy, m_forname,
     m_number_long, m_number_double, m_bool_value, m_char_value, m_ident_hash,
-    m_me_action, m_me_x, m_me_y, m_me_rawx, m_me_rawy, m_ke_action, m_ke_code, m_ke_meta, m_ke_char;
+    m_me_action, m_me_x, m_me_y, m_me_rawx, m_me_rawy, m_ke_action, m_ke_code, m_ke_meta, m_ke_char,
+    m_me_axis, m_ie_source, m_ie_device;
 struct cb { struct cb *next; size_t n; unsigned char data[]; };
 static struct cb *cb_head, **cb_tail = &cb_head;           // under lk
 
@@ -575,6 +637,12 @@ static void queue_callback(struct buf *b) {
     pthread_mutex_unlock(&lk);
 }
 
+struct jaxis { JNIEnv *env; jobject ev; };
+static float java_axis(void *u, int a) {
+    struct jaxis *j = u;
+    return (*j->env)->CallFloatMethod(j->env, j->ev, m_me_axis, a);
+}
+
 static jobject JNICALL handler_invoke(JNIEnv *env, jobject self, jobject proxy, jobject method, jobjectArray args) {
     struct px *p = NULL;
     for (int i = 0; i < n_px; i++)
@@ -596,6 +664,20 @@ static jobject JNICALL handler_invoke(JNIEnv *env, jobject self, jobject proxy, 
         int a = (*env)->CallIntMethod(env, ev, m_me_action);
         int type = a == 0 ? 1 : a == 2 ? 2 : (a == 1 || a == 3) ? 3 : 0;
         if (type) push_event(type, (*env)->CallFloatMethod(env, ev, m_me_x), (*env)->CallFloatMethod(env, ev, m_me_y));
+        result = box(env, 'Z', 1, 0);
+    } else if (p && p->id == -3 && nargs == 2) {             // a controller's axes: onGenericMotion(View, MotionEvent)
+        jobject ev = (*env)->GetObjectArrayElement(env, args, 1);
+        int src = (*env)->CallIntMethod(env, ev, m_ie_source);
+        if (pad_source(src)) {
+            struct jaxis ja = { env, ev };
+            pad_axes((*env)->CallIntMethod(env, ev, m_ie_device), java_axis, &ja);
+        }
+        result = box(env, 'Z', pad_source(src), 0);
+    } else if (p && p->id == -2 && nargs == 3 &&              // a controller's buttons
+               pad_key((*env)->CallIntMethod(env, (*env)->GetObjectArrayElement(env, args, 2), m_ie_device),
+                       (*env)->CallIntMethod(env, (*env)->GetObjectArrayElement(env, args, 2), m_ie_source),
+                       (*env)->CallIntMethod(env, (*env)->GetObjectArrayElement(env, args, 2), m_ke_code),
+                       (*env)->CallIntMethod(env, (*env)->GetObjectArrayElement(env, args, 2), m_ke_action) == 0)) {
         result = box(env, 'Z', 1, 0);
     } else if (p && p->id == -2 && nargs == 3) {             // the desk's keys: onKey(View, int, KeyEvent)
         jobject ev = (*env)->GetObjectArrayElement(env, args, 2);
@@ -1020,6 +1102,10 @@ static void bridge_init(ANativeActivity *act) {
     m_ke_code = (*env)->GetMethodID(env, jc_key, "getKeyCode", "()I");
     m_ke_meta = (*env)->GetMethodID(env, jc_key, "getMetaState", "()I");
     m_ke_char = (*env)->GetMethodID(env, jc_key, "getUnicodeChar", "()I");
+    m_me_axis = (*env)->GetMethodID(env, jc_motion, "getAxisValue", "(I)F");
+    jclass iec = global_class(env, "android/view/InputEvent");
+    m_ie_source = (*env)->GetMethodID(env, iec, "getSource", "()I");
+    m_ie_device = (*env)->GetMethodID(env, iec, "getDeviceId", "()I");
     // the handler class, from the dex in this library, under the activity's class loader
     jobject act_loader = (*env)->CallObjectMethod(env, act->clazz,
         (*env)->GetMethodID(env, (*env)->GetObjectClass(env, act->clazz), "getClassLoader", "()Ljava/lang/ClassLoader;"));
@@ -1220,6 +1306,22 @@ static void *serve(void *arg) {
             else if (rec[1] == 0) mic_close();
             write(sock, &reply, 8);
             break;
+        case 1015: {
+            int16_t st[9] = {0};
+            uint64_t n = 9;
+            pthread_mutex_lock(&lk);
+            for (int i = 0; i < n_pads; i++)
+                if (pads[i].dev == (int32_t)rec[2]) {
+                    for (int k = 0; k < 8; k++) {
+                        float a = pads[i].ax[k] < -1 ? -1 : pads[i].ax[k] > 1 ? 1 : pads[i].ax[k];
+                        st[k] = (int16_t)(a * 32767);
+                    }
+                    st[8] = (int16_t)pads[i].buttons;
+                }
+            pthread_mutex_unlock(&lk);
+            if (write_full(sock, &n, 8) || write_full(sock, st, sizeof st)) goto done;
+            break;
+        }
         case 1030:
             if (jni_request(rec[1])) goto done;
             break;
@@ -1476,7 +1578,13 @@ static int on_input(int fd, int evs, void *data) {
     while (AInputQueue_getEvent(q, &ev) >= 0) {
         if (AInputQueue_preDispatchEvent(q, ev)) continue;
         int handled = 0;
-        if (AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_MOTION) {
+        int32_t src = AInputEvent_getSource(ev), dev = AInputEvent_getDeviceId(ev);
+        if (AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_MOTION && pad_source(src)) {
+            pad_axes(dev, queue_axis, ev); handled = 1;
+        } else if (AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_KEY
+                   && pad_key(dev, src, AKeyEvent_getKeyCode(ev), AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN)) {
+            handled = 1;
+        } else if (AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_MOTION) {
             int a = AMotionEvent_getAction(ev) & AMOTION_EVENT_ACTION_MASK;
             int type = a == AMOTION_EVENT_ACTION_DOWN ? 1 : a == AMOTION_EVENT_ACTION_MOVE ? 2
                      : a == AMOTION_EVENT_ACTION_UP ? 3 : 0;

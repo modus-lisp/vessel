@@ -135,23 +135,26 @@
   (setf *mic-state* 0)
   1)
 
+(defun launcher-s16s (op a b sink)
+  "Ask the launcher <OP A B>, whose reply is a count and that many s16: SINK gets each index and value.  How many."
+  (modus-jni:ui-send op a b 0)
+  (let ((n (modus-jni:ui-reply)))
+    (when (plusp n)
+      (let ((p (modus-jni::%buf (* 2 n))))
+        (modus-jni::%read-all p (* 2 n))
+        (flet ((s16 (u) (if (>= u 32768) (- u 65536) u)))
+          (loop for i from 0 below n by 2
+                for w = (mem-ref (+ p (* 2 i)) :u32)
+                do (funcall sink i (s16 (logand w #xFFFF)))
+                   (when (< (1+ i) n) (funcall sink (1+ i) (s16 (ash w -16))))))))
+    (max n 0)))
+
 (defun mic-read (buf cap)
   "The samples waiting, oldest first, into the vector BUF, at most CAP: how many."
   (let ((v (token-array buf)))
     (if (or (/= *mic-state* 2) (null v))
         0
-        (progn
-          (modus-jni:ui-send 1014 2 (min cap (length v)) 0)
-          (let ((n (modus-jni:ui-reply)))
-            (when (plusp n)
-              (let ((p (modus-jni::%buf (* 2 n))))
-                (modus-jni::%read-all p (* 2 n))
-                (flet ((s16 (u) (if (>= u 32768) (- u 65536) u)))
-                  (loop for i from 0 below n by 2
-                        for w = (mem-ref (+ p (* 2 i)) :u32)
-                        do (setf (aref v i) (s16 (logand w #xFFFF)))
-                           (when (< (1+ i) n) (setf (aref v (1+ i)) (s16 (ash w -16))))))))
-            n)))))
+        (launcher-s16s 1014 2 (min cap (length v)) (lambda (i x) (setf (aref v i) x))))))
 
 (defun mic-ask (op) (if (= *mic-state* 2) (cl-user::%kiln-sys 1014 op 0 0) 0))
 
@@ -419,6 +422,65 @@
 (defswift "notify_ask" () (notify-ask) 0)
 (defswift "notify_post" (ta tn ba bn after) (notify-post (utf8-text ta tn) (utf8-text ba bn) after))
 (defswift "notify_badge" (count) (declare (ignore count)) 0)
+
+;;; ---- game controllers (gamepad.lisp's pad_* calls) ---------------------------------------------------------------------
+;;; The input devices that are gamepads or joysticks, in the order InputDevice lists them; each one's state is the
+;;; launcher's (1015: its events, from the activity's queue or the panel's root).  A buzz is the controller's own
+;;; vibrator; a light bar has no call here.
+
+(defun pad-devices ()
+  "The game controllers' input device ids."
+  (let* ((ids (jcall "android.view.InputDevice" "getDeviceIds" "()[I"))
+         (n (jcall "java.lang.reflect.Array" "getLength" "(Ljava/lang/Object;)I" ids)))
+    (prog1 (loop for i below n
+                 for id = (jcall "java.lang.reflect.Array" "getInt" "(Ljava/lang/Object;I)I" ids i)
+                 for d = (jcall "android.view.InputDevice" "getDevice" "(I)Landroid/view/InputDevice;" id)
+                 when (and d (let ((src (jcall d "getSources" "()I")))
+                               (or (= (logand src #x401) #x401) (= (logand src #x1000010) #x1000010))))
+                   collect id
+                 do (when d (jfree d)))
+      (jfree ids))))
+
+(defun pad-device (index) (nth index (pad-devices)))
+
+(defun pad-name (index buf cap)
+  (let ((id (pad-device index)))
+    (if (null id)
+        0
+        (let ((d (jcall "android.view.InputDevice" "getDevice" "(I)Landroid/view/InputDevice;" id)))
+          (prog1 (answer-text (jcall d "getName" "()Ljava/lang/String;") buf cap) (jfree d))))))
+
+(defun pad-state (index a n)
+  "Controller INDEX's state into the single-floats at A (gamepad.lisp's order: the eight axes, then eleven buttons)."
+  (let ((id (pad-device index)) (v (token-array a)))
+    (if (or (null id) (null v))
+        0
+        (let ((st (make-array 9 :initial-element 0)))
+          (launcher-s16s 1015 1 id (lambda (i x) (setf (aref st i) x)))
+          (let ((vals (append (loop for k below 8 collect (/ (aref st k) 32767.0))
+                              (loop for b below 11 collect (if (logbitp b (logand (aref st 8) #xFFFF)) 1.0 0.0)))))
+            (loop for x in vals for i below (min n (length v)) do (setf (aref v i) x)))
+          1))))
+
+(defun pad-rumble (index strength ms)
+  (let ((id (pad-device index)))
+    (when (and id (plusp ms))
+      (let* ((d (jcall "android.view.InputDevice" "getDevice" "(I)Landroid/view/InputDevice;" id))
+             (vm (jcall d "getVibratorManager" "()Landroid/os/VibratorManager;"))
+             (vib (jcall vm "getDefaultVibrator" "()Landroid/os/Vibrator;")))
+        (when (jcall vib "hasVibrator" "()Z")
+          (let ((e (jcall "android.os.VibrationEffect" "createOneShot" "(JI)Landroid/os/VibrationEffect;"
+                          ms (max 1 (min 255 (round (* 255 strength) 1000))))))
+            (jcall vib "vibrate" "(Landroid/os/VibrationEffect;)V" e)
+            (jfree e)))
+        (jfree d vm vib))))
+  0)
+
+(defswift "pad_count" () (length (pad-devices)))
+(defswift "pad_name" (i a cap) (pad-name i a cap))
+(defswift "pad_state" (i a n) (pad-state i a n))
+(defswift "pad_light" (i rgb) (declare (ignore i rgb)) 0)
+(defswift "pad_rumble" (i strength ms) (pad-rumble i strength ms))
 
 ;;; ---- motion (motion.lisp's device_* calls) ----------------------------------------------------------------------------
 ;;; The device's game rotation vector, kept by the launcher (1013) and read when asked: its quaternion, the device's
