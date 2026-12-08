@@ -4,9 +4,9 @@
 ;;;; SPEECH (speech.lisp's calls).  The voice is the platform's TextToSpeech, with whatever engine the device has: one
 ;;;; is made at the first call, and what is said (or said to a file) before its engine is up is said when it is (its
 ;;;; OnInitListener).  A device with no engine says nothing and stays "Ready" (Cuttlefish has none; for tests,
-;;;; host/android/test-tts-apk.sh is one).  Saying to a file is
-;;;; synthesizeToFile, its end an utterance's OnUtteranceCompletedListener.  The ear (ear_*) is not here yet: the
-;;;; microphone needs a permission asked at run time, so it answers "the microphone did not start".
+;;;; host/android/test-speech-apk.sh is one).  Saying to a file is
+;;;; synthesizeToFile, its end an utterance's OnUtteranceCompletedListener.  The ear is SpeechRecognizer, and the
+;;;; microphone (mic_*) the launcher's AAudio input; both ask for the microphone's permission when first used.
 
 (in-package #:vessel-android)
 
@@ -84,17 +84,188 @@
 (defswift "speech_to_file" (a n pa pn) (speech-to-file (utf8-text a n) (utf8-text pa pn)))
 (defswift "speech_file_done" (h) (speech-file-done h))
 
-;;; ---- the ear: not yet (the microphone's permission) --------------------------------------------------------------------
+;;; ---- permissions asked at run time ------------------------------------------------------------------------------------
+;;; A "dangerous" permission (the microphone's) is asked for the first time it is needed, by the Picker activity (its
+;;; answer reaches only the activity that asked, and the app's own is NativeActivity): the system's dialog, then the
+;;; answer.  Asked once at a time; what wants it meanwhile waits for the same answer.
 
-(defvar *ear-state* 0)
-(defswift "ear_start" () (setf *ear-state* 4) 0)                     ; "The microphone did not start"
-(defswift "ear_stop" () (setf *ear-state* 0) 0)
-(defswift "ear_clear" () 0)
-(defswift "ear_file" (a n) (declare (ignore a n)) (setf *ear-state* 0) 0)
+(defparameter +record-audio+ "android.permission.RECORD_AUDIO")
+
+(defvar *asking* '() "Permissions being asked for: (permission . functions waiting for the answer).")
+
+(defun permitted-p (permission)
+  (eql 0 (jcall +activity+ "checkSelfPermission" "(Ljava/lang/String;)I" permission)))
+
+(defun with-permission (permission fn)
+  "Call FN with T once PERMISSION is the app's (asking for it, the first time), or NIL when it is refused."
+  (cond ((permitted-p permission) (funcall fn t))
+        ((assoc permission *asking* :test #'string=)
+         (push fn (cdr (assoc permission *asking* :test #'string=))))
+        (t
+         (push (list permission fn) *asking*)
+         (let ((id nil))
+           (setf id (listener-id
+                     (lambda (method args)
+                       (when (string= method "onRequestPermissionsResult")
+                         (remhash id *listeners*)
+                         (when (third args) (jcall (third args) "finish" "()V"))
+                         (let ((fns (cdr (assoc permission *asking* :test #'string=))))
+                           (setf *asking* (remove permission *asking* :key #'car :test #'string=))
+                           (dolist (f (reverse fns)) (funcall f (eql (second args) 1))))))))
+           (picker-start id "modus.permissions" "[Ljava/lang/String;" (list permission))))))
+
+;;; ---- the microphone (microphone.lisp's mic_* calls) --------------------------------------------------------------------
+;;; The launcher's AAudio input (1014): mono s16 at the rate asked for, four seconds kept, the oldest giving way.
+
+(defvar *mic-state* 0 "As mic_state answers: 0 off, 1 asking, 2 capturing, 3 not allowed, 4 failed.")
+
+(defun mic-start (rate)
+  (when (member *mic-state* '(0 3 4))
+    (setf *mic-state* 1)
+    (with-permission +record-audio+
+      (lambda (ok)
+        (setf *mic-state* (cond ((not ok) 3)
+                                ((zerop (cl-user::%kiln-sys 1014 1 (if (plusp rate) rate 48000) 0)) 2)
+                                (t 4))))))
+  1)
+
+(defun mic-stop ()
+  (when (= *mic-state* 2) (cl-user::%kiln-sys 1014 0 0 0))
+  (setf *mic-state* 0)
+  1)
+
+(defun mic-read (buf cap)
+  "The samples waiting, oldest first, into the vector BUF, at most CAP: how many."
+  (let ((v (token-array buf)))
+    (if (or (/= *mic-state* 2) (null v))
+        0
+        (progn
+          (modus-jni:ui-send 1014 2 (min cap (length v)) 0)
+          (let ((n (modus-jni:ui-reply)))
+            (when (plusp n)
+              (let ((p (modus-jni::%buf (* 2 n))))
+                (modus-jni::%read-all p (* 2 n))
+                (flet ((s16 (u) (if (>= u 32768) (- u 65536) u)))
+                  (loop for i from 0 below n by 2
+                        for w = (mem-ref (+ p (* 2 i)) :u32)
+                        do (setf (aref v i) (s16 (logand w #xFFFF)))
+                           (when (< (1+ i) n) (setf (aref v (1+ i)) (s16 (ash w -16))))))))
+            n)))))
+
+(defun mic-ask (op) (if (= *mic-state* 2) (cl-user::%kiln-sys 1014 op 0 0) 0))
+
+(defswift "mic_start" (rate) (mic-start rate))
+(defswift "mic_state" () *mic-state*)
+(defswift "mic_read" (buf cap) (mic-read buf cap))
+(defswift "mic_waiting" () (mic-ask 3))
+(defswift "mic_dropped" () (mic-ask 4))
+(defswift "mic_level" () (mic-ask 5))
+(defswift "mic_stop" () (mic-stop))
+
+;;; ---- the ear (speech.lisp's ear_* calls) -------------------------------------------------------------------------------
+;;; The platform's SpeechRecognizer, whatever recognition service the device has, on the microphone or on a file (its
+;;; EXTRA_AUDIO_SOURCE).  One utterance an ear_start: its final words are added to the transcript, and the ear is
+;;; idle again.  A device with no recognizer fails ("did not start"; Cuttlefish has none -- for tests,
+;;; host/android/test-speech-apk.sh is one).
+
+(defvar *ear* nil "The SpeechRecognizer, once made.")
+(defvar *ear-state* 0 "As ear_state answers: 0 idle, 1 asking, 2 listening, 3 not allowed, 4 failed, 5 a file.")
+(defvar *ear-text* "")
+(defvar *ear-partial* "")
+(defvar *ear-level* 0)
+(defvar *ear-source* nil "The file being transcribed: its ParcelFileDescriptor.")
+
+(defun ear-words (bundle)
+  "The most likely words in a recognizer's results BUNDLE, or \"\"."
+  (let ((l (and bundle (jcall bundle "getStringArrayList" "(Ljava/lang/String;)Ljava/util/ArrayList;"
+                              "results_recognition"))))
+    (if (null l)
+        ""
+        (prog1 (if (plusp (jcall l "size" "()I")) (text-of (jcall l "get" "(I)Ljava/lang/Object;" 0)) "")
+          (jfree l)))))
+
+(defun ear-done (state)
+  (setf *ear-state* state *ear-level* 0 *ear-partial* "")
+  (when *ear-source* (ignore-errors (jcall *ear-source* "close" "()V")) (jfree (shiftf *ear-source* nil))))
+
+(defun ear-heard (method args)
+  (cond ((string= method "onRmsChanged")                     ; dB, about -2 to 10
+         (setf *ear-level* (round (* 1e6 (max 0 (min 1 (/ (+ (first args) 2) 12)))))))
+        ((string= method "onPartialResults") (setf *ear-partial* (ear-words (first args))))
+        ((string= method "onResults")
+         (let ((w (ear-words (first args))))
+           (when (plusp (length w))
+             (setf *ear-text* (if (plusp (length *ear-text*)) (format nil "~A ~A" *ear-text* w) w))))
+         (ear-done 0))
+        ((string= method "onError")                          ; 6 nothing heard in time, 7 nothing recognized: done
+         (ear-done (if (member (first args) '(6 7)) 0 4))
+         (unless (member (first args) '(6 7)) (format t "~&vessel-android: speech recognition: error ~A~%" (first args))))))
+
+(defun ear ()
+  (or *ear*
+      (when (jcall "android.speech.SpeechRecognizer" "isRecognitionAvailable" "(Landroid/content/Context;)Z" +activity+)
+        (let ((r (jcall "android.speech.SpeechRecognizer" "createSpeechRecognizer"
+                        "(Landroid/content/Context;)Landroid/speech/SpeechRecognizer;" +activity+)))
+          (jcall r "setRecognitionListener" "(Landroid/speech/RecognitionListener;)V"
+                 (listener "android.speech.RecognitionListener" #'ear-heard))
+          (setf *ear* r)))))
+
+(defun wav-format (path)
+  "A WAV file's (channels rate bits), or NIL when PATH is not one."
+  (ignore-errors
+   (with-open-file (in path :element-type '(unsigned-byte 8))
+     (let ((h (make-array 36 :element-type '(unsigned-byte 8))))
+       (when (and (= (read-sequence h in) 36) (equal (map 'string #'code-char (subseq h 0 4)) "RIFF"))
+         (flet ((le (i n) (loop for k below n sum (ash (aref h (+ i k)) (* 8 k)))))
+           (list (le 22 2) (le 24 4) (le 34 2))))))))
+
+(defun ear-listen (path)
+  "Start the recognizer on the microphone, or on the file at PATH."
+  (let ((r (ear)))
+    (if (null r)
+        (progn (format t "~&vessel-android: no speech recognizer here~%") (ear-done 4))
+        (let ((in (jnew "android.content.Intent" "(Ljava/lang/String;)V" "android.speech.action.RECOGNIZE_SPEECH")))
+          (flet ((put (key sig value)
+                   (jfree (jcall in "putExtra" (format nil "(Ljava/lang/String;~A)Landroid/content/Intent;" sig) key value))))
+            (put "android.speech.extra.LANGUAGE_MODEL" "Ljava/lang/String;" "free_form")
+            (put "android.speech.extra.PARTIAL_RESULTS" "Z" t)
+            (when path
+              (let ((f (jnew "java.io.File" "(Ljava/lang/String;)V" path)) (fmt (wav-format path)))
+                (setf *ear-source* (jcall "android.os.ParcelFileDescriptor" "open"
+                                          "(Ljava/io/File;I)Landroid/os/ParcelFileDescriptor;" f #x10000000))
+                (jfree f)
+                (put "android.speech.extra.AUDIO_SOURCE" "Landroid/os/Parcelable;" *ear-source*)
+                (when (and fmt (= (third fmt) 16))
+                  (put "android.speech.extra.AUDIO_SOURCE_CHANNEL_COUNT" "I" (first fmt))
+                  (put "android.speech.extra.AUDIO_SOURCE_SAMPLING_RATE" "I" (second fmt))
+                  (put "android.speech.extra.AUDIO_SOURCE_ENCODING" "I" 2)))))   ; PCM 16-bit
+          (setf *ear-state* (if path 5 2) *ear-partial* "")
+          (handler-case (jcall r "startListening" "(Landroid/content/Intent;)V" in)
+            (error (e) (format t "~&vessel-android: speech recognition: ~A~%" e) (ear-done 4)))
+          (jfree in)))))
+
+(defun ear-start (&optional path)
+  (unless (member *ear-state* '(1 2 5))
+    (setf *ear-state* 1)
+    (with-permission +record-audio+
+      (lambda (ok) (if ok (handler-case (ear-listen path) (error (e) (format t "~&vessel-android: ear: ~A~%" e)
+                                                            (ear-done 4)))
+                       (setf *ear-state* 3)))))
+  0)
+
+(defun ear-stop ()
+  (when (and *ear* (member *ear-state* '(2 5))) (jcall *ear* "stopListening" "()V"))
+  (when (= *ear-state* 2) (ear-done 0))
+  0)
+
+(defswift "ear_start" () (ear-start))
+(defswift "ear_stop" () (ear-stop))
+(defswift "ear_clear" () (setf *ear-text* "" *ear-partial* "") 0)
+(defswift "ear_file" (a n) (ear-start (utf8-text a n)))
 (defswift "ear_state" () *ear-state*)
-(defswift "ear_text" (buf cap) (answer-text "" buf cap))
-(defswift "ear_partial" (buf cap) (answer-text "" buf cap))
-(defswift "ear_level" () 0)
+(defswift "ear_text" (buf cap) (answer-text *ear-text* buf cap))
+(defswift "ear_partial" (buf cap) (answer-text *ear-partial* buf cap))
+(defswift "ear_level" () *ear-level*)
 
 ;;; ---- motion (motion.lisp's device_* calls) ----------------------------------------------------------------------------
 ;;; The device's game rotation vector, kept by the launcher (1013) and read when asked: its quaternion, the device's

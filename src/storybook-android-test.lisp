@@ -313,6 +313,39 @@
       (jfree ctl md st tc))
     (kiln-media:now-playing-clear)))
 
+;; the microphone and the ear: its permission is the system's dialog, which needs a finger (storybook-test-pick says
+;; one will come, and "== permission up" calls it) unless the app has it already
+(defun wait-while (seconds test)
+  (loop repeat (* seconds 30) while (funcall test) do (vessel-android:frames 1)))
+
+(when (or (vessel-android::permitted-p vessel-android::+record-audio+) (cl-user::asset-text "storybook-test-pick"))
+  (checking "mic"
+    (kiln-mic:mic-start 16000)
+    (when (eq (kiln-mic:mic-state) :asking) (format t "~&== permission up~%") (finish-output))
+    (wait-while 60 (lambda () (eq (kiln-mic:mic-state) :asking)))
+    (check "mic: allowed and capturing" (eq (kiln-mic:mic-state) :capturing) (kiln-mic:mic-state))
+    (let ((total 0) (buf (make-array 4000 :element-type '(signed-byte 16) :initial-element 0)))
+      (loop repeat 90 while (< total 8000)
+            do (vessel-android:frames 1)
+               (incf total (nth-value 1 (kiln-mic:mic-read buf))))
+      (check "mic: its samples come" (>= total 8000) (list total (kiln-mic:mic-dropped) (kiln-mic:mic-level))))
+    (kiln-mic:mic-stop)
+    (check "mic: stopped" (eq (kiln-mic:mic-state) :off) (kiln-mic:mic-state)))
+  ;; the ear: words where the device has a recognizer, "did not start" (4) at once where it has none
+  (flet ((ear-check (name start)
+           (kiln-speech::%ear-clear)
+           (funcall start)
+           (wait-while 1 (lambda () t))
+           (wait-while 30 (lambda () (member (kiln-speech::%ear-state) '(1 2 5))))
+           (let ((state (kiln-speech::%ear-state)) (text (kiln-speech::%ear-text)))
+             (check (format nil "~A (~A)" name (if (= state 4) "no recognizer" "heard"))
+                    (or (and (= state 0) (plusp (length text))) (and (= state 4) (equal text "")))
+                    (list state text)))))
+    (ear-check "ear: the microphone" #'kiln-speech::%ear-start)
+    (let ((path (format nil "~A/said.wav" (vessel-android::ap-documents))))
+      (when (probe-file path)
+        (ear-check "ear: a file" (lambda () (kiln-speech:hear-file path)))))))
+
 ;; the picker needs a finger in another app: storybook-test-pick (an asset) says one will come (the test script's)
 (when (cl-user::asset-text "storybook-test-pick")
   (checking "pick: a file"

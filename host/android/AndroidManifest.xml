@@ -15,9 +15,13 @@
   <!-- the network: modus's own sockets (ssh, https, the web), and the system's resolver (app_resolve) -->
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-  <!-- the speech engines (TextToSpeech): an engine not built into the system is invisible to an app without this -->
+  <!-- the microphone (mic_*, ear_*): asked for when first used -->
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <!-- the speech engines (TextToSpeech) and recognizers (SpeechRecognizer): one not built into the system is
+       invisible to an app without these -->
   <queries>
     <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+    <intent><action android:name="android.speech.RecognitionService" /></intent>
   </queries>
   <application android:label="modus"
                android:hasCode="true"

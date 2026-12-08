@@ -32,6 +32,10 @@
 //   1013 MOTION op               how the device is held (its game rotation vector): op 1 follow, reply 1
 //                                where there is such a sensor; 0 stop; 2 read, reply the latest rotation
 //                                as four s16 (x y z w, *32767), x lowest -- 0 before the first report
+//   1014 MIC op b               the microphone (mono s16, kept 4 s; the oldest give way): op 1 start at
+//                                b Hz, reply 0, or < 0 where it cannot (the image asks RECORD_AUDIO first);
+//                                0 stop; 2 read, at most b samples: reply the count, then that many s16 follow;
+//                                3 waiting, 4 dropped since the start, 5 the level (RMS of full scale * 1e6)
 //   1030 JNI nbytes              Java by name, on the main thread: the request follows,
 //                                a u64 length and the reply come back (the JNI bridge, below);
 //                                1004's type 5 says a listener was called (its request q)
@@ -161,6 +165,63 @@ static int audio_open(int rate) {
     if (r != AAUDIO_OK) { LOGE("AAudio open: %s", AAudio_convertResultToText(r)); astream = NULL; return -1; }
     AAudioStream_requestStart(astream);
     LOGI("speaker at %d Hz", AAudioStream_getSampleRate(astream));
+    return 0;
+}
+
+// THE MICROPHONE: an AAudio input stream whose callback keeps its samples in a ring the image drains (1014).
+#define MRING (48000 * 4)
+static int16_t mring[MRING];
+static uint64_t m_in, m_out, m_dropped;   // m_in - m_out = waiting
+static double m_level;
+static AAudioStream *mstream;
+
+static aaudio_data_callback_result_t mic_cb(AAudioStream *st, void *u, void *data, int32_t n) {
+    (void)st; (void)u;
+    const int16_t *in = data;
+    double sum = 0;
+    pthread_mutex_lock(&lk);
+    for (int32_t i = 0; i < n; i++) {
+        if (m_in - m_out == MRING) { m_out++; m_dropped++; }          // full: the oldest gives way
+        mring[m_in++ % MRING] = in[i];
+        sum += (double)in[i] * in[i];
+    }
+    if (n > 0) { double r = sum / n; m_level = r > 0 ? __builtin_sqrt(r) / 32768.0 : 0; }
+    pthread_mutex_unlock(&lk);
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static int mic_open(int rate) {
+    if (mstream) return 0;
+    AAudioStreamBuilder *b;
+    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return -1;
+    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
+    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setChannelCount(b, 1);
+    AAudioStreamBuilder_setSampleRate(b, rate);
+    AAudioStreamBuilder_setDataCallback(b, mic_cb, NULL);
+    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &mstream);
+    AAudioStreamBuilder_delete(b);
+    if (r != AAUDIO_OK) { LOGE("AAudio input: %s", AAudio_convertResultToText(r)); mstream = NULL; return -2; }
+    if (AAudioStream_requestStart(mstream) != AAUDIO_OK) { AAudioStream_close(mstream); mstream = NULL; return -3; }
+    pthread_mutex_lock(&lk); m_in = m_out = m_dropped = 0; m_level = 0; pthread_mutex_unlock(&lk);
+    LOGI("microphone at %d Hz", AAudioStream_getSampleRate(mstream));
+    return 0;
+}
+
+static void mic_close(void) {
+    if (!mstream) return;
+    AAudioStream_requestStop(mstream);
+    AAudioStream_close(mstream);
+    mstream = NULL;
+    pthread_mutex_lock(&lk); m_level = 0; pthread_mutex_unlock(&lk);
+}
+
+static int write_full(int fd, const void *p, size_t n) {
+    for (size_t off = 0; off < n;) {
+        ssize_t k = write(fd, (const char *)p + off, n - off);
+        if (k <= 0) { if (k < 0 && errno == EINTR) continue; return -1; }
+        off += k;
+    }
     return 0;
 }
 
@@ -757,12 +818,7 @@ static int jni_request(size_t n) {
     write(job_pipe[1], "j", 1);
     while (!job_done) pthread_cond_wait(&job_cv, &job_lk);
     uint64_t len = job_rep.n;
-    int ok = write(sock, &len, 8) == 8;
-    for (size_t off = 0; ok && off < len;) {
-        ssize_t k = write(sock, job_rep.p + off, len - off);
-        if (k <= 0) { if (k < 0 && errno == EINTR) continue; ok = 0; break; }
-        off += k;
-    }
+    int ok = write_full(sock, &len, 8) == 0 && write_full(sock, job_rep.p, len) == 0;
     job_req = NULL;
     pthread_mutex_unlock(&job_lk);
     free(req);
@@ -793,7 +849,8 @@ static void JNICALL media_seek(JNIEnv *e, jobject s, jlong ms) { media_forward(e
 // The image starts it with an intent whose extras are "modus.intent" (the intent to ask with) and "modus.id" (the
 // listener whose onActivityResult(request, result, data, picker) the answer becomes).  Nothing shows of it: it asks
 // at once, and the image finishes it once it has used the answer -- a document's read grant is this activity's, and
-// goes when it does.
+// goes when it does.  With "modus.permissions" (a String[]) instead of "modus.intent" it asks for those permissions,
+// and the answer is the listener's onRequestPermissionsResult(request, granted, picker): granted 1 when all were.
 static void JNICALL picker_on_create(JNIEnv *env, jobject self, jobject saved) {
     jclass act = find_class(env, "android/app/Activity");
     (*env)->CallNonvirtualVoidMethod(env, self, act,
@@ -801,6 +858,19 @@ static void JNICALL picker_on_create(JNIEnv *env, jobject self, jobject saved) {
     if (saved) return;                                     // made again after its process went: it asked before
     jclass ic = find_class(env, "android/content/Intent");
     jobject intent = (*env)->CallObjectMethod(env, self, (*env)->GetMethodID(env, act, "getIntent", "()Landroid/content/Intent;"));
+    jobject perms = intent ? (*env)->CallObjectMethod(env, intent,
+        (*env)->GetMethodID(env, ic, "getStringArrayExtra", "(Ljava/lang/String;)[Ljava/lang/String;"),
+        (*env)->NewStringUTF(env, "modus.permissions")) : NULL;
+    if (perms) {
+        (*env)->CallVoidMethod(env, self,
+            (*env)->GetMethodID(env, act, "requestPermissions", "([Ljava/lang/String;I)V"), perms, 2);
+        if (!(*env)->ExceptionCheck(env)) return;
+        (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env);
+        LOGE("picker: could not ask for permissions");
+        (*env)->CallVoidMethod(env, self, (*env)->GetMethodID(env, act, "onRequestPermissionsResult",
+                                                              "(I[Ljava/lang/String;[I)V"), 2, perms, NULL);
+        return;
+    }
     jobject ask = intent ? (*env)->CallObjectMethod(env, intent,
         (*env)->GetMethodID(env, ic, "getParcelableExtra", "(Ljava/lang/String;)Landroid/os/Parcelable;"),
         (*env)->NewStringUTF(env, "modus.intent")) : NULL;
@@ -826,6 +896,29 @@ static void JNICALL picker_on_result(JNIEnv *env, jobject self, jint request, ji
         put_i64(&b, 4);
         put_i64(&b, request); put_i64(&b, result);
         if (data) { put_u8(&b, 'H'); put_u32(&b, new_handle(env, data)); } else put_u8(&b, 'N');
+        put_u8(&b, 'H'); put_u32(&b, new_handle(env, self));
+        queue_callback(&b);
+    } else (*env)->CallVoidMethod(env, self, (*env)->GetMethodID(env, act, "finish", "()V"));
+}
+
+static void JNICALL picker_on_permissions(JNIEnv *env, jobject self, jint request, jobjectArray perms, jintArray results) {
+    (void)perms;
+    jclass act = find_class(env, "android/app/Activity"), ic = find_class(env, "android/content/Intent");
+    jobject intent = (*env)->CallObjectMethod(env, self, (*env)->GetMethodID(env, act, "getIntent", "()Landroid/content/Intent;"));
+    jint id = intent ? (*env)->CallIntMethod(env, intent,
+        (*env)->GetMethodID(env, ic, "getIntExtra", "(Ljava/lang/String;I)I"), (*env)->NewStringUTF(env, "modus.id"), 0) : 0;
+    jsize n = results ? (*env)->GetArrayLength(env, results) : 0;
+    int granted = n > 0;                   // none answered (the request was cut short): not granted
+    for (jsize i = 0; i < n; i++) {
+        jint r; (*env)->GetIntArrayRegion(env, results, i, 1, &r);
+        if (r != 0) granted = 0;           // PERMISSION_GRANTED is 0
+    }
+    if (id) {
+        struct buf b = {0};
+        put_i64(&b, id);
+        put_string(env, &b, (*env)->NewStringUTF(env, "onRequestPermissionsResult"));
+        put_i64(&b, 3);
+        put_i64(&b, request); put_i64(&b, granted);
         put_u8(&b, 'H'); put_u32(&b, new_handle(env, self));
         queue_callback(&b);
     } else (*env)->CallVoidMethod(env, self, (*env)->GetMethodID(env, act, "finish", "()V"));
@@ -896,8 +989,9 @@ static void bridge_init(ANativeActivity *act) {
         (*env)->NewStringUTF(env, "org.modus_lisp.Picker"));
     JNINativeMethod pm[] = {
         { "onCreate", "(Landroid/os/Bundle;)V", (void *)picker_on_create },
-        { "onActivityResult", "(IILandroid/content/Intent;)V", (void *)picker_on_result } };
-    if ((*env)->ExceptionCheck(env) || !pc || (*env)->RegisterNatives(env, pc, pm, 2) != 0) {
+        { "onActivityResult", "(IILandroid/content/Intent;)V", (void *)picker_on_result },
+        { "onRequestPermissionsResult", "(I[Ljava/lang/String;[I)V", (void *)picker_on_permissions } };
+    if ((*env)->ExceptionCheck(env) || !pc || (*env)->RegisterNatives(env, pc, pm, 3) != 0) {
         (*env)->ExceptionClear(env); LOGE("no picker activity: no answers from other apps");
     }
     jclass mc2 = (*env)->CallObjectMethod(env, act_loader,
@@ -1057,6 +1151,26 @@ static void *serve(void *arg) {
             break;
         case 1013:
             reply = motion(rec[1]);
+            write(sock, &reply, 8);
+            break;
+        case 1014:
+            if (rec[1] == 2) {                 // read: the count, then the samples
+                pthread_mutex_lock(&lk);
+                uint64_t n = m_in - m_out;
+                if (n > rec[2]) n = rec[2];
+                int16_t *t = malloc(n * 2 + 2);
+                for (uint64_t i = 0; i < n; i++) t[i] = mring[m_out++ % MRING];
+                pthread_mutex_unlock(&lk);
+                write(sock, &n, 8);
+                if (n && write_full(sock, t, n * 2)) { free(t); goto done; }
+                free(t);
+                break;
+            }
+            pthread_mutex_lock(&lk);
+            reply = rec[1] == 3 ? m_in - m_out : rec[1] == 4 ? m_dropped : rec[1] == 5 ? (uint64_t)(m_level * 1e6) : 0;
+            pthread_mutex_unlock(&lk);
+            if (rec[1] == 1) reply = (uint64_t)(int64_t)mic_open((int)rec[2]);
+            else if (rec[1] == 0) mic_close();
             write(sock, &reply, 8);
             break;
         case 1030:

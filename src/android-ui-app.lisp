@@ -1109,22 +1109,26 @@
 (defun ap-ask (intent fn)
   "Ask another app with INTENT (an activity's result): FN gets its result code and its data (an Intent, or NIL) when
    the answer is in.  The app's own activity cannot take a result, so its Picker activity asks (app-dex.py)."
-  (let* ((id nil)
-         (pk (jnew "android.content.Intent" "()V"))
-         (pkg (jcall +activity+ "getPackageName" "()Ljava/lang/String;")))
+  (let ((id nil))
     (setf id (listener-id (lambda (method args)
                             (when (string= method "onActivityResult")
                               (remhash id *listeners*)
                               ;; the picker stays until FN is done: what it was granted (a document's read) goes with it
                               (unwind-protect (funcall fn (second args) (third args))
                                 (when (fourth args) (jcall (fourth args) "finish" "()V")))))))
+    (picker-start id "modus.intent" "Landroid/os/Parcelable;" intent)
+    id))
+
+(defun picker-start (id key type value)
+  "Start the Picker activity with its listener ID and the extra KEY, VALUE (of JNI TYPE): what it is to ask for."
+  (let ((pk (jnew "android.content.Intent" "()V"))
+        (pkg (jcall +activity+ "getPackageName" "()Ljava/lang/String;")))
     (jfree (jcall pk "setClassName" "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"
                   pkg "org.modus_lisp.Picker")
-           (jcall pk "putExtra" "(Ljava/lang/String;Landroid/os/Parcelable;)Landroid/content/Intent;" "modus.intent" intent)
+           (jcall pk "putExtra" (format nil "(Ljava/lang/String;~A)Landroid/content/Intent;" type) key value)
            (jcall pk "putExtra" "(Ljava/lang/String;I)Landroid/content/Intent;" "modus.id" id))
     (jcall +activity+ "startActivity" "(Landroid/content/Intent;)V" pk)
-    (jfree pk)
-    id))
+    (jfree pk)))
 
 (defun ap-free-name (name dir)
   "A path in DIR for a file NAME that is not there yet: NAME, else \"stem 2.ext\" and on."

@@ -211,7 +211,7 @@
             0))
     (1008 (pump) (sleep (/ (min (max a 4) 34) 2000)) 0)
     (1009 0)
-    ((1010 1012 1013) (ui-send n a b c) (ui-reply))
+    ((1010 1012 1013 1014) (ui-send n a b c) (ui-reply))
     (1011 (ui-send 1011 b 0 0) (ui-write-all a (* 8 b)) 0)
     (t -38)))
 
