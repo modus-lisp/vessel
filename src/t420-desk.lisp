@@ -77,6 +77,13 @@
     (dotimes (i 2048) (setf (mem-ref (+ s (* i 4)) :u32) 0))
     (ignore-errors (modus-int::pci-assign-bars))
     (modus.net:nic-probe)
+    (%t4-dhcp-arp end window-ms)))
+
+(defun %t4-dhcp-arp (end window-ms)
+  "DHCP (DISCOVER / REQUEST, each answer awaited WINDOW-MS by the clock) until the clock passes
+   END, then the gateway's MAC by ARP, over whatever MODUS.NET's NIC functions are bound to.
+   The address (four octets), or NIL."
+  (let ((s (modus-int::e1000-state-base)))
     (loop
       (when (> (get-internal-real-time) end) (return nil))
       (modus-int::dhcp-discover)

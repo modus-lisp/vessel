@@ -535,8 +535,15 @@
   (t4-log "kiln t420: commands after ~D" (or *t4-cmd-seq* 0))
   (unless *t4-cmd-seq* (setq *t4-cmd-seq* 0)))
 
+(defvar *t4-idle-hooks* nil
+  "Functions of no arguments the desk's idle wait calls every pass, before the command channel
+   (each under IGNORE-ERRORS): a driver that must be drained while nothing else runs (the 6205's
+   RX ring: its firmware asserts when the ring stays full).")
+
 (defun %t4-cmd-poll ()
-  "Run the command in the command sectors if it is new (at most once a second)."
+  "Run the idle hooks, then the command in the command sectors if it is new (at most once a
+   second)."
+  (dolist (h *t4-idle-hooks*) (ignore-errors (funcall h)))
   (when (and (%t4-disk-p)
              (> (- (get-internal-real-time) *t4-cmd-at*) internal-time-units-per-second))
     (setq *t4-cmd-at* (get-internal-real-time))

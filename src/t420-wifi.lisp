@@ -30,6 +30,7 @@
 (defvar *t4i-log* nil "What bring-up said, newest first.")
 (defvar *t4i-rx-read* 0 "The driver's RX read index.")
 (defvar *t4i-rx-write* 0 "The driver's RX write index (RBDs handed to the card).")
+(defvar *t4i-rx-held* nil "RBDs the last %T4I-RX-PACKETS read, to go back to the card at the next call.")
 
 (defun %t4i-say (fmt &rest args)
   (let ((s (apply #'format nil fmt args)))
@@ -149,7 +150,7 @@
   (dotimes (k 256) (%t4u-w (+ (%t4i-rbd-ring) (* 4 k)) 0))
   (dotimes (k +t4i-nrb+)
     (%t4u-w (+ (%t4i-rbd-ring) (* 4 k)) (ash (%t4i-pa (%t4i-rb k)) -8)))
-  (setq *t4i-rx-read* 0 *t4i-rx-write* +t4i-nrb+)
+  (setq *t4i-rx-read* 0 *t4i-rx-write* +t4i-nrb+ *t4i-rx-held* nil)
   (when (%t4i-grab)
     (%t4i-w #x1C00 0) (%t4i-w #x1C08 0) (%t4i-w #x1C10 0) (%t4i-w #x1BCC 0) (%t4i-w #x1BC8 0)
     (%t4i-w #x1BC4 (ash (%t4i-pa (%t4i-rbd-ring)) -8))
@@ -249,6 +250,11 @@
   "Z3..Z7: every packet the card has closed since the last call: a list of (cmd va len), and the
    RBs handed back."
   (let ((closed (logand (%t4i-u16 (%t4i-rb-stts)) #xFF)) (acc nil))
+    ;; the last call's RBs go back now: its caller has copied what it wanted out of them
+    (dolist (rbd *t4i-rx-held*)
+      (%t4u-w (+ (%t4i-rbd-ring) (* 4 *t4i-rx-write*)) rbd)
+      (setq *t4i-rx-write* (logand (1+ *t4i-rx-write*) #xFF)))
+    (setq *t4i-rx-held* nil)
     (loop until (= *t4i-rx-read* closed)
           do (let* ((rbd (%t4i-u32 (+ (%t4i-rbd-ring) (* 4 *t4i-rx-read*))))
                     (rb (ash rbd 8)) (off 0))
@@ -259,9 +265,9 @@
                             (when (< len 8) (return))
                             (push (list (mem-ref (+ rb off 4) :u8) (+ rb off) len) acc)
                             (incf off (logand (+ len 63) (lognot 63))))))
-               ;; recycle: the same RB goes back at the write index
-               (%t4u-w (+ (%t4i-rbd-ring) (* 4 *t4i-rx-write*)) rbd)
-               (setq *t4i-rx-write* (logand (1+ *t4i-rx-write*) #xFF))
+               ;; the same RB goes back at the write index at the next call, not now: handed
+               ;; back at once, the card could fill it again before the caller copied it out
+               (push rbd *t4i-rx-held*)
                (setq *t4i-rx-read* (logand (1+ *t4i-rx-read*) #xFF))))
     (%t4i-w #x1BC8 (logand *t4i-rx-write* (lognot 7)))
     (nreverse acc)))
@@ -355,6 +361,19 @@
 (defun %t4i-mem-r (addr)
   (if (%t4i-grab) (prog1 (progn (%t4i-w #x40C addr) (%t4i-r #x41C)) (%t4i-release)) #x5A5A5A5A))
 
+(defvar *t4i-txq-write* (make-array 20 :initial-element 0) "Each data queue's write index.")
+
+(defun %t4i-txq-enable (q fifo)
+  "iwl_trans_pcie_txq_enable for data queue Q on FIFO (not aggregating, chain building)."
+  (%t4i-prph-w (+ #xA02D0C (* 4 q)) #x80000)
+  (%t4i-prph-rmw #xA02CE8 #xFFFFFFFF (ash 1 q))              ; chain-building queue
+  (%t4i-prph-rmw #xA02E48 (lognot (ash 1 q)) 0)
+  (setf (aref *t4i-txq-write* q) 0)
+  (%t4i-direct-w #x460 (ash q 8))
+  (%t4i-prph-w (+ #xA02C68 (* 4 q)) 0)
+  (%t4i-mem-w (+ *t4i-scd* #x600 (* 8 q)) (list 0 #x00400040))
+  (%t4i-prph-w (+ #xA02D0C (* 4 q)) (logior #x017F0018 fifo)))
+
 (defun %t4i-fw-alive ()
   "iwl_pcie_tx_start after ALIVE (spec §5.4): scheduler context cleared, byte-count tables, the
    command queue on FIFO 7, every FIFO and TX DMA channel on.  Interrupts stay off: we poll."
@@ -371,21 +390,45 @@
     (%t4i-prph-w (+ #xA02C68 (* 4 q)) 0)                       ; read pointer 0
     (%t4i-mem-w (+ scd #x600 (* 8 q)) (list 0 #x00400040))     ; window 64, frame limit 64
     (%t4i-prph-w (+ #xA02D0C (* 4 q)) #x017F001F)              ; active, FIFO 7
+    (%t4i-txq-enable 0 3)                                      ; queue 0 -> the VO FIFO: frames
     (%t4i-prph-w #xA02C10 #xFF)                                ; every FIFO on
     (dotimes (ch 8) (%t4i-direct-w (+ #x1D00 (* #x20 ch)) #x80000008))
     (when (%t4i-grab) (%t4i-set #x1E98 2) (%t4i-release))      ; SCD auto-retry
     (%t4i-prph-rmw #x3010 (lognot #x800) 0)                    ; L1-active allowed again
     scd))
 
+(defvar *t4i-ap* nil "The BSSID the station layer joined, or NIL.")
+(defvar *t4i-frame-sink* nil
+  "(lambda (frame rssi)) taking every received 802.11 frame (without FCS), or NIL: frames stay
+   in the packets returned (T4I-SCAN parses them there).")
+(defvar *t4i-last-rssi* nil)
+(defvar *t4i-tx-status* nil "The last REPLY_TX responses: (status retries), newest first.")
+
+(defun %t4i-sink-frame (v)
+  "A REPLY_RX_MPDU_CMD payload V to the frame sink, when its CRC and overflow bits are good."
+  (let ((n (logior (aref v 0) (ash (aref v 1) 8))))
+    (when (and (>= (length v) (+ 8 n))
+               (= (logand (aref v (+ 4 n)) 3) 3))
+      (funcall *t4i-frame-sink* (subseq v 4 (+ 4 n)) *t4i-last-rssi*))))
+
 (defun %t4i-rx-take ()
   "Every packet the card has closed since the last call, copied out: (cmd seq bytes), BYTES the
-   payload after the command header."
-  (mapcar (lambda (p)
-            (destructuring-bind (cmd va len) p
-              (let ((v (make-array (max 0 (- len 8)) :element-type '(unsigned-byte 8))))
-                (dotimes (i (length v)) (setf (aref v i) (mem-ref (+ va 8 i) :u8)))
-                (list cmd (%t4i-u16 (+ va 6)) v))))
-          (%t4i-rx-packets)))
+   payload after the command header.  With *T4I-FRAME-SINK*, received frames go there instead,
+   and TX responses are noted in *T4I-TX-STATUS*."
+  (let ((out nil))
+    (dolist (p (%t4i-rx-packets) (nreverse out))
+      (destructuring-bind (cmd va len) p
+        (let ((v (make-array (max 0 (- len 8)) :element-type '(unsigned-byte 8))))
+          (dotimes (i (length v)) (setf (aref v i) (mem-ref (+ va 8 i) :u8)))
+          (cond ((and *t4i-frame-sink* (= cmd #xC0) (>= (length v) 36))
+                 (let ((agc (ash (logand (logior (aref v 24) (ash (aref v 25) 8)) #xFE00) -9)))
+                   (setq *t4i-last-rssi* (- (max (aref v 28) (aref v 30) (aref v 32)) agc 44))))
+                ((and *t4i-frame-sink* (= cmd #xC1)) (%t4i-sink-frame v))
+                ((and *t4i-frame-sink* (= cmd #x1C) (>= (length v) 34))
+                 (push (list (aref v 32) (aref v 3)) *t4i-tx-status*)
+                 (when (> (length *t4i-tx-status*) 16)
+                   (setq *t4i-tx-status* (subseq *t4i-tx-status* 0 16))))
+                (t (push (list cmd (%t4i-u16 (+ va 6)) v) out))))))))
 
 (defun %t4i-put-bytes (va bytes)
   (let ((i 0)) (map nil (lambda (b) (setf (mem-ref (+ va i) :u8) b) (incf i)) bytes)))
@@ -537,23 +580,30 @@
     (%t4i-say "calibration: ~D results (op codes ~{~D~^ ~})" (length results) (mapcar #'first results))
     (length results)))
 
-(defun %t4i-rxon (channel)
-  "An unassociated RXON on 2.4 GHz CHANNEL (§4.5): 50 bytes."
+(defun %t4i-rxon (channel &key bssid (aid 0) (filter #x4))
+  "RXON on 2.4 GHz CHANNEL (§4.5): 50 bytes.  FILTER: ACCEPT_GRP 0x4, DIS_DECRYPT 0x8 (we do
+   CCMP in software), ASSOC 0x20 (with AID), BCON_AWARE 0x40."
   (append (coerce (getf (t4i-otp-info) :mac) 'list) (%t4i-zeros 2)    ; node
-          (%t4i-zeros 8) (%t4i-zeros 8)                               ; bssid, wlap bssid
-          (list 3 0) (%t4i-le 2 #x2406) (list #x15 #x0F) (%t4i-le 2 0)
-          (%t4i-le 4 #x8005) (%t4i-le 4 #x4) (%t4i-le 2 channel)
+          (if bssid (coerce bssid 'list) (%t4i-zeros 6)) (%t4i-zeros 2)
+          (%t4i-zeros 8)                                              ; wlap bssid
+          (list 3 0) (%t4i-le 2 #x2406) (list #x15 #x0F) (%t4i-le 2 aid)
+          (%t4i-le 4 #x8005) (%t4i-le 4 filter) (%t4i-le 2 channel)
           (list #xFF #xFF #xFF 0) (%t4i-zeros 4)))
 
-(defun %t4i-add-bcast ()
-  "ADD_STA for the broadcast station (15) and its link quality (§4.6, §4.7).  T when added."
-  (let ((r (t4i-cmd #x18 (append (%t4i-zeros 4) (%t4i-zeros 0) (list #xFF #xFF #xFF #xFF #xFF #xFF)
-                                 (%t4i-zeros 2) (list 15 0) (%t4i-zeros 2) (%t4i-zeros 76)))))
-    (t4i-cmd #x4E (append (list 15 0 0 0 0 0 1 3) (%t4i-zeros 4) (%t4i-le 2 4000) (list 3 0)
+(defun %t4i-add-sta (id addr)
+  "ADD_STA station ID for ADDR, and its link quality: 1 Mbit/s CCK on antenna A (§4.6, §4.7).
+   T when added."
+  (let ((r (t4i-cmd #x18 (append (%t4i-zeros 4) (coerce addr 'list)
+                                 (%t4i-zeros 2) (list id 0) (%t4i-zeros 2) (%t4i-zeros 76)))))
+    (t4i-cmd #x4E (append (list id 0 0 0 0 0 1 3) (%t4i-zeros 4) (%t4i-le 2 4000) (list 3 0)
                           (%t4i-zeros 4)
                           (loop repeat 16 append (%t4i-le 4 #x420A))
                           (%t4i-zeros 4)))
     (and r (plusp (length r)) (= (aref r 0) 1))))
+
+(defun %t4i-add-bcast () (%t4i-add-sta 15 #(#xFF #xFF #xFF #xFF #xFF #xFF)))
+
+(defvar *t4i-channel* 1 "The channel the last RXON named.")
 
 (defun t4i-start (&optional (channel 1))
   "Calibrate, then bring the runtime image up to an idle, scannable state on CHANNEL (§4.1's
@@ -564,7 +614,8 @@
   (dolist (c *t4i-calib*) (t4i-cmd #xB0 c))
   (t4i-cmd #x65 (%t4i-calib-cfg #x5DF 2 0 0))
   (t4i-cmd #x98 (%t4i-le 4 (getf (t4i-otp-info) :tx-ant)))
-  (unless (t4i-cmd #x10 (%t4i-rxon channel)) (return-from t4i-start nil))
+  (setq *t4i-channel* channel *t4i-txq-write* (make-array 20 :initial-element 0))
+  (unless (t4i-cmd #x10 (%t4i-rxon channel :filter #xC)) (return-from t4i-start nil))
   (unless (%t4i-add-bcast) (%t4i-say "broadcast station not added") (return-from t4i-start nil))
   (%t4i-w #x05C 8)
   (t4i-cmd #xA4 (append (%t4i-le 4 95) (%t4i-le 4 0) (%t4i-le 4 114)))
@@ -649,3 +700,139 @@
     (setq *t4i-bss* (sort seen #'> :key (lambda (b) (or (getf b :rssi) -999))))
     (%t4i-say "scan: ~D networks" (length *t4i-bss*))
     *t4i-bss*))
+
+;;; ---- frames out, and the station layer's device (net/wifi.lisp) --------------------------------
+
+(defun %t4i-txbuf (i) (+ +t4i-area+ #x58000 (* 2048 (logand i 15))))   ; 16 frame buffers
+
+(defun %t4i-tx-frame (frame &key rate)
+  "Send the 802.11 FRAME (no FCS) as REPLY_TX on queue 0 (§6.1): 1 Mbit/s CCK on antenna A, the
+   AP's station (0) for a frame to the BSSID we joined, else broadcast (15)."
+  (declare (ignore rate))
+  (let* ((q 0) (idx (aref *t4i-txq-write* q)) (buf (%t4i-txbuf idx))
+         (n (length frame)) (size (+ 4 56 n)) (fc0 (aref frame 0))
+         (mgmt (= (ldb (byte 2 2) fc0) 0))
+         (group (logtest (aref frame 4) 1))
+         (sta (if (and *t4i-ap* (not group) (equalp (subseq frame 4 10) *t4i-ap*)) 0 15))
+         (tfd (+ (%t4i-txq q) (* 128 idx))))
+    (when (> size 2048) (return-from %t4i-tx-frame nil))
+    (let ((tx (append (%t4i-le 2 n) (%t4i-le 2 0)
+                      (%t4i-le 4 (logior #x2000 (if group 0 #x8)))     ; SEQ_CTL, ACK if unicast
+                      (%t4i-zeros 4)                                    ; scratch
+                      (%t4i-le 4 #x420A) (list sta 0 0 0) (%t4i-zeros 16) (%t4i-zeros 4)
+                      (%t4i-le 4 #xFFFFFFFF)                            ; life time
+                      (%t4i-le 4 (%t4i-pa (+ buf 12))) (list 0)         ; scratch pointer
+                      (list 60 15 8)                                    ; RTS / data retries, TID non-QoS
+                      (%t4i-le 2 (if mgmt (if (member fc0 '(#x00 #x20)) 3 2) 0)) (%t4i-zeros 2))))
+      (setf (mem-ref buf :u8) #x1C (mem-ref (+ buf 1) :u8) 0
+            (mem-ref (+ buf 2) :u8) idx (mem-ref (+ buf 3) :u8) q)
+      (%t4i-put-bytes (+ buf 4) tx)
+      (%t4i-put-bytes (+ buf 60) frame))
+    ;; byte count: frame + FCS + delimiter, station in the top bits; duplicated below 64
+    (let ((bc (logior (+ n 8) (ash sta 12))) (base (+ (%t4i-bc) (* q 640))))
+      (dolist (i (if (< idx 64) (list idx (+ 256 idx)) (list idx)))
+        (setf (mem-ref (+ base (* 2 i)) :u8) (logand bc #xFF)
+              (mem-ref (+ base (* 2 i) 1) :u8) (ash bc -8))))
+    (loop for o from 0 below 128 by 4 do (%t4u-w (+ tfd o) 0))
+    (flet ((tb (k pa len)
+             (%t4u-w (+ tfd 4 (* 6 k)) pa)
+             (setf (mem-ref (+ tfd 8 (* 6 k)) :u8) (logand (ash len 4) #xFF)
+                   (mem-ref (+ tfd 9 (* 6 k)) :u8) (ash len -4))))
+      (tb 0 (%t4i-pa buf) 20)
+      (tb 1 (%t4i-pa (+ buf 20)) (- size 20))
+      (setf (mem-ref (+ tfd 3) :u8) 2))
+    (setf (aref *t4i-txq-write* q) (logand (1+ idx) #xFF))
+    (%t4i-w #x460 (logior (aref *t4i-txq-write* q) (ash q 8)))
+    t))
+
+(defun %t4i-tx-power ()
+  "REPLY_TX_POWER_DBM_CMD: 15 dBm (§4.10); every RXON clears the table."
+  (t4i-cmd #x95 (list 30 #x40 #x7F 0)))
+
+(defun %t4i-tune (channel bssid)
+  "An unassociated RXON on CHANNEL with BSSID (or none); the stations again (an unassociated
+   RXON clears them): broadcast, and the AP's as station 0."
+  (setq *t4i-channel* channel *t4i-ap* (and bssid (coerce bssid '(simple-array (unsigned-byte 8) (*)))))
+  (t4i-cmd #x10 (%t4i-rxon channel :bssid bssid :filter (if bssid #x4C #xC)))
+  (%t4i-add-bcast)
+  (when bssid (%t4i-add-sta 0 bssid))
+  (%t4i-tx-power)
+  t)
+
+(defun %t4i-assoc-rxon (bss aid)
+  "After the association response: RXON_TIMING, then the associated RXON (§6.2 step 4)."
+  (let ((bi (or (getf bss :beacon-int) 100)))
+    (t4i-cmd #x14 (append (%t4i-zeros 8) (%t4i-le 2 bi) (%t4i-le 2 0) (%t4i-le 4 (* bi 1024))
+                          (%t4i-le 2 10) (list 1 0))))
+  ;; an associated RXON keeps the station table: adding the broadcast station again here is a
+  ;; firmware assertion (error 0x2073, data1 15) -- seen on the real card
+  (t4i-cmd #x10 (%t4i-rxon *t4i-channel* :bssid *t4i-ap* :aid aid :filter #x2C))
+  (%t4i-tx-power)
+  t)
+
+(defun %t4i-pump ()
+  "The station layer's poll: frames go to the sink; other notifications are kept (the last 32)."
+  (let ((rest (%t4i-rx-take)))
+    (when rest
+      (setq *t4i-notes* (append *t4i-notes* rest))
+      (when (> (length *t4i-notes*) 32) (setq *t4i-notes* (last *t4i-notes* 32))))))
+
+(defvar *t4i-dev* nil "The WIFI-DEV T4I-WIFI-DEV made last: the idle hook drains it.")
+(defvar *t4i-net-on* nil "T once T4I-NET-UP has the IP stack on *T4I-DEV*.")
+
+(defun t4i-wifi-dev ()
+  "A net/wifi.lisp WIFI-DEV for the 6205 (after T4I-START): frames out through REPLY_TX,
+   frames in through the RX ring, scans by the firmware, CCMP in software."
+  (let ((dev nil))
+    (setq dev (make-wifi-dev
+               :mac (getf (t4i-otp-info) :mac) :caps nil
+               :tx #'%t4i-tx-frame
+               :set-channel (lambda (ch) (%t4i-tune ch nil))
+               :set-bssid (lambda (b) (%t4i-tune *t4i-channel* b))
+               :set-key (lambda (&rest r) (declare (ignore r)) nil)
+               :scan (lambda (ssid) (declare (ignore ssid)) (t4i-scan) nil)
+               :assoc (lambda (bss)
+                        (let ((aid (and (funcall '%authenticate dev bss) (funcall '%associate dev bss))))
+                          (when aid (%t4i-assoc-rxon bss aid))
+                          aid))
+               :poll #'%t4i-pump))
+    (setq *t4i-frame-sink* (lambda (f rssi) (wifi-input dev f :rssi rssi)))
+    (setq *t4i-dev* dev)
+    (pushnew '%t4i-idle *t4-idle-hooks*)
+    dev))
+
+(defun %t4i-idle ()
+  "The desk's idle pass (*T4-IDLE-HOOKS*).  The RX ring must be drained even while nothing asks
+   for frames: left full for some seconds, the firmware asserts (SW_ERR, error #x22CE), measured
+   on the real card.  With the IP stack up, what arrives goes through it (ARP and ping answered);
+   without, data frames are dropped rather than queued forever."
+  (let ((dev *t4i-dev*))
+    (when dev
+      (if *t4i-net-on*
+          (dotimes (i 16) (when (zerop (modus-int::net-receive)) (return)))
+          (progn (wifi-pump dev) (setf (wifi-dev-eth-queue dev) nil))))))
+
+(defun %t4i-nic-receive ()
+  "MODUS.NET:NIC-RECEIVE over the WiFi device.  An empty poll waits 1 ms: ip.lisp's waits count
+   polls (UDP-RECEIVE 500), sized for a wired NIC's IO-DELAY; over WiFi 500 bare polls were ~10 ms
+   and half the DNS answers (1-30 ms away) were missed."
+  (let ((n (wifi-nic-receive)))
+    (when (zerop n) (modus-int::%sleep-ms 1))
+    n))
+
+(defun t4i-net-up (dev &key (total-ms 20000) (window-ms 3000))
+  "The desk's IP stack over DEV (joined): MODUS.NET's NIC functions bound to it, our MAC in the
+   stack's state block, then DHCP and the gateway's MAC (t420-desk.lisp's %T4-DHCP-ARP).  The
+   address (four octets), or NIL."
+  (let ((s (modus-int::e1000-state-base)) (mac (wifi-dev-mac dev)))
+    (dotimes (i 2048) (setf (mem-ref (+ s (* i 4)) :u32) 0))
+    (dotimes (i 6) (setf (mem-ref (+ s 8 i) :u8) (aref mac i)))
+    (setq *t4i-net-on* nil)
+    (wifi-nic-attach dev (+ +t4i-area+ #x48000))       ; the firmware upload buffer, free now
+    (setf (fdefinition 'modus.net:nic-receive) #'%t4i-nic-receive)
+    (let ((ip (%t4-dhcp-arp (+ (get-internal-real-time)
+                               (* total-ms (floor internal-time-units-per-second 1000)))
+                            window-ms)))
+      (%t4i-say "IP over WiFi: ~:[no DHCP answer~;~:*~{~D~^.~}~]" ip)
+      (setq *t4i-net-on* (and ip t))
+      ip)))
