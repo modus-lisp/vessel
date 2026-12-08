@@ -237,5 +237,7 @@
         (list id method (loop repeat count collect (%get-value)))))))
 
 (defun jstring-of (obj)
-  "OBJ's toString, or NIL for NIL."
-  (and obj (jcall obj "toString" "()Ljava/lang/String;")))
+  "OBJ's toString, or NIL for NIL.  (A String comes back as a Lisp string already: a CharSequence often is one.)"
+  (cond ((null obj) nil)
+        ((stringp obj) obj)
+        (t (jcall obj "toString" "()Ljava/lang/String;"))))
