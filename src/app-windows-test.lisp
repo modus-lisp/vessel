@@ -12,7 +12,8 @@
 ;;;; the step says SKIP.  Each line PASS, FAIL or SKIP; the last "== N passed, M failed, K skipped"; then the storybook
 ;;;; quits, its exit code the failures.
 
-(defpackage #:app-windows-test (:use #:cl))
+(load (merge-pathnames "app-windows-test-png.lisp" *load-truename*))
+(defpackage #:app-windows-test (:use #:cl) (:import-from #:app-windows-test-png #:write-test-png))
 (in-package #:app-windows-test)
 
 (defvar *pass* 0) (defvar *fail* 0) (defvar *skip* 0)
@@ -22,10 +23,20 @@
 (defun frames (n) (funcall (find-symbol "FRAMES" "CL-USER") n))
 (defun ok (what) (incf *pass*) (format t "~&PASS ~a~%" what) (finish-output))
 (defun fail (what)
-  (incf *fail*) (format t "~&FAIL ~a~%     on screen: ~s~%" what (ignore-errors (nav-texts))) (finish-output))
+  (incf *fail*)
+  (format t "~&FAIL ~a~%     on screen: ~s~%" what
+          (mapcar (lambda (s) (if (> (length s) 60) (concatenate 'string (subseq s 0 60) "...") s))
+                  (ignore-errors (subseq (nav-texts) 0 (min 30 (length (nav-texts)))))))
+  (finish-output))
 (defun skip (what) (incf *skip*) (format t "~&SKIP ~a~%" what) (finish-output))
 (defun check (what ok) (if ok (ok what) (fail what)))
 (defun hear (kind h) (kiln-swift:on-event kind h (lambda (v hh) (push (list kind hh v) *heard*))))
+(defmacro wait-until (form &optional (seconds 10))
+  "The frames run until FORM is true or SECONDS have passed; FORM's value."
+  `(let ((end (+ (get-internal-real-time) (* ,seconds internal-time-units-per-second))))
+     (loop (let ((v ,form)) (when (or v (> (get-internal-real-time) end)) (return v)))
+           (frames 2))))
+
 (defun heard-p (kind &optional (value nil value-p))
   (find-if (lambda (e) (and (eq (first e) kind) (or (not value-p) (equal (third e) value)))) *heard*))
 (defun heard (kind &rest value)
@@ -59,12 +70,16 @@
       (walk el depth))
     (nreverse out)))
 
-(defun named (root name)
-  "The visible element under ROOT whose Name is NAME, searched through the visual tree (FindName stops at the name
-   scope of the piece of XAML it was loaded in), or NIL."
+(defun named (root name &optional class)
+  "The visible element under ROOT whose Name is NAME (or, NAME NIL, whose class's name ends in CLASS), searched
+   through the visual tree (FindName stops at the name scope of the piece of XAML it was loaded in), or NIL."
   (labels ((walk (e d)
              (when (and e (< d 40) (visible-p e))
-               (when (equal (ignore-errors (xg e "Name")) name) (return-from named e))
+               (when (if name
+                         (equal (ignore-errors (xg e "Name")) name)
+                         (let ((c (modus-int::wrt-class-name e)))
+                           (and c (>= (length c) (length class)) (string= class c :start2 (- (length c) (length class))))))
+                 (return-from named e))
                (dotimes (i (or (ignore-errors (modus-int::wrt-static "Windows.UI.Xaml.Media.VisualTreeHelper"
                                                                      "GetChildrenCount" e))
                                0))
@@ -87,8 +102,7 @@
 
 (defun press (button what)
   "BUTTON pressed as UI Automation presses it."
-  (let ((peer (handler-case (modus-int::wrt-static "Windows.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer"
-                                                   "CreatePeerForElement" button)
+  (let ((peer (handler-case (modus-int::wrt-new "Windows.UI.Xaml.Automation.Peers.ButtonAutomationPeer" button)
                 (error (e) (format t "~&  (no peer: ~a)~%" e) nil))))
     (if (member peer '(nil 0))
         (progn (skip (format nil "~a (no automation peer for a button here)" what)) nil)
@@ -151,7 +165,7 @@
     (check "a path title" (shows-containing-p "docs"))
     ;; a browser
     (let* ((b (%native "APP-BROWSER")) (page (%native "APP-BROWSER-PUSH" b '("srv" "root"))) (ptb (table-of page)))
-      (dolist (k '(:options :viewas :previewed :pop)) (hear k b) (hear k page))
+      (dolist (k '(:options :viewas :previewed :pop :hexmore)) (hear k b) (hear k page))
       (%native "APP-TABLE-SET" page '((:title "alpha.txt" :image "doc") (:title "beta.bin" :image "doc")
                                       (:title "gamma.md" :image "doc") (:title "pic.jpg" :image "photo")))
       (%native "APP-TABLE-INFO" page "4 files    [[externaldrive]] srv")
@@ -179,6 +193,26 @@
       (check "hex: line 0x120" (shows-containing-p "00000120  20 21 22 23"))
       (check "the pane: its name" (shows-p "beta.bin"))
       (check "the view menu shown" (visible-p (funcall (vw "XBROWSER-PANE-VIEWS") (call "XB-OF" b))))
+      ;; the hex window paged: scrolled to its end, the next part asked for; given, onto the end; a jump
+      (let ((local (doc "hex.part")) (xb (call "XB-OF" b)))
+        (flet ((part (from n) (with-open-file (o local :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))
+                               (dotimes (i n) (write-byte (mod (+ from i) 251) o)))))
+          (part 0 65536)
+          (%native "APP-BROWSER-HEX-TOTAL" b 200000)
+          (%native "APP-BROWSER-PREVIEW" b local "big.bin" :kind :hex)
+          (frames 5)
+          (modus-int::wrt-send (funcall (vw "XBROWSER-HEX-SCROLL") xb) "ChangeView" nil 1d9 nil t)
+          (heard :hexmore '(1 65536))
+          (part 65536 65536)
+          (%native "APP-BROWSER-HEX-PART" b :after 65536)
+          (check "hex: the next part onto the end (line 0x10000)" (shows-containing-p "00010000  19 1A 1B 1C"))
+          (check "hex: the first part still there" (shows-containing-p "00000000  00 01 02 03"))
+          (part 131072 65536)
+          (%native "APP-BROWSER-HEX-PART" b :jump 131072 131200)
+          (check "hex: a jump, a new window (line 0x20080)" (and (shows-containing-p "00020080")
+                                                                (gone-p "00000000  00 01 02 03")))
+          (modus-int::wrt-send (funcall (vw "XBROWSER-HEX-SCROLL") xb) "ChangeView" nil 0d0 nil t)
+          (heard :hexmore '(2 131072))))
       (%native "APP-BROWSER-PREVIEW" b (doc "gamma.md") "gamma.md" :kind :markdown)
       (check "Markdown in the pane" (shows-containing-p "A **bold** word."))
       ;; pictures: WIC's
@@ -204,70 +238,62 @@
       (check (format nil "app_file_stamp: size ~a, time ~a" size mtime) (and (eql size 300) (> mtime 1700000000))))
     (check "app_set_mtime" (and (%native "APP-SET-MTIME" (doc "beta.bin") 1000000000)
                                 (= 1000000000 (nth-value 1 (%native "APP-FILE-STAMP" (doc "beta.bin"))))))
+    ;; sharing: the file as a storage item (a folder of its own, listed), through a DataPackage and back; the sheet
+    (let ((done nil) (items nil) (back nil))
+      (vessel-windows::share-items (doc "beta.bin") 9999 (lambda (it name) (declare (ignore name)) (setf items it done t)))
+      (wait-until done)
+      (check "share: the file as the one storage item"
+             (and items (= 1 (modus-int::wrt-get items "Size"))
+                  (equal "beta.bin" (modus-int::wrt-get (modus-int::wrt-send items "GetAt" 0) "Name"))))
+      (when items
+        (let ((dp (modus-int::wrt-new "Windows.ApplicationModel.DataTransfer.DataPackage")) (done2 nil))
+          (modus-int::wrt-send dp "SetStorageItems" items)
+          (vessel-windows::when-done (modus-int::wrt-send (modus-int::wrt-send dp "GetView") "GetStorageItemsAsync")
+                                     (lambda (ok v) (setf back (and ok v) done2 t)))
+          (wait-until done2)
+          (check "share: a DataPackage holds it (SetStorageItems, GetStorageItemsAsync)"
+                 (and back (/= back 0)
+                      (= 1 (modus-int::wrt-get (modus-int::wrt-declare back "Windows.Foundation.Collections.IVectorView`1<Windows.Storage.IStorageItem>") "Size")))))))
+    (let ((h (%native "APP-SHARE-FILE" (doc "beta.bin"))))
+      (hear :share h)
+      (wait-until (heard-p :share))
+      (check "app_share_file: the sheet, or here (no sheet on Server) Explorer, and :share" (heard-p :share)))
     (check "app_utc_offset: within a day" (< -50400 (%native "APP-UTC-OFFSET") 50400))
     (let ((h (%native "APP-RESOLVE" "localhost"))) (hear :resolved h))
     (heard :resolved "127.0.0.1")
     (%native "APP-NAV-DISMISS" nav)
     (frames 5)
-    ;; Quick Look over the app
-    (let ((h (%native "APP-PREVIEW" (doc "gamma.md"))))
-      (hear :previewed h)
+    ;; the window printed: Microsoft Print to PDF, the default printer, into a file
+    (let ((pdf (doc "window.pdf")))
+      (ignore-errors (delete-file pdf))
+      (check "print_window: the window printed into a PDF"
+             (and (let ((vessel-windows::*print-to* pdf)) (vessel-windows::print-window-picture "Storybook"))
+                  (loop repeat 50 until (probe-file pdf) do (frames 4) finally (return (probe-file pdf)))
+                  (with-open-file (in pdf :element-type '(unsigned-byte 8))
+                    (let ((head (make-array 5 :element-type '(unsigned-byte 8))))
+                      (read-sequence head in)
+                      (and (equalp head (map 'vector #'char-code "%PDF-")) (> (file-length in) 10000)))))))
+    ;; an invoice: its amount, its QR code, Done
+    (let* ((bolt11 "lnbc50u1pjqqqqqpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpu")
+           (h (%native "APP-INVOICE" "Top Up" "5,000 sats" bolt11)))
+      (hear :invoice h)
       (frames 5)
-      (let ((island (first (symbol-value (vw "*XAML-FULL*")))))
-        (check "Quick Look: the file's text"
-               (find-if (lambda (s) (search "bold" s)) (texts (funcall (vw "XD") island :grid))))
-        (let ((close (named (funcall (vw "XD") island :grid) "close")))
-          (when (press close "Quick Look's Close") (heard :previewed)))))))
-
-(defun write-test-png (path)
-  "A 128 x 64 PNG: its left half transparent, its right half blue -- so a thumbnail over red shows both."
-  (let ((w 128) (h 64))
-    (with-open-file (o path :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))
-      (write-sequence (png-bytes w h (lambda (x y) (declare (ignore y)) (if (< x 64) '(0 0 0 0) '(0 0 255 255)))) o))))
-
-(defun crc32 (bytes)
-  (let ((c #xFFFFFFFF))
-    (loop for b across bytes
-          do (setf c (logxor c b))
-             (dotimes (k 8) (setf c (if (logbitp 0 c) (logxor #xEDB88320 (ash c -1)) (ash c -1)))))
-    (logxor c #xFFFFFFFF)))
-
-(defun adler32 (bytes)
-  (let ((a 1) (b 0))
-    (loop for x across bytes do (setf a (mod (+ a x) 65521) b (mod (+ b a) 65521)))
-    (logior (ash b 16) a)))
-
-(defun png-bytes (w h px)
-  "A PNG of W x H RGBA, PX (x y) -> (r g b a): its data stored, not compressed."
-  (let ((raw (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-        (out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
-    (dotimes (y h)
-      (vector-push-extend 0 raw)
-      (dotimes (x w) (dolist (c (funcall px x y)) (vector-push-extend c raw))))
-    (labels ((u32 (v to) (dolist (s '(24 16 8 0)) (vector-push-extend (ldb (byte 8 s) v) to)))
-             (chunk (type data)
-               (u32 (length data) out)
-               (let ((td (concatenate '(vector (unsigned-byte 8)) (map 'vector #'char-code type) data)))
-                 (loop for b across td do (vector-push-extend b out))
-                 (u32 (crc32 td) out))))
-      (loop for b in '(137 80 78 71 13 10 26 10) do (vector-push-extend b out))
-      (let ((ihdr (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
-        (u32 w ihdr) (u32 h ihdr)
-        (loop for b in '(8 6 0 0 0) do (vector-push-extend b ihdr))
-        (chunk "IHDR" ihdr))
-      ;; zlib, stored blocks of at most 65535 bytes
-      (let ((z (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
-        (vector-push-extend #x78 z) (vector-push-extend #x01 z)
-        (loop for start from 0 below (length raw) by 65535
-              do (let* ((end (min (length raw) (+ start 65535))) (n (- end start)))
-                   (vector-push-extend (if (= end (length raw)) 1 0) z)
-                   (vector-push-extend (ldb (byte 8 0) n) z) (vector-push-extend (ldb (byte 8 8) n) z)
-                   (vector-push-extend (ldb (byte 8 0) (lognot n)) z) (vector-push-extend (ldb (byte 8 8) (lognot n)) z)
-                   (loop for i from start below end do (vector-push-extend (aref raw i) z))))
-        (u32 (adler32 raw) z)
-        (chunk "IDAT" z))
-      (chunk "IEND" (make-array 0 :element-type '(unsigned-byte 8))))
-    (coerce out '(simple-array (unsigned-byte 8) (*)))))
+      (let ((grid (funcall (vw "XD") (first (symbol-value (vw "*XAML-FULL*"))) :grid)))
+        (check "the invoice: its amount" (find "5,000 sats" (texts grid) :test #'string=))
+        (check "the invoice: its QR code, the size of a version-4 code at M"
+               (let ((qr (vessel-qr:qr-matrix (string-upcase bolt11) :ecc :m)))
+                 (and qr (= 33 (array-dimension qr 0)) (named grid nil "Path"))))
+        (when (press (named grid "done") "the invoice's Done") (heard :invoice))))
+    ;; Quick Look over the app
+    (let ((h (%native "APP-PREVIEW" (doc "gamma.md"))) (grid nil))
+      (hear :previewed h)
+      (loop repeat 30
+            until (setq grid (find-if (lambda (g) (find-if (lambda (s) (search "bold" s)) (texts g)))
+                                      (mapcar (lambda (i) (funcall (vw "XD") i :grid)) (symbol-value (vw "*XAML-FULL*")))))
+            do (frames 3))
+      (check "Quick Look: the file's text" grid)
+      (when grid
+        (when (press (named grid "close") "Quick Look's Close") (heard :previewed))))))
 
 (handler-case (run)
   (error (e) (fail (format nil "the suite stopped: ~a" e))))
