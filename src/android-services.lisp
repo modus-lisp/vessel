@@ -2,8 +2,9 @@
 ;;;; on an iPhone: what is not a view.  On top of android-host.lisp (its JNI, listeners and DEFSWIFT).
 ;;;;
 ;;;; SPEECH (speech.lisp's calls).  The voice is the platform's TextToSpeech, with whatever engine the device has: one
-;;;; is made at the first call, and what is said before its engine is up is said when it is (its OnInitListener).  A
-;;;; device with no engine says nothing and stays "Ready" (Cuttlefish has none).  Saying to a file is
+;;;; is made at the first call, and what is said (or said to a file) before its engine is up is said when it is (its
+;;;; OnInitListener).  A device with no engine says nothing and stays "Ready" (Cuttlefish has none; for tests,
+;;;; host/android/test-tts-apk.sh is one).  Saying to a file is
 ;;;; synthesizeToFile, its end an utterance's OnUtteranceCompletedListener.  The ear (ear_*) is not here yet: the
 ;;;; microphone needs a permission asked at run time, so it answers "the microphone did not start".
 
@@ -15,6 +16,7 @@
 (defvar *tts-state* nil "NIL until its engine answers: then :OK or :FAILED.")
 (defvar *tts-pending* nil "What was said before the engine was up, the latest only.")
 (defvar *tts-files* (make-hash-table :test 'equal) "An utterance id -> (handle . state): 0 writing, 1 written, -1 failed.")
+(defvar *tts-files-pending* nil "Files asked for before the engine was up: TTS-FILE's arguments, latest first.")
 
 (defun tts ()
   (or *tts*
@@ -32,7 +34,9 @@
                                         (setf *tts-state* (if (eql (first args) 0) :ok :failed))
                                         (if (eq *tts-state* :ok)
                                             (when *tts-pending* (tts-speak (shiftf *tts-pending* nil)))
-                                            (format t "~&vessel-android: no speech engine here~%")))))))
+                                            (format t "~&vessel-android: no speech engine here~%"))
+                                        (dolist (f (nreverse (shiftf *tts-files-pending* nil)))
+                                          (apply #'tts-file f)))))))
         (jcall *tts* "setOnUtteranceCompletedListener"
                "(Landroid/speech/tts/TextToSpeech$OnUtteranceCompletedListener;)I" done)
         *tts*)))
@@ -54,15 +58,20 @@
          (id (format nil "file-~D" h))
          (entry (cons h 0)))
     (setf (gethash id *tts-files*) entry)
-    (if (eq *tts-state* :failed)
-        (setf (cdr entry) -1)
-        (let ((f (jnew "java.io.File" "(Ljava/lang/String;)V" path)))
-          (unless (eql 0 (jcall (tts) "synthesizeToFile"
-                                "(Ljava/lang/CharSequence;Landroid/os/Bundle;Ljava/io/File;Ljava/lang/String;)I"
-                                text nil f id))
-            (setf (cdr entry) -1))
-          (jfree f)))
+    (if *tts-state*
+        (tts-file text path id entry)
+        (push (list text path id entry) *tts-files-pending*))   ; said to the file once the engine is up
     h))
+
+(defun tts-file (text path id entry)
+  (if (eq *tts-state* :failed)
+      (setf (cdr entry) -1)
+      (let ((f (jnew "java.io.File" "(Ljava/lang/String;)V" path)))
+        (unless (eql 0 (jcall (tts) "synthesizeToFile"
+                              "(Ljava/lang/CharSequence;Landroid/os/Bundle;Ljava/io/File;Ljava/lang/String;)I"
+                              text nil f id))
+          (setf (cdr entry) -1))
+        (jfree f))))
 
 (defun speech-file-done (h)
   (loop for e being the hash-values of *tts-files*
