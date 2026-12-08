@@ -1,4 +1,4 @@
-;;;; t420-settings.lisp -- the T420's Settings window: Display and USB.
+;;;; t420-settings.lisp -- the T420's Settings window: Display, USB and Network.
 ;;;;
 ;;;; The Zero's Settings window (zero-display.lisp) sets its HDMI resolution, density and overscan
 ;;;; through the Pi's firmware; none of that is a PC's.  This is the same window -- the same look,
@@ -7,6 +7,11 @@
 ;;;;   USB      each EHCI controller and who owns it (modus, or the BIOS: the boot disk's), the
 ;;;;            bus walked by t420-usb.lisp -- hubs, speeds, names -- the keyboard and mouse bound,
 ;;;;            the PS/2 keyboard and TrackPoint beside them, and Rescan.
+;;;;   Network  what the IP stack has (address, gateway, DNS, over which link), the wired port's
+;;;;            boot result, and the Intel 6205: the card, its firmware's health, the network
+;;;;            joined (signal, WPA2, traffic) and the networks heard.  Read only; redrawn every
+;;;;            second while shown.  The station is net/wifi.lisp's, loaded when WiFi is wanted,
+;;;;            so its functions are called by name here.
 ;;;; Registered on the desk through app.lisp's *KILN-DESK-SETUP-HOOKS*, as the Zero's is.
 
 (defparameter +t4s-bg+ #x10141a)
@@ -37,9 +42,47 @@
                        (and up (getf up :parent)))))
     d))
 
+(defun %t4s-ip (n)
+  "The u32 N (network order, as ip.lisp stores it) as a dotted quad, or NIL for 0."
+  (unless (zerop n)
+    (format nil "~D.~D.~D.~D" (ldb (byte 8 24) n) (ldb (byte 8 16) n) (ldb (byte 8 8) n) (ldb (byte 8 0) n))))
+
+(defun %t4s-stack ()
+  "What the IP stack's state block holds: a plist (:mac :ip :mask :gw :dns :gw-mac), or NIL."
+  (let ((s (ignore-errors (modus-int::e1000-state-base))))
+    (when s
+      ;; ip.lisp keeps our address as four bytes in network order, but stores the mask, the
+      ;; router and the DNS server DHCP gave as native words (BUF-READ-U32-MEM, then :U32)
+      (flet ((bytes (o) (logior (ash (mem-ref (+ s o) :u8) 24) (ash (mem-ref (+ s o 1) :u8) 16)
+                                (ash (mem-ref (+ s o 2) :u8) 8) (mem-ref (+ s o 3) :u8)))
+             (word (o) (mem-ref (+ s o) :u32))
+             (mac (o) (format nil "~{~2,'0X~^:~}" (loop for i below 6 collect (mem-ref (+ s o i) :u8)))))
+        (list :mac (mac 8) :ip (%t4s-ip (bytes #x18)) :mask (%t4s-ip (word #x5C))
+              :gw (%t4s-ip (word #x1C)) :dns (%t4s-ip (word #x58))
+              :gw-mac (unless (every #'zerop (loop for i below 6 collect (mem-ref (+ s #x28 i) :u8)))
+                        (mac #x28)))))))
+
+(defun %t4s-wifi ()
+  "The 6205 and its station, for the Network panel: a plist."
+  (let* ((dev (and (boundp '*t4i-dev*) *t4i-dev*))
+         (st (and dev (fboundp 'wifi-status) (ignore-errors (funcall 'wifi-status dev))))
+         (bss (getf st :bss))
+         (table (and dev (fboundp 'wifi-dev-bss-table) (ignore-errors (funcall 'wifi-dev-bss-table dev))))
+         (ap (and bss (cdr (assoc (second bss) table :test #'string=)))))
+    (list :card *t4i*
+          :fw (cond (*t4i-fw* (format nil "~D KB loaded" (floor (length *t4i-fw*) 1024)))
+                    (*t4i-fw-lba* "on the disk")
+                    (t "not on this disk (kiln t420 --wifi-firmware)"))
+          :sw-err (and *t4i* (ignore-errors (logtest (%t4i-r 8) #x02000000)))
+          :mac (and *t4i-otp* (ignore-errors (format nil "~{~2,'0X~^:~}" (coerce (getf (t4i-otp-info) :mac) 'list))))
+          :status st :rssi (getf ap :rssi)
+          :networks (sort (copy-list (if table (mapcar #'cdr table) *t4i-bss*)) #'>
+                          :key (lambda (b) (or (getf b :rssi) -200)))
+          :said (first *t4i-log*))))
+
 (defun t420-settings-app (fb)
   "The Settings window.  A desk make-fn."
-  (let ((tab :usb) (hits '()) (dirty t) (was nil) (busy nil) (ctrls (ignore-errors (%t4s-ehci-controllers))))
+  (let ((tab :usb) (hits '()) (dirty t) (drawn-at 0) (was nil) (busy nil) (ctrls (ignore-errors (%t4s-ehci-controllers))))
     (labels ((text (x y s &key (size 13) (color +t4s-ink+) bold)
                (glass:fb-text fb x y s :size size :color color :font (glass:default-font bold)))
              (button (x y w h label kind &key on (size 13))
@@ -97,12 +140,73 @@
                (text 12 y "PS/2" :size 13 :bold t)
                (text 112 y (format nil "keyboard; TrackPoint / touchpad ~:[not answering~;on~]" *t4-mouse-ok*)
                      :size 12))
+             (row (y label value &key (color +t4s-ink+))
+               (text 12 y label :size 13 :bold t)
+               (text 112 y value :size 12 :color color)
+               (+ y 20))
+             (network-panel (y)
+               (let ((ip (%t4s-stack)) (w (ignore-errors (%t4s-wifi)))
+                     (wired (and (boundp '*t4-ip*) (symbol-value '*t4-ip*))))
+                 (setq y (row y "Address"
+                              (cond ((null (getf ip :ip)) "none")
+                                    (t (format nil "~A~@[ / ~A~]  over ~A" (getf ip :ip) (getf ip :mask)
+                                               (if (and (boundp '*t4i-net-on*) *t4i-net-on*)
+                                                   "WiFi" "Ethernet"))))
+                              :color (if (getf ip :ip) +t4s-ink+ +t4s-dim+)))
+                 (setq y (row y "Gateway" (format nil "~:[none~;~:*~A~]~@[  (~A)~]~@[   DNS ~A~]"
+                                                 (getf ip :gw) (getf ip :gw-mac) (getf ip :dns))))
+                 (setq y (row y "Ethernet" (cond ((consp wired) (format nil "~{~D~^.~} at boot" wired))
+                                                (wired (format nil "~A" wired))
+                                                (t "not started"))
+                              :color +t4s-dim+))
+                 (incf y 6)
+                 (text 12 y "WiFi" :size 13 :bold t)
+                 (text 112 y (cond ((null w) "?")
+                                   ((getf w :card) (format nil "Intel 6205 at ~{~2,'0X:~2,'0X.~D~}~@[  ~A~]"
+                                                           (getf (getf w :card) :bdf) (getf w :mac)))
+                                   (t "Intel 6205: not started"))
+                       :size 12)
+                 (incf y 20)
+                 (when w
+                   (setq y (row y "Firmware" (format nil "~A~:[~;  -- ERROR (SW_ERR): restart with T4I-START~]"
+                                                     (getf w :fw) (getf w :sw-err))
+                                :color (if (getf w :sw-err) #xff7b72 +t4s-ink+)))
+                   (let* ((st (getf w :status)) (bss (getf st :bss)) (stats (getf st :stats)))
+                     (setq y (row y "Network"
+                                  (cond ((null st) "no station (net/wifi.lisp not loaded or not joined)")
+                                        ((and bss (eq (getf st :state) :associated))
+                                         (format nil "~A  ch ~D~@[  ~D dBm~]  ~:[WPA2 handshake pending~;WPA2, port open~]"
+                                                 (first bss) (third bss) (getf w :rssi) (getf st :port)))
+                                        (t (format nil "~(~A~)" (getf st :state))))
+                                  :color (if (getf st :port) +t4s-accent+ +t4s-ink+)))
+                     (when stats
+                       (setq y (row y "Traffic" (format nil "~D in (~D data), ~D out (~D data), ~D dropped"
+                                                        (getf stats :rx 0) (getf stats :rx-data 0)
+                                                        (getf stats :tx 0) (getf stats :tx-data 0)
+                                                        (getf stats :dropped 0))
+                                    :color +t4s-dim+))))
+                   (when (getf w :networks)
+                     (text 12 y "Heard" :size 13 :bold t)
+                     (loop for b in (getf w :networks) for i below 5
+                           do (text 112 y (format nil "~A  ch ~D~@[  ~D dBm~]~:[~;  secured~]"
+                                                  (let ((n (getf b :ssid))) (if (and n (plusp (length n))) n "(hidden)"))
+                                                  (getf b :channel) (getf b :rssi)
+                                                  (or (getf b :rsn) (getf b :rsn-ie) (getf b :privacy)))
+                                    :size 12 :color +t4s-dim+)
+                              (incf y 17))
+                     (incf y 3))
+                   (when (getf w :said)
+                     (row y "Driver" (getf w :said) :color +t4s-dim+)))))
              (redraw ()
                (setf hits '())
                (glass:fb-fill fb +t4s-bg+)
                (button 12 10 90 24 "Display" (list :tab :display) :on (eq tab :display))
                (button 108 10 60 24 "USB" (list :tab :usb) :on (eq tab :usb))
-               (if (eq tab :display) (display-panel 48) (usb-panel 48)))
+               (button 174 10 90 24 "Network" (list :tab :network) :on (eq tab :network))
+               (case tab
+                 (:display (display-panel 48))
+                 (:network (network-panel 48))
+                 (t (usb-panel 48))))
              (press (x y)
                (let ((h (find-if (lambda (h) (destructuring-bind (k hx hy hw hh) h
                                                (declare (ignore k))
@@ -125,7 +229,15 @@
                 (let ((now (logbitp 0 mask)))
                   (when (and now (not was)) (press x y))
                   (setf was now)))
-              (lambda () (when dirty (setf dirty nil) (redraw) t))
+              (lambda ()
+                ;; the Network tab follows the link: redrawn each second while shown
+                (when (and (eq tab :network)
+                           (> (- (get-internal-real-time) drawn-at) internal-time-units-per-second))
+                  (setf dirty t))
+                (when dirty
+                  (setf dirty nil drawn-at (get-internal-real-time))
+                  (redraw)
+                  t))
               nil nil
               (lambda (w h) (glass:fb-resize fb w h +t4s-bg+) (setf dirty t))
               nil))))
@@ -133,6 +245,6 @@
 (defun %t4s-on-desk (desk dw dh)
   "app.lisp's desk-setup hook: Settings on the root menu."
   (%kiln-desk-register-app desk "Settings" #'t420-settings-app
-                           :width (min dw 560) :height (min (- dh 60) 340)))
+                           :width (min dw 560) :height (min (- dh 60) 400)))
 
 (pushnew '%t4s-on-desk *kiln-desk-setup-hooks*)
