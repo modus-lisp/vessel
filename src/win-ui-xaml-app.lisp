@@ -606,7 +606,8 @@
 ;;; what the file is: a picture, text, or else its name and size and Open.
 
 (defstruct xbrowser screen (pages '()) list-host pane pane-title pane-body pane-views views-flyout
-  (preview nil) (hex-total 0) (hex-start 0))               ; preview: (path name kind)
+  (preview nil)                                            ; (path name kind)
+  (hex-total 0) (hex-base 0) (hex-bytes nil) (hex-asked nil) hex-scroll hex-text)   ; the :hex window, below
 
 (defparameter +xb-path-sep+ (format nil " ~a " (code-char #x203A)))
 
@@ -731,22 +732,25 @@
     (and dot (member (string-downcase (subseq name (1+ dot))) '("png" "jpg" "jpeg" "gif" "bmp" "tif" "tiff" "ico" "heic" "webp")
                      :test #'string=))))
 
-(defun xb-hex-dump (path start)
-  "The bytes of PATH (a part of the file, from offset START) as lines of offset, hex and text."
-  (let ((v (ignore-errors (with-open-file (in path :element-type '(unsigned-byte 8))
-                            (let ((v (make-array (min 65536 (file-length in)) :element-type '(unsigned-byte 8))))
-                              (read-sequence v in) v)))))
-    (with-output-to-string (o)
-      (when v
-        (loop for line from 0 below (length v) by 16
-              do (format o "~8,'0x  " (+ start line))
-                 (loop for i from line below (+ line 16)
-                       do (if (< i (length v)) (format o "~2,'0x " (aref v i)) (write-string "   " o))
-                          (when (= i (+ line 7)) (write-char #\Space o)))
-                 (write-char #\Space o)
-                 (loop for i from line below (min (length v) (+ line 16))
-                       do (let ((c (aref v i))) (write-char (if (<= 32 c 126) (code-char c) #\.) o)))
-                 (terpri o))))))
+(defun xb-octets (path &optional (limit 65536))
+  "The first LIMIT bytes of PATH (an empty vector if it cannot be read)."
+  (or (ignore-errors (with-open-file (in path :element-type '(unsigned-byte 8))
+                       (let ((v (make-array (min limit (file-length in)) :element-type '(unsigned-byte 8))))
+                         (read-sequence v in) v)))
+      (make-array 0 :element-type '(unsigned-byte 8))))
+
+(defun xb-hex-dump (v start)
+  "The bytes V (a part of the file, from offset START) as lines of offset, hex and text."
+  (with-output-to-string (o)
+    (loop for line from 0 below (length v) by 16
+          do (format o "~8,'0x  " (+ start line))
+             (loop for i from line below (+ line 16)
+                   do (if (< i (length v)) (format o "~2,'0x " (aref v i)) (write-string "   " o))
+                      (when (= i (+ line 7)) (write-char #\Space o)))
+             (write-char #\Space o)
+             (loop for i from line below (min (length v) (+ line 16))
+                   do (let ((c (aref v i))) (write-char (if (<= 32 c 126) (code-char c) #\.) o)))
+             (terpri o))))
 
 (defun xb-text-view (text mono)
   (let ((el (xload "<ScrollViewer ~a HorizontalScrollBarVisibility='Auto' Padding='12'>
@@ -774,7 +778,7 @@
     ((1 4) (xb-text-view (or (xb-read path) "") (= kind 1)))
     (5 (xb-text-view (or (xb-read path :tail t) "") t))
     (2 (xb-image-view path))
-    (3 (xb-text-view (xb-hex-dump path (if b (xbrowser-hex-start b) 0)) t))
+    (3 (if b (xb-hex-view b path) (xb-text-view (xb-hex-dump (xb-octets path) 0) t)))
     (t (cond ((xb-image-p name) (xb-image-view path))
              ((xb-text-p path) (xb-text-view (or (xb-read path) "") t))
              (t (xb-card-view path name))))))
@@ -783,7 +787,7 @@
   (let ((b (xb-of h)))
     (when b
       (setf (xbrowser-preview b) (list path name kind))
-      (when (= kind 3) (setf (xbrowser-hex-start b) 0))
+      (when (= kind 3) (setf (xbrowser-hex-base b) 0 (xbrowser-hex-bytes b) nil (xbrowser-hex-asked b) nil))
       (xs (xbrowser-pane-title b) "Text" name)
       (xb-refresh b)
       (xshow (xbrowser-pane b) t)))
@@ -791,6 +795,7 @@
 
 (defun xb-refresh (b)
   (let ((p (xbrowser-preview b)))
+    (setf (xbrowser-hex-text b) nil)
     (when p
       (let ((view (apply #'xb-view b p)))
         (xs (xbrowser-pane-body b) "Child" view)
@@ -828,15 +833,99 @@
             (setf (xbrowser-views-flyout b) flyout))))))
   0)
 
-(defun xa-browser-hex-part (h mode start)
-  "The :hex preview's local file holds the part from START now (MODE 3: an edit saved there): shown again."
-  (declare (ignore mode))
+(defun xa-browser-hex-part (h mode start target)
   (let ((b (xb-of h)))
-    (when (and b (xbrowser-preview b))
-      (setf (xbrowser-hex-start b) start)
-      (xb-refresh b)))
+    (when (and b (xbrowser-preview b) (xbrowser-hex-text b))
+      (xb-hex-received b mode start target (xb-octets (first (xbrowser-preview b)) +xb-hex-part+))))
   0)
 
+;;; The :hex window.  The app writes a part of the file to the local file and the pane shows it; scrolled near
+;;; either end, the pane asks for the part beyond with a :hexmore event, (1 offset) for the part from OFFSET on and
+;;; (2 offset) for the part before OFFSET; APP-BROWSER-HEX-PART says the local file holds it (mode 1 or 2, START
+;;; where it begins), and it goes onto that end -- at most +XB-HEX-WINDOW+ bytes kept, whole parts dropped from the
+;;; other end.  Mode 0 is a new window with TARGET's line on top (a jump); mode 3, bytes from START rewritten.
+
+(defparameter +xb-hex-part+ 65536 "the most bytes of the local file read for a part")
+(defparameter +xb-hex-window+ 262144 "the most bytes shown at once")
+(defparameter +xb-hex-margin+ 60 "lines from an end at which the part beyond is asked for")
+
+(defun xb-hex-view (b path)
+  "B's pane body for :hex: the first part, the local file PATH's bytes; its scrolling watched."
+  (let ((el (xb-text-view "" t)))
+    (setf (xbrowser-hex-scroll b) el (xbrowser-hex-text b) (xf el "t")
+          (xbrowser-hex-base b) 0 (xbrowser-hex-bytes b) (xb-octets path +xb-hex-part+) (xbrowser-hex-asked b) nil)
+    (xb-hex-render b)
+    (xon el "ViewChanged" (lambda (args b) (declare (ignore args)) (xb-hex-edges b)) b)
+    el))
+
+(defun xb-hex-lines (b) (ceiling (length (xbrowser-hex-bytes b)) 16))
+
+(defun xb-hex-line-height (b)
+  (let ((lines (xb-hex-lines b)) (extent (xg (xbrowser-hex-scroll b) "ExtentHeight")))
+    (if (and (plusp lines) (plusp extent)) (/ (- extent 24) lines) 17d0)))       ; 24: the padding, top and bottom
+
+(defun xb-hex-render (b &optional (scroll-to nil))
+  "The window's dump shown; SCROLL-TO a line put on top (once it is laid out)."
+  (xs (xbrowser-hex-text b) "Text" (xb-hex-dump (xbrowser-hex-bytes b) (xbrowser-hex-base b)))
+  (when scroll-to
+    (xc (xbrowser-hex-text b) "UpdateLayout")
+    (xb-hex-scroll b (* scroll-to (xb-hex-line-height b)))))
+
+(defun xb-hex-scroll (b y)
+  (xc (xbrowser-hex-scroll b) "ChangeView" nil (float (max 0 y) 1d0) nil t))
+
+(defun xb-hex-edges (b)
+  "Near either end of the window, the part beyond it asked for."
+  (let ((lines (xb-hex-lines b)) (sv (xbrowser-hex-scroll b)))
+    (unless (or (xbrowser-hex-asked b) (zerop lines))
+      (let* ((lh (xb-hex-line-height b)) (y (xg sv "VerticalOffset"))
+             (first (floor y lh)) (last (ceiling (+ y (xg sv "ViewportHeight")) lh))
+             (end (+ (xbrowser-hex-base b) (length (xbrowser-hex-bytes b))))
+             (h (xscreen-handle (xbrowser-screen b))))
+        (cond ((and (>= last (- lines +xb-hex-margin+)) (< end (xbrowser-hex-total b)))
+               (setf (xbrowser-hex-asked b) t)
+               (ui-event (list :hexmore h (list 1 end))))
+              ((and (< first +xb-hex-margin+) (plusp (xbrowser-hex-base b)))
+               (setf (xbrowser-hex-asked b) t)
+               (ui-event (list :hexmore h (list 2 (xbrowser-hex-base b))))))))))
+
+(defun xb-concat (a b)
+  (let ((v (make-array (+ (length a) (length b)) :element-type '(unsigned-byte 8))))
+    (replace v a) (replace v b :start1 (length a)) v))
+
+(defun xb-hex-received (b mode start target data)
+  (let* ((base (xbrowser-hex-base b)) (bytes (xbrowser-hex-bytes b)) (end (+ base (length bytes)))
+         (lh (xb-hex-line-height b)) (y (xg (xbrowser-hex-scroll b) "VerticalOffset")))
+    (case mode
+      (0 (setf (xbrowser-hex-asked b) nil (xbrowser-hex-base b) start (xbrowser-hex-bytes b) data)
+         (when (and (zerop (length data)) (< start (xbrowser-hex-total b))) (setf (xbrowser-hex-total b) start))
+         (xb-hex-render b (max 0 (floor (- (min target (+ start (length data) -1)) start) 16))))
+      (1 (when (= start end)
+           (setf (xbrowser-hex-asked b) nil)
+           (if (zerop (length data))
+               (setf (xbrowser-hex-total b) start)
+               (let ((all (xb-concat bytes data)) (drop 0))
+                 (when (> (length all) +xb-hex-window+)       ; the start goes, whole parts of it
+                   (setq drop (* +xb-hex-part+ (ceiling (- (length all) +xb-hex-window+) +xb-hex-part+)))
+                   (setq all (subseq all drop)))
+                 (setf (xbrowser-hex-bytes b) all (xbrowser-hex-base b) (+ base drop))
+                 (xb-hex-render b)
+                 (xc (xbrowser-hex-text b) "UpdateLayout")
+                 (xb-hex-scroll b (- y (* (floor drop 16) lh)))))))
+      (2 (when (= (+ start (length data)) base)
+           (setf (xbrowser-hex-asked b) nil)
+           (let ((all (xb-concat data bytes)))
+             (when (> (length all) +xb-hex-window+)           ; the end goes
+               (setq all (subseq all 0 (* +xb-hex-part+ (floor +xb-hex-window+ +xb-hex-part+)))))
+             (setf (xbrowser-hex-bytes b) all (xbrowser-hex-base b) start)
+             (xb-hex-render b)
+             (xc (xbrowser-hex-text b) "UpdateLayout")
+             (xb-hex-scroll b (+ y (* (floor (length data) 16) lh))))))
+      (3 (let ((from (max start base)) (to (min (+ start (length data)) end)))
+           (when (< from to)
+             (replace bytes data :start1 (- from base) :end1 (- to base) :start2 (- from start))
+             (xb-hex-render b)
+             (xb-hex-scroll b y)))))))
 
 ;;; ---- the status bar --------------------------------------------------------------------------------------------------
 ;;;
@@ -1077,5 +1166,5 @@
   (defswift "app_browser_preview_close" (h) (let ((b (xb-of h))) (when b (xb-preview-close b nil)) 0))
   (defswift "app_browser_preview_views" (h a n) (xa-browser-preview-views h (term-arg a n)))
   (defswift "app_browser_hex_total" (h size) (let ((b (xb-of h))) (when b (setf (xbrowser-hex-total b) size)) 0))
-  (defswift "app_browser_hex_part" (h mode start target) (declare (ignore target)) (xa-browser-hex-part h mode start))
+  (defswift "app_browser_hex_part" (h mode start target) (xa-browser-hex-part h mode start target))
   (defswift "app_path_title" (h a n) (xa-path-title h (term-arg a n))))
