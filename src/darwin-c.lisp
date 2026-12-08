@@ -67,15 +67,16 @@
 
 (in-package #:kiln-c)
 
-;; :KILN-C, for the files that call C here and are also loaded where this is not (Windows, the watch): their
-;; #+kiln-c sections are read only after this file
-(pushnew :kiln-c *features*)
-
 ;; A HOST WITHOUT THE SHIM: Android's.  Its app is the same world (kiln's ios-world.lisp loads this file for both),
 ;; and there a pseudo-syscall goes to the kernel, whose filter kills the process for a number it does not know --
 ;; not the ENOSYS a plain Linux answers.  So there the calls below answer ENOSYS here: C-SYMBOL finds nothing, and
 ;; what calls C does without it.  vessel's android.lisp is loaded before this file.
 (defvar *host-c* (not (find-package "VESSEL-ANDROID")) "True where the host answers the pseudo-syscalls below.")
+
+;; :KILN-C, for the files that call C here and are also loaded where this is not (Windows, the watch): their
+;; #+kiln-c sections are read only after this file.  Not where the host has no shim: there those files take their
+;; other way, SWIFT-CALL, which Android's host answers with its own views and services.
+(when *host-c* (pushnew :kiln-c *features*))
 (defmacro %sys (n &rest args)
   `(if *host-c* (modus-int::syscall6 ,n ,@args) -38))
 (defconstant +record-bytes+ 256)
