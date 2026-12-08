@@ -65,6 +65,22 @@
   (modus-int::wrt-set grid "RequestedTheme" (if (xaml-dark-p rgb) :dark :light))
   (when element (modus-int::wrt-set element "RequestedTheme" (if (xaml-dark-p rgb) :dark :light))))
 
+(defun xaml-popups-theme (el)
+  "The popups open over EL's island in EL's theme.  In an island a popup's content takes the application's theme
+   (Windows' own setting), whatever the element that opened it asks for: so it is set on that content, as it opens
+   (a ComboBox's DropDownOpened, a flyout's Opened)."
+  (let ((root (modus-int::wrt-get el "XamlRoot")) (theme (modus-int::wrt-get el "RequestedTheme")))
+    (unless (eql root 0)
+      (let ((pops (modus-int::wrt-static "Windows.UI.Xaml.Media.VisualTreeHelper" "GetOpenPopupsForXamlRoot" root)))
+        (dotimes (i (modus-int::wrt-get pops "Size"))
+          (let* ((p (modus-int::wrt-send pops "GetAt" i)) (c (modus-int::wrt-get p "Child")))
+            (unless (eql c 0)
+              (modus-int::wrt-set c "RequestedTheme" theme)
+              (modus-int::wrt-unref c))
+            (modus-int::wrt-unref p)))
+        (modus-int::wrt-unref pops))
+      (modus-int::wrt-unref root))))
+
 (defun xaml-island (element x y w h)
   "A host window at X Y W H (points) in the main window, holding ELEMENT; (values HOST DATA)."
   (let* ((host (c *create-window* 0 *xaml-host-class* 0 #x56000000                ; CHILD VISIBLE CLIP*
@@ -268,6 +284,7 @@
     (let ((hd (xaml-new :picker cb x y w h (if (term-titles a n) 0 -1))))
       (when (term-titles a n) (modus-int::wrt-set cb "SelectedIndex" 0))     ; the first, as a pop-up button's
       (modus-int::wrt-on cb "SelectionChanged" (list :select hd))
+      (modus-int::wrt-on cb "DropDownOpened" (list :fn 0 (lambda (args cb) (declare (ignore args)) (xaml-popups-theme cb)) cb))
       hd)))
 
 (defun xaml-menu-button-new (a n x y w h)
@@ -470,7 +487,7 @@
     (xaml-swatch (xel h) v)
     (modus-int::wrt-set (xd h :picker) "Color" (xaml-color v))))
 
-;;; ---- page control: a row of dots, the current one filled ---------------------------------------------------------------
+;;; ---- page control: a row of dots, the current one solid, the rest faint --------------------------------------------
 
 (defun xaml-page-new (pages current x y)
   (let* ((n (max 1 pages))
@@ -484,6 +501,12 @@
                                (modus-int::wrt-set b "Padding" '(0d0 0d0 0d0 0d0))
                                (modus-int::wrt-set b "Width" 20d0)
                                (modus-int::wrt-set b "Height" 22d0)
+                               ;; a dot drawn, not a character: the font's filled circle is smaller than its empty
+                               ;; one.  Filled with the theme's text brush, looked up once it is on screen.
+                               (let ((dot (modus-int::xaml-load
+                                           "<Ellipse xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='8' Height='8' Fill='{ThemeResource SystemControlForegroundBaseHighBrush}'/>")))
+                                 (modus-int::wrt-set b "Content" dot)
+                                 (modus-int::wrt-unref dot))
                                (modus-int::wrt-send kids "Append" b)
                                b))))
     (modus-int::wrt-unref clear)
@@ -498,7 +521,9 @@
 (defun xaml-page-light (h i)
   (setf (ctl-value (ctl-of h)) i)
   (loop for b in (xd h :dots) for j from 0
-        do (modus-int::wrt-set b "Content" (xaml-text (string (code-char (if (eql j i) #x25CF #x25CB)))))))
+        do (let ((dot (modus-int::wrt-get b "Content")))
+             (modus-int::wrt-set dot "Opacity" (if (eql j i) 1d0 0.35d0))
+             (modus-int::wrt-unref dot))))
 
 ;;; ---- list ---------------------------------------------------------------------------------------------------------
 ;;;
