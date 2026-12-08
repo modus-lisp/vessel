@@ -689,18 +689,26 @@
     handle))
 
 (defun input-keys-on (field keys)
-  "The field's keyboard is a row of KEYS under it: the phone's own keyboard does not come up for it."
-  (let* ((ctl (ctl-of field)) (v (ctl-view ctl)) (f (ctl-frame ctl))
-         (row (view-new "android.widget.LinearLayout")))
+  "The field's keyboard is a row of KEYS along the screen's bottom, where the phone's own keyboard would be (that one
+   does not come up for it), as iOS shows an input view."
+  (let* ((v (ctl-view (ctl-of field)))
+         (row (view-new "android.widget.LinearLayout"))
+         (lp (jnew "android.widget.FrameLayout$LayoutParams" "(III)V" -1 (px 52) 80)))   ; BOTTOM
     (jcall v "setShowSoftInputOnFocus" "(Z)V" nil)
+    (jcall row "setBackgroundColor" "(I)V" (argb (if *dark* #x2C2C2E #xD1D3D9)))
+    (jcall row "setPadding" "(IIII)V" (px 4) (px 4) (px 4) (px 4))
     (dolist (k keys)
-      (let ((b (view-new "android.widget.Button")) (key k))
+      (let ((b (view-new "android.widget.Button")) (key k)
+            (blp (jnew "android.widget.LinearLayout$LayoutParams" "(IIF)V" 0 -1 1.0)))
         (compact b)
         (set-text b key)
-        (jcall row "addView" "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V" b
-               (jnew "android.widget.LinearLayout$LayoutParams" "(IIF)V" 0 -2 1.0))
+        (text-size b 20)
+        (jcall blp "setMargins" "(IIII)V" (px 3) 0 (px 3) 0)
+        (jcall row "addView" "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V" b blp)
+        (jfree blp)
         (on-click b (lambda () (jcall v "append" "(Ljava/lang/CharSequence;)V" key)))))
-    (place row (first f) (+ (second f) (max 36 (fourth f)) 4) (third f) 40)
+    (jcall *root* "addView" "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V" row lp)
+    (jfree lp)
     (push (lambda () (detach row)) (gethash field *on-remove*))
     0))
 
