@@ -1091,6 +1091,7 @@ static uint64_t keysym_of(int code, int meta) {
     case AKEYCODE_FORWARD_DEL: return 0xffff;
     case AKEYCODE_TAB: return 0xff09;
     case AKEYCODE_ESCAPE: return 0xff1b;
+    case AKEYCODE_BACK: return 0x1008ff26;          // XF86Back: the app's back, else the desk's
     case AKEYCODE_DPAD_LEFT: return 0xff51;
     case AKEYCODE_DPAD_UP: return 0xff52;
     case AKEYCODE_DPAD_RIGHT: return 0xff53;

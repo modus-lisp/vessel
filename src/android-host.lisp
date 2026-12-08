@@ -167,14 +167,21 @@
 
 (defvar *events* '() "The desk's events read from the launcher ahead of 1004 (while 1008 looked for callbacks).")
 
+(defvar *back-hooks* '()
+  "Functions asked, newest first, when the phone's Back is pressed: the first true one has taken it (an app's
+   navigation going back); when none does, the desk has it, as the key XF86Back.")
+
+(defun back-key-p (e) (and (= (ash e -40) 4) (= (logand e #xFFFFFFFFFF) #x1008FF26)))
+
 (defun launcher-event ()
-  "The launcher's next 1004 event, its listener calls run on the way: a desk event, or 0."
+  "The launcher's next 1004 event, its listener calls run on the way and a Back the app takes gone: a desk event,
+   or 0."
   (loop
     (ui-send 1004 0 0 0)
     (let ((e (ui-reply)))
-      (if (= (ash e -40) 5)
-          (drain-callbacks)
-          (return e)))))
+      (cond ((= (ash e -40) 5) (drain-callbacks))
+            ((and (back-key-p e) (some (lambda (f) (ignore-errors (funcall f))) *back-hooks*)))
+            (t (return e))))))
 
 (defun next-event ()
   (if *events* (pop *events*) (launcher-event)))
