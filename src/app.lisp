@@ -91,7 +91,18 @@
           (setf *kiln-stats-stream* nil))))))
 (defvar *kiln-stats* nil)
 (defvar *kiln-stats-player* nil "The media player whose shown frames the stats count, or NIL.")
-(defun %kiln-stats-on-p () (or (modus-int::%cli-getenv "KILN_AUDIO_STATS") *kiln-stats-sink*))
+(defun %kiln-stats-print-p () (or (modus-int::%cli-getenv "KILN_AUDIO_STATS") *kiln-stats-sink*))
+(defvar *kiln-stats-viewers* 0 "Open windows that read the stats (Activity): they keep them counting.")
+(defun %kiln-stats-on-p () (or (plusp *kiln-stats-viewers*) (%kiln-stats-print-p)))
+;;; THE LAST TWO MINUTES, one sample a second (a plist: %KILN-STATS-SAMPLE), for Activity: a ring,
+;;; *KILN-ACTIVITY-N* samples taken so far
+(defconstant +kiln-activity-len+ 120)
+(defvar *kiln-activity* (make-array +kiln-activity-len+ :initial-element nil))
+(defvar *kiln-activity-n* 0)
+(defun %kiln-activity-sample (k)
+  "The Kth newest sample (0 the latest), or NIL."
+  (and (< k (min *kiln-activity-n* +kiln-activity-len+))
+       (aref *kiln-activity* (mod (- *kiln-activity-n* 1 k) +kiln-activity-len+))))
 (defun %kiln-radio-stats-reset ()
   "A fresh count for spool's radio, when this image has spool."
   (let ((v (find-symbol "*RADIO-STATS*" "SPOOL")) (mk (find-symbol "MAKE-RADIO-STATS" "SPOOL")))
@@ -128,6 +139,16 @@
         (setf (getf s :gap) (max (getf s :gap) (floor (- now (getf s :last-change)) 1000))
               (getf s :last-change) now (getf s :last-frame) f)))
     (when (>= (- (get-internal-real-time) (getf s :t0)) 1000000)
+      (let ((us (max 1 (- (get-internal-real-time) (getf s :t0)))))
+        (setf (aref *kiln-activity* (mod *kiln-activity-n* +kiln-activity-len+))
+              (list :busy (max 0 (min 100 (round (* 100 (- us (getf s :wait))) us)))
+                    :passes (getf s :passes) :mean (floor (getf s :sum) (max 1 (getf s :passes)))
+                    :max (getf s :max) :events (getf s :events) :input (floor (getf s :input) 1000)
+                    :tick (floor (getf s :tick) 1000) :blit (floor (+ (getf s :blit) (getf s :scale)) 1000)
+                    :hooks (floor (getf s :hooks) 1000) :gc (- (modus-int::%gc-epoch) (getf s :gc))
+                    :used (or (%kiln-r0-used-mb) 0) :size (or (%kiln-r0-size-mb) 0)))
+        (incf *kiln-activity-n*))
+      (when (%kiln-stats-print-p)
       (when *kiln-stats-player*
         (let ((pl *kiln-stats-player*))
           (%kiln-stats-say "kiln: player at ~,3F s, wall ~,3F s, queued audio ~D video ~D, state ~A"
@@ -154,7 +175,7 @@
       (let ((th (%kiln-thread-slots)))
         (unless (equal th *kiln-last-threads*)
           (setf *kiln-last-threads* th)
-          (%kiln-stats-say "kiln: threads (slot heap-MB name) ~S" th)))
+          (%kiln-stats-say "kiln: threads (slot heap-MB name) ~S" th))))
       (%kiln-stats-init))))
 
 (defvar *kiln-last-threads* nil)
@@ -246,6 +267,83 @@
                     (glass:fb-text fb 16 20 (format nil "~2,'0d:~2,'0d:~2,'0d" h m s)
                                    :size 40 :color #xe6ebf2))
                   t))))))
+
+;;; ACTIVITY: what the desk is doing -- the processor's busy share and the heap over the last two
+;;; minutes, the loop's figures for the last second, and the open windows.  While a window is open
+;;; the stats count (*KILN-STATS-VIEWERS*); they are printed only as before (KILN_AUDIO_STATS).
+(defun %kiln-activity-graph (fb x y w h key scale color)
+  "The samples' KEY, newest at the right, as bars of W x H at X Y; SCALE is the full height's value
+   (a number, or a key whose sample value it is)."
+  (glass:fb-rect fb x y w h #x181e27)
+  (dotimes (q 4) (glass:fb-hline fb x (+ y (floor (* q h) 4)) w #x222a35))
+  (let ((n (min *kiln-activity-n* +kiln-activity-len+)))
+    (dotimes (k n)
+      (let* ((sm (%kiln-activity-sample k))
+             (full (if (numberp scale) scale (getf sm scale)))
+             (v (getf sm key))
+             (x1 (+ x (- w (floor (* (1+ k) w) +kiln-activity-len+))))
+             (x2 (+ x (- w (floor (* k w) +kiln-activity-len+))))
+             (bh (if (and v full (plusp full)) (min h (round (* h v) full)) 0)))
+        (when (plusp bh) (glass:fb-rect fb x1 (+ y (- h bh)) (max 1 (- x2 x1)) bh color))))))
+
+(defun %kiln-activity-windows ()
+  "The open windows' titles, when the desk is glass.wm's."
+  (ignore-errors
+   (let ((desk (symbol-value '*kiln-desk*)))       ; defined below, with the desk
+     (when (%wm-desk-p desk)
+       (let ((surfs (find-symbol "WM-SURFACES" "GLASS.WM")) (title (find-symbol "SURF-TITLE" "GLASS.WM")))
+         (mapcar (lambda (sf) (funcall title sf)) (funcall surfs desk)))))))
+
+(defun %kiln-activity-app (fb)
+  "Activity: the processor, the heap and the loop, redrawn as each second's sample comes."
+  (incf *kiln-stats-viewers*)
+  (unless *kiln-stats* (%kiln-stats-init))
+  (let ((seen -1) (closed nil))
+    (values nil nil
+            (lambda ()
+              (when (/= seen *kiln-activity-n*)
+                (setf seen *kiln-activity-n*)
+                (let* ((w (glass:fb-width fb)) (h (glass:fb-height fb)) (gw (- w 24))
+                       (sm (%kiln-activity-sample 0))
+                       (fg #xe6ebf2) (dim #x8a94a3))
+                 (flet ((right (y text)            ; dim, flush with the graphs' right edge
+                          (glass:fb-text fb (max 12 (- w 12 (glass:text-width text :size 12))) y text
+                                         :size 12 :color dim)))
+                  (glass:fb-fill fb #x10141a)
+                  (if (null sm)
+                      (glass:fb-text fb 12 12 "Measuring..." :size 14 :color dim)
+                      (let ((up (floor (get-internal-real-time) internal-time-units-per-second)))
+                        (glass:fb-text fb 12 8 "Processor" :size 13 :color dim)
+                        (glass:fb-text fb 12 24 (format nil "~D% busy" (getf sm :busy)) :size 22 :color fg)
+                        (right 12 (format nil "~D passes/s, mean ~D ms, max ~D ms"
+                                          (getf sm :passes) (getf sm :mean) (getf sm :max)))
+                        (%kiln-activity-graph fb 12 54 gw 64 :busy 100 #x5fd38a)
+                        (glass:fb-text fb 12 128 "Memory" :size 13 :color dim)
+                        (glass:fb-text fb 12 144 (format nil "~D of ~D MB" (getf sm :used) (getf sm :size))
+                                       :size 22 :color fg)
+                        (right 148 (format nil "~D collection~:P in the last second" (getf sm :gc)))
+                        (%kiln-activity-graph fb 12 174 gw 48 :used :size #x6ab0ff)
+                        (glass:fb-text fb 12 232
+                                       (format nil "Last second: input ~D ms (~D events), windows ~D ms, show ~D ms, hooks ~D ms"
+                                               (getf sm :input) (getf sm :events) (getf sm :tick) (getf sm :blit) (getf sm :hooks))
+                                       :size 12 :color fg)
+                        (glass:fb-text fb 12 250
+                                       (format nil "Up ~D:~2,'0D:~2,'0D" (floor up 3600) (mod (floor up 60) 60) (mod up 60))
+                                       :size 12 :color fg)
+                        (let ((ws (%kiln-activity-windows)) (y 274))
+                          (when ws
+                            (glass:fb-text fb 12 y "Windows" :size 13 :color dim)
+                            (dolist (title ws)
+                              (incf y 17)
+                              (when (> (+ y 14) h) (return))
+                              (glass:fb-text fb 24 y (or title "(untitled)") :size 12 :color fg))))))))
+                t))
+            nil
+            (lambda ()
+              (unless closed
+                (setf closed t)
+                (setf *kiln-stats-viewers* (max 0 (1- *kiln-stats-viewers*)))))
+            (lambda (w h) (glass:fb-resize fb w h #x10141a) (setf seen -1)))))
 
 (defun %kiln-keysym-char (ks)
   "The character an X11 KEYSYM types, or NIL."
@@ -1103,6 +1201,7 @@
                                                      (when (and resync consumer) (funcall resync consumer)))))))
                                      :width dw :height 440))))
     (%kiln-desk-register-app desk "Clock" #'%kiln-clock-app :width 260 :height 110)
+    (%kiln-desk-register-app desk "Activity" #'%kiln-activity-app :width (min dw 460) :height (min dh 380))
     ;; THE STATION CLOCK (glass desk-apps): its second hand sweeps every frame -- a stutter in this
     ;; loop shows in it
     (let ((app (find-symbol "STATION-CLOCK-APP" "GLASS.DESK")))
@@ -1305,7 +1404,8 @@
                   (%kiln-timed (:wait) (if *kiln-vsync-wait* (funcall *kiln-vsync-wait*) (%kiln-sys 1008 34 0 0)))
                   (let ((left (- 16 (floor (- (get-internal-real-time) t0) 1000))))
                     (when (> left 1)
-                      (if (fboundp '%kiln-frame-wait) (funcall '%kiln-frame-wait left) (modus-int::%sleep-ms left))))))
+                      (%kiln-timed (:wait)
+                        (if (fboundp '%kiln-frame-wait) (funcall '%kiln-frame-wait left) (modus-int::%sleep-ms left)))))))
             (let ((type (logand (floor e 1099511627776) #xFF))
                   (y (logand (floor e 1048576) #xFFFFF))
                   (x (logand e #xFFFFF)))
