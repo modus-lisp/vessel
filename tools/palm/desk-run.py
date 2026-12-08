@@ -11,8 +11,11 @@ ATAGs saying --mb MB (16), the RTC where Palm OS keeps it -- then driven:
     shot:NAME          a screendump, OUT/NAME.png
     send:TEXT          TEXT and a return on the serial console (the REPL)
     until:TEXT         wait (up to --wait seconds) for TEXT on the console
+    say:TEXT           the caption from here on, for --record (empty: none)
+--record DIR keeps the screen from the start (a frame each time it changes, about ten a second) with
+the caption and the pen in DIR/frames.json: tools/palm/desk-video.py makes it a video.
 The desk is up when the console shows "Modus CL REPL"; the run waits for that first."""
-import os, sys, time, json, socket, struct, subprocess, argparse
+import os, sys, time, json, socket, struct, subprocess, argparse, threading, hashlib
 
 ap = argparse.ArgumentParser()
 ap.add_argument('image'); ap.add_argument('out'); ap.add_argument('steps', nargs='*')
@@ -20,10 +23,11 @@ ap.add_argument('--mb', type=int, default=16)
 ap.add_argument('--qemu', default=os.environ.get('PALM_QEMU', 'qemu-system-arm'))
 ap.add_argument('--loader'); ap.add_argument('--card')
 ap.add_argument('--wait', type=int, default=1800)
+ap.add_argument('--record')
 a = ap.parse_intermixed_args()
 here = os.path.dirname(os.path.abspath(__file__))
 out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
-for f in ('qmp.sock', 'mon.sock', 'console.txt'):
+for f in ('qmp.sock', 'rec.sock', 'mon.sock', 'console.txt'):
     try: os.remove(f'{out}/{f}')
     except FileNotFoundError: pass
 loader = a.loader or a.image + '.loader'
@@ -40,9 +44,11 @@ cmd = [a.qemu, '-M', 'palmte2', '-m', str(max(64, a.mb)), '-drive', f'if=sd,form
        '-rtc', 'base=' + time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(palm)),
        '-display', 'none', '-serial', f'unix:{out}/serial.sock,server,nowait',
        '-qmp', f'unix:{out}/qmp.sock,server,nowait', '-no-reboot']
+if a.record: cmd += ['-qmp', f'unix:{out}/rec.sock,server,nowait']     # QMP takes one client a socket
 p = subprocess.Popen(cmd, stderr=open(f'{out}/qemu.err', 'w'))
 for _ in range(100):
-    if os.path.exists(f'{out}/qmp.sock') and os.path.exists(f'{out}/serial.sock'): break
+    if (os.path.exists(f'{out}/qmp.sock') and os.path.exists(f'{out}/serial.sock')
+            and (not a.record or os.path.exists(f'{out}/rec.sock'))): break
     time.sleep(0.1)
 ser = socket.socket(socket.AF_UNIX); ser.connect(f'{out}/serial.sock'); ser.setblocking(False)
 q = socket.socket(socket.AF_UNIX); q.connect(f'{out}/qmp.sock'); qf = q.makefile('rw')
@@ -53,6 +59,32 @@ def qmp(cmd, args=None):
         r = json.loads(qf.readline())
         if 'return' in r or 'error' in r: return r
 qmp('qmp_capabilities')
+state = {'say': '', 'pen': None, 'down': False, 'stop': False}
+def recorder(rdir):
+    os.makedirs(rdir, exist_ok=True)
+    r = socket.socket(socket.AF_UNIX); r.connect(f'{out}/rec.sock'); rf = r.makefile('rw'); rf.readline()
+    def rq(cmd, args=None):
+        rf.write(json.dumps({'execute': cmd, **({'arguments': args} if args else {})}) + '\n'); rf.flush()
+        while True:
+            m = json.loads(rf.readline())
+            if 'return' in m or 'error' in m: return m
+    rq('qmp_capabilities')
+    from PIL import Image
+    frames, last, n, t0 = [], None, 0, time.time()
+    while not state['stop']:
+        t = time.time(); f = f'{rdir}/grab.ppm'
+        if 'return' in rq('screendump', {'filename': f}):
+            data = open(f, 'rb').read(); h = hashlib.md5(data).hexdigest()
+            if h != last:
+                last = h; name = f'f{n:05d}.png'; n += 1
+                Image.open(f).save(f'{rdir}/{name}')
+            frames.append({'t': round(t - t0, 3), 'img': f'f{n - 1:05d}.png', 'say': state['say'],
+                           'pen': state['pen'], 'down': state['down']})
+        time.sleep(max(0, 0.1 - (time.time() - t)))
+    json.dump(frames, open(f'{rdir}/frames.json', 'w'))
+rec = None
+if a.record:
+    rec = threading.Thread(target=recorder, args=(os.path.abspath(a.record),)); rec.start()
 log = open(f'{out}/console.txt', 'wb')
 console = b''
 def pump():
@@ -68,10 +100,13 @@ def until(text, limit):
     while text.encode() not in console:
         pump()
         if time.time() - t0 > limit or p.poll() is not None:
+            state['stop'] = True
             sys.exit(f'desk-run: no "{text}" in {limit} s (exit {p.poll()})')
         time.sleep(0.2)
 def ab(v, n): return min(0x7fff, (v * 0x8000 + 0x4000) // n)
 def pen(x, y, down=None):
+    state['pen'] = (x, y)
+    if down is not None: state['down'] = down
     ev = [{'type': 'abs', 'data': {'axis': 'x', 'value': ab(x, 320)}},
           {'type': 'abs', 'data': {'axis': 'y', 'value': ab(y, 320)}}]
     if down is not None: ev.append({'type': 'btn', 'data': {'button': 'left', 'down': down}})
@@ -98,6 +133,7 @@ for step in a.steps:
     elif kind == 'key':
         qmp('send-key', {'keys': [{'type': 'qcode', 'data': keys[arg]}], 'hold-time': 300}); time.sleep(0.8)
     elif kind == 'wait': time.sleep(float(arg))
+    elif kind == 'say': state['say'] = arg
     elif kind == 'send': ser.setblocking(True); ser.sendall(arg.encode() + b'\r'); ser.setblocking(False)
     elif kind == 'until': until(arg, a.wait)
     elif kind == 'shot':
@@ -110,4 +146,6 @@ for step in a.steps:
         print(f'desk-run: {out}/{arg}.png')
     pump()
 pump()
+state['stop'] = True
+if rec: rec.join()
 p.kill()
