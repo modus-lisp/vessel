@@ -760,8 +760,9 @@ static jclass global_class(JNIEnv *env, const char *n) { return find_class(env, 
 
 // ---- org.modus_lisp.Picker (picker-dex.py): an activity that asks another for a result, for the image ----------------
 // The image starts it with an intent whose extras are "modus.intent" (the intent to ask with) and "modus.id" (the
-// listener whose onActivityResult(request, result, data) the answer becomes).  Nothing shows of it: it asks at once,
-// and finishes when the answer is in.
+// listener whose onActivityResult(request, result, data, picker) the answer becomes).  Nothing shows of it: it asks
+// at once, and the image finishes it once it has used the answer -- a document's read grant is this activity's, and
+// goes when it does.
 static void JNICALL picker_on_create(JNIEnv *env, jobject self, jobject saved) {
     jclass act = find_class(env, "android/app/Activity");
     (*env)->CallNonvirtualVoidMethod(env, self, act,
@@ -791,12 +792,12 @@ static void JNICALL picker_on_result(JNIEnv *env, jobject self, jint request, ji
         struct buf b = {0};
         put_i64(&b, id);
         put_string(env, &b, (*env)->NewStringUTF(env, "onActivityResult"));
-        put_i64(&b, 3);
+        put_i64(&b, 4);
         put_i64(&b, request); put_i64(&b, result);
         if (data) { put_u8(&b, 'H'); put_u32(&b, new_handle(env, data)); } else put_u8(&b, 'N');
+        put_u8(&b, 'H'); put_u32(&b, new_handle(env, self));
         queue_callback(&b);
-    }
-    (*env)->CallVoidMethod(env, self, (*env)->GetMethodID(env, act, "finish", "()V"));
+    } else (*env)->CallVoidMethod(env, self, (*env)->GetMethodID(env, act, "finish", "()V"));
 }
 
 // On the main thread, in onCreate: the handle table, the handler class, the method ids.

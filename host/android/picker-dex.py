@@ -11,7 +11,7 @@
 # android.app.NativeActivity, whose onActivityResult is Java's.  So the image starts this one (an intent whose
 # extra "modus.intent" is the intent to ask with, and "modus.id" the listener the answer goes to), and the
 # launcher's C (modus-launcher.c, which registers both natives) asks, then hands the answer back as that listener's
-# onActivityResult(request, result, data) and finishes.  The constructor is the only code: Activity's, called.
+# onActivityResult(request, result, data, picker); the image finishes the picker when it is done with the answer.  The constructor is the only code: Activity's, called.
 # Written here, not compiled from Java, so building the app needs no JDK (as handler-dex.py).
 import hashlib, struct, sys, zlib
 

@@ -1115,7 +1115,9 @@
     (setf id (listener-id (lambda (method args)
                             (when (string= method "onActivityResult")
                               (remhash id *listeners*)
-                              (funcall fn (second args) (third args))))))
+                              ;; the picker stays until FN is done: what it was granted (a document's read) goes with it
+                              (unwind-protect (funcall fn (second args) (third args))
+                                (when (fourth args) (jcall (fourth args) "finish" "()V")))))))
     (jfree (jcall pk "setClassName" "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"
                   pkg "org.modus_lisp.Picker")
            (jcall pk "putExtra" "(Ljava/lang/String;Landroid/os/Parcelable;)Landroid/content/Intent;" "modus.intent" intent)
