@@ -401,6 +401,62 @@
           (check "notify: one for later, later" (and (null early) late) (list early late))
           (when late (jfree late)))))))
 
+;; the GPU: OpenGL ES through the launcher -- the storybook's triangle drawn into a view (its pixels read back from
+;; the TextureView), and a compute kernel's answer read back
+(checking "gpu"
+  (check "gpu: GLSL" (eq (kiln-gpu:gpu-language) :glsl) (kiln-gpu:gpu-language))
+  (let* ((view (kiln-gpu:gpu-view 24 200 200 200))
+         (shader (kiln-gpu:gpu-shader kiln-storybook::*spin-shader-glsl*))
+         (pipeline (and shader (kiln-gpu:gpu-pipeline shader "spin_vertex" "spin_fragment")))
+         (vertices (kiln-gpu:gpu-buffer (kiln-gpu:floats 0.0 0.8 1.0 0.3 0.3 -0.7 -0.5 0.3 1.0 0.3 0.7 -0.5 0.3 0.4 1.0)))
+         (time (kiln-gpu:gpu-buffer (kiln-gpu:floats 0.0)))
+         (drawn 0))
+    (check "gpu: a pipeline" pipeline)
+    (wait-while 5 (lambda () (zerop (kiln-gpu:gpu-view-size view))))
+    (check "gpu: the view's size" (plusp (kiln-gpu:gpu-view-size view)) (multiple-value-list (kiln-gpu:gpu-view-size view)))
+    (when pipeline
+      (wait-while 3 (lambda ()
+                      (when (kiln-gpu:with-gpu-pass (pass view :clear #x102030)
+                              (kiln-gpu:gpu-use pass pipeline)
+                              (kiln-gpu:gpu-bind pass vertices 0)
+                              (kiln-gpu:gpu-bind pass time 1)
+                              (kiln-gpu:gpu-draw pass 3))
+                        (incf drawn))
+                      (< drawn 10))))
+    (check "gpu: ten frames" (>= drawn 10) drawn)
+    (let* ((tv (vessel-android::ctl-view (gethash view vessel-android::*ctls*)))
+           (bm (jcall tv "getBitmap" "()Landroid/graphics/Bitmap;")))
+      (if (null bm)
+          (check "gpu: its pixels" nil "no bitmap")
+          (let ((w (jcall bm "getWidth" "()I")) (h (jcall bm "getHeight" "()I")))
+            (flet ((px (fx fy) (logand #xFFFFFF (jcall bm "getPixel" "(II)I" (floor (* fx w)) (floor (* fy h))))))
+              (check "gpu: the clear colour at a corner" (= (px 0.02 0.02) #x102030) (format nil "~6,'0X" (px 0.02 0.02)))
+              (check "gpu: the triangle in the middle" (/= (px 0.5 0.5) #x102030) (format nil "~6,'0X" (px 0.5 0.5))))
+            (jfree bm))))
+    (kiln-swift:ui-remove view))
+  (let* ((src "layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Data { float d[]; };
+layout(std430, binding = 1) readonly buffer K { float k; };
+#ifdef COMPUTE
+void twice() { uint i = gl_GlobalInvocationID.x; d[i] = d[i] * 2.0 + k; }
+#endif
+")
+         (shader (kiln-gpu:gpu-shader src))
+         (kernel (and shader (kiln-gpu:gpu-compute shader "twice")))
+         (in (make-array 128 :element-type 'single-float))
+         (out (make-array 128 :element-type 'single-float :initial-element 0.0)))
+    (dotimes (i 128) (setf (aref in i) (float i 1.0)))
+    (check "gpu: a kernel" kernel)
+    (when kernel
+      (let ((data (kiln-gpu:gpu-storage in)))
+        (kiln-gpu:with-gpu-compute (pass)
+          (kiln-gpu:gpu-use pass kernel)
+          (kiln-gpu:gpu-bind pass data 0)
+          (kiln-gpu:gpu-constants pass (kiln-gpu:floats 0.5) 1)
+          (kiln-gpu:gpu-dispatch pass 2))
+        (kiln-gpu:gpu-read data out)
+        (check "gpu: the kernel's answer" (and (= (aref out 0) 0.5) (= (aref out 127) 254.5)) (list (aref out 0) (aref out 1) (aref out 127)))))))
+
 ;; the camera: CAMERA asked for as the microphone is; then frames from the emulator's camera, a preview, a photo and
 ;; a short recording, each a file that is there
 (when (or (vessel-android::permitted-p vessel-android::+camera+) (cl-user::asset-text "storybook-test-pick"))

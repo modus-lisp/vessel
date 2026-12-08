@@ -670,17 +670,6 @@
 
 (defswift "files_documents" (buf cap) (answer-text (app-documents) buf cap))
 
-;;; ---- the app's own folder (files_documents) -------------------------------------------------------------------------
-;;; The phone's Documents is the app's private files directory: where a photo or a recording is kept.
-
-(defun app-documents ()
-  (let* ((dir (jcall +activity+ "getFilesDir" "()Ljava/io/File;"))
-         (path (jcall dir "getAbsolutePath" "()Ljava/lang/String;")))
-    (jfree dir)
-    path))
-
-(defswift "files_documents" (buf cap) (answer-text (app-documents) buf cap))
-
 ;;; ---- the GPU (gpu.lisp's gpu_* calls) ----------------------------------------------------------------------------------
 ;;; The launcher's OpenGL ES 3.1 (1017): a view is a TextureView whose Surface the launcher draws into; shaders are GLSL
 ;;; ES (gpu-language :glsl; the launcher's comment says how a module is written).  Every object is named by its handle

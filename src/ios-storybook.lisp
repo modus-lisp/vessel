@@ -1068,12 +1068,33 @@ float4 spin_fragment(V i) : SV_Target { return i.colour; }
 "
   "*SPIN-SHADER* in HLSL, for a GPU-LANGUAGE of :HLSL (Windows).")
 
+(defparameter *spin-shader-glsl* "
+// *SPIN-SHADER*, for OpenGL ES 3.1 (Android): the buffers are storage blocks at their indices
+layout(std430, binding = 0) readonly buffer Vertices { float v[]; };
+layout(std430, binding = 1) readonly buffer Time { float t; };
+VARYING vec4 colour;
+#ifdef VERTEX
+void spin_vertex() {
+  int i = gl_VertexID * 5;
+  float c = cos(t), s = sin(t), x = v[i], y = v[i + 1];
+  gl_Position = vec4(x * c - y * s, x * s + y * c, 0.0, 1.0);
+  colour = vec4(v[i + 2], v[i + 3], v[i + 4], 1.0);
+}
+#endif
+#ifdef FRAGMENT
+layout(location = 0) out vec4 frag;
+void spin_fragment() { frag = colour; }
+#endif
+"
+  "*SPIN-SHADER* in GLSL ES, for a GPU-LANGUAGE of :GLSL (Android).")
+
 (defun %story-gpu ()
   "A triangle the GPU draws and turns, every frame: a pipeline built once, a uniform written each frame, a render
    pass recorded and submitted (gpu.lisp).  The readout says when it has drawn ten frames."
   (let* ((view (kiln-gpu:gpu-view 24 200 350 350))
          (readout (kiln-swift:ui-label "gpu: starting" 24 570 350 30))
-         (shader (kiln-gpu:gpu-shader (if (eq (kiln-gpu:gpu-language) :hlsl) *spin-shader-hlsl* *spin-shader*)))
+         (shader (kiln-gpu:gpu-shader (case (kiln-gpu:gpu-language)
+                                         (:hlsl *spin-shader-hlsl*) (:glsl *spin-shader-glsl*) (t *spin-shader*))))
          (pipeline (and shader (kiln-gpu:gpu-pipeline shader "spin_vertex" "spin_fragment")))
          (vertices (kiln-gpu:gpu-buffer (kiln-gpu:floats  0.0  0.8   1.0 0.3 0.3
                                                           -0.7 -0.5   0.3 1.0 0.3

@@ -48,6 +48,8 @@
 //                                its path's c bytes following the record: reply 0 when it is being taken; 6 the photo:
 //                                reply 0 taking, 1 written, -1 failed; 7 record from the Surface that is handle b (a
 //                                MediaRecorder's; 0: stop), reply 0 once the camera feeds it
+//   1017 GPU sub n               the GPU (OpenGL ES 3.1): N bytes follow, SUB's u32 arguments then its data (see
+//                                gpu_request); the reply 0, a value, or < 0; a buffer read is followed by its bytes
 //   1030 JNI nbytes              Java by name, on the main thread: the request follows,
 //                                a u64 length and the reply come back (the JNI bridge, below);
 //                                1004's type 5 says a listener was called (its request q)
@@ -63,6 +65,8 @@
 // The child's stdout and stderr go to logcat (tag "modus").
 
 #define _GNU_SOURCE
+#include <EGL/egl.h>
+#include <GLES3/gl31.h>
 #include <aaudio/AAudio.h>
 #include <android/native_window_jni.h>
 #include <camera/NdkCameraCaptureSession.h>
@@ -1485,6 +1489,301 @@ static int camera_request(uint32_t op, uint32_t b, uint32_t c) {
     return write_full(sock, &reply, 8);
 }
 
+// ---- THE GPU (1017) ------------------------------------------------------------------------------------------------
+// gpu.lisp's calls on OpenGL ES 3.1, all on this (the serve) thread, which holds the one context.  A view is a
+// TextureView's Surface with an EGL window surface (a pbuffer stands in while no view is current).  Objects are
+// named by the image's handles.  A shader module is GLSL ES text compiled once per stage of a pipeline: VERTEX,
+// FRAGMENT or COMPUTE defined, VARYING `out` in the vertex stage and `in` in the fragment's, and the stage's function
+// named main -- the vertex function through a main of ours that moves depth from Metal's 0..1 to GL's -1..1.  A buffer
+// is a shader storage buffer, bound at its index (vertex pulling, as Metal's and Direct3D's shaders do), constants a
+// small one at theirs, a texture unit INDEX's sampler; faces are counter-clockwise in front, as Metal's.
+enum { G_SHADER = 1, G_PROGRAM, G_BUFFER, G_TEXTURE, G_VIEW };
+struct gobj { uint32_t id; int kind; GLuint name; GLsizeiptr size; char *text; ANativeWindow *win; EGLSurface surf; };
+#define NGOBJ 1024
+static struct gobj gobjs[NGOBJ];
+static EGLDisplay g_dpy = EGL_NO_DISPLAY;
+static EGLConfig g_cfg;
+static EGLContext g_ctx = EGL_NO_CONTEXT;
+static EGLSurface g_pbuf = EGL_NO_SURFACE;
+static GLuint g_consts[64]; static int g_nconsts;     // this pass's constants buffers
+static GLuint g_vao;
+static int g_depth_mode = 1;
+
+static struct gobj *gobj(uint32_t id, int kind) {
+    for (int i = 0; i < NGOBJ; i++) if (gobjs[i].id == id && gobjs[i].kind == kind) return &gobjs[i];
+    return NULL;
+}
+static struct gobj *gobj_new(uint32_t id, int kind) {
+    struct gobj *o = gobj(id, kind);
+    if (o) return o;
+    for (int i = 0; i < NGOBJ; i++) if (!gobjs[i].id) { memset(&gobjs[i], 0, sizeof gobjs[i]); gobjs[i].id = id; gobjs[i].kind = kind; return &gobjs[i]; }
+    LOGE("gpu: too many objects"); return NULL;
+}
+
+static int gpu_init(void) {
+    if (g_ctx != EGL_NO_CONTEXT) return 0;
+    g_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (!eglInitialize(g_dpy, NULL, NULL)) { LOGE("gpu: no EGL display"); return -1; }
+    const EGLint ca[] = { EGL_RENDERABLE_TYPE, 0x40 /* EGL_OPENGL_ES3_BIT */, EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+                          EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_NONE };
+    EGLint n = 0;
+    if (!eglChooseConfig(g_dpy, ca, &g_cfg, 1, &n) || n < 1) { LOGE("gpu: no EGL config"); return -1; }
+    const EGLint xa[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    g_ctx = eglCreateContext(g_dpy, g_cfg, EGL_NO_CONTEXT, xa);
+    if (g_ctx == EGL_NO_CONTEXT) { LOGE("gpu: no GLES 3 context (%x)", eglGetError()); return -1; }
+    const EGLint pa[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+    g_pbuf = eglCreatePbufferSurface(g_dpy, g_cfg, pa);
+    eglMakeCurrent(g_dpy, g_pbuf, g_pbuf, g_ctx);
+    GLint vs = 0, fs = 0;
+    glGetIntegerv(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &vs);
+    glGetIntegerv(GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS, &fs);
+    LOGI("gpu: %s, %s; storage blocks: vertex %d, fragment %d", glGetString(GL_RENDERER), glGetString(GL_VERSION), vs, fs);
+    glGenVertexArrays(1, &g_vao);
+    return 0;
+}
+
+static GLuint gpu_compile(GLenum stage, const char *text, const char *fn, const char *len_name) {
+    (void)len_name;
+    const char *def = stage == GL_VERTEX_SHADER ? "#define VERTEX 1\n#define VARYING out\n"
+                    : stage == GL_FRAGMENT_SHADER ? "#define FRAGMENT 1\n#define VARYING in\n" : "#define COMPUTE 1\n";
+    char head[512];
+    snprintf(head, sizeof head, "#version 310 es\nprecision highp float;\nprecision highp int;\n%s#define %s %s\n#line 1\n",
+             def, fn, stage == GL_VERTEX_SHADER ? "vessel_vertex" : "main");
+    const char *tail = stage == GL_VERTEX_SHADER
+        ? "\nvoid main() { vessel_vertex(); gl_Position.z = 2.0 * gl_Position.z - gl_Position.w; }\n" : "\n";
+    const char *parts[3] = { head, text, tail };
+    GLuint sh = glCreateShader(stage);
+    glShaderSource(sh, 3, parts, NULL);
+    glCompileShader(sh);
+    GLint ok = 0; glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048] = {0}; glGetShaderInfoLog(sh, sizeof log - 1, NULL, log);
+        LOGE("gpu: %s (%s): %s", fn, stage == GL_VERTEX_SHADER ? "vertex" : stage == GL_FRAGMENT_SHADER ? "fragment" : "compute", log);
+        glDeleteShader(sh); return 0;
+    }
+    return sh;
+}
+
+static GLuint gpu_link(GLuint a, GLuint b) {
+    GLuint p = glCreateProgram();
+    glAttachShader(p, a); if (b) glAttachShader(p, b);
+    glLinkProgram(p);
+    glDeleteShader(a); if (b) glDeleteShader(b);
+    GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) { char log[2048] = {0}; glGetProgramInfoLog(p, sizeof log - 1, NULL, log); LOGE("gpu: link: %s", log); glDeleteProgram(p); return 0; }
+    return p;
+}
+
+static void gpu_view_surface(struct gobj *v, uint32_t surface) {
+    if (v->surf != EGL_NO_SURFACE) {
+        eglMakeCurrent(g_dpy, g_pbuf, g_pbuf, g_ctx);
+        eglDestroySurface(g_dpy, v->surf); v->surf = EGL_NO_SURFACE;
+    }
+    if (v->win) { ANativeWindow_release(v->win); v->win = NULL; }
+    if (surface && (v->win = window_of_handle(surface))) {
+        v->surf = eglCreateWindowSurface(g_dpy, g_cfg, v->win, NULL);
+        if (v->surf == EGL_NO_SURFACE) LOGE("gpu: no window surface (%x)", eglGetError());
+    }
+}
+
+static void gpu_depth(int mode) {
+    g_depth_mode = mode;
+    if (mode == 0) glDisable(GL_DEPTH_TEST); else { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); }
+    glDepthMask(mode == 1);
+}
+static GLenum gpu_prim(uint32_t p) { return p == 1 ? GL_TRIANGLE_STRIP : p == 2 ? GL_LINES : p == 3 ? GL_POINTS : GL_TRIANGLES; }
+
+// One 1017 request: SUB, and its N bytes (arguments, then data); nonzero when the socket failed.
+static int gpu_request(uint32_t sub, uint32_t n) {
+    uint8_t *in = n ? malloc(n) : NULL;
+    if (n && (!in || read_full(sock, in, n))) { free(in); return 1; }
+    const uint32_t *a = (const uint32_t *)in;
+    int64_t reply = 0;
+    #define ARGS(k) if (n < 4 * (k)) { reply = -22; break; }
+    #define DATA(k) (in + 4 * (k)), (n - 4 * (k))
+    if (sub != 0 && gpu_init()) { free(in); reply = -1; return write_full(sock, &reply, 8); }
+    switch (sub) {
+    case 0: reply = 4; break;                                        // the language: GLSL ES
+    case 1: {                                                        // view id, surface handle (0: none)
+        ARGS(2);
+        struct gobj *v = gobj_new(a[0], G_VIEW);
+        if (v) gpu_view_surface(v, a[1]);
+        break;
+    }
+    case 2: {                                                        // view id: its size, w * 65536 + h
+        ARGS(1);
+        struct gobj *v = gobj(a[0], G_VIEW);
+        EGLint w = 0, h = 0;
+        if (v && v->surf != EGL_NO_SURFACE) { eglQuerySurface(g_dpy, v->surf, EGL_WIDTH, &w); eglQuerySurface(g_dpy, v->surf, EGL_HEIGHT, &h); }
+        reply = (int64_t)w * 65536 + h;
+        break;
+    }
+    case 3: {                                                        // shader id, its text
+        ARGS(1);
+        struct gobj *o = gobj_new(a[0], G_SHADER);
+        if (o) { free(o->text); o->text = malloc(n - 4 + 1); memcpy(o->text, in + 4, n - 4); o->text[n - 4] = 0; }
+        break;
+    }
+    case 4: case 5: {                                                // pipeline id, shader, len1[, len2], names
+        ARGS(sub == 4 ? 4 : 3);
+        struct gobj *sh = gobj(a[1], G_SHADER), *o = gobj_new(a[0], G_PROGRAM);
+        char f1[128] = {0}, f2[128] = {0};
+        const char *names = (const char *)(in + 4 * (sub == 4 ? 4 : 3));
+        uint32_t l1 = a[2] < 127 ? a[2] : 127, l2 = sub == 4 ? (a[3] < 127 ? a[3] : 127) : 0;
+        memcpy(f1, names, l1); if (sub == 4) memcpy(f2, names + a[2], l2);
+        reply = -1;
+        if (sh && o) {
+            GLuint p = 0;
+            if (sub == 4) {
+                GLuint v = gpu_compile(GL_VERTEX_SHADER, sh->text, f1, NULL);
+                GLuint f = v ? gpu_compile(GL_FRAGMENT_SHADER, sh->text, f2, NULL) : 0;
+                if (v && f) p = gpu_link(v, f); else if (v) glDeleteShader(v);
+            } else {
+                GLuint c = gpu_compile(GL_COMPUTE_SHADER, sh->text, f1, NULL);
+                if (c) p = gpu_link(c, 0);
+            }
+            if (p) { if (o->name) glDeleteProgram(o->name); o->name = p; reply = 0; }
+        }
+        break;
+    }
+    case 6: {                                                        // buffer id, size, [data]
+        ARGS(2);
+        struct gobj *o = gobj_new(a[0], G_BUFFER);
+        if (!o) { reply = -1; break; }
+        if (!o->name) glGenBuffers(1, &o->name);
+        o->size = a[1] < 16 ? 16 : a[1];
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, o->name);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, o->size, NULL, GL_DYNAMIC_DRAW);
+        if (n > 8) glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)(n - 8) < o->size ? (GLsizeiptr)(n - 8) : o->size, in + 8);
+        break;
+    }
+    case 7: {                                                        // buffer id, offset, data
+        ARGS(2);
+        struct gobj *o = gobj(a[0], G_BUFFER);
+        if (!o || a[1] + (n - 8) > (uint64_t)o->size) { reply = -1; break; }
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, o->name);
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, a[1], n - 8, in + 8);
+        break;
+    }
+    case 8: {                                                        // buffer id, offset, count: the count, then the bytes
+        ARGS(3);
+        struct gobj *o = gobj(a[0], G_BUFFER);
+        uint64_t k = o && a[1] + (uint64_t)a[2] <= (uint64_t)o->size ? a[2] : 0;
+        void *m = NULL;
+        if (k) {
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, o->name);
+            m = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, a[1], k, GL_MAP_READ_BIT);
+            if (!m) k = 0;
+        }
+        int bad = write_full(sock, &k, 8) || (k && write_full(sock, m, k));
+        if (m) glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        free(in);
+        return bad;
+    }
+    case 9: {                                                        // buffer id: freed
+        ARGS(1);
+        struct gobj *o = gobj(a[0], G_BUFFER);
+        if (o) { glDeleteBuffers(1, &o->name); o->id = 0; }
+        break;
+    }
+    case 10: {                                                       // texture id, w, h, RGBA rows
+        ARGS(3);
+        struct gobj *o = gobj_new(a[0], G_TEXTURE);
+        if (!o || n - 12 < (uint64_t)a[1] * a[2] * 4) { reply = -1; break; }
+        if (!o->name) glGenTextures(1, &o->name);
+        glBindTexture(GL_TEXTURE_2D, o->name);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, a[1], a[2], 0, GL_RGBA, GL_UNSIGNED_BYTE, in + 12);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        break;
+    }
+    case 11: {                                                       // view id, clear RGB: the pass begins
+        ARGS(2);
+        struct gobj *v = gobj(a[0], G_VIEW);
+        if (!v || v->surf == EGL_NO_SURFACE || !eglMakeCurrent(g_dpy, v->surf, v->surf, g_ctx)) { reply = -1; break; }
+        EGLint w = 0, h = 0;
+        eglQuerySurface(g_dpy, v->surf, EGL_WIDTH, &w); eglQuerySurface(g_dpy, v->surf, EGL_HEIGHT, &h);
+        glViewport(0, 0, w, h);
+        glBindVertexArray(g_vao);
+        glDisable(GL_CULL_FACE); glFrontFace(GL_CCW);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        gpu_depth(1);
+        glClearColor(((a[1] >> 16) & 255) / 255.0f, ((a[1] >> 8) & 255) / 255.0f, (a[1] & 255) / 255.0f, 1.0f);
+        glClearDepthf(1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        g_nconsts = 0;
+        break;
+    }
+    case 12: {                                                       // view id: the pass ends, shown
+        ARGS(1);
+        struct gobj *v = gobj(a[0], G_VIEW);
+        if (v && v->surf != EGL_NO_SURFACE) { if (!eglSwapBuffers(g_dpy, v->surf)) reply = -1; }
+        else reply = -1;
+        eglMakeCurrent(g_dpy, g_pbuf, g_pbuf, g_ctx);
+        break;
+    }
+    case 13: {                                                       // pipeline id
+        ARGS(1);
+        struct gobj *o = gobj(a[0], G_PROGRAM);
+        glUseProgram(o ? o->name : 0);
+        break;
+    }
+    case 14: {                                                       // buffer id, index
+        ARGS(2);
+        struct gobj *o = gobj(a[0], G_BUFFER);
+        if (o) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, a[1], o->name);
+        break;
+    }
+    case 15: {                                                       // index, constants
+        ARGS(1);
+        if (g_nconsts == 64) { reply = -1; break; }
+        GLuint *b = &g_consts[g_nconsts++];
+        if (!*b) glGenBuffers(1, b);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, *b);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, n - 4 < 16 ? 16 : n - 4, NULL, GL_STREAM_DRAW);
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, n - 4, in + 4);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, a[0], *b);
+        break;
+    }
+    case 16: ARGS(3); glDrawArrays(gpu_prim(a[0]), a[1], a[2]); break;            // primitive, start, count
+    case 17: {                                                       // primitive, indices id, count, first
+        ARGS(4);
+        struct gobj *o = gobj(a[1], G_BUFFER);
+        if (!o) { reply = -1; break; }
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, o->name);
+        glDrawElements(gpu_prim(a[0]), a[2], GL_UNSIGNED_SHORT, (const void *)(uintptr_t)(2 * a[3]));
+        break;
+    }
+    case 18: ARGS(1); gpu_depth(a[0]); break;
+    case 19: ARGS(1);
+        if (a[0] == 0) glDisable(GL_CULL_FACE); else { glEnable(GL_CULL_FACE); glCullFace(a[0] == 1 ? GL_BACK : GL_FRONT); }
+        break;
+    case 20: {                                                       // texture id, index
+        ARGS(2);
+        struct gobj *o = gobj(a[0], G_TEXTURE);
+        glActiveTexture(GL_TEXTURE0 + a[1]);
+        glBindTexture(GL_TEXTURE_2D, o ? o->name : 0);
+        glActiveTexture(GL_TEXTURE0);
+        break;
+    }
+    case 21: eglMakeCurrent(g_dpy, g_pbuf, g_pbuf, g_ctx); g_nconsts = 0; break;     // a compute pass begins
+    case 22: ARGS(3); glDispatchCompute(a[0], a[1], a[2]); glMemoryBarrier(GL_ALL_BARRIER_BITS); break;
+    case 23: glFlush(); break;                                       // it ends
+    default: reply = -38;
+    }
+    #undef ARGS
+    #undef DATA
+    GLenum e = glGetError();
+    if (e != GL_NO_ERROR) { LOGE("gpu: request %u: GL error %x", sub, e); if (!reply) reply = -(int64_t)e; }
+    free(in);
+    return write_full(sock, &reply, 8);
+}
+
 // The child's requests, in order, until it closes its end.
 static void *serve(void *arg) {
     (void)arg;
@@ -1586,6 +1885,9 @@ static void *serve(void *arg) {
         }
         case 1016:
             if (camera_request(rec[1], rec[2], rec[3])) goto done;
+            break;
+        case 1017:
+            if (gpu_request(rec[1], rec[2])) goto done;
             break;
         case 1030:
             if (jni_request(rec[1])) goto done;

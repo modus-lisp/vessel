@@ -4,8 +4,16 @@
 ;;;;
 ;;;; One API, a backend per platform, under the same call names: Metal on the phone and the Mac (called from here,
 ;;;; darwin-c.lisp), WebGPU in a browser (the web build's bridge, answered in
-;;;; JavaScript), Direct3D 11 on Windows (win-host.lisp).  Shaders are the one place they differ: Metal Shading
-;;;; Language, WGSL, HLSL -- (gpu-language) says which this platform takes.
+;;;; JavaScript), Direct3D 11 on Windows (win-host.lisp), OpenGL ES 3.1 on Android (the launcher's C,
+;;;; android-services.lisp).  Shaders are the one place they differ: Metal Shading Language, WGSL, HLSL, GLSL ES --
+;;;; (gpu-language) says which this platform takes.
+;;;;
+;;;; GLSL ES: one module holds every stage, compiled once per stage with VERTEX, FRAGMENT or COMPUTE defined (#ifdef
+;;;; them), VARYING meaning `out' in the vertex stage and `in' in the fragment's, and the stage's function made its
+;;;; main (#version, precision and main are the host's).  A buffer at INDEX is a storage block at binding INDEX
+;;;; (`layout(std430, binding = 0) readonly buffer V { float v[]; };'), constants too; a texture at INDEX is
+;;;; `layout(binding = INDEX) uniform sampler2D'.  gl_VertexID counts from the draw's first vertex, as Metal's
+;;;; vertex_id; depth is 0 near to 1 far, as Metal's (the host maps it).
 ;;;;
 ;;;;   (gpu-view x y w h)                       a view the GPU draws; a UI handle (UI-REMOVE removes it)
 ;;;;   (gpu-shader "msl source")                a shader module
@@ -29,7 +37,8 @@
 ;;;;   (gpu-draw-indexed pass indices count)
 ;;;;
 ;;;; COMPUTE, as WebGPU's compute passes: a shader's kernel run over a grid of thread groups, reading and writing
-;;;; storage buffers, then read back.  (Direct3D 11 so far: HLSL's [numthreads] kernels, a storage buffer a
+;;;; storage buffers, then read back.  (Direct3D 11 and OpenGL ES so far -- Android's: GLSL compute shaders, buffers and
+;;;; constants storage blocks at their indices.  Direct3D: HLSL's [numthreads] kernels, a storage buffer a
 ;;;; RWByteAddressBuffer at register(uN), a GPU-BUFFER a ByteAddressBuffer at register(tN), constants register(bN).)
 ;;;;   (gpu-compute shader "kernel")            a compute pipeline
 ;;;;   (gpu-storage data)                       a buffer kernels read and write: DATA a vector, a size, or
@@ -487,8 +496,9 @@
     v))
 
 (defun gpu-language ()
-  "The shading language this platform's GPU takes: :MSL (Metal), :HLSL (Direct3D) or :WGSL (WebGPU)."
-  (if (%darwin-p) :msl (case (ignore-errors (%call "gpu_language")) (1 :hlsl) (2 :wgsl) (t :msl))))
+  "The shading language this platform's GPU takes: :MSL (Metal), :HLSL (Direct3D), :WGSL (WebGPU) or :GLSL (OpenGL
+   ES 3.1, Android)."
+  (if (%darwin-p) :msl (case (ignore-errors (%call "gpu_language")) (1 :hlsl) (2 :wgsl) (4 :glsl) (t :msl))))
 
 (defun gpu-view (x y w h)
   (if (%darwin-p) (%d-view x y w h) (%call "gpu_view_new" x y w h)))
