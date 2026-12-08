@@ -39,7 +39,8 @@
 // WHAT RUNS.  An asset modus.args (one argument per line; "@NAME" is NAME in
 // the app's data dir), else the script embedded at build time (MODUS_SCRIPT).
 // Every other asset is extracted into the data dir on the first start of each
-// build (asset build.id), so a --core snapshot and a media folder are files.
+// build (asset build.id), so a --core snapshot and a media folder are files; an
+// asset the build before had and this one does not is removed.
 // The child's stdout and stderr go to logcat (tag "modus").
 
 #define _GNU_SOURCE
@@ -918,7 +919,8 @@ static void mkdirs_for(char *path) {
     }
 }
 
-// Copy every asset named in files.list into DATA, once per build (build.id).
+// Copy every asset named in files.list into DATA, once per build (build.id), and remove what the build before
+// extracted that this one does not ship.
 static void extract_assets(AAssetManager *am, const char *data) {
     char *id = asset_text(am, "build.id"), *list = asset_text(am, "files.list");
     if (!id || !list) { free(id); free(list); return; }
@@ -927,6 +929,22 @@ static void extract_assets(AAssetManager *am, const char *data) {
     FILE *f = fopen(stamp, "rb");
     if (f) { old = calloc(1, 256); fread(old, 1, 255, f); fclose(f); }
     if (old && strcmp(old, id) == 0) { free(old); free(id); free(list); return; }
+    // what the build before this one extracted and this one does not ship goes (an asset dropped in an update)
+    char known[600];
+    snprintf(known, sizeof known, "%s/.files.list", data);
+    if ((f = fopen(known, "rb"))) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\n")] = 0;
+            if (!*line || strstr(line, "..")) continue;
+            int kept = 0; size_t n = strlen(line);
+            for (const char *p = list; (p = strstr(p, line)); p += n)
+                if ((p == list || p[-1] == '\n') && (p[n] == '\n' || p[n] == 0)) { kept = 1; break; }
+            if (!kept) { char dst[800]; snprintf(dst, sizeof dst, "%s/%s", data, line); unlink(dst); }
+        }
+        fclose(f);
+    }
+    if ((f = fopen(known, "wb"))) { fputs(list, f); fclose(f); }
     for (char *name = strtok(list, "\n"); name; name = strtok(NULL, "\n")) {
         AAsset *a = AAssetManager_open(am, name, AASSET_MODE_STREAMING);
         if (!a) { LOGE("asset %s missing", name); continue; }
