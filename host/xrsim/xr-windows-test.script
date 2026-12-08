@@ -1,0 +1,10 @@
+# xr-windows-test.script: what the headset does while src/xr-windows-test.lisp runs (frames count from 0)
+0  /user/head 0 1.6 0 0
+20 /user/hand/right/input/trigger/value 1
+30 /user/hand/right/input/trigger/value 0
+40 /user/hand/left/input/thumbstick 0 1
+45 /user/hand/right/input/a/click 1
+50 /user/hand/left/input/thumbstick 0 0
+50 /user/hand/right/input/a/click 0
+60 /user/head 0 1.6 0 40
+90 exit

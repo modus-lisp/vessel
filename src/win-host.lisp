@@ -1344,13 +1344,16 @@
 (defvar *stat-early* 0 "Frames this second that came less than 10 ms after the one before: two in one refresh.")
 (defvar *stat-pump* 0 "The longest run of the window's messages this second.")
 
+(defvar *xr-pacing* nil "A headset's session is running (win-xr.lisp): its xrWaitFrame paces the frames, not the display.")
+
 (defun wait-frame (ms)
   "Until the next composition (the display's refresh): 0.  Minimized, there is none; MS milliseconds then."
   (let ((now (get-internal-real-time)))
     (when *stat-last-tick* (setf *stat-longest* (max *stat-longest* (- now *stat-last-tick*))))
     (unless *stats-started* (setf *stats-started* t) (after 1 #'stats-report)))
   (let ((t0 (get-internal-real-time)))
-    (cond ((or *minimized* (/= 0 (logand (c *is-iconic* *hwnd*) #xFFFFFFFF)))
+    (cond (*xr-pacing* nil)
+          ((or *minimized* (/= 0 (logand (c *is-iconic* *hwnd*) #xFFFFFFFF)))
            (gc-safe *sleep* (max 1 ms)))
           ((and *flip* (plusp *frame-wait*))
            ;; the swap chain says when: waited on in 8 ms slices (100 ms at most), the speaker fed between them, so a
@@ -1816,7 +1819,9 @@
 (defstruct view (hwnd 0) (swap 0) (rtv 0) (dsv 0) (depth 0) (w 0) (h 0) (print nil)
   ;; HDR (gpu_view_hdr): the passes draw into SCENE, half floats in extended sRGB; HDR-RESOLVE converts it into the
   ;; back buffer (BACK, its render target), half floats in scRGB
-  (hdr nil) (back 0) (scene 0) (scene-srv 0))
+  (hdr nil) (back 0) (scene 0) (scene-srv 0)
+  ;; an eye of a headset (win-xr.lisp's XEYE): no window; RTV is the image win-xr acquired for this frame
+  (xr nil))
 
 (defvar *main-view* nil "The first view: the app's window's.")
 
@@ -1989,11 +1994,14 @@
   (let ((v (view-of h)))
     (when (and *debug* (not (eq v *main-view*)) (< (mod *frames* 120) 1))
       (format t "~&vessel-windows: a pass on the view in ~D, ~S~%" (view-hwnd v) (multiple-value-list (hwnd-size (view-hwnd v)))))
-    (when (zerop (view-hwnd v)) (return-from pass-begin 0))
-    (multiple-value-bind (w hh) (hwnd-size (view-hwnd v))
-      (when (or (< w 1) (< hh 1) (/= 0 (logand (c *is-iconic* (view-hwnd v)) #xFFFFFFFF)))
-        (return-from pass-begin 0))
-      (unless (and (= w (view-w v)) (= hh (view-h v))) (resize-targets v)))
+    (if (view-xr v)
+        (when (zerop (view-rtv v)) (return-from pass-begin 0))           ; an eye with no image this frame
+        (progn
+          (when (zerop (view-hwnd v)) (return-from pass-begin 0))
+          (multiple-value-bind (w hh) (hwnd-size (view-hwnd v))
+            (when (or (< w 1) (< hh 1) (/= 0 (logand (c *is-iconic* (view-hwnd v)) #xFFFFFFFF)))
+              (return-from pass-begin 0))
+            (unless (and (= w (view-w v)) (= hh (view-h v))) (resize-targets v)))))
     (m *ctx* 33 1 (ptr-cell 4 (view-rtv v)) (view-dsv v))
     (set-rects 0 0 (view-w v) (view-h v))
     (unless (minusp clear)
@@ -2146,8 +2154,9 @@
 
 (defun pass-end (h &optional (present 1))
   (let ((v (view-of h)))
-    ;; NOT THE FRAME'S LAST PASS: what it drew stays in the target for the next; nothing is shown yet
-    (when (eql present 0) (return-from pass-end 0))
+    ;; NOT THE FRAME'S LAST PASS: what it drew stays in the target for the next; nothing is shown yet.  An eye is
+    ;; shown by xr_frame_end, with the other
+    (when (or (eql present 0) (view-xr v)) (return-from pass-end 0))
     (when (eq v *main-view*)
       (incf *frames*) (incf *stat-frames*)
       (let ((now (get-internal-real-time)))
@@ -2191,6 +2200,7 @@
 
 (defun view-size (h)
   (let ((v (view-of h)))
+    (when (view-xr v) (return-from view-size (+ (* (view-w v) 65536) (view-h v))))
     (if (zerop (view-hwnd v))
         0
         (multiple-value-bind (w hh) (hwnd-size (view-hwnd v)) (+ (* w 65536) hh)))))
