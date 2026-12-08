@@ -391,9 +391,9 @@
       (kiln-c:objc-send commands "commit" :void)
       (kiln-c:c-call "objc_autoreleasePoolPop" :void (gpass-pool pass))
       (return-from %d-pass-end 1))
-    ;; A FRAME TO PRINT: copied out of the drawable before it is presented, printed once the GPU has done
-    (when (and (gview-print g) (= (gpass-format pass) +bgra8+))
-      (setf (gview-print g) nil)
+    ;; A FRAME TO PRINT, OR TO SNAPSHOT (VESSEL_SNAPSHOT): copied out of the drawable before it is presented, and
+    ;; printed or written once the GPU has done
+    (when (and (or (gview-print g) (%snapshot-due)) (= (gpass-format pass) +bgra8+))
       (let* ((tex (kiln-c:objc-send (gpass-drawable pass) "texture" :pointer))
              (w (kiln-c:objc-send tex "width" :u64)) (h (kiln-c:objc-send tex "height" :u64))
              (buffer (kiln-c:objc-send (%device) "newBufferWithLength:options:" :pointer (* w h 4) 0))
@@ -404,7 +404,7 @@
                           :void tex 0 0 origin size buffer 0 (* w 4) (* w h 4))
         (kiln-c:objc-send blit "endEncoding" :void)
         (kiln-c:c-free origin) (kiln-c:c-free size)
-        (setf printing (list buffer w h))))
+        (setf printing (list buffer w h (if (gview-print g) :print :snapshot)) (gview-print g) nil)))
     (kiln-c:objc-send commands "presentDrawable:" :void (gpass-drawable pass))
     (kiln-c:objc-send commands "commit" :void)
     (when (plusp (gview-frame g))                        ; the command buffer holds it now
@@ -412,9 +412,61 @@
       (setf (gview-frame g) 0))
     (when printing
       (kiln-c:objc-send commands "waitUntilCompleted" :void)
-      (apply #'%print-frame printing))
+      (destructuring-bind (buffer w h kind) printing
+        (if (eq kind :print) (%print-frame buffer w h) (%snapshot-frame buffer w h))))
     (kiln-c:c-call "objc_autoreleasePoolPop" :void (gpass-pool pass))
     1))
+
+;;; SNAPSHOTS (VESSEL_SNAPSHOT=PATH, as on Windows, win-host.lisp): a view's frame read back from the GPU and written to
+;;; PATH as a PPM -- what was drawn, whether or not anything may capture the screen (a terminal's screencapture is
+;;; black without the Screen Recording permission).  The VESSEL_SNAPSHOT_FRAMEth frame presented (120), and then the
+;;; next one each time PATH.next appears (`touch PATH.next'; it is deleted), looked for every 30 frames.
+;;; VESSEL_SNAPSHOT_STEP keeps every how manyth pixel (1, the whole picture).  On the Simulator, pass the variables
+;;; as SIMCTL_CHILD_VESSEL_SNAPSHOT and so on.  Read when the first frame is drawn, not when this file loads: a
+;;; saved world runs in another process.
+
+(defvar *snapshot* :unread "VESSEL_SNAPSHOT's path, NIL for none; :UNREAD until the first frame")
+(defvar *snapshot-state* (make-array 3 :initial-element 0) "0 frames presented, 1 the frame to snapshot, 2 the step")
+
+(defun %env-integer (name default)
+  (let ((v (ignore-errors (parse-integer (modus-int::%cli-getenv name)))))
+    (if (and v (plusp v)) v default)))
+
+(defun %snapshot-due ()
+  "T when the frame being presented is to be snapshotted (and counts it)."
+  (when (eq *snapshot* :unread)
+    (let ((p (modus-int::%cli-getenv "VESSEL_SNAPSHOT")))
+      (setf *snapshot* (and p (plusp (length p)) p)
+            (svref *snapshot-state* 1) (%env-integer "VESSEL_SNAPSHOT_FRAME" 120)
+            (svref *snapshot-state* 2) (%env-integer "VESSEL_SNAPSHOT_STEP" 1))))
+  (when *snapshot*
+    (let ((n (incf (svref *snapshot-state* 0))))
+      (or (= n (svref *snapshot-state* 1))
+          (and (zerop (mod n 30))
+               (let ((next (probe-file (concatenate 'string *snapshot* ".next"))))
+                 (when next (delete-file next) t)))))))
+
+(defun %snapshot-frame (buffer w h)
+  "The frame in BUFFER (BGRA, W x H) written to *SNAPSHOT* as a PPM, every VESSEL_SNAPSHOT_STEPth pixel."
+  (let* ((step (svref *snapshot-state* 2)) (sw (floor w step)) (sh (floor h step))
+         (header (format nil "P6 ~D ~D 255~C" sw sh #\Newline))
+         (n (length header))
+         (base (kiln-c:objc-send buffer "contents" :pointer))
+         (file (make-array (+ n (* 3 sw sh)) :element-type '(unsigned-byte 8))))
+    (declare (type (simple-array (unsigned-byte 8) (*)) file))
+    (loop for ch across header for i from 0 do (setf (aref file i) (char-code ch)))
+    (dotimes (y sh)
+      (let ((row (+ base (* step y w 4))) (o (+ n (* 3 sw y))))
+        (dotimes (x sw)
+          (let ((px (kiln-c:c-ref-u32 row (* 4 step x))))            ; B G R A, little-endian
+            (setf (aref file o) (ldb (byte 8 16) px) (aref file (+ o 1)) (ldb (byte 8 8) px)
+                  (aref file (+ o 2)) (ldb (byte 8 0) px))
+            (incf o 3)))))
+    ;; one WRITE-SEQUENCE, header and pixels together (as win-host.lisp's, for modus's buffered WRITE-BYTE)
+    (with-open-file (f *snapshot* :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
+      (write-sequence file f))
+    (kiln-c:objc-release buffer)
+    (format t "~&vessel: frame ~D written to ~A (~Dx~D)~%" (svref *snapshot-state* 0) *snapshot* sw sh)))
 
 (defun %print-frame (buffer w h)
   "The frame in BUFFER (BGRA, W x H) to the system's print panel, fitted to the page."
