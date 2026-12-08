@@ -346,6 +346,21 @@
       (when (probe-file path)
         (ear-check "ear: a file" (lambda () (kiln-speech:hear-file path)))))))
 
+;; where the device is: asked as the microphone is, then a fix (the emulator's GPS has one)
+(when (or (vessel-android::permitted-p vessel-android::+coarse-location+) (cl-user::asset-text "storybook-test-pick"))
+  (checking "location"
+    (let ((answer :none))
+      (kiln-location:location-ask (lambda (ok) (setf answer ok)))
+      (when (eq answer :none) (format t "~&== permission up~%") (finish-output))
+      (wait-while 60 (lambda () (eq answer :none)))
+      (check "location: allowed" (and (eq answer t) (eq (kiln-location:location-permission) :allowed))
+             (list answer (kiln-location:location-permission))))
+    (kiln-location:location-start)
+    (wait-while 15 (lambda () (null (kiln-location:location))))
+    (multiple-value-bind (lat lon acc) (kiln-location:location)
+      (check "location: a fix" (and lat (<= -90 lat 90) (<= -180 lon 180) (plusp acc)) (list lat lon acc)))
+    (kiln-location:location-stop)))
+
 ;; the picker needs a finger in another app: storybook-test-pick (an asset) says one will come (the test script's)
 (when (cl-user::asset-text "storybook-test-pick")
   (checking "pick: a file"

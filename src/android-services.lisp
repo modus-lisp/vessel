@@ -96,8 +96,9 @@
 (defun permitted-p (permission)
   (eql 0 (jcall +activity+ "checkSelfPermission" "(Ljava/lang/String;)I" permission)))
 
-(defun with-permission (permission fn)
-  "Call FN with T once PERMISSION is the app's (asking for it, the first time), or NIL when it is refused."
+(defun with-permission (permission fn &optional more)
+  "Call FN with T once PERMISSION is the app's (asking for it, and the permissions MORE with it, the first time), or
+   NIL when it is refused.  (MORE: location's precise permission beside its approximate one, which is enough.)"
   (cond ((permitted-p permission) (funcall fn t))
         ((assoc permission *asking* :test #'string=)
          (push fn (cdr (assoc permission *asking* :test #'string=))))
@@ -111,8 +112,8 @@
                          (when (third args) (jcall (third args) "finish" "()V"))
                          (let ((fns (cdr (assoc permission *asking* :test #'string=))))
                            (setf *asking* (remove permission *asking* :key #'car :test #'string=))
-                           (dolist (f (reverse fns)) (funcall f (eql (second args) 1))))))))
-           (picker-start id "modus.permissions" "[Ljava/lang/String;" (list permission))))))
+                           (dolist (f (reverse fns)) (funcall f (logbitp 0 (second args)))))))))
+           (picker-start id "modus.permissions" "[Ljava/lang/String;" (cons permission more))))))
 
 ;;; ---- the microphone (microphone.lisp's mic_* calls) --------------------------------------------------------------------
 ;;; The launcher's AAudio input (1014): mono s16 at the rate asked for, four seconds kept, the oldest giving way.
@@ -266,6 +267,76 @@
 (defswift "ear_text" (buf cap) (answer-text *ear-text* buf cap))
 (defswift "ear_partial" (buf cap) (answer-text *ear-partial* buf cap))
 (defswift "ear_level" () *ear-level*)
+
+;;; ---- where the device is (location.lisp's location_* calls) -----------------------------------------------------------
+;;; LocationManager's fused provider (else GPS, else the network's), followed while started; its last known fix first.
+;;; Asked as the system asks: approximate location, with precise offered beside it -- approximate is enough.
+
+(defparameter +coarse-location+ "android.permission.ACCESS_COARSE_LOCATION")
+(defparameter +fine-location+ "android.permission.ACCESS_FINE_LOCATION")
+
+(defvar *location-refused* nil "True once the question was answered no.")
+(defvar *fix* nil "The latest fix: (latitude longitude accuracy altitude), degrees and metres.")
+(defvar *locator* nil "While following: (the LocationManager its listener).")
+
+(defun location-permission () (cond ((permitted-p +coarse-location+) 1) (*location-refused* 2) (t 0)))
+
+(defun location-ask ()
+  (with-permission +coarse-location+
+    (lambda (ok)
+      (setf *location-refused* (not ok))
+      (ui-event (list :locationask 0 (if ok 1 0))))
+    (list +fine-location+)))
+
+(defun class-name-of (object)
+  (let ((c (jcall object "getClass" "()Ljava/lang/Class;")))
+    (prog1 (jcall c "getName" "()Ljava/lang/String;") (jfree c))))
+
+(defun location-take (loc)
+  "Keep LOC, a Location (or a List of them, the latest last), as the fix."
+  (cond ((not (jref-p loc)))
+        ((string= (class-name-of loc) "android.location.Location")
+         (setf *fix* (list (jcall loc "getLatitude" "()D") (jcall loc "getLongitude" "()D")
+                           (jcall loc "getAccuracy" "()F") (jcall loc "getAltitude" "()D"))))
+        (t (let ((n (jcall loc "size" "()I")))
+             (when (plusp n)
+               (let ((last (jcall loc "get" "(I)Ljava/lang/Object;" (1- n))))
+                 (location-take last)
+                 (jfree last)))))))
+
+(defun location-start ()
+  (when (and (null *locator*) (permitted-p +coarse-location+))
+    (let* ((lm (jcall +activity+ "getSystemService" "(Ljava/lang/String;)Ljava/lang/Object;" "location"))
+           (provider (find-if (lambda (p) (jcall lm "isProviderEnabled" "(Ljava/lang/String;)Z" p))
+                              '("fused" "gps" "network"))))
+      (if (null provider)
+          (progn (format t "~&vessel-android: no location provider is on~%") (jfree lm))
+          (let ((l (listener "android.location.LocationListener"
+                             (lambda (method args) (when (string= method "onLocationChanged") (location-take (first args))))))
+                (last (jcall lm "getLastKnownLocation" "(Ljava/lang/String;)Landroid/location/Location;" provider))
+                (main (jcall "android.os.Looper" "getMainLooper" "()Landroid/os/Looper;")))
+            (when last (location-take last) (jfree last))
+            (jcall lm "requestLocationUpdates"
+                   "(Ljava/lang/String;JFLandroid/location/LocationListener;Landroid/os/Looper;)V" provider 1000 0.0 l main)
+            (jfree main)
+            (setf *locator* (list lm l)))))))
+
+(defun location-stop ()
+  (when *locator*
+    (destructuring-bind (lm l) *locator*
+      (jcall lm "removeUpdates" "(Landroid/location/LocationListener;)V" l)
+      (jfree lm l))
+    (setf *locator* nil)))
+
+(defswift "location_permission" () (location-permission))
+(defswift "location_ask" () (location-ask) 0)
+(defswift "location_start" () (location-start) 0)
+(defswift "location_stop" () (location-stop) 0)
+(defswift "location_get" (a)
+  (let ((v (token-array a)))
+    (if (and *fix* v)
+        (progn (loop for x in *fix* for i from 0 below (length v) do (setf (aref v i) (coerce x 'single-float))) 1)
+        0)))
 
 ;;; ---- motion (motion.lisp's device_* calls) ----------------------------------------------------------------------------
 ;;; The device's game rotation vector, kept by the launcher (1013) and read when asked: its quaternion, the device's

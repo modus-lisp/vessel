@@ -850,7 +850,8 @@ static void JNICALL media_seek(JNIEnv *e, jobject s, jlong ms) { media_forward(e
 // listener whose onActivityResult(request, result, data, picker) the answer becomes).  Nothing shows of it: it asks
 // at once, and the image finishes it once it has used the answer -- a document's read grant is this activity's, and
 // goes when it does.  With "modus.permissions" (a String[]) instead of "modus.intent" it asks for those permissions,
-// and the answer is the listener's onRequestPermissionsResult(request, granted, picker): granted 1 when all were.
+// and the answer is the listener's onRequestPermissionsResult(request, granted, picker): granted's bit i set when
+// the i-th permission was granted.
 static void JNICALL picker_on_create(JNIEnv *env, jobject self, jobject saved) {
     jclass act = find_class(env, "android/app/Activity");
     (*env)->CallNonvirtualVoidMethod(env, self, act,
@@ -908,10 +909,10 @@ static void JNICALL picker_on_permissions(JNIEnv *env, jobject self, jint reques
     jint id = intent ? (*env)->CallIntMethod(env, intent,
         (*env)->GetMethodID(env, ic, "getIntExtra", "(Ljava/lang/String;I)I"), (*env)->NewStringUTF(env, "modus.id"), 0) : 0;
     jsize n = results ? (*env)->GetArrayLength(env, results) : 0;
-    int granted = n > 0;                   // none answered (the request was cut short): not granted
-    for (jsize i = 0; i < n; i++) {
+    int64_t granted = 0;                   // none answered (the request was cut short): none granted
+    for (jsize i = 0; i < n && i < 63; i++) {
         jint r; (*env)->GetIntArrayRegion(env, results, i, 1, &r);
-        if (r != 0) granted = 0;           // PERMISSION_GRANTED is 0
+        if (r == 0) granted |= (int64_t)1 << i;    // PERMISSION_GRANTED is 0
     }
     if (id) {
         struct buf b = {0};

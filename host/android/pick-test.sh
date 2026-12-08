@@ -50,15 +50,15 @@ $ADB shell am start -n $PKG/android.app.NativeActivity >/dev/null
 
 # the suite's calls for a finger, each answered once, until it is done
 said() { $ADB logcat -d -s modus:* | grep -q "$1"; }
-asked=""; i=0
+asked=""; allowed=0; i=0
 until said "== storybook-android:"; do
   i=$((i + 1)); [ $i -lt 240 ] || { echo "pick-test: the suite did not finish" >&2; break; }
-  case $asked in *permission*) ;; *) if said "== permission up"; then
+  if [ "$($ADB logcat -d -s modus:* | grep -c "== permission up")" -gt $allowed ]; then
     sleep 2
     tap_text "While using the app" || tap_text "Allow" || tap_text "Only this time" ||
       echo "pick-test: no button to allow in the permission dialog" >&2
-    asked="$asked permission"
-  fi ;; esac
+    allowed=$((allowed + 1))
+  fi
   case $asked in *picker*) ;; *) if said "== picker up"; then
     sleep 3
     tap_text "modus-pick.txt" || { tap_text "Show roots" && sleep 2 && tap_text "Downloads" && sleep 3 && tap_text "modus-pick.txt"; } ||
