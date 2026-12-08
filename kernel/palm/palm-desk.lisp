@@ -36,6 +36,13 @@
 (defvar *pd-last-ut* -1)    (defvar *pd-pals* '())     (defvar *pd-tab-w* 0)
 (defvar *pd-home-sel* 0)    (defvar *pd-boot-ut* 0)    (defvar *pd-ticks* 0)
 (defvar *pd-home* nil)      (defvar *pd-minute* -1)
+(defvar *pd-pad* nil)          ; the pad rather than the keyboard
+(defvar *pd-pad-shown* nil)    ; on the screen now (PD-OPEN forgets it): the writing pad's state
+(defvar *pd-pad-box* nil)      ; :letters or :digits while a stroke is being written
+(defvar *pd-pad-pts* '())      ; that stroke, newest first
+(defvar *pd-pad-shift* nil)    ; the next letter upper case
+(defvar *pd-pad-help* nil)     ; the alphabet shown over the text
+(defvar *pd-text-redraw* nil)  ; the application's text, drawn again (after the alphabet)
 ;; colours, RGB565 (PD-INIT sets them: a DEFVAR's initform is not run before the desk may be)
 (defvar *pd-paper* 0) (defvar *pd-ink* 0) (defvar *pd-accent* 0) (defvar *pd-red* 0)
 (defvar *pd-grey* 0)  (defvar *pd-light* 0) (defvar *pd-white* 0)
@@ -202,7 +209,8 @@
 (defun pd-open (app)
   "APP on the screen: the last one closed, the buttons dropped, the title, APP's own picture."
   (when (and *pd-app* (pd-app-close *pd-app*)) (funcall (pd-app-close *pd-app*)))
-  (setq *pd-app* app *pd-buttons* '() *pd-pressed* nil)
+  (setq *pd-app* app *pd-buttons* '() *pd-pressed* nil *pd-pad-shown* nil *pd-pad-box* nil
+        *pd-pad-help* nil *pd-text-redraw* nil)
   (pd-title (pd-app-name app))
   (pd-clear)
   (funcall (pd-app-open app)))
@@ -421,8 +429,125 @@
              (lambda () (setq *pd-kbd-layer* (if (= *pd-kbd-layer* 2) 0 2)) (pd-kbd-draw)))
         (key 65 y 30 "(" (lambda () (funcall *pd-kbd-sink* #\()))
         (key 97 y 30 ")" (lambda () (funcall *pd-kbd-sink* #\))))
-        (key 129 y 126 "space" (lambda () (funcall *pd-kbd-sink* #\Space)))
+        (key 129 y 40 "Pen" (lambda () (setq *pd-pad* t) (pd-pad-draw)))
+        (key 171 y 84 "space" (lambda () (funcall *pd-kbd-sink* #\Space)))
         (key 257 y 62 "Enter" (lambda () (funcall *pd-kbd-sink* :enter)))))))
+
+;;; ---- the writing pad (palm-ink.lisp) --------------------------------------------------------
+;;; In place of the keyboard: two boxes, letters on the left and digits on the right, one stroke a
+;;; character.  The keyboard's Pen key brings it; its Keys button goes back.  *PD-PAD* remembers the
+;;; choice.
+
+(defconstant +pd-pad-y+ 190)
+(defconstant +pd-pad-h+ 100)
+(defconstant +pd-pad-split+ 206)
+
+(defun pd-pad-box-at (x y)
+  (when (and (>= y +pd-pad-y+) (< y (+ +pd-pad-y+ +pd-pad-h+)))
+    (if (< x +pd-pad-split+) :letters :digits)))
+
+(defun pd-pad-clear-box (box)
+  (multiple-value-bind (x w) (if (eq box :letters)
+                                 (values 2 (- +pd-pad-split+ 4))
+                                 (values (+ +pd-pad-split+ 1) (- +ip-w+ +pd-pad-split+ 3)))
+    (pd-fill x +pd-pad-y+ w +pd-pad-h+ *pd-white*)
+    (pd-fill (+ x 6) (+ +pd-pad-y+ (- +pd-pad-h+ 26)) (- w 12) 1 *pd-light*)   ; the writing line
+    (pd-text (+ x 4) +pd-pad-y+ (if (eq box :letters) (if *pd-pad-shift* "ABC" "abc") "123")
+             :fg *pd-grey* :bg *pd-white*)))
+
+(defun pd-pad-said (what)
+  "WHAT (the last character or gesture) in the pad's foot."
+  (pd-fill 166 (+ +pd-pad-y+ +pd-pad-h+ 4) 44 24 *pd-grey*)
+  (pd-text-c 166 44 (+ +pd-pad-y+ +pd-pad-h+ 6) what :fg *pd-white* :bg *pd-grey*))
+
+(defun pd-pad-draw ()
+  (setq *pd-buttons* (remove :key *pd-buttons* :key (lambda (b) (nth 7 b))))
+  (pd-fill 0 (- +pd-pad-y+ 2) +ip-w+ (- +ip-h+ +pd-pad-y+ -2) *pd-grey*)
+  (pd-pad-clear-box :letters) (pd-pad-clear-box :digits)
+  (setq *pd-pad-shown* t *pd-pad-box* nil *pd-pad-pts* '())
+  (flet ((key (x w label action)
+           (let ((b (list x (+ +pd-pad-y+ +pd-pad-h+ 3) w 26 label action nil :key)))
+             (push b *pd-buttons*) (pd-draw-button b))))
+    (key 1 62 "Keys" (lambda () (setq *pd-pad* nil *pd-pad-shown* nil) (pd-kbd-draw)))
+    (key 65 30 "(" (lambda () (funcall *pd-kbd-sink* #\()))
+    (key 97 30 ")" (lambda () (funcall *pd-kbd-sink* #\))))
+    (key 129 36 "'" (lambda () (funcall *pd-kbd-sink* #\')))
+    (key 211 44 "?" #'pd-pad-help)
+    (key 257 62 "Enter" (lambda () (funcall *pd-kbd-sink* :enter))))
+  (pd-pad-said ""))
+
+(defparameter +pd-pad-gestures+
+  '(("spc" (0 5) (10 5)) ("del" (10 5) (0 5)) ("sh" (5 10) (5 0)) ("tap" (5 5))))
+
+(defun pd-pad-help ()
+  "The alphabet over the text: each character's stroke, a red dot where the pen goes down; any tap
+puts the text back."
+  (setq *pd-pad-help* t)
+  (pd-fill 0 22 +ip-w+ (- +pd-pad-y+ 24) *pd-white*)
+  (let ((i 0))
+    (flet ((cell (label path)
+             (let* ((x (+ 1 (* 29 (mod i 11)))) (y (+ 23 (* 41 (floor i 11))))
+                    (pts (mapcar (lambda (p) (cons (+ x 6 (floor (* 16 (first p)) 10))
+                                                   (+ y 22 (floor (* 16 (second p)) 10))))
+                                 path)))
+               (pd-text-c x 29 y label :fg *pd-accent* :bg *pd-white*)
+               (loop for (a b) on pts while b do (pd-line (car a) (cdr a) (car b) (cdr b) *pd-ink* 1))
+               (pd-fill (1- (car (first pts))) (1- (cdr (first pts))) 3 3 *pd-red*)
+               (incf i))))
+      (dolist (e +ink-letters+) (cell (if (eq (car e) :enter) "ret" (string (car e))) (cdr e)))
+      (dolist (e +ink-digits+)
+        (unless (eq (car e) :enter) (cell (if (eql (car e) #\.) "+" (string (car e))) (cdr e))))
+      (dolist (g +pd-pad-gestures+) (cell (car g) (cdr g))))))
+
+(defun pd-pad-help-close ()
+  (setq *pd-pad-help* nil)
+  (pd-fill 0 22 +ip-w+ (- +pd-pad-y+ 24) *pd-paper*)
+  (dolist (b *pd-buttons*) (unless (or (eq (nth 7 b) :key) (eq (nth 6 b) :invisible)) (pd-draw-button b)))
+  (when *pd-text-redraw* (funcall *pd-text-redraw*)))
+
+(defun pd-input-draw ()
+  "The keyboard or the pad, whichever was last chosen."
+  (if *pd-pad* (pd-pad-draw) (progn (setq *pd-pad-shown* nil) (pd-kbd-draw))))
+
+(defun pd-pad-event (ev)
+  "A pen event for the pad, if it is one: the stroke drawn, and when the pen lifts, recognised and
+given to the keyboard's sink."
+  (when (and *pd-pad-help* (member (first ev) '(:down :move :up)))
+    (when (eq (first ev) :up) (pd-pad-help-close))
+    (return-from pd-pad-event t))
+  (when *pd-pad-shown*
+    (destructuring-bind (kind &optional x y &rest r) ev
+      (declare (ignore r))
+      (case kind
+        (:down (let ((box (pd-pad-box-at x y)))
+                 (when box
+                   (setq *pd-pad-box* box *pd-pad-pts* (list (cons x y)))
+                   (pd-fill (- x 1) (- y 1) 2 2 *pd-ink*)
+                   t)))
+        (:move (when *pd-pad-box*
+                 (let ((last (first *pd-pad-pts*))
+                       (x (max 2 (min x (- +ip-w+ 3)))) (y (max +pd-pad-y+ (min y (+ +pd-pad-y+ +pd-pad-h+ -1)))))
+                   (pd-line (car last) (cdr last) x y *pd-ink* 2)
+                   (push (cons x y) *pd-pad-pts*))
+                 t))
+        (:up (when *pd-pad-box*
+               (let* ((box *pd-pad-box*)
+                      (got (ink-recognize (reverse *pd-pad-pts*) :digits (eq box :digits))))
+                 (setq *pd-pad-box* nil *pd-pad-pts* '())
+                 (let ((out (case got
+                              (:tap #\.) (:space #\Space) (:delete :delete) (:enter :enter)
+                              (:shift (setq *pd-pad-shift* (not *pd-pad-shift*)) nil)
+                              (t (when (characterp got)
+                                   (if *pd-pad-shift*
+                                       (progn (setq *pd-pad-shift* nil) (char-upcase got))
+                                       got))))))
+                   (pd-pad-clear-box :letters) (pd-pad-clear-box box)
+                   (pd-pad-said (cond ((characterp out) (if (char= out #\Space) "space" (string out)))
+                                      ((eq out :delete) "Del") ((eq out :enter) "Enter")
+                                      ((eq got :shift) (if *pd-pad-shift* "Shift" ""))
+                                      (t "?")))
+                   (when out (funcall *pd-kbd-sink* out))))
+               t))))))
 
 ;;; ---- a text area -----------------------------------------------------------------------------
 
@@ -482,8 +607,9 @@
                       ((eq k :enter) (concatenate 'string *pd-memo-text* (string #\Newline)))
                       (t (concatenate 'string *pd-memo-text* (string k)))))
           (pd-memo-draw)))
+  (setq *pd-text-redraw* #'pd-memo-draw)
   (pd-memo-draw)
-  (pd-kbd-draw))
+  (pd-input-draw))
 
 (defun pd-memo-draw () (pd-text-area 4 56 38 6 *pd-memo-text* :cursor t))
 
@@ -628,7 +754,8 @@
                 ((eq k :enter) (pd-lisp-eval))
                 (t (setq *pd-lisp-line* (concatenate 'string *pd-lisp-line* (string k)))))
           (pd-lisp-draw-line)))
-  (pd-lisp-draw-out) (pd-lisp-draw-line) (pd-kbd-draw))
+  (setq *pd-text-redraw* (lambda () (pd-lisp-draw-out) (pd-lisp-draw-line)))
+  (pd-lisp-draw-out) (pd-lisp-draw-line) (pd-input-draw))
 
 (defun pd-lisp-draw-out ()
   (let ((n (length *pd-lisp-out*)))
@@ -860,6 +987,8 @@
       ;; the application buttons, everywhere
       ((and (eq (first ev) :key) (assoc (second ev) +pd-app-keys+))
        (pd-go (cdr (assoc (second ev) +pd-app-keys+))))
+      ;; the writing pad, where it is shown
+      ((pd-pad-event ev))
       ;; the application's own handling first
       ((and (pd-app-event app) (funcall (pd-app-event app) ev)))
       ((eq (first ev) :down)
@@ -909,6 +1038,9 @@
   (setq *pd-font* (pd-make-font (pd-font-hex)) *pd-big* (pd-make-font (pd-big-font-hex)))
   (handler-case (pm-touch-init) (t () (setq *pm-touch-ok* nil)))
   (pd-store-load)
+  (ink-init)
+  (setq *pd-pad* nil *pd-pad-shown* nil *pd-pad-box* nil *pd-pad-pts* '() *pd-pad-shift* nil
+        *pd-pad-help* nil *pd-text-redraw* nil)
   (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1
         *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0
         ;; Home is reached by name (PD-FIND-APP), not in its own grid

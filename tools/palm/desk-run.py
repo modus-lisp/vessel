@@ -5,6 +5,7 @@ machine palmte2 (tools/palm/qemu-palmte2.patch), booted as on the device -- the 
 ATAGs saying --mb MB (16), the RTC where Palm OS keeps it -- then driven:
     tap:X,Y            the pen down and up at screen pixel X Y
     drag:X,Y,X2,Y2     down at X Y, moved in steps to X2 Y2, up
+    path:X,Y;X,Y;...   down at the first point, through the rest (a handwritten stroke), up
     key:NAME           a button: left right up down center contacts calendar tasks notes hotsync
     wait:S             S seconds
     shot:NAME          a screendump, OUT/NAME.png
@@ -89,6 +90,11 @@ for step in a.steps:
         for i in range(1, 13):
             pen(x + (x2 - x) * i // 12, y + (y2 - y) * i // 12); time.sleep(0.15)
         pen(x2, y2, False); time.sleep(0.5)
+    elif kind == 'path':
+        pts = [tuple(map(int, q.split(','))) for q in arg.split(';')]
+        pen(*pts[0], True); time.sleep(0.15)
+        for x, y in pts[1:]: pen(x, y); time.sleep(0.06)
+        pen(*pts[-1], False); time.sleep(0.5)
     elif kind == 'key':
         qmp('send-key', {'keys': [{'type': 'qcode', 'data': keys[arg]}], 'hold-time': 300}); time.sleep(0.8)
     elif kind == 'wait': time.sleep(float(arg))
