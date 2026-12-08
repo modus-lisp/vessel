@@ -12,7 +12,7 @@ VESSEL=$(cd "$HERE/../.." && pwd)
 WS=${VESSEL_WORKSPACE:-$(dirname "$VESSEL")}
 A=$(mktemp -d); trap 'rm -rf "$A"' EXIT
 mkdir -p "$A/vessel/src" "$A/modus/net"
-for f in android-jni android-host android-ui-widgets qr android-ui-app storybook-android-test ios-swift ios-native gpu camera microphone speech now-playing ios-storybook; do
+for f in android-jni android-host android-ui-widgets qr android-ui-app android-services storybook-android-test ios-swift ios-native gpu camera microphone speech now-playing ios-storybook; do
   cp "$VESSEL/src/$f.lisp" "$A/vessel/src/"
 done
 cp "$WS/modus/net/term.lisp" "$A/modus/net/"

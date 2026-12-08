@@ -24,7 +24,7 @@
 ;;;; In CL-USER on purpose, as app.lisp is.
 
 (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-  (dolist (f '("android-jni" "android-host" "android-ui-widgets" "qr" "android-ui-app"))
+  (dolist (f '("android-jni" "android-host" "android-ui-widgets" "qr" "android-ui-app" "android-services"))
     (load (merge-pathnames (make-pathname :name f :type "lisp") here))))
 
 (defun kiln-android-main (&key autoplay)

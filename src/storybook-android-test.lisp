@@ -270,6 +270,16 @@
   (let ((v (wait-for :resolved (kiln-native:app-resolve "no-such-host.invalid") 20)))
     (check "resolve: no such name" (equal v "") v)))
 
+;; speech: said to a file -- written where the device has an engine, an answer of -1 (not a wait) where it has none
+(checking "speech: to a file"
+  (let* ((path (format nil "~A/said.wav" (vessel-android::ap-documents)))
+         (h (kiln-speech:say-to-file "modus on Android" path))
+         (r 0))
+    (loop repeat 600 while (eql r 0) do (vessel-android:frames 1) (setf r (kiln-speech:file-said h)))
+    (check (format nil "speech: to a file (~A)" (if (eql r 1) "written" "no engine"))
+           (or (and (eql r 1) (probe-file path)) (and (eql r -1) (eq vessel-android::*tts-state* :failed)))
+           r)))
+
 ;; the picker needs a finger in another app: storybook-test-pick (an asset) says one will come (the test script's)
 (when (cl-user::asset-text "storybook-test-pick")
   (checking "pick: a file"

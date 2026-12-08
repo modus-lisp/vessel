@@ -56,6 +56,7 @@
 (load (workspace-file "vessel/src/android-ui-widgets.lisp"))
 (load (workspace-file "vessel/src/qr.lisp"))                 ; the invoice's QR code
 (load (workspace-file "vessel/src/android-ui-app.lisp"))
+(load (workspace-file "vessel/src/android-services.lisp"))   ; speech, and the services that are not views
 (vessel-android:open-host)
 (load (workspace-file "vessel/src/ios-swift.lisp"))
 (vessel-android:install-bridge)
