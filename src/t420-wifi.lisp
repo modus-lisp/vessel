@@ -44,10 +44,13 @@
 (defun %t4i-rb-stts () (+ +t4i-area+ #x0400))      ; 16, 16-aligned
 (defun %t4i-kw () (+ +t4i-area+ #x1000))           ; keep-warm, 4 KB
 (defun %t4i-bc () (+ +t4i-area+ #x2000))           ; scheduler byte counts (after ALIVE)
-(defun %t4i-txq (q) (+ +t4i-area+ #x8000 (if (= q 4) 0 #x8000)))   ; command ring; one shared
+(defun %t4i-txq (q) (+ +t4i-area+ (if (= q 4) #x8000 #x50000)))     ; command ring; one shared
+                                                    ; by the unused queues, clear of the RBs
 (defconstant +t4i-nrb+ 16)
 (defun %t4i-rb (k) (+ +t4i-area+ #x10000 (* k #x1000)))            ; 16 RBs of 4 KB
 (defun %t4i-fwbuf () (+ +t4i-area+ #x30000))       ; 128 KB, the upload chunk
+(defconstant +t4i-cmdq+ 4)                          ; the command queue (no PAN), FIFO 7
+(defun %t4i-cmdbuf (i) (+ +t4i-area+ #x20000 (* 2048 (logand i 31))))  ; 32 command buffers
 
 (defun %t4i-pa (va) (%t4u-pa va))
 
@@ -332,4 +335,99 @@
         (let ((a (%t4i-alive alive)))
           (%t4i-say "ALIVE: firmware ~D.~D subtype ~D, ~:[NOT valid~;valid~] (INT was ~8,'0X)"
                     (getf a :major) (getf a :minor) (getf a :subtype) (getf a :valid) int)
-          (append a (list :scd-base (%t4i-prph-r #xA02C00))))))))
+          (unless (getf a :valid) (return-from t4i-up nil))
+          (%t4i-delay 5)
+          (append a (list :scd-base (%t4i-fw-alive))))))))
+
+;;; ---- after ALIVE: the scheduler and host commands ---------------------------------------------
+
+(defvar *t4i-scd* nil "The scheduler's SRAM base, read after ALIVE.")
+(defvar *t4i-cmd-write* 0 "The command queue's write index.")
+(defvar *t4i-notes* nil "Packets the firmware sent on its own (cmd seq bytes), oldest first.")
+
+(defun %t4i-mem-w (addr words)
+  "MEM-W: WORDS to the card's SRAM from ADDR (the write address increments)."
+  (when (%t4i-grab)
+    (%t4i-w #x410 addr)
+    (dolist (v words) (%t4i-w #x418 v))
+    (%t4i-release)
+    t))
+(defun %t4i-mem-r (addr)
+  (if (%t4i-grab) (prog1 (progn (%t4i-w #x40C addr) (%t4i-r #x41C)) (%t4i-release)) #x5A5A5A5A))
+
+(defun %t4i-fw-alive ()
+  "iwl_pcie_tx_start after ALIVE (spec §5.4): scheduler context cleared, byte-count tables, the
+   command queue on FIFO 7, every FIFO and TX DMA channel on.  Interrupts stay off: we poll."
+  (let ((scd (%t4i-prph-r #xA02C00)) (q +t4i-cmdq+))
+    (setq *t4i-scd* scd *t4i-cmd-write* 0 *t4i-notes* nil)
+    (%t4i-mem-w (+ scd #x600) (make-list 130 :initial-element 0))
+    (loop for o from 0 below #x6000 by 4 do (%t4u-w (+ (%t4i-bc) o) 0))
+    (%t4i-prph-w #xA02C08 (ash (%t4i-pa (%t4i-bc)) -10))
+    (%t4i-prph-w #xA02E44 0)                                   ; chain extension off (WA)
+    (%t4i-prph-w (+ #xA02D0C (* 4 q)) #x80000)                 ; queue inactive
+    (%t4i-prph-rmw #xA02E48 (lognot (ash 1 q)) 0)              ; not an aggregation queue
+    (dotimes (i 32) (%t4u-w (+ (%t4i-txq q) (* 4 i)) 0))
+    (%t4i-direct-w #x460 (ash q 8))                            ; write pointer 0
+    (%t4i-prph-w (+ #xA02C68 (* 4 q)) 0)                       ; read pointer 0
+    (%t4i-mem-w (+ scd #x600 (* 8 q)) (list 0 #x00400040))     ; window 64, frame limit 64
+    (%t4i-prph-w (+ #xA02D0C (* 4 q)) #x017F001F)              ; active, FIFO 7
+    (%t4i-prph-w #xA02C10 #xFF)                                ; every FIFO on
+    (dotimes (ch 8) (%t4i-direct-w (+ #x1D00 (* #x20 ch)) #x80000008))
+    (when (%t4i-grab) (%t4i-set #x1E98 2) (%t4i-release))      ; SCD auto-retry
+    (%t4i-prph-rmw #x3010 (lognot #x800) 0)                    ; L1-active allowed again
+    scd))
+
+(defun %t4i-rx-take ()
+  "Every packet the card has closed since the last call, copied out: (cmd seq bytes), BYTES the
+   payload after the command header."
+  (mapcar (lambda (p)
+            (destructuring-bind (cmd va len) p
+              (let ((v (make-array (max 0 (- len 8)) :element-type '(unsigned-byte 8))))
+                (dotimes (i (length v)) (setf (aref v i) (mem-ref (+ va 8 i) :u8)))
+                (list cmd (%t4i-u16 (+ va 6)) v))))
+          (%t4i-rx-packets)))
+
+(defun %t4i-put-bytes (va bytes)
+  (let ((i 0)) (map nil (lambda (b) (setf (mem-ref (+ va i) :u8) b) (incf i)) bytes)))
+
+(defun t4i-cmd (id payload &key (wait 500))
+  "Send host command ID with PAYLOAD (a byte sequence) on the command queue; with WAIT (ms), the
+   reply's payload bytes, or NIL if none came.  Everything else that arrives meanwhile is kept in
+   *T4I-NOTES*."
+  (let* ((q +t4i-cmdq+) (idx *t4i-cmd-write*) (buf (%t4i-cmdbuf idx))
+         (size (+ 4 (length payload))) (seq (logior (ash q 8) idx))
+         (tfd (+ (%t4i-txq q) (* 128 idx))))
+    (setf (mem-ref buf :u8) id (mem-ref (+ buf 1) :u8) 0
+          (mem-ref (+ buf 2) :u8) (logand seq #xFF) (mem-ref (+ buf 3) :u8) (ash seq -8))
+    (%t4i-put-bytes (+ buf 4) payload)
+    (loop for o from 0 below 128 by 4 do (%t4u-w (+ tfd o) 0))
+    (flet ((tb (k pa len)
+             (%t4u-w (+ tfd 4 (* 6 k)) pa)
+             ;; hi_n_len: address bits 35:32 (0 here) and the length << 4, a 16-bit field after
+             ;; the 32-bit address: two bytes, as the TBs are only 2-aligned
+             (setf (mem-ref (+ tfd 8 (* 6 k)) :u8) (logand (ash len 4) #xFF)
+                   (mem-ref (+ tfd 9 (* 6 k)) :u8) (ash len -4))))
+      (tb 0 (%t4i-pa buf) (min size 20))
+      (when (> size 20) (tb 1 (%t4i-pa (+ buf 20)) (- size 20)))
+      (setf (mem-ref (+ tfd 3) :u8) (if (> size 20) 2 1)))
+    (setq *t4i-cmd-write* (logand (1+ idx) #xFF))
+    (%t4i-w #x460 (logior *t4i-cmd-write* (ash q 8)))
+    (when wait
+      (let ((reply nil))
+        (%t4u-wait (lambda ()
+                     (dolist (p (%t4i-rx-take) reply)
+                       (if (and (not reply) (= (second p) seq))
+                           (setq reply p)
+                           (setq *t4i-notes* (append *t4i-notes* (list p))))))
+                   wait)
+        (if reply (third reply)
+            (progn (%t4i-say "command ~2,'0X: no reply (INT ~8,'0X)" id (%t4i-r 8)) nil))))))
+
+(defun t4i-notes-take (&optional cmd)
+  "Remove and return the kept notifications (with CMD, only those)."
+  (setq *t4i-notes* (append *t4i-notes* (%t4i-rx-take)))
+  (if cmd
+      (let ((hit (remove cmd *t4i-notes* :key #'first :test-not #'eql)))
+        (setq *t4i-notes* (remove cmd *t4i-notes* :key #'first))
+        hit)
+      (prog1 *t4i-notes* (setq *t4i-notes* nil))))
