@@ -180,9 +180,11 @@
   (if *events* (pop *events*) (launcher-event)))
 
 (defun pump ()
-  "The launcher's events, now: listener calls run, desk events kept for 1004."
+  "The launcher's events, now: listener calls run, desk events kept for 1004 (the newest 512: when nothing reads
+   1004, as in the storybook, they are not kept for ever)."
   (loop for e = (launcher-event) until (zerop e)
-        do (setf *events* (nconc *events* (list e)))))
+        do (setf *events* (nconc *events* (list e)))
+           (when (> (length *events*) 512) (pop *events*))))
 
 (defun sys (n a b c d e)
   (case n
