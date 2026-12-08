@@ -34,6 +34,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <linux/futex.h>
 #ifdef __BIONIC__
@@ -241,6 +243,114 @@ static lw c_symbol(const char *name) {
     return (lw)(uintptr_t)dlsym(RTLD_DEFAULT, name);
 }
 
+// ------------------------------------------------------------ profiler ---
+// A sampling profiler of ONE image thread, by CPU time (the thread's own CPU clock, so a thread waiting in a
+// call is not sampled, and the app's other threads -- the GL driver's, ART's -- never are):
+//   1082 PROFILE-START path us   sample the calling thread every US microseconds of its CPU (0: 1000) into a
+//                                buffer; 0, or < 0 when one is running or it cannot
+//   1083 PROFILE-STOP            stop, and write the samples to PATH and the names of the C code in them to
+//                                PATH.names; the count
+// Each sample is a line of hex LINK addresses, innermost first: the PC, the LR, then the return addresses up the
+// frame chain ([x29] the caller's x29, [x29+8] the return address) -- host/macos/modus-prof.py's input.  Name the
+// image's code with the build's MODUS_SYMMAP, the JIT arena's with modus's %JIT-NAME-MAP-WRITE, and the rest
+// with PATH.names (dladdr: library and symbol); concatenate the three maps.
+#define PROF_DEPTH 48
+#define PROF_MAX 100000
+static uint64_t *prof_buf;              // PROF_MAX samples of PROF_DEPTH+3 words: count, pc, lr, returns...
+static volatile long prof_n;
+static char prof_path[512];
+static int prof_timer = -1;
+static uint64_t prof_stack_lo, prof_stack_hi;   // the sampled thread's stack: the only memory the walk reads
+
+static void on_prof(int sig, siginfo_t *si, void *uc_) {
+    (void)sig; (void)si;
+    long i = __atomic_fetch_add(&prof_n, 1, __ATOMIC_RELAXED);
+    if (i >= PROF_MAX) return;
+    uint64_t *s = prof_buf + i * (PROF_DEPTH + 3);
+    ucontext_t *uc = uc_;
+    uint64_t fp = uc->uc_mcontext.regs[29];
+    s[1] = uc->uc_mcontext.pc;
+    s[2] = uc->uc_mcontext.regs[30];
+    uint64_t k = 2;
+    while (k < PROF_DEPTH + 2 && (fp & 7) == 0 && fp >= prof_stack_lo && fp + 16 <= prof_stack_hi) {
+        uint64_t next = ((uint64_t *)(uintptr_t)fp)[0], ret = ((uint64_t *)(uintptr_t)fp)[1];
+        if (ret < 4096) break;
+        s[++k] = ret;
+        if (next <= fp) break;
+        fp = next;
+    }
+    s[0] = k;
+}
+
+static lw prof_start(const char *path, lw us) {
+    if (prof_timer >= 0 || !path) return -16;                   // EBUSY
+    snprintf(prof_path, sizeof prof_path, "%s", path);
+    if (!prof_buf) prof_buf = calloc((size_t)PROF_MAX * (PROF_DEPTH + 3), sizeof(uint64_t));
+    if (!prof_buf) return -12;
+    prof_n = 0;
+    pthread_attr_t at;
+    void *lo = NULL; size_t sz = 0;
+    if (pthread_getattr_np(pthread_self(), &at) == 0) { pthread_attr_getstack(&at, &lo, &sz); pthread_attr_destroy(&at); }
+    prof_stack_lo = (uint64_t)(uintptr_t)lo; prof_stack_hi = prof_stack_lo + sz;
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_prof; sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGPROF, &sa, NULL);
+    // timer_create(CLOCK_THREAD_CPUTIME_ID, SIGEV_THREAD_ID -> this thread): the kernel's own sigevent, 64 bytes
+    struct { uint64_t value; int32_t signo, notify, tid, pad[11]; } ev;
+    memset(&ev, 0, sizeof ev);
+    ev.signo = SIGPROF; ev.notify = 4 /* SIGEV_THREAD_ID */; ev.tid = (int32_t)syscall(SYS_gettid);
+    int id = -1;
+    if (syscall(SYS_timer_create, 3 /* CLOCK_THREAD_CPUTIME_ID */, &ev, &id) < 0) return -errno;
+    long ns = (us > 0 ? us : 1000) * 1000;
+    struct timespec iv[2] = { { 0, ns }, { 0, ns } };            // struct itimerspec: interval, value
+    if (syscall(SYS_timer_settime, id, 0, iv, NULL) < 0) { lw e = -errno; syscall(SYS_timer_delete, id); return e; }
+    prof_timer = id;
+    return 0;
+}
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static lw prof_stop(void) {
+    if (prof_timer < 0) return -22;
+    syscall(SYS_timer_delete, prof_timer);
+    prof_timer = -1;
+    long n = prof_n < PROF_MAX ? prof_n : PROF_MAX;
+    FILE *f = fopen(prof_path, "w");
+    if (!f) return -errno;
+    size_t nall = 0;
+    for (long i = 0; i < n; i++) nall += prof_buf[i * (PROF_DEPTH + 3)];
+    uint64_t *all = malloc((nall + 1) * sizeof *all);
+    size_t na = 0;
+    for (long i = 0; i < n; i++) {
+        uint64_t *s = prof_buf + i * (PROF_DEPTH + 3);
+        for (uint64_t k = 0; k < s[0] && k < PROF_DEPTH + 2; k++) {
+            fprintf(f, k ? " %llx" : "%llx", (unsigned long long)s[k + 1]);
+            if (all) all[na++] = s[k + 1];
+        }
+        fputc('\n', f);
+    }
+    fclose(f);
+    // the C code's names: every distinct address dladdr knows, as a symbol-map line of its own
+    char np[600]; snprintf(np, sizeof np, "%s.names", prof_path);
+    if (all && (f = fopen(np, "w"))) {
+        qsort(all, na, sizeof *all, cmp_u64);
+        for (size_t i = 0; i < na; i++) {
+            if (i && all[i] == all[i - 1]) continue;
+            Dl_info di;
+            if (!dladdr((void *)(uintptr_t)all[i], &di) || !di.dli_fname) continue;
+            const char *lib = strrchr(di.dli_fname, '/');
+            fprintf(f, "%llx\t4\t0\t%s:%s\n", (unsigned long long)all[i], lib ? lib + 1 : di.dli_fname,
+                    di.dli_sname ? di.dli_sname : "?");
+        }
+        fclose(f);
+    }
+    free(all);
+    return n;
+}
+
 // ------------------------------------------------------------ dispatch ---
 static int strace_on = -1;
 
@@ -264,6 +374,8 @@ static lw modus_syscall_1(lw a0, lw a1, lw a2, lw a3, lw a4, lw a5, lw nr, struc
     case LX_SYS_SET_THREAD_DELTA: set_delta(a0); return 0;
     case 1041: return c_call((uint64_t *)(uintptr_t)a0);
     case 1042: return c_symbol((const char *)(uintptr_t)a0);
+    case 1082: return prof_start((const char *)(uintptr_t)a0, a1);
+    case 1083: return prof_stop();
     case 63: case 64: {
         lw r;
         if (modus_inproc_io && modus_inproc_io(nr, a0, a1, a2, &r)) return r;
