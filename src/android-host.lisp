@@ -139,12 +139,17 @@
 (defvar *listeners* (make-hash-table) "A proxy's id -> (lambda (method args)).")
 (defvar *next-listener* 1)
 
-(defun listener (interface fn &optional ret)
-  "A Java INTERFACE whose calls run FN with the method's name and its arguments."
+(defun listener-id (fn)
+  "A listener's id, whose calls run FN with the method's name and its arguments: a proxy's (LISTENER), or one the
+   launcher calls itself (the picker activity's answer)."
   (let ((id *next-listener*))
     (incf *next-listener*)
     (setf (gethash id *listeners*) fn)
-    (jproxy interface id ret)))
+    id))
+
+(defun listener (interface fn &optional ret)
+  "A Java INTERFACE whose calls run FN with the method's name and its arguments."
+  (jproxy interface (listener-id fn) ret))
 
 (defun run-callback (c)
   (destructuring-bind (id method args) c

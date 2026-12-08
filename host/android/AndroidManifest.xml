@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- modus on Android: a NativeActivity (no Java code) whose native half,
+<!-- modus on Android: a NativeActivity whose native half,
      libmodusapp.so (modus-launcher.c), runs the image libmodus.so as a child
      process.  extractNativeLibs puts both in the native-library dir, the one
-     place an app may exec a file from. -->
+     place an app may exec a file from.  The one class of the app's own,
+     org.modus_lisp.Picker (picker-dex.py), asks another app for a result:
+     a document picked, say.  Its methods are the launcher's C. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           package="org.modus_lisp.modus"
           android:versionCode="1"
@@ -12,7 +14,7 @@
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <application android:label="modus"
-               android:hasCode="false"
+               android:hasCode="true"
                android:extractNativeLibs="true">
     <activity android:name="android.app.NativeActivity"
               android:exported="true"
@@ -25,5 +27,9 @@
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
     </activity>
+    <activity android:name="org.modus_lisp.Picker"
+              android:exported="false"
+              android:configChanges="orientation|screenSize|keyboardHidden|screenLayout"
+              android:theme="@android:style/Theme.Translucent.NoTitleBar" />
   </application>
 </manifest>

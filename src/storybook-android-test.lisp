@@ -248,5 +248,38 @@
         (check "app: closed" (and (string= (text readout) "app: closed") (null vessel-android::*ap-navs*))
                (text readout))))))
 
+;; answers from elsewhere: the system's resolver, and a document picked in the system's picker
+(defun wait-for (kind handle seconds)
+  "The value of HANDLE's next KIND event, or :NONE after SECONDS."
+  (let ((got :none))
+    (kiln-swift:on-event kind handle (lambda (value h) (declare (ignore h)) (setf got value)))
+    (loop repeat (* seconds 30) while (eq got :none) do (vessel-android:frames 1))
+    got))
+
+(defun online-p ()
+  (let* ((cm (jcall +activity+ "getSystemService" "(Ljava/lang/String;)Ljava/lang/Object;" "connectivity"))
+         (net (jcall cm "getActiveNetwork" "()Landroid/net/Network;")))
+    (prog1 (and net t) (jfree cm) (when net (jfree net)))))
+
+(if (online-p)
+    (checking "resolve: a name"
+      (let ((v (wait-for :resolved (kiln-native:app-resolve "example.com") 20)))
+        (check "resolve: a name" (and (stringp v) (= 3 (count #\. v))) v)))
+    (format t "~&== skip resolve: a name (the device has no network)~%"))
+(checking "resolve: no such name"
+  (let ((v (wait-for :resolved (kiln-native:app-resolve "no-such-host.invalid") 20)))
+    (check "resolve: no such name" (equal v "") v)))
+
+;; the picker needs a finger in another app: storybook-test-pick (an asset) says one will come (the test script's)
+(when (cl-user::asset-text "storybook-test-pick")
+  (checking "pick: a file"
+    (let ((h (kiln-native:app-pick-file)))
+      (format t "~&== picker up~%") (finish-output)
+      (let ((v (wait-for :picked h 90)))
+        (check "pick: a file copied into the Inbox"
+               (and (stringp v) (search "/Inbox/" v) (probe-file v)
+                    (with-open-file (in v) (string= (read-line in nil "") (cl-user::asset-text "storybook-test-pick"))))
+               v)))))
+
 (format t "~&== storybook-android: ~D passed, ~D failed~%" *pass* *fail*)
 (finish-output)

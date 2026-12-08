@@ -1,10 +1,11 @@
 #!/bin/sh
-# storybook-apk.sh IMAGE OUT.apk [tour | STORY]
+# storybook-apk.sh IMAGE OUT.apk [tour | test | test-pick | STORY]
 #
 # The storybook (src/storybook-android.lisp) as an app: build-apk.sh with the files it loads packed as assets, from
 # the workspace this vessel is in (VESSEL_WORKSPACE, else the directory above vessel).  "tour" makes it show every
 # story in turn (storybook-tour.sh pictures them), "test" runs storybook-android-test.lisp ("== " lines in logcat),
-# and a story's name opens it at that story.
+# "test-pick" the same with the document picker's check too (a finger from outside picks a file whose first line is
+# "picked by the test": host/android/pick-test.sh), and a story's name opens it at that story.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 VESSEL=$(cd "$HERE/../.." && pwd)
@@ -19,6 +20,7 @@ case ${3:-} in
   "") ;;
   tour) echo tour > "$A/storybook-tour" ;;
   test) echo test > "$A/storybook-test" ;;
+  test-pick) echo test > "$A/storybook-test"; echo "picked by the test" > "$A/storybook-test-pick" ;;
   *) echo "$3" > "$A/storybook-story" ;;
 esac
 MODUS_ANDROID_ASSETS=$A sh "$HERE/build-apk.sh" "$1" "$2" "$VESSEL/src/storybook-android.lisp"

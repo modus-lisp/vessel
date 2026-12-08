@@ -21,8 +21,11 @@
 ;;;;
 ;;;; Approximated: no slide animations; a row is its title with its subtitle under it in one text; a section's name
 ;;;; is a row of its own; Refresh, and the table's menu, are in a row's long press; a file in the pane has no Open
-;;;; (another app cannot read the app's own files without a provider this app does not have); app_pick_file and
-;;;; app_resolve are not answered (an activity's result, and a lookup off the main thread, do not reach the image).
+;;;; (another app cannot read the app's own files without a provider this app does not have).
+;;;;
+;;;; FROM ELSEWHERE.  app_pick_file is the system's document picker, asked by the app's Picker activity (an activity's
+;;;; result reaches only the one that asked, and NativeActivity's is Java's); the file is copied into the app's Inbox.
+;;;; app_resolve is DnsResolver's, answered on the main thread's executor through a listener.
 
 (in-package #:vessel-android)
 
@@ -1101,6 +1104,102 @@
     (jfree dir f)
     path))
 
+;;; ---- answers from elsewhere: a file picked in another app, a name the system resolved ---------------------------------
+
+(defun ap-ask (intent fn)
+  "Ask another app with INTENT (an activity's result): FN gets its result code and its data (an Intent, or NIL) when
+   the answer is in.  The app's own activity cannot take a result, so its Picker activity asks (picker-dex.py)."
+  (let* ((id nil)
+         (pk (jnew "android.content.Intent" "()V"))
+         (pkg (jcall +activity+ "getPackageName" "()Ljava/lang/String;")))
+    (setf id (listener-id (lambda (method args)
+                            (when (string= method "onActivityResult")
+                              (remhash id *listeners*)
+                              (funcall fn (second args) (third args))))))
+    (jfree (jcall pk "setClassName" "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"
+                  pkg "org.modus_lisp.Picker")
+           (jcall pk "putExtra" "(Ljava/lang/String;Landroid/os/Parcelable;)Landroid/content/Intent;" "modus.intent" intent)
+           (jcall pk "putExtra" "(Ljava/lang/String;I)Landroid/content/Intent;" "modus.id" id))
+    (jcall +activity+ "startActivity" "(Landroid/content/Intent;)V" pk)
+    (jfree pk)
+    id))
+
+(defun ap-free-name (name dir)
+  "A path in DIR for a file NAME that is not there yet: NAME, else \"stem 2.ext\" and on."
+  (let* ((dot (position #\. name :from-end t))
+         (stem (if (and dot (plusp dot)) (subseq name 0 dot) name))
+         (ext (if (and dot (plusp dot)) (subseq name dot) "")))
+    (loop for k from 1
+          for path = (format nil "~A/~A" dir (if (= k 1) name (format nil "~A ~D~A" stem k ext)))
+          unless (probe-file path) return path)))
+
+(defun ap-copy-picked (data)
+  "The document DATA (an Intent's Uri) names, copied into the app's Inbox (its cache): the copy's path, or \"\"."
+  (let* ((uri (jcall data "getData" "()Landroid/net/Uri;"))
+         (cr (jcall +activity+ "getContentResolver" "()Landroid/content/ContentResolver;"))
+         (name "picked")
+         (cache (jcall +activity+ "getCacheDir" "()Ljava/io/File;"))
+         (inbox (concatenate 'string (jcall cache "getAbsolutePath" "()Ljava/lang/String;") "/Inbox")))
+    (jfree cache)
+    (unwind-protect
+         (handler-case
+             (let ((c (jcall cr "query" "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;"
+                             uri (vector "_display_name") nil nil nil)))
+               (when c
+                 (when (jcall c "moveToFirst" "()Z")
+                   (let ((n (jcall c "getString" "(I)Ljava/lang/String;" 0)))
+                     (when (and (stringp n) (plusp (length n)))
+                       (setf name (substitute #\_ #\/ n)))))
+                 (jcall c "close" "()V")
+                 (jfree c))
+               (let ((d (ap-file inbox))) (jcall d "mkdirs" "()Z") (jfree d))
+               (let* ((dest (ap-free-name name inbox))
+                      (in (jcall cr "openInputStream" "(Landroid/net/Uri;)Ljava/io/InputStream;" uri))
+                      (out (jnew "java.io.FileOutputStream" "(Ljava/lang/String;)V" dest)))
+                 (unwind-protect (jcall "android.os.FileUtils" "copy" "(Ljava/io/InputStream;Ljava/io/OutputStream;)J" in out)
+                   (jcall in "close" "()V") (jcall out "close" "()V")
+                   (jfree in out))
+                 dest))
+           (error (e) (format t "~&app_pick_file: not copied: ~A~%" e) ""))
+      (jfree uri cr))))
+
+(defun ap-pick-file ()
+  "The system's document picker for a file: its :picked event has the copy's path, or \"\" when none was picked."
+  (let ((h (new-handle (make-ctl :kind :picker)))
+        (open (jnew "android.content.Intent" "(Ljava/lang/String;)V" "android.intent.action.OPEN_DOCUMENT")))
+    (jfree (jcall open "addCategory" "(Ljava/lang/String;)Landroid/content/Intent;" "android.intent.category.OPENABLE")
+           (jcall open "setType" "(Ljava/lang/String;)Landroid/content/Intent;" "*/*"))
+    (ap-ask open (lambda (result data)
+                   (ui-event (list :picked h (if (and (eql result -1) data) (ap-copy-picked data) "")))))   ; RESULT_OK
+    (jfree open)
+    h))
+
+(defun ap-first-address (list)
+  "The first address of a java.util.List of InetAddress, dotted, or \"\"."
+  (if (and list (plusp (jcall list "size" "()I")))
+      (let* ((a (jcall list "get" "(I)Ljava/lang/Object;" 0))
+             (text (jcall a "getHostAddress" "()Ljava/lang/String;")))
+        (jfree a)
+        (if (stringp text) text ""))
+      ""))
+
+(defun ap-resolve (name)
+  "NAME's IPv4 address from the system's resolver (DnsResolver: the VPN's DNS, private DNS), asked without waiting;
+   the answer is a :resolved event with the handle returned: the dotted address, or \"\"."
+  (let* ((h (new-handle (make-ctl :kind :resolve)))
+         (cb (listener "android.net.DnsResolver$Callback"
+                       (lambda (method args)
+                         (cond ((string= method "onAnswer") (ui-event (list :resolved h (ap-first-address (first args)))))
+                               ((string= method "onError") (ui-event (list :resolved h "")))))))
+         (resolver (jcall "android.net.DnsResolver" "getInstance" "()Landroid/net/DnsResolver;"))
+         (executor (jcall +activity+ "getMainExecutor" "()Ljava/util/concurrent/Executor;")))
+    (handler-case
+        (jcall resolver "query" "(Landroid/net/Network;Ljava/lang/String;IILjava/util/concurrent/Executor;Landroid/os/CancellationSignal;Landroid/net/DnsResolver$Callback;)V"
+               nil name 1 0 executor nil cb)                       ; TYPE_A, no flags
+      (error (e) (format t "~&app_resolve: ~A~%" e) (ui-event (list :resolved h ""))))
+    (jfree resolver executor cb)
+    h))
+
 (defun ap-utc-offset ()
   "Seconds east of UTC now."
   (let ((tz (jcall "java.util.TimeZone" "getDefault" "()Ljava/util/TimeZone;")))
@@ -1286,6 +1385,8 @@
 (defswift "app_alert_show" (h) (ap-alert-show h))
 (defswift "app_documents" (buf cap) (answer-text (ap-documents) buf cap))
 (defswift "app_utc_offset" () (+ 86400 (ap-utc-offset)))
+(defswift "app_pick_file" () (ap-pick-file))
+(defswift "app_resolve" (a n) (ap-resolve (utf8-text a n)))
 (defswift "app_copy" (a n) (clipboard-set (utf8-text a n)))
 (defswift "app_file_stamp" (a n) (or (nth-value 1 (ap-file-stamp (utf8-text a n))) 0))
 (defswift "app_file_size" (a n) (or (ap-file-stamp (utf8-text a n)) 0))

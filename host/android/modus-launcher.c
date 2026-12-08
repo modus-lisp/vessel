@@ -491,6 +491,16 @@ static void put_callback_arg(JNIEnv *env, struct buf *b, jobject o) {
     } else { put_u8(b, 'H'); put_u32(b, new_handle(env, o)); }
 }
 
+// A listener's call, put together in B, queued for the image (JPOLL) with a wake-up in the desk's events.
+static void queue_callback(struct buf *b) {
+    struct cb *c = malloc(sizeof *c + b->n);
+    c->next = NULL; c->n = b->n; memcpy(c->data, b->p, b->n); free(b->p);
+    pthread_mutex_lock(&lk);
+    *cb_tail = c; cb_tail = &c->next;
+    if (ev_tail - ev_head < NEV) events[ev_tail++ % NEV] = 5ULL << 40;
+    pthread_mutex_unlock(&lk);
+}
+
 static jobject JNICALL handler_invoke(JNIEnv *env, jobject self, jobject proxy, jobject method, jobjectArray args) {
     struct px *p = NULL;
     for (int i = 0; i < n_px; i++)
@@ -528,12 +538,7 @@ static jobject JNICALL handler_invoke(JNIEnv *env, jobject self, jobject proxy, 
             put_callback_arg(env, &b, a);
             (*env)->DeleteLocalRef(env, a);
         }
-        struct cb *c = malloc(sizeof *c + b.n);
-        c->next = NULL; c->n = b.n; memcpy(c->data, b.p, b.n); free(b.p);
-        pthread_mutex_lock(&lk);
-        *cb_tail = c; cb_tail = &c->next;
-        if (ev_tail - ev_head < NEV) events[ev_tail++ % NEV] = 5ULL << 40;
-        pthread_mutex_unlock(&lk);
+        queue_callback(&b);
         if (!strcmp(ret, "boolean")) result = box(env, 'Z', p->ret != 0, 0);
     }
     if (!result) {                                          // a primitive return must not be null
@@ -753,6 +758,47 @@ static int jni_request(size_t n) {
 
 static jclass global_class(JNIEnv *env, const char *n) { return find_class(env, n); }
 
+// ---- org.modus_lisp.Picker (picker-dex.py): an activity that asks another for a result, for the image ----------------
+// The image starts it with an intent whose extras are "modus.intent" (the intent to ask with) and "modus.id" (the
+// listener whose onActivityResult(request, result, data) the answer becomes).  Nothing shows of it: it asks at once,
+// and finishes when the answer is in.
+static void JNICALL picker_on_create(JNIEnv *env, jobject self, jobject saved) {
+    jclass act = find_class(env, "android/app/Activity");
+    (*env)->CallNonvirtualVoidMethod(env, self, act,
+        (*env)->GetMethodID(env, act, "onCreate", "(Landroid/os/Bundle;)V"), saved);
+    if (saved) return;                                     // made again after its process went: it asked before
+    jclass ic = find_class(env, "android/content/Intent");
+    jobject intent = (*env)->CallObjectMethod(env, self, (*env)->GetMethodID(env, act, "getIntent", "()Landroid/content/Intent;"));
+    jobject ask = intent ? (*env)->CallObjectMethod(env, intent,
+        (*env)->GetMethodID(env, ic, "getParcelableExtra", "(Ljava/lang/String;)Landroid/os/Parcelable;"),
+        (*env)->NewStringUTF(env, "modus.intent")) : NULL;
+    if (ask) (*env)->CallVoidMethod(env, self,
+        (*env)->GetMethodID(env, act, "startActivityForResult", "(Landroid/content/Intent;I)V"), ask, 1);
+    if ((*env)->ExceptionCheck(env) || !ask) {             // nothing can answer it: the answer is "cancelled"
+        (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env);
+        LOGE("picker: nothing to ask with");
+        (*env)->CallVoidMethod(env, self, (*env)->GetMethodID(env, act, "onActivityResult", "(IILandroid/content/Intent;)V"),
+                               1, 0, NULL);
+    }
+}
+
+static void JNICALL picker_on_result(JNIEnv *env, jobject self, jint request, jint result, jobject data) {
+    jclass act = find_class(env, "android/app/Activity"), ic = find_class(env, "android/content/Intent");
+    jobject intent = (*env)->CallObjectMethod(env, self, (*env)->GetMethodID(env, act, "getIntent", "()Landroid/content/Intent;"));
+    jint id = intent ? (*env)->CallIntMethod(env, intent,
+        (*env)->GetMethodID(env, ic, "getIntExtra", "(Ljava/lang/String;I)I"), (*env)->NewStringUTF(env, "modus.id"), 0) : 0;
+    if (id) {
+        struct buf b = {0};
+        put_i64(&b, id);
+        put_string(env, &b, (*env)->NewStringUTF(env, "onActivityResult"));
+        put_i64(&b, 3);
+        put_i64(&b, request); put_i64(&b, result);
+        if (data) { put_u8(&b, 'H'); put_u32(&b, new_handle(env, data)); } else put_u8(&b, 'N');
+        queue_callback(&b);
+    }
+    (*env)->CallVoidMethod(env, self, (*env)->GetMethodID(env, act, "finish", "()V"));
+}
+
 // On the main thread, in onCreate: the handle table, the handler class, the method ids.
 static void bridge_init(ANativeActivity *act) {
     JNIEnv *env = act->env;
@@ -810,6 +856,16 @@ static void bridge_init(ANativeActivity *act) {
         (*env)->ExceptionClear(env); LOGE("RegisterNatives failed: no listeners"); return;
     }
     handler_class = (*env)->NewGlobalRef(env, hc);
+    // the picker activity, from the app's own classes.dex
+    jclass pc = (*env)->CallObjectMethod(env, act_loader,
+        (*env)->GetMethodID(env, (*env)->GetObjectClass(env, act_loader), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
+        (*env)->NewStringUTF(env, "org.modus_lisp.Picker"));
+    JNINativeMethod pm[] = {
+        { "onCreate", "(Landroid/os/Bundle;)V", (void *)picker_on_create },
+        { "onActivityResult", "(IILandroid/content/Intent;)V", (void *)picker_on_result } };
+    if ((*env)->ExceptionCheck(env) || !pc || (*env)->RegisterNatives(env, pc, pm, 2) != 0) {
+        (*env)->ExceptionClear(env); LOGE("no picker activity: no answers from other apps");
+    }
     LOGI("JNI bridge ready");
 }
 
