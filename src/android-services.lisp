@@ -659,6 +659,154 @@
 (defswift "cam_stop" (cam) (cam-stop cam))
 (defswift "cam_close" (cam) (cam-close cam))
 
+;;; ---- the app's own folder (files_documents) -------------------------------------------------------------------------
+;;; The phone's Documents is the app's private files directory: where a photo or a recording is kept.
+
+(defun app-documents ()
+  (let* ((dir (jcall +activity+ "getFilesDir" "()Ljava/io/File;"))
+         (path (jcall dir "getAbsolutePath" "()Ljava/lang/String;")))
+    (jfree dir)
+    path))
+
+(defswift "files_documents" (buf cap) (answer-text (app-documents) buf cap))
+
+;;; ---- the app's own folder (files_documents) -------------------------------------------------------------------------
+;;; The phone's Documents is the app's private files directory: where a photo or a recording is kept.
+
+(defun app-documents ()
+  (let* ((dir (jcall +activity+ "getFilesDir" "()Ljava/io/File;"))
+         (path (jcall dir "getAbsolutePath" "()Ljava/lang/String;")))
+    (jfree dir)
+    path))
+
+(defswift "files_documents" (buf cap) (answer-text (app-documents) buf cap))
+
+;;; ---- the GPU (gpu.lisp's gpu_* calls) ----------------------------------------------------------------------------------
+;;; The launcher's OpenGL ES 3.1 (1017): a view is a TextureView whose Surface the launcher draws into; shaders are GLSL
+;;; ES (gpu-language :glsl; the launcher's comment says how a module is written).  Every object is named by its handle
+;;; here.  A request is its record, its u32 arguments, then its data: a vector's bytes, a single-float vector's as
+;;; IEEE singles.
+
+(defun vector-address (v) (+ (modus-int::%gc-word-of v (modus-int::%conv-addr #x100050A0)) 7))
+
+(defun gpu-send (sub args &optional data (nbytes 0) tail)
+  "Ask the launcher's GPU SUB with the u32 ARGS, then DATA (a vector, NBYTES of it), then TAIL (octets): its reply."
+  (let* ((floats (and (vectorp data) (subtypep (array-element-type data) 'single-float)))
+         (nd (if (vectorp data) (min nbytes (if floats (* 4 (length data)) (length data))) 0))
+         (nt (if tail (length tail) 0))
+         (na (* 4 (length args)))
+         (p (modus-jni::%buf (+ na (if floats nd 0) nt))))
+    (loop for x in args for i from 0 do (setf (mem-ref (+ p (* 4 i)) :u32) (logand x #xFFFFFFFF)))
+    (modus-jni:ui-send 1017 sub (+ na nd nt) 0)
+    (cond ((zerop nd) (modus-jni:ui-write-all p na))
+          (floats
+           (dotimes (i (floor nd 4))
+             (setf (mem-ref (+ p na (* 4 i)) :u32)
+                   (logand (modus-int::%single->bits (aref data i)) #xFFFFFFFF)))
+           (modus-jni:ui-write-all p (+ na nd)))
+          (t (modus-jni:ui-write-all p na)
+             (modus-jni:ui-write-all (vector-address data) nd)))     ; nothing allocates while it is written
+    (when tail
+      (let ((q (modus-jni::%buf nt)))
+        (dotimes (i nt) (setf (mem-ref (+ q i) :u8) (aref tail i)))
+        (modus-jni:ui-write-all q nt)))
+    (modus-jni:ui-reply)))
+
+(defun gpu-octets (text) (map '(vector (unsigned-byte 8)) #'char-code text))
+
+(defun gpu-new (kind) (new-handle (make-ctl :kind kind)))
+
+(defun gpu-view-new (x y w h)
+  (let* ((tv (jnew "android.view.TextureView" "(Landroid/content/Context;)V" +activity+))
+         (handle (if (and (plusp w) (plusp h)) (add-view :gpu-view tv x y w h) (add-view :gpu-view tv 0 0 -1 -1)))
+         (ctl (gethash handle *ctls*)))
+    (when (and (zerop w) (zerop h))                                     ; the whole panel
+      (let ((lp (jnew "android.widget.FrameLayout$LayoutParams" "(II)V" -1 -1)))
+        (jcall tv "setLayoutParams" "(Landroid/view/ViewGroup$LayoutParams;)V" lp)
+        (jfree lp)))
+    (flet ((let-go ()
+             (gpu-send 1 (list handle 0))
+             (jfree (getf (ctl-data ctl) :surface))
+             (setf (getf (ctl-data ctl) :surface) nil)))
+      (jcall tv "setSurfaceTextureListener" "(Landroid/view/TextureView$SurfaceTextureListener;)V"
+             (listener "android.view.TextureView$SurfaceTextureListener"
+                       (lambda (method args)
+                         (cond ((string= method "onSurfaceTextureAvailable")
+                                (let ((s (jnew "android.view.Surface" "(Landroid/graphics/SurfaceTexture;)V" (first args))))
+                                  (setf (getf (ctl-data ctl) :surface) s)
+                                  (gpu-send 1 (list handle (jref-id s)))))
+                               ((and (string= method "onSurfaceTextureDestroyed") (getf (ctl-data ctl) :surface))
+                                (let-go))))
+                       t))
+      (push (lambda () (when (getf (ctl-data ctl) :surface) (let-go))) (gethash handle *on-remove*)))
+    handle))
+
+(defun gpu-made (kind args data n &optional tail (sub 6))
+  (let ((h (gpu-new kind)))
+    (if (zerop (gpu-send sub (cons h args) data n tail)) h 0)))
+
+(defun gpu-read-into (b off a n)
+  (let ((v (token-array a)))
+    (if (not (vectorp v))
+        0
+        (let ((floats (subtypep (array-element-type v) 'single-float)))
+          (setf n (min n (if floats (* 4 (length v)) (length v))))
+          (let ((p (modus-jni::%buf 12)))
+            (setf (mem-ref p :u32) b (mem-ref (+ p 4) :u32) off (mem-ref (+ p 8) :u32) n)
+            (modus-jni:ui-send 1017 8 12 0)
+            (modus-jni:ui-write-all p 12))
+          (let ((k (modus-jni:ui-reply)))
+            (when (plusp k)
+              (if floats
+                  (let ((p (modus-jni::%buf k)))
+                    (modus-jni::%read-all p k)
+                    (dotimes (i (floor k 4))
+                      (setf (aref v i) (modus-int::%bits->single (mem-ref (+ p (* 4 i)) :u32)))))
+                  (modus-jni::%read-all (vector-address v) k)))
+            (max k 0))))))
+
+(defswift "gpu_language" () 4)
+(defswift "gpu_view_new" (x y w h) (gpu-view-new x y w h))
+(defswift "gpu_view_size" (view) (max 0 (gpu-send 2 (list view))))
+(defswift "gpu_view_print" (view) (declare (ignore view)) 0)
+(defswift "gpu_view_hdr" (view on) (declare (ignore view on)) 0)
+(defswift "gpu_headroom" () 1000)
+(defswift "gpu_shader_new" (a n) (gpu-made :shader '() (token-array a) n nil 3))
+(defswift "gpu_pipeline_new" (s va vn fa fn)
+  (let ((v (token-array va)) (f (token-array fa)))
+    (gpu-made :pipeline (list s vn fn) v vn (subseq f 0 fn) 4)))
+(defswift "gpu_compute_new" (s fa fn) (gpu-made :pipeline (list s fn) (token-array fa) fn nil 5))
+(defswift "gpu_buffer_new" (a n)
+  (let ((v (token-array a)))
+    (gpu-made :buffer (list (if v (if (subtypep (array-element-type v) 'single-float) (min n (* 4 (length v))) n) n))
+              v n)))
+(defswift "gpu_storage_new" (a n)
+  (let ((v (token-array a)))
+    (gpu-made :buffer (list (if v (if (subtypep (array-element-type v) 'single-float) (min n (* 4 (length v))) n) n))
+              v n)))
+(defswift "gpu_buffer_write" (b off a n) (gpu-send 7 (list b off) (token-array a) n) 0)
+(defswift "gpu_buffer_read" (b off a n) (gpu-read-into b off a n))
+(defswift "gpu_buffer_free" (b) (gpu-send 9 (list b)) (remhash b *ctls*) 0)
+(defswift "gpu_texture_new" (a w h) (gpu-made :texture (list w h) (token-array a) (* 4 w h) nil 10))
+(defswift "gpu_pass_begin" (view clear) (if (zerop (gpu-send 11 (list view clear))) view 0))
+(defswift "gpu_pass_end" (pass) (gpu-send 12 (list pass)) 0)
+(defswift "gpu_set_pipeline" (pass p) (declare (ignore pass)) (gpu-send 13 (list p)) 0)
+(defswift "gpu_set_buffer" (pass b index stage) (declare (ignore pass stage)) (gpu-send 14 (list b index)) 0)
+(defswift "gpu_set_bytes" (pass a n index stage) (declare (ignore pass stage)) (gpu-send 15 (list index) (token-array a) n) 0)
+(defswift "gpu_draw" (pass prim start count) (declare (ignore pass)) (gpu-send 16 (list prim start count)) 0)
+(defswift "gpu_draw_indexed" (pass prim indices count first base)
+  (declare (ignore pass base))
+  (gpu-send 17 (list prim indices count first)) 0)
+(defswift "gpu_set_depth" (pass mode) (declare (ignore pass)) (gpu-send 18 (list mode)) 0)
+(defswift "gpu_set_cull" (pass mode) (declare (ignore pass)) (gpu-send 19 (list mode)) 0)
+(defswift "gpu_set_texture" (pass tex index stage) (declare (ignore pass stage)) (gpu-send 20 (list tex index)) 0)
+(defswift "gpu_compute_begin" () (gpu-send 21 '()) 1)
+(defswift "gpu_compute_end" (pass) (declare (ignore pass)) (gpu-send 23 '()) 0)
+(defswift "gpu_compute_pipeline" (pass p) (declare (ignore pass)) (gpu-send 13 (list p)) 0)
+(defswift "gpu_compute_buffer" (pass b index) (declare (ignore pass)) (gpu-send 14 (list b index)) 0)
+(defswift "gpu_compute_bytes" (pass a n index) (declare (ignore pass)) (gpu-send 15 (list index) (token-array a) n) 0)
+(defswift "gpu_dispatch" (pass x y z) (declare (ignore pass)) (gpu-send 22 (list x y z)) 0)
+
 ;;; ---- what Android does not have ------------------------------------------------------------------------------------------
 ;;; The watch's link (link.lisp: WatchConnectivity) is Google Play services' Wearable layer here, not the platform's:
 ;;; no link.  Spatial sound (sound.lisp's spatial_*): Android's Spatializer makes multichannel sound binaural, but
