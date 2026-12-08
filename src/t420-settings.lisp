@@ -6,7 +6,8 @@
 ;;;;   Display  the panel's native mode (or the BIOS's VBE one), the fitter, write-combining
 ;;;;   USB      each EHCI controller and who owns it (modus, or the BIOS: the boot disk's), the
 ;;;;            bus walked by t420-usb.lisp -- hubs, speeds, names -- the keyboard and mouse bound,
-;;;;            the PS/2 keyboard and TrackPoint beside them, and Rescan.
+;;;;            the PS/2 keyboard and TrackPoint beside them, the data volume on the boot disk's
+;;;;            second unit (t420-data.lisp), and Rescan.
 ;;;;   Network  what the IP stack has (address, gateway, DNS, over which link), the wired port's
 ;;;;            boot result, and the Intel 6205: the card, its firmware's health, the network
 ;;;;            joined (signal, WPA2, traffic) and the networks heard.  Read only; redrawn every
@@ -137,6 +138,13 @@
                              :size 12 :color (if role +t4s-ink+ +t4s-dim+))
                        (incf y 18))))
                (incf y 6)
+               (text 12 y "Data" :size 13 :bold t)
+               (text 112 y (format nil "~A~@[  -- ~D entr~:@P at the top~]"
+                                   (if (fboundp 't4-data-status) (funcall 't4-data-status) "?")
+                                   (and (boundp '*t4-data*) *t4-data*
+                                        (length (ignore-errors (funcall 't4-data-list "/")))))
+                     :size 12)
+               (incf y 20)
                (text 12 y "PS/2" :size 13 :bold t)
                (text 112 y (format nil "keyboard; TrackPoint / touchpad ~:[not answering~;on~]" *t4-mouse-ok*)
                      :size 12))

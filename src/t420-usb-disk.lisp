@@ -113,12 +113,12 @@
     (%t4u-w (+ (%t4d-qh dir) 24) 0)                                      ; toggle back to 0
     (%t4d-ring)))
 
-(defun %t4d-scsi (cdb dir len)
-  "One Bulk-Only command: CDB (a list of bytes), then LEN bytes of data at #x30000 in direction
-   DIR (:in or :out), then the status.  T when the device says it went well."
+(defun %t4d-scsi (cdb dir len &optional (lun 0))
+  "One Bulk-Only command to logical unit LUN: CDB (a list of bytes), then LEN bytes of data at
+   #x30000 in direction DIR (:in or :out), then the status.  T when the device says it went well."
   (let ((c (%t4d-cbw)) (tag (setf (getf *t4d* :tag) (logand (1+ (getf *t4d* :tag)) #xFFFFFFF))))
     (%t4u-w c #x43425355) (%t4u-w (+ c 4) tag) (%t4u-w (+ c 8) len)
-    (%t4u-w (+ c 12) (logior (if (eq dir :in) #x80 0) (ash (length cdb) 16)))   ; flags, LUN 0, CB length
+    (%t4u-w (+ c 12) (logior (if (eq dir :in) #x80 0) (ash lun 8) (ash (length cdb) 16)))   ; flags, LUN, CB length
     (loop for o from 16 below 32 by 4 do (%t4u-w (+ c o) 0))
     (loop for b in cdb for i from 15 do (setf (mem-ref (+ c i) :u8) b))
     (and (eql (%t4d-bulk :out (%t4u-pa c) 31) 31)
@@ -136,19 +136,42 @@
   (list op 0 (ldb (byte 8 24) lba) (ldb (byte 8 16) lba) (ldb (byte 8 8) lba) (ldb (byte 8 0) lba)
         0 (ash n -8) (logand n #xFF) 0))
 
-(defun t4d-read (lba nsec)
-  "Read NSEC (<= 64) sectors at LBA to #x30000.  T when it worked."
+(defun t4d-lun-read (lun lba nsec)
+  "Read NSEC (<= 64) sectors at LBA of logical unit LUN to #x30000.  T when it worked."
   (with-t4d-bus
-    (let ((ok (%t4d-scsi (%t4d-rw10 #x28 lba nsec) :in (* 512 nsec))))
+    (let ((ok (%t4d-scsi (%t4d-rw10 #x28 lba nsec) :in (* 512 nsec) lun)))
       (if ok (incf (getf *t4d* :ok)) (incf (getf *t4d* :errors)))
       ok)))
 
-(defun t4d-write (lba nsec)
-  "Write NSEC (<= 64) sectors from #x30000 to LBA.  T when it worked."
+(defun t4d-lun-write (lun lba nsec)
+  "Write NSEC (<= 64) sectors from #x30000 to LBA of logical unit LUN.  T when it worked."
   (with-t4d-bus
-    (let ((ok (%t4d-scsi (%t4d-rw10 #x2A lba nsec) :out (* 512 nsec))))
+    (let ((ok (%t4d-scsi (%t4d-rw10 #x2A lba nsec) :out (* 512 nsec) lun)))
       (if ok (incf (getf *t4d* :ok)) (incf (getf *t4d* :errors)))
       ok)))
+
+(defun t4d-read (lba nsec)
+  "Read NSEC (<= 64) sectors at LBA of the boot disk (logical unit 0) to #x30000."
+  (t4d-lun-read 0 lba nsec))
+
+(defun t4d-write (lba nsec)
+  "Write NSEC (<= 64) sectors from #x30000 to LBA of the boot disk (logical unit 0)."
+  (t4d-lun-write 0 lba nsec))
+
+(defun t4d-lun-ready (lun &key (tries 20))
+  "TEST UNIT READY on LUN until it answers (a freshly attached unit reports a unit attention
+   first).  T, or NIL: no such unit, or no medium."
+  (and *t4d*
+       (dotimes (k tries nil)
+         (when (with-t4d-bus (%t4d-scsi '(0 0 0 0 0 0) :in 0 lun)) (return t))
+         (%t4u-sleep 50))))
+
+(defun t4d-lun-capacity (lun)
+  "READ CAPACITY (10) of LUN: its sector count and sector size (two values), or NIL."
+  (when (and *t4d* (with-t4d-bus (%t4d-scsi '(#x25 0 0 0 0 0 0 0 0 0) :in 8 lun)))
+    (flet ((be32 (o) (logior (ash (mem-ref (+ #x30000 o) :u8) 24) (ash (mem-ref (+ #x30001 o) :u8) 16)
+                             (ash (mem-ref (+ #x30002 o) :u8) 8) (mem-ref (+ #x30003 o) :u8))))
+      (values (1+ (be32 0)) (be32 4)))))
 
 ;;; ---- the keyboard and mouse beside the disk ----------------------------------------------------
 

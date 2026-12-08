@@ -163,6 +163,10 @@
     (t4-log "kiln t420: disk ~A" (handler-case (if (funcall 't4d-take) "ours" "the BIOS's")
                                     (error (c) (princ-to-string c)))))
   (%t4-phase "disk")
+  ;; the data volume beside it (t420-data.lisp): test files and settings that are in no build
+  (when (fboundp 't4-data-open)
+    (ignore-errors (funcall 't4-data-open))
+    (t4-log "kiln t420: data volume ~A" (ignore-errors (funcall 't4-data-status))))
   (setf *t4-px* (floor *t4-w* 2) *t4-py* (floor *t4-h* 2))
   ;; the hardware cursor (t420-gpu.lisp), where there is an Intel display engine: the pointer
   ;; is then a plane the display blends, not pixels written into the screen and put back
