@@ -431,3 +431,62 @@
         (setq *t4i-notes* (remove cmd *t4i-notes* :key #'first))
         hit)
       (prog1 *t4i-notes* (setq *t4i-notes* nil))))
+
+;;; ---- the OTP (iwl6205-scan-spec.md §1) --------------------------------------------------------
+
+(defvar *t4i-otp* nil "The card's OTP image (2 KB), read by T4I-READ-OTP.")
+
+(defun %t4i-otp-u16 (o) (logior (aref *t4i-otp* o) (ash (aref *t4i-otp* (1+ o)) 8)))
+
+(defun t4i-read-otp ()
+  "Read the OTP image into *T4I-OTP* (§1.2): the card brought up to its MAC clock first, as
+   Linux does before any firmware.  The image, or NIL."
+  (unless (or *t4i* (t4i-take)) (return-from t4i-read-otp nil))
+  (macrolet ((need (form msg) `(unless ,form (%t4i-say "OTP: ~A" ,msg) (return-from t4i-read-otp nil))))
+    (%t4i-disable-ints)
+    (need (%t4i-prepare) "prepare failed")
+    (need (%t4i-sw-reset) "software reset failed")
+    (need (%t4i-apm-init) "APM init failed")
+    (need (logtest (%t4i-r #x034) #x10000) "not an OTP part")
+    (need (= (logand (%t4i-r #x030) 7) 1) "bad signature")
+    (need (dotimes (k 1000 nil)                                   ; the semaphore
+            (%t4i-set #x000 #x00200000)
+            (when (logtest (%t4i-r #x000) #x00200000) (return t)))
+          "no semaphore")
+    (%t4i-set #x024 #x4)
+    (%t4i-poll #x024 #x1 #x1 25)
+    (%t4i-prph-rmw #x300C #xFFFFFFFF #x04000000)                  ; OTP reset pulse
+    (%t4i-delay 1)
+    (%t4i-prph-rmw #x300C (lognot #x04000000) 0)
+    (%t4i-set #x250 #x80000000)
+    (%t4i-w #x030 (logand (%t4i-r #x030) (lognot #x180)))
+    (%t4i-set #x034 #x00300000)
+    (let ((img (make-array 2048 :element-type '(unsigned-byte 8))) (bad 0))
+      (loop for a from 0 below 2048 by 2
+            do (%t4i-w #x02C (logand (ash a 1) #xFFFC))
+               (unless (%t4i-poll #x02C 1 1 5)
+                 (%t4i-clr #x000 #x00200000)
+                 (need nil (format nil "word ~D timed out" a)))
+               (let ((r (%t4i-r #x02C)) (s (%t4i-r #x034)))
+                 (when (logtest s #x300000) (incf bad) (%t4i-set #x034 (logand s #x300000)))
+                 (setf (aref img a) (logand (ash r -16) #xFF)
+                       (aref img (1+ a)) (logand (ash r -24) #xFF))))
+      (%t4i-clr #x000 #x00200000)
+      (setq *t4i-otp* img)
+      (%t4i-say "OTP read: version ~4,'0X, MAC ~{~2,'0X~^:~}~@[, ~D ECC events~]"
+                (%t4i-otp-u16 #x88) (coerce (subseq img #x2A #x30) 'list) (and (plusp bad) bad))
+      img)))
+
+(defun t4i-otp-info ()
+  "What the driver needs from the OTP, as a plist."
+  (let* ((cal (* 2 (%t4i-otp-u16 #xCE))) (reg (* 2 (%t4i-otp-u16 #xCC)))
+         (radio (%t4i-otp-u16 #x90)))
+    (list :mac (subseq *t4i-otp* #x2A #x30)
+          :version (%t4i-otp-u16 #x88) :sku (%t4i-otp-u16 #x8A)
+          :tx-ant (ldb (byte 4 8) radio) :rx-ant (ldb (byte 4 12) radio)
+          :calib-version (aref *t4i-otp* cal)
+          :xtal (list (%t4i-otp-u16 (+ cal #x250)) (%t4i-otp-u16 (+ cal #x252)))
+          :raw-temp (%t4i-otp-u16 (+ cal #x256))
+          :ch24 (loop for c from 1 to 14
+                      collect (list c (aref *t4i-otp* (+ reg 8 (* 2 (1- c))))
+                                    (aref *t4i-otp* (+ reg 9 (* 2 (1- c)))))))))
