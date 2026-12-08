@@ -473,7 +473,7 @@
                                    (setf (nth *pd-memo* *pd-memos*) *pd-memo-text*)
                                    (unless (plusp (length *pd-memo-text*))
                                      (setq *pd-memos* (remove "" *pd-memos* :test #'string= :count 1)))
-                                   (setq *pd-memo* nil) (pd-memo-list))
+                                   (setq *pd-memo* nil) (pd-memo-list) (pd-store-save))
              :solid)
   (setq *pd-kbd-sink*
         (lambda (k)
@@ -582,7 +582,26 @@
 (defun pd-sketch-open ()
   (pd-fill 0 22 +ip-w+ (- +ip-h+ 22) *pd-white*)
   (setq *pd-sketch-last* nil)
+  (when *pd-sketch-bits*                         ; the last sketch, kept (and on the card)
+    (dotimes (y +pd-sketch-h+)
+      (dotimes (xb 40)
+        (let ((v (aref *pd-sketch-bits* (+ (* y 40) xb))))
+          (unless (zerop v)
+            (dotimes (k 8) (when (logbitp (- 7 k) v) (pd-px (+ (* xb 8) k) (+ y 22) *pd-ink*))))))))
   (pd-button 200 1 64 19 "Clear" (lambda () (pd-fill 0 22 +ip-w+ (- +ip-h+ 22) *pd-white*)) :solid))
+
+(defun pd-sketch-close ()
+  "The canvas as bits, kept and written to the card."
+  (let ((bits (make-array (* 40 +pd-sketch-h+) :element-type '(unsigned-byte 8) :initial-element 0))
+        (ink *pd-ink*))
+    (dotimes (y +pd-sketch-h+)
+      (let ((a (+ +ip-fb+ (* 2 (* (+ y 22) +ip-w+)))))
+        (dotimes (xb 40)
+          (let ((v 0))
+            (dotimes (k 8) (setq v (+ v v (if (= (mem-ref a :u16) ink) 1 0))) (incf a 2))
+            (setf (aref bits (+ (* y 40) xb)) v)))))
+    (setq *pd-sketch-bits* bits)
+    (pd-store-save)))
 
 (defun pd-sketch-event (ev)
   (destructuring-bind (kind &optional x y &rest r) ev
@@ -689,6 +708,8 @@
     (let ((d (pm-codec-read #x7A)))
       (when (and d (= (logand d #x7000) #x6000)) (floor (* (logand d #xFFF) 1000) 414)))))
 
+(defvar *pd-info-y* 0)
+
 (defun pd-info-open ()
   (let ((y 28) (lh 22))
     (flet ((line (s &optional (fg *pd-ink*)) (pd-text 8 y s :fg fg) (incf y lh)))
@@ -699,7 +720,13 @@
       (line (format nil "Garbage collections: ~D" (mem-ref #x10000060 :u16)))
       (line (if *pm-touch-ok* "Pen: WM9712 digitiser" "Pen: none found"))
       (let ((mv (pd-battery-mv))) (line (if mv (format nil "Battery: ~D mV" mv) "Battery: unknown")))
+      (line (format nil "Card: ~A" *sd-why*))
+      (when *pd-saved*
+        (multiple-value-bind (s m h) (decode-universal-time *pd-saved* 0)
+          (declare (ignore s))
+          (line (format nil "Saved at ~A:~A" (%pd-2 h) (%pd-2 m)))))
       (incf y 8)
+      (setq *pd-info-y* y)
       (line "Desk ticks:") (line "Up:"))))
 
 (defun pd-info-tick ()
@@ -707,8 +734,8 @@
     (unless (eql ut *pd-last-ut*)
       (setq *pd-last-ut* ut)
       (let ((up (- ut *pd-boot-ut*)))
-        (pd-text 120 (+ 28 (* 22 6) 8) (format nil "~D     " *pd-ticks*))
-        (pd-text 120 (+ 28 (* 22 7) 8)
+        (pd-text 120 *pd-info-y* (format nil "~D     " *pd-ticks*))
+        (pd-text 120 (+ *pd-info-y* 22)
                  (format nil "~D:~A:~A   " (floor up 3600) (%pd-2 (mod (floor up 60) 60)) (%pd-2 (mod up 60))))))))
 
 ;;; ---- Digitizer -------------------------------------------------------------------------------
@@ -739,10 +766,76 @@
                 (setq *pm-cal* (list (round (- ax (* sx 32))) (round (+ rx (* sx 32)))
                                      (round (- ay (* sy 32))) (round (+ ry (* sy 32))))))
               (setq *pd-cal-step* 2)
+              (pd-store-save)
               (pd-clear)
               (pd-text-c 0 +ip-w+ 120 "Done.")
               (pd-button 110 160 100 30 "Home" (lambda () (pd-go "Home")) :solid)))))
     t))
+
+;;; ---- the card: MODUS.DAT (kernel/palm/palm-sd.lisp) -------------------------------------------
+;;; Sector 0: "MODUSDAT", version 1 (u32), the text's bytes (u32), a sketch (u32: 1 if sectors 64..87
+;;; hold one).  Sectors 1..63: the text, a plist PRIN1'd -- :MEMOS, :CAL.  Sectors 64..87: the sketch,
+;;; 320 x 298 bits (row-major, MSB first), a bit for an ink pixel of the canvas below the title.
+
+(defvar *pd-sketch-bits* nil) (defvar *pd-saved* nil "When MODUS.DAT was last written (universal time).")
+(defconstant +pd-sketch-h+ 298)
+
+(defun %pd-zero-p (b) (dotimes (i 512 t) (unless (zerop (aref b i)) (return nil))))
+(defun %pd-magic-p (b) (dotimes (i 8 t) (unless (= (aref b i) (char-code (char "MODUSDAT" i))) (return nil))))
+(defun %pd-put32 (b at v) (dotimes (i 4) (setf (aref b (+ at i)) (logand (ash v (* -8 i)) #xFF))))
+
+(defun pd-store-load ()
+  "MODUS.DAT's memos, calibration and sketch, if the card has it and it is ours (or blank)."
+  (handler-case
+      (when (and (sd-open-file) (>= (length *sd-file*) 88))
+        (let ((b (sd-read (first *sd-file*))))
+          (cond ((null b) (setq *sd-file* nil *sd-why* "MODUS.DAT unreadable"))
+                ((%pd-zero-p b) (setq *sd-why* "MODUS.DAT blank"))
+                ((not (%pd-magic-p b))
+                 (setq *sd-file* nil *sd-why* "MODUS.DAT holds something else: not written"))
+                (t
+                 (let* ((n (%le b 12 4)) (sketch (= (%le b 16 4) 1)) (text (make-string n)) (at 0))
+                   (loop for s in (subseq *sd-file* 1 64) while (< at n)
+                         do (let ((d (sd-read s)))
+                              (dotimes (i 512) (when (< at n) (setf (char text at) (code-char (aref d i))) (incf at)))))
+                   (let ((pl (read-from-string text)))
+                     (setq *pd-memos* (getf pl :memos))
+                     (when (getf pl :cal) (setq *pm-cal* (getf pl :cal))))
+                   (when sketch
+                     (setq *pd-sketch-bits* (make-array (* 40 +pd-sketch-h+) :element-type '(unsigned-byte 8)))
+                     (let ((at 0))
+                       (loop for s in (subseq *sd-file* 64 88)
+                             do (let ((d (sd-read s)))
+                                  (dotimes (i 512)
+                                    (when (< at (length *pd-sketch-bits*))
+                                      (setf (aref *pd-sketch-bits* at) (aref d i)) (incf at)))))))
+                   (setq *sd-why* "MODUS.DAT read"))))))
+    (t () (setq *sd-file* nil *sd-why* "card error while reading"))))
+
+(defun pd-store-save ()
+  "The memos, the calibration and the sketch to MODUS.DAT: true if it was written."
+  (when *sd-file*
+    (handler-case
+        (let* ((text (prin1-to-string (list :memos *pd-memos* :cal *pm-cal*)))
+               (n (min (length text) (* 63 512)))
+               (b (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
+          (dotimes (i 8) (setf (aref b i) (char-code (char "MODUSDAT" i))))
+          (%pd-put32 b 8 1) (%pd-put32 b 12 n) (%pd-put32 b 16 (if *pd-sketch-bits* 1 0))
+          (unless (sd-write (first *sd-file*) b) (error "header"))
+          (let ((at 0))
+            (loop for s in (subseq *sd-file* 1 64) while (< at n)
+                  do (fill b 0)
+                     (dotimes (i 512) (when (< at n) (setf (aref b i) (logand (char-code (char text at)) #xFF)) (incf at)))
+                     (unless (sd-write s b) (error "text"))))
+          (when *pd-sketch-bits*
+            (let ((at 0) (len (length *pd-sketch-bits*)))
+              (loop for s in (subseq *sd-file* 64 88)
+                    do (fill b 0)
+                       (dotimes (i 512) (when (< at len) (setf (aref b i) (aref *pd-sketch-bits* at)) (incf at)))
+                       (unless (sd-write s b) (error "sketch")))))
+          (setq *pd-saved* (get-universal-time) *sd-why* "MODUS.DAT written")
+          t)
+      (t () (setq *sd-why* "card error while writing") nil))))
 
 ;;; ---- the loop --------------------------------------------------------------------------------
 
@@ -751,7 +844,7 @@
         (make-pd-app "Date" #'pd-icon-date #'pd-date-open :event #'pd-date-event)
         (make-pd-app "Memo" #'pd-icon-memo #'pd-memo-open)
         (make-pd-app "Calc" #'pd-icon-calc #'pd-calc-open)
-        (make-pd-app "Sketch" #'pd-icon-sketch #'pd-sketch-open :event #'pd-sketch-event)
+        (make-pd-app "Sketch" #'pd-icon-sketch #'pd-sketch-open :event #'pd-sketch-event :close #'pd-sketch-close)
         (make-pd-app "Lisp" #'pd-icon-lisp #'pd-lisp-open :tick #'pd-lisp-tick)
         (make-pd-app "Prefs" #'pd-icon-prefs #'pd-prefs-open)
         (make-pd-app "Info" #'pd-icon-info #'pd-info-open :tick #'pd-info-tick)
@@ -815,6 +908,7 @@
         *pd-white* (%pm-565 #xFFFFFF) *pd-pals* '())
   (setq *pd-font* (pd-make-font (pd-font-hex)) *pd-big* (pd-make-font (pd-big-font-hex)))
   (handler-case (pm-touch-init) (t () (setq *pm-touch-ok* nil)))
+  (pd-store-load)
   (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1
         *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0
         ;; Home is reached by name (PD-FIND-APP), not in its own grid
