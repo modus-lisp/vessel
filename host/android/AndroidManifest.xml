@@ -2,9 +2,11 @@
 <!-- modus on Android: a NativeActivity whose native half,
      libmodusapp.so (modus-launcher.c), runs the image libmodus.so as a child
      process.  extractNativeLibs puts both in the native-library dir, the one
-     place an app may exec a file from.  The one class of the app's own,
-     org.modus_lisp.Picker (picker-dex.py), asks another app for a result:
-     a document picked, say.  Its methods are the launcher's C. -->
+     place an app may exec a file from.  The app's own classes (app-dex.py)
+     are framework subclasses whose methods are the launcher's C:
+     org.modus_lisp.Picker asks another app for a result (a document
+     picked, say), org.modus_lisp.MediaCallback hears a media session's
+     buttons. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           package="org.modus_lisp.modus"
           android:versionCode="1"

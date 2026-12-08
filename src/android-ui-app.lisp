@@ -1108,7 +1108,7 @@
 
 (defun ap-ask (intent fn)
   "Ask another app with INTENT (an activity's result): FN gets its result code and its data (an Intent, or NIL) when
-   the answer is in.  The app's own activity cannot take a result, so its Picker activity asks (picker-dex.py)."
+   the answer is in.  The app's own activity cannot take a result, so its Picker activity asks (app-dex.py)."
   (let* ((id nil)
          (pk (jnew "android.content.Intent" "()V"))
          (pkg (jcall +activity+ "getPackageName" "()Ljava/lang/String;")))

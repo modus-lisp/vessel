@@ -292,6 +292,27 @@
            (and m (coerce m 'list))))
   (kiln-motion:device-motion nil))
 
+;; now playing: what is said reads back from the session, and its buttons come back as media commands
+(checking "now playing"
+  (let ((got '()))
+    (kiln-media:on-media (lambda (c) (push c got)))
+    (kiln-media:now-playing :title "A Song" :artist "Someone" :album "Album" :duration 200 :position 10 :playing t)
+    (settle)
+    (let* ((session (second vessel-android::*np*))
+           (ctl (jcall session "getController" "()Landroid/media/session/MediaController;"))
+           (md (jcall ctl "getMetadata" "()Landroid/media/MediaMetadata;"))
+           (title (jcall md "getString" "(Ljava/lang/String;)Ljava/lang/String;" "android.media.metadata.TITLE"))
+           (st (jcall ctl "getPlaybackState" "()Landroid/media/session/PlaybackState;"))
+           (tc (jcall ctl "getTransportControls" "()Landroid/media/session/MediaController$TransportControls;")))
+      (check "now playing: the title" (equal title "A Song") title)
+      (let ((state (jcall st "getState" "()I")) (at (jcall st "getPosition" "()J")))
+        (check "now playing: playing, from 10 s on" (and (eql 3 state) (<= 10000 at 12000)) (list state at)))
+      (jcall tc "pause" "()V") (jcall tc "skipToNext" "()V") (jcall tc "seekTo" "(J)V" 5000)
+      (loop repeat 90 until (>= (length got) 3) do (vessel-android:frames 1))
+      (check "now playing: its buttons" (equal (reverse got) '(:pause :next (:seek 5.0))) (reverse got))
+      (jfree ctl md st tc))
+    (kiln-media:now-playing-clear)))
+
 ;; the picker needs a finger in another app: storybook-test-pick (an asset) says one will come (the test script's)
 (when (cl-user::asset-text "storybook-test-pick")
   (checking "pick: a file"

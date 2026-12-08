@@ -134,3 +134,116 @@
       (progn (cl-user::%kiln-sys 1013 0 0 0) 1)))
 (defswift "device_attitude" (out) (let ((v (token-array out))) (if (vectorp v) (motion-attitude v) 0)))
 (defswift "device_recenter" () (motion-settle) 1)
+
+;;; ---- now playing (now-playing.lisp's np_* calls) ----------------------------------------------------------------------
+;;; A MediaSession says what is playing -- its metadata and playback state, which the system shows and the media keys
+;;; and headphone buttons reach -- with a media-style notification for its controls (a media session's notification
+;;; needs no permission).  Its buttons come to a MediaCallback (app-dex.py), whose listener makes them :media and
+;;; :seek events on the handle np_enable gave, as NowPlaying.swift sent them.
+
+(defvar *np* nil "(handle session callback), once np_enable has made them.")
+(defvar *np-text* (vector "" "" "") "title, artist, album")
+(defvar *np-art* nil "The artwork: a Bitmap, or NIL.")
+(defconstant +np-notification+ 7002)
+
+(defun np-enable ()
+  (if *np*
+      (first *np*)
+      (let* ((h (new-handle (make-ctl :kind :now-playing)))
+             (session (jnew "android.media.session.MediaSession" "(Landroid/content/Context;Ljava/lang/String;)V"
+                            +activity+ "modus"))
+             (cb (jnew "org.modus_lisp.MediaCallback" "()V")))
+        (jset cb "id" "I"
+              (listener-id (lambda (method args)
+                             (let ((cmd (cdr (assoc method '(("onPlay" . "play") ("onPause" . "pause") ("onStop" . "stop")
+                                                             ("onSkipToNext" . "next") ("onSkipToPrevious" . "previous"))
+                                                    :test #'string=))))
+                               (cond (cmd (ui-event (list :media h cmd)))
+                                     ((string= method "onSeekTo") (ui-event (list :seek h (first args)))))))))
+        (jcall session "setCallback" "(Landroid/media/session/MediaSession$Callback;)V" cb)
+        (setf *np* (list h session cb))
+        h)))
+
+(defun np-session () (second *np*))
+
+(defun np-bitmap-file (path)
+  (when *np-art* (jfree *np-art*))
+  (setf *np-art* (and (plusp (length path)) (probe-file path)
+                      (jcall "android.graphics.BitmapFactory" "decodeFile" "(Ljava/lang/String;)Landroid/graphics/Bitmap;" path)))
+  0)
+
+(defun np-bitmap-bytes (bytes)
+  "BYTES (an image's own) to a file in the cache, and from there a Bitmap."
+  (let* ((cache (jcall +activity+ "getCacheDir" "()Ljava/io/File;"))
+         (path (concatenate 'string (jcall cache "getAbsolutePath" "()Ljava/lang/String;") "/now-playing-art")))
+    (jfree cache)
+    (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
+      (write-sequence bytes out))
+    (np-bitmap-file path)))
+
+(defun np-notify (playing)
+  "The session's notification: its controls, its title and artist."
+  (let* ((nm (jcall +activity+ "getSystemService" "(Ljava/lang/String;)Ljava/lang/Object;" "notification"))
+         (channel (jnew "android.app.NotificationChannel" "(Ljava/lang/String;Ljava/lang/CharSequence;I)V"
+                        "media" "Now playing" 2))                               ; IMPORTANCE_LOW: no sound
+         (token (jcall (np-session) "getSessionToken" "()Landroid/media/session/MediaSession$Token;"))
+         (style (jnew "android.app.Notification$MediaStyle" "()V"))
+         (b (jnew "android.app.Notification$Builder" "(Landroid/content/Context;Ljava/lang/String;)V" +activity+ "media")))
+    (jcall nm "createNotificationChannel" "(Landroid/app/NotificationChannel;)V" channel)
+    (jfree (jcall style "setMediaSession" "(Landroid/media/session/MediaSession$Token;)Landroid/app/Notification$MediaStyle;" token))
+    (flet ((set (name sig &rest args) (jfree (apply #'jcall b name sig args))))
+      (set "setSmallIcon" "(I)Landroid/app/Notification$Builder;"
+           (jget "android.R$drawable" (if playing "ic_media_play" "ic_media_pause") "I"))
+      (set "setContentTitle" "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;" (aref *np-text* 0))
+      (set "setContentText" "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;" (aref *np-text* 1))
+      (set "setStyle" "(Landroid/app/Notification$Style;)Landroid/app/Notification$Builder;" style)
+      (set "setOngoing" "(Z)Landroid/app/Notification$Builder;" (and playing t))
+      (when *np-art* (set "setLargeIcon" "(Landroid/graphics/Bitmap;)Landroid/app/Notification$Builder;" *np-art*)))
+    (let ((n (jcall b "build" "()Landroid/app/Notification;")))
+      (jcall nm "notify" "(ILandroid/app/Notification;)V" +np-notification+ n)
+      (jfree n))
+    (jfree nm channel token style b)))
+
+(defun np-times (duration-ms position-ms playing)
+  "Say what is playing: the text and artwork set before, DURATION-MS long, at POSITION-MS, PLAYING or paused."
+  (np-enable)
+  (let ((mb (jnew "android.media.MediaMetadata$Builder" "()V")))
+    (flet ((put (key value) (jfree (jcall mb "putString" "(Ljava/lang/String;Ljava/lang/String;)Landroid/media/MediaMetadata$Builder;"
+                                          key value))))
+      (put "android.media.metadata.TITLE" (aref *np-text* 0))
+      (put "android.media.metadata.ARTIST" (aref *np-text* 1))
+      (put "android.media.metadata.ALBUM" (aref *np-text* 2)))
+    (jfree (jcall mb "putLong" "(Ljava/lang/String;J)Landroid/media/MediaMetadata$Builder;"
+                  "android.media.metadata.DURATION" duration-ms))
+    (when *np-art*
+      (jfree (jcall mb "putBitmap" "(Ljava/lang/String;Landroid/graphics/Bitmap;)Landroid/media/MediaMetadata$Builder;"
+                    "android.media.metadata.ART" *np-art*)))
+    (let ((m (jcall mb "build" "()Landroid/media/MediaMetadata;")))
+      (jcall (np-session) "setMetadata" "(Landroid/media/MediaMetadata;)V" m)
+      (jfree m mb)))
+  (let ((sb (jnew "android.media.session.PlaybackState$Builder" "()V")))
+    ;; stop, pause, play, previous, next, seek, play/pause
+    (jfree (jcall sb "setActions" "(J)Landroid/media/session/PlaybackState$Builder;" (logior 1 2 4 16 32 256 512))
+           (jcall sb "setState" "(IJF)Landroid/media/session/PlaybackState$Builder;"
+                  (if playing 3 2) position-ms (if playing 1.0 0.0)))
+    (let ((st (jcall sb "build" "()Landroid/media/session/PlaybackState;")))
+      (jcall (np-session) "setPlaybackState" "(Landroid/media/session/PlaybackState;)V" st)
+      (jfree st sb)))
+  (jcall (np-session) "setActive" "(Z)V" t)
+  (np-notify playing)
+  0)
+
+(defun np-clear ()
+  (when *np*
+    (jcall (np-session) "setActive" "(Z)V" nil)
+    (let ((nm (jcall +activity+ "getSystemService" "(Ljava/lang/String;)Ljava/lang/Object;" "notification")))
+      (jcall nm "cancel" "(I)V" +np-notification+)
+      (jfree nm)))
+  0)
+
+(defswift "np_enable" () (np-enable))
+(defswift "np_text" (field a n) (when (<= 0 field 2) (setf (aref *np-text* field) (utf8-text a n))) 0)
+(defswift "np_artwork" (a n) (np-bitmap-file (utf8-text a n)))
+(defswift "np_artwork_data" (a n) (let ((v (token-array a))) (if (vectorp v) (np-bitmap-bytes (subseq v 0 n)) 0)))
+(defswift "np_times" (d p playing) (np-times d p (eql playing 1)))
+(defswift "np_clear" () (np-clear))

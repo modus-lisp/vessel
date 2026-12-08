@@ -305,6 +305,9 @@ static void put_string(JNIEnv *env, struct buf *b, jstring j) {
     free(t.p);
 }
 
+static jobject class_loader;          // the activity's, for the app's own classes
+static jmethodID m_load_class;        // ClassLoader.loadClass
+
 // classes by name, kept
 static struct { char *name; jclass cls; } classes[256];
 static int n_classes;
@@ -315,6 +318,14 @@ static jclass find_class(JNIEnv *env, const char *name) {
     for (char *p = n; *p; p++) if (*p == '.') *p = '/';
     for (int i = 0; i < n_classes; i++) if (!strcmp(classes[i].name, n)) return classes[i].cls;
     jclass c = (*env)->FindClass(env, n);
+    if (!c && class_loader) {           // the app's own classes (classes.dex): FindClass on the main thread looks in
+        (*env)->ExceptionClear(env);    // the framework's loader, so ask the activity's
+        snprintf(n, sizeof n, "%s", name);
+        for (char *p = n; *p; p++) if (*p == '/') *p = '.';
+        c = (*env)->CallObjectMethod(env, class_loader, m_load_class, (*env)->NewStringUTF(env, n));
+        if ((*env)->ExceptionCheck(env)) c = NULL;
+        for (char *p = n; *p; p++) if (*p == '.') *p = '/';
+    }
     if (!c) return NULL;
     jclass g = (*env)->NewGlobalRef(env, c);
     (*env)->DeleteLocalRef(env, c);
@@ -462,8 +473,6 @@ static int n_px, cap_px;
 static jmethodID m_method_name, m_method_ret, m_class_name, m_tostring, m_newproxy, m_forname,
     m_number_long, m_number_double, m_bool_value, m_char_value, m_ident_hash,
     m_me_action, m_me_x, m_me_y, m_me_rawx, m_me_rawy, m_ke_action, m_ke_code, m_ke_meta, m_ke_char;
-static jobject class_loader;
-
 struct cb { struct cb *next; size_t n; unsigned char data[]; };
 static struct cb *cb_head, **cb_tail = &cb_head;           // under lk
 
@@ -762,7 +771,25 @@ static int jni_request(size_t n) {
 
 static jclass global_class(JNIEnv *env, const char *n) { return find_class(env, n); }
 
-// ---- org.modus_lisp.Picker (picker-dex.py): an activity that asks another for a result, for the image ----------------
+// ---- org.modus_lisp.MediaCallback (app-dex.py): a media session's buttons, each its listener's call (field id) ------
+static void media_forward(JNIEnv *env, jobject self, const char *name, int has_arg, jlong arg) {
+    jint id = (*env)->GetIntField(env, self, (*env)->GetFieldID(env, (*env)->GetObjectClass(env, self), "id", "I"));
+    if (!id) return;
+    struct buf b = {0};
+    put_i64(&b, id);
+    put_string(env, &b, (*env)->NewStringUTF(env, name));
+    put_i64(&b, has_arg);
+    if (has_arg) put_i64(&b, arg);
+    queue_callback(&b);
+}
+static void JNICALL media_play(JNIEnv *e, jobject s) { media_forward(e, s, "onPlay", 0, 0); }
+static void JNICALL media_pause(JNIEnv *e, jobject s) { media_forward(e, s, "onPause", 0, 0); }
+static void JNICALL media_stop(JNIEnv *e, jobject s) { media_forward(e, s, "onStop", 0, 0); }
+static void JNICALL media_next(JNIEnv *e, jobject s) { media_forward(e, s, "onSkipToNext", 0, 0); }
+static void JNICALL media_previous(JNIEnv *e, jobject s) { media_forward(e, s, "onSkipToPrevious", 0, 0); }
+static void JNICALL media_seek(JNIEnv *e, jobject s, jlong ms) { media_forward(e, s, "onSeekTo", 1, ms); }
+
+// ---- org.modus_lisp.Picker (app-dex.py): an activity that asks another for a result, for the image ----------------
 // The image starts it with an intent whose extras are "modus.intent" (the intent to ask with) and "modus.id" (the
 // listener whose onActivityResult(request, result, data, picker) the answer becomes).  Nothing shows of it: it asks
 // at once, and the image finishes it once it has used the answer -- a document's read grant is this activity's, and
@@ -843,6 +870,8 @@ static void bridge_init(ANativeActivity *act) {
     jobject act_loader = (*env)->CallObjectMethod(env, act->clazz,
         (*env)->GetMethodID(env, (*env)->GetObjectClass(env, act->clazz), "getClassLoader", "()Ljava/lang/ClassLoader;"));
     class_loader = (*env)->NewGlobalRef(env, act_loader);
+    m_load_class = (*env)->GetMethodID(env, global_class(env, "java/lang/ClassLoader"), "loadClass",
+                                       "(Ljava/lang/String;)Ljava/lang/Class;");
     jobject bb = (*env)->NewDirectByteBuffer(env, (void *)handler_dex, sizeof handler_dex);
     jclass imc = (*env)->FindClass(env, "dalvik/system/InMemoryDexClassLoader");
     jobject dl = (*env)->NewObject(env, imc,
@@ -870,6 +899,16 @@ static void bridge_init(ANativeActivity *act) {
         { "onActivityResult", "(IILandroid/content/Intent;)V", (void *)picker_on_result } };
     if ((*env)->ExceptionCheck(env) || !pc || (*env)->RegisterNatives(env, pc, pm, 2) != 0) {
         (*env)->ExceptionClear(env); LOGE("no picker activity: no answers from other apps");
+    }
+    jclass mc2 = (*env)->CallObjectMethod(env, act_loader,
+        (*env)->GetMethodID(env, (*env)->GetObjectClass(env, act_loader), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
+        (*env)->NewStringUTF(env, "org.modus_lisp.MediaCallback"));
+    JNINativeMethod mm[] = {
+        { "onPlay", "()V", (void *)media_play }, { "onPause", "()V", (void *)media_pause },
+        { "onStop", "()V", (void *)media_stop }, { "onSkipToNext", "()V", (void *)media_next },
+        { "onSkipToPrevious", "()V", (void *)media_previous }, { "onSeekTo", "(J)V", (void *)media_seek } };
+    if ((*env)->ExceptionCheck(env) || !mc2 || (*env)->RegisterNatives(env, mc2, mm, 6) != 0) {
+        (*env)->ExceptionClear(env); LOGE("no media callback: no media keys");
     }
     LOGI("JNI bridge ready");
 }
