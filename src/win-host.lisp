@@ -2000,12 +2000,43 @@
 ;;; read.  For a snapshot (VESSEL_SNAPSHOT: what was drawn, whether or not anything can see the screen) and for
 ;;; printing.
 
+(defun half-float (h)
+  "The IEEE half H (16 bits) as a single-float."
+  (let ((e (ldb (byte 5 10) h)) (f (ldb (byte 10 0) h)))
+    (* (if (logbitp 15 h) -1.0 1.0)
+       (cond ((zerop e) (* f (expt 2.0 -24)))
+             ((= e 31) 65504.0)
+             (t (* (+ 1.0 (/ f 1024.0)) (expt 2.0 (- e 15))))))))
+
 (defun read-back (v fn)
-  "Call FN with (DATA PITCH W H): V's back buffer, mapped for reading (RGBA, PITCH bytes a row)."
-  (let* ((bb (created (m (view-swap v) 9 0 (guid-at (area 1) "6f15aaf2-d208-4e89-9ab4-489535d34f9c") (out0)) "GetBuffer"))
+  "Call FN with (DATA PITCH W H): V's frame as drawn, mapped for reading (RGBA, PITCH bytes a row).  An HDR view's
+   frame is its scene, half floats in extended sRGB (read back before the resolve): handed to FN as 8 bits, clamped."
+  (if (view-hdr v)
+      (read-back-raw v 10
+        (lambda (data pitch w h)
+          (let* ((n (max 4 (* 4 w h))) (out (modus-int::w32-alloc n)))
+            (unwind-protect
+                 (progn
+                   (dotimes (y h)
+                     (dotimes (x w)
+                       (let ((p (+ data (* y pitch) (* 8 x))) (o (+ out (* 4 (+ x (* y w))))))
+                         (dotimes (k 3)
+                           (poke8 (+ o k) (round (* 255 (max 0.0 (min 1.0 (half-float (peek16 (+ p (* 2 k))))))))))
+                         (poke8 (+ o 3) 255))))
+                   (funcall fn out (* 4 w) w h))
+              (modus-int::w32-free out n))))
+        (view-scene v))
+      (read-back-raw v 28 fn)))
+
+(defun read-back-raw (v format fn &optional source)
+  "Call FN with (DATA PITCH W H): SOURCE (a texture; V's back buffer if not given), mapped for reading as FORMAT (a
+   DXGI_FORMAT, the texture's own)."
+  (let* ((bb (if source
+                 (progn (m source 1) source)                                      ; AddRef: released below
+                 (created (m (view-swap v) 9 0 (guid-at (area 1) "6f15aaf2-d208-4e89-9ab4-489535d34f9c") (out0)) "GetBuffer")))
          (d (area 0)))
     (zero d 44)
-    (poke32 d (view-w v)) (poke32 (+ d 4) (view-h v)) (poke32 (+ d 8) 1) (poke32 (+ d 12) 1) (poke32 (+ d 16) 28)
+    (poke32 d (view-w v)) (poke32 (+ d 4) (view-h v)) (poke32 (+ d 8) 1) (poke32 (+ d 12) 1) (poke32 (+ d 16) format)
     (poke32 (+ d 20) 1) (poke32 (+ d 28) 3) (poke32 (+ d 36) #x20000)              ; STAGING, CPU READ
     (let ((st (created (m *dev* 5 d 0 (out0)) "CreateTexture2D (staging)")))
       (unwind-protect
