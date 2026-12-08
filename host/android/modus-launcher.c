@@ -483,7 +483,16 @@ static const char *sig_next(const char *s) {          // past one type in a sign
 }
 
 static jclass jc_integer, jc_long, jc_double, jc_float, jc_boolean, jc_number, jc_charseq, jc_string,
-    jc_character, jc_motion, jc_key, jc_object;
+    jc_character, jc_motion, jc_key, jc_object, jc_bytes;
+
+// a byte[]'s bytes as they are: B, the length, the bytes (as unsigned bytes to Lisp)
+static void put_bytes(JNIEnv *env, struct buf *b, jbyteArray a) {
+    jsize n = (*env)->GetArrayLength(env, a);
+    put_u8(b, 'B'); put_u32(b, n);
+    jbyte *p = (*env)->GetByteArrayElements(env, a, NULL);
+    put(b, p, n);
+    (*env)->ReleaseByteArrayElements(env, a, p, JNI_ABORT);
+}
 
 static jobject box(JNIEnv *env, int tag, int64_t i, double d) {
     if (tag == 'Z') return (*env)->CallStaticObjectMethod(env, jc_boolean,
@@ -566,6 +575,7 @@ static jvalue arg_value(JNIEnv *env, struct rd *r, const char *sig) {
 static void put_object(JNIEnv *env, struct buf *b, jobject o) {
     if (!o) put_u8(b, 'N');
     else if ((*env)->IsInstanceOf(env, o, jc_string)) put_string(env, b, o);
+    else if ((*env)->IsInstanceOf(env, o, jc_bytes)) put_bytes(env, b, o);
     else { put_u8(b, 'H'); put_u32(b, new_handle(env, o)); }
 }
 
@@ -644,7 +654,8 @@ static void put_callback_arg(JNIEnv *env, struct buf *b, jobject o) {
         put_u8(b, 'K'); put_u32(b, (*env)->CallIntMethod(env, o, m_ke_action));
         put_u32(b, (*env)->CallIntMethod(env, o, m_ke_code)); put_u32(b, (*env)->CallIntMethod(env, o, m_ke_meta));
         put_u32(b, (*env)->CallIntMethod(env, o, m_ke_char));
-    } else { put_u8(b, 'H'); put_u32(b, new_handle(env, o)); }
+    } else if ((*env)->IsInstanceOf(env, o, jc_bytes)) put_bytes(env, b, o);
+    else { put_u8(b, 'H'); put_u32(b, new_handle(env, o)); }
 }
 
 // A listener's call, put together in B, queued for the image (JPOLL) with a wake-up in the desk's events.
@@ -1100,6 +1111,7 @@ static void bridge_init(ANativeActivity *act) {
     jc_charseq = global_class(env, "java/lang/CharSequence"); jc_string = global_class(env, "java/lang/String");
     jc_character = global_class(env, "java/lang/Character"); jc_object = global_class(env, "java/lang/Object");
     jc_motion = global_class(env, "android/view/MotionEvent"); jc_key = global_class(env, "android/view/KeyEvent");
+    jc_bytes = global_class(env, "[B");
     jclass mc = global_class(env, "java/lang/reflect/Method"), cc = global_class(env, "java/lang/Class");
     m_method_name = (*env)->GetMethodID(env, mc, "getName", "()Ljava/lang/String;");
     m_method_ret = (*env)->GetMethodID(env, mc, "getReturnType", "()Ljava/lang/Class;");

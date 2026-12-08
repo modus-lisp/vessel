@@ -167,6 +167,8 @@
       (73 (let ((v (%get64))) (if (>= v (expt 2 63)) (- v (expt 2 64)) v)))
       (68 (%bits-double (%get64)))
       (83 (%get-utf8 (%get32)))
+      (66 (let ((v (make-array (%get32) :element-type '(unsigned-byte 8))))   ; B: a byte[]
+            (dotimes (i (length v) v) (setf (aref v i) (%get8)))))
       (72 (let ((id (%get32))) (if (zerop id) nil (%jref id))))
       (77 (let ((action (%get8)))                              ; M: a MotionEvent
             (list :motion action (%bits-double (%get64)) (%bits-double (%get64))

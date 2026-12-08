@@ -522,6 +522,28 @@ void twice() { uint i = gl_GlobalInvocationID.x; d[i] = d[i] * 2.0 + k; }
           (check "camera: frames after the recording" (>= frames 2) frames)))
       (kiln-camera:camera-close cam))))
 
+;; a picture, small (app_thumbnail): a PNG made here, its left half clear and its right blue, fit in 64 over red
+(checking "thumbnail"
+  (let* ((dir (jcall +activity+ "getCacheDir" "()Ljava/io/File;"))
+         (path (format nil "~A/test-thumb.png" (jcall dir "getAbsolutePath" "()Ljava/lang/String;")))
+         (bm (jcall "android.graphics.Bitmap" "createBitmap" "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"
+                    128 64 (jget "android.graphics.Bitmap$Config" "ARGB_8888" "Landroid/graphics/Bitmap$Config;")))
+         (canvas (jnew "android.graphics.Canvas" "(Landroid/graphics/Bitmap;)V" bm))
+         (paint (jnew "android.graphics.Paint" "()V")))
+    (jcall paint "setColor" "(I)V" (- #xFF0000FF (expt 2 32)))
+    (jcall canvas "drawRect" "(FFFFLandroid/graphics/Paint;)V" 64.0 0.0 128.0 64.0 paint)
+    (let ((out (jnew "java.io.FileOutputStream" "(Ljava/lang/String;)V" path)))
+      (jcall bm "compress" "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z"
+             (jget "android.graphics.Bitmap$CompressFormat" "PNG" "Landroid/graphics/Bitmap$CompressFormat;") 100 out)
+      (jcall out "close" "()V")
+      (jfree out))
+    (jfree dir bm canvas paint)
+    (multiple-value-bind (w h px) (kiln-native:app-thumbnail path 64 :background #xFF0000)
+      (check "thumbnail: 64 x 32" (and w (= w 64) (= h 32)) (list w h))
+      (check "thumbnail: red over the background on the left, the picture's blue on the right"
+             (and px (= (aref px 0) #xFF0000) (= (aref px (1- (* w h))) #x0000FF))
+             (and px (list (aref px 0) (aref px (1- (* w h)))))))))
+
 ;; a game controller: the test script plugs one in (uinput) at "== pad up", holds A and the left stick up and right,
 ;; then lets go
 (when (cl-user::asset-text "storybook-test-pick")
