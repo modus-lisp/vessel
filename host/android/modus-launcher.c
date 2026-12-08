@@ -1674,9 +1674,12 @@ static int camera_request(uint32_t op, uint32_t b, uint32_t c) {
 // FRAGMENT or COMPUTE defined, VARYING `out` in the vertex stage and `in` in the fragment's, and the stage's function
 // named main -- the vertex function through a main of ours that moves depth from Metal's 0..1 to GL's -1..1.  A buffer
 // is a shader storage buffer, bound at its index (vertex pulling, as Metal's and Direct3D's shaders do), constants a
-// small one at theirs, a texture unit INDEX's sampler; faces are counter-clockwise in front, as Metal's.
+// small one at theirs, a texture unit INDEX's sampler; faces are counter-clockwise in front, as Metal's.  A pipeline
+// keeps its blend (1 none, 2 alpha, 3 add, 4 premultiplied; 0, a caller before them, alpha), set as it is used.  A
+// frame of more than one pass: each ended without its swap but the last, and begun with the colour kept (clear -1).
 enum { G_SHADER = 1, G_PROGRAM, G_BUFFER, G_TEXTURE, G_VIEW };
-struct gobj { uint32_t id; int kind; GLuint name; GLsizeiptr size; char *text; ANativeWindow *win; EGLSurface surf; };
+struct gobj { uint32_t id; int kind; GLuint name; GLsizeiptr size; char *text; ANativeWindow *win; EGLSurface surf;
+              int blend; };
 #define NGOBJ 1024
 static struct gobj gobjs[NGOBJ];
 static EGLDisplay g_dpy = EGL_NO_DISPLAY;
@@ -1686,6 +1689,16 @@ static EGLSurface g_pbuf = EGL_NO_SURFACE;
 static GLuint g_consts[64]; static int g_nconsts;     // this pass's constants buffers
 static GLuint g_vao;
 static int g_depth_mode = 1;
+static EGLint g_pass_h;                               // the pass's view's height: GL's rectangles are from its bottom
+static GLuint g_samplers[4];                          // +1 nearest, +2 clamped (gpu.lisp's %SAMPLER)
+
+static void gpu_blend(int b) {
+    if (b == 1) { glDisable(GL_BLEND); return; }
+    glEnable(GL_BLEND);
+    if (b == 3) glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ONE);                      // added
+    else if (b == 4) glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);                               // premultiplied, over
+    else glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);   // straight, over
+}
 
 static struct gobj *gobj(uint32_t id, int kind) {
     for (int i = 0; i < NGOBJ; i++) if (gobjs[i].id == id && gobjs[i].kind == kind) return &gobjs[i];
@@ -1717,6 +1730,14 @@ static int gpu_init(void) {
     glGetIntegerv(GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS, &fs);
     LOGI("gpu: %s, %s; storage blocks: vertex %d, fragment %d", glGetString(GL_RENDERER), glGetString(GL_VERSION), vs, fs);
     glGenVertexArrays(1, &g_vao);
+    glGenSamplers(4, g_samplers);
+    for (int k = 0; k < 4; k++) {
+        GLint wrap = k & 2 ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+        glSamplerParameteri(g_samplers[k], GL_TEXTURE_MIN_FILTER, k & 1 ? GL_NEAREST_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR);
+        glSamplerParameteri(g_samplers[k], GL_TEXTURE_MAG_FILTER, k & 1 ? GL_NEAREST : GL_LINEAR);
+        glSamplerParameteri(g_samplers[k], GL_TEXTURE_WRAP_S, wrap);
+        glSamplerParameteri(g_samplers[k], GL_TEXTURE_WRAP_T, wrap);
+    }
     return 0;
 }
 
@@ -1803,11 +1824,12 @@ static int gpu_request(uint32_t sub, uint32_t n) {
         if (o) { free(o->text); o->text = malloc(n - 4 + 1); memcpy(o->text, in + 4, n - 4); o->text[n - 4] = 0; }
         break;
     }
-    case 4: case 5: {                                                // pipeline id, shader, len1[, len2], names
-        ARGS(sub == 4 ? 4 : 3);
+    case 4: case 5: {                                                // pipeline id, shader, len1[, len2, blend], names
+        ARGS(sub == 4 ? 5 : 3);
         struct gobj *sh = gobj(a[1], G_SHADER), *o = gobj_new(a[0], G_PROGRAM);
         char f1[128] = {0}, f2[128] = {0};
-        const char *names = (const char *)(in + 4 * (sub == 4 ? 4 : 3));
+        const char *names = (const char *)(in + 4 * (sub == 4 ? 5 : 3));
+        if (o) o->blend = sub == 4 ? (int)a[4] : 0;
         uint32_t l1 = a[2] < 127 ? a[2] : 127, l2 = sub == 4 ? (a[3] < 127 ? a[3] : 127) : 0;
         memcpy(f1, names, l1); if (sub == 4) memcpy(f2, names + a[2], l2);
         reply = -1;
@@ -1881,28 +1903,31 @@ static int gpu_request(uint32_t sub, uint32_t n) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
         break;
     }
-    case 11: {                                                       // view id, clear RGB: the pass begins
+    case 11: {                                                       // view id, clear RGB (-1: kept): the pass begins
         ARGS(2);
         struct gobj *v = gobj(a[0], G_VIEW);
         if (!v || v->surf == EGL_NO_SURFACE || !eglMakeCurrent(g_dpy, v->surf, v->surf, g_ctx)) { reply = -1; break; }
         EGLint w = 0, h = 0;
         eglQuerySurface(g_dpy, v->surf, EGL_WIDTH, &w); eglQuerySurface(g_dpy, v->surf, EGL_HEIGHT, &h);
+        g_pass_h = h;
         glViewport(0, 0, w, h);
+        glDisable(GL_SCISSOR_TEST);
         glBindVertexArray(g_vao);
         glDisable(GL_CULL_FACE); glFrontFace(GL_CCW);
-        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        gpu_blend(2);
         gpu_depth(1);
         glClearColor(((a[1] >> 16) & 255) / 255.0f, ((a[1] >> 8) & 255) / 255.0f, (a[1] & 255) / 255.0f, 1.0f);
         glClearDepthf(1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glClear(a[1] == 0xFFFFFFFFu ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         g_nconsts = 0;
         break;
     }
-    case 12: {                                                       // view id: the pass ends, shown
+    case 12: {                                                       // view id[, present]: the pass ends, shown (2: not)
         ARGS(1);
         struct gobj *v = gobj(a[0], G_VIEW);
-        if (v && v->surf != EGL_NO_SURFACE) { if (!eglSwapBuffers(g_dpy, v->surf)) reply = -1; }
-        else reply = -1;
+        if (!v || v->surf == EGL_NO_SURFACE) reply = -1;
+        else if (n >= 8 && a[1] == 2) glFlush();                     // the frame goes on in the next pass
+        else if (!eglSwapBuffers(g_dpy, v->surf)) reply = -1;
         eglMakeCurrent(g_dpy, g_pbuf, g_pbuf, g_ctx);
         break;
     }
@@ -1910,6 +1935,15 @@ static int gpu_request(uint32_t sub, uint32_t n) {
         ARGS(1);
         struct gobj *o = gobj(a[0], G_PROGRAM);
         glUseProgram(o ? o->name : 0);
+        if (o && o->blend) gpu_blend(o->blend); else if (o) gpu_blend(2);
+        break;
+    }
+    case 24: case 25: {                                              // x, y, w, h from the top left: viewport and scissor, or scissor
+        ARGS(4);
+        GLint y = g_pass_h - (GLint)a[1] - (GLint)a[3];
+        if (sub == 24) glViewport(a[0], y, a[2], a[3]);
+        glScissor(a[0], y, a[2], a[3]);
+        glEnable(GL_SCISSOR_TEST);
         break;
     }
     case 14: {                                                       // buffer id, index
@@ -1930,23 +1964,26 @@ static int gpu_request(uint32_t sub, uint32_t n) {
         break;
     }
     case 16: ARGS(3); glDrawArrays(gpu_prim(a[0]), a[1], a[2]); break;            // primitive, start, count
-    case 17: {                                                       // primitive, indices id, count, first
+    case 17: {                                                       // primitive, indices id, count, first[, bits]
         ARGS(4);
         struct gobj *o = gobj(a[1], G_BUFFER);
         if (!o) { reply = -1; break; }
+        int wide = n >= 20 && a[4] == 32;
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, o->name);
-        glDrawElements(gpu_prim(a[0]), a[2], GL_UNSIGNED_SHORT, (const void *)(uintptr_t)(2 * a[3]));
+        glDrawElements(gpu_prim(a[0]), a[2], wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                       (const void *)(uintptr_t)((wide ? 4 : 2) * a[3]));
         break;
     }
     case 18: ARGS(1); gpu_depth(a[0]); break;
     case 19: ARGS(1);
         if (a[0] == 0) glDisable(GL_CULL_FACE); else { glEnable(GL_CULL_FACE); glCullFace(a[0] == 1 ? GL_BACK : GL_FRONT); }
         break;
-    case 20: {                                                       // texture id, index
+    case 20: {                                                       // texture id, index[, sampler]
         ARGS(2);
         struct gobj *o = gobj(a[0], G_TEXTURE);
         glActiveTexture(GL_TEXTURE0 + a[1]);
         glBindTexture(GL_TEXTURE_2D, o ? o->name : 0);
+        glBindSampler(a[1], g_samplers[n >= 12 ? a[2] & 3 : 0]);
         glActiveTexture(GL_TEXTURE0);
         break;
     }

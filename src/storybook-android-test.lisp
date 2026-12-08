@@ -403,6 +403,80 @@
 
 ;; the GPU: OpenGL ES through the launcher -- the storybook's triangle drawn into a view (its pixels read back from
 ;; the TextureView), and a compute kernel's answer read back
+;; a frame of two passes, a viewport and a scissor rectangle, blends, samplers and 32-bit indices, each seen in VIEW's
+;; pixels: a whole-view triangle of a colour (constants) or of a texture, 2 x 1, black then white, across the view
+(defparameter *fill-shader* "
+layout(std430, binding = 0) readonly buffer C { vec4 colour; };
+layout(binding = 0) uniform sampler2D tex;
+VARYING vec2 uv;
+#ifdef VERTEX
+void fill_vertex() {
+  vec2 p = vec2(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID >> 1) * 4 - 1));
+  uv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.5, 1.0);
+}
+#endif
+#ifdef FRAGMENT
+layout(location = 0) out vec4 frag;
+void fill_fragment() { frag = colour; }
+void texture_fragment() { frag = texture(tex, uv); }
+#endif
+")
+
+(defun view-pixels (view points)
+  "VIEW's colours (#xRRGGBB) at POINTS, (fx fy) fractions of its size from its top left."
+  (let ((bm (jcall (vessel-android::ctl-view (gethash view vessel-android::*ctls*)) "getBitmap" "()Landroid/graphics/Bitmap;")))
+    (when bm
+      (prog1 (let ((w (jcall bm "getWidth" "()I")) (h (jcall bm "getHeight" "()I")))
+               (loop for (fx fy) in points
+                     collect (logand #xFFFFFF (jcall bm "getPixel" "(II)I" (floor (* fx w)) (floor (* fy h))))))
+        (jfree bm)))))
+
+(defun gpu-more (view)
+  (let* ((shader (kiln-gpu:gpu-shader *fill-shader*))
+         (over (and shader (kiln-gpu:gpu-pipeline shader "fill_vertex" "fill_fragment" :blend :none)))
+         (add (and shader (kiln-gpu:gpu-pipeline shader "fill_vertex" "fill_fragment" :blend :add)))
+         (textured (and shader (kiln-gpu:gpu-pipeline shader "fill_vertex" "texture_fragment" :blend :none)))
+         (tex (kiln-gpu:gpu-texture (make-array 8 :element-type '(unsigned-byte 8) :initial-contents '(0 0 0 255 255 255 255 255)) 2 1))
+         (indices (kiln-gpu:gpu-indices '(0 1 2) :bits 32)))
+    (check "gpu: pipelines with blends, a texture, 32-bit indices"
+           (and over add textured tex (= 32 (kiln-gpu:gpu-index-bits indices))))
+    (multiple-value-bind (w h) (kiln-gpu:gpu-view-size view)
+      (flet ((frame (fn) (dotimes (i 4) (funcall fn) (vessel-android:frames 1)) (vessel-android:frames 4))
+             (hex (cs) (mapcar (lambda (c) (format nil "~6,'0X" c)) cs)))
+        ;; blue, then a second pass: its left half red (no blend, the alpha ignored), its top right green added
+        (frame (lambda ()
+                 (kiln-gpu:with-gpu-pass (pass view :clear #x0000FF :present nil))
+                 (kiln-gpu:with-gpu-pass (pass view :clear nil)
+                   (kiln-gpu:gpu-use pass over)
+                   (kiln-gpu:gpu-viewport pass 0 0 (floor w 2) h)
+                   (kiln-gpu:gpu-constants pass (kiln-gpu:floats 1.0 0.0 0.0 0.5) 0)
+                   (kiln-gpu:gpu-draw pass 3)
+                   (kiln-gpu:gpu-use pass add)
+                   (kiln-gpu:gpu-viewport pass 0 0 w h)
+                   (kiln-gpu:gpu-scissor pass (floor w 2) 0 (- w (floor w 2)) (floor h 2))
+                   (kiln-gpu:gpu-constants pass (kiln-gpu:floats 0.0 1.0 0.0 1.0) 0)
+                   (kiln-gpu:gpu-draw pass 3))))
+        (let ((cs (view-pixels view '((0.25 0.5) (0.75 0.25) (0.75 0.75)))))
+          (check "gpu: the first pass kept, a viewport, a scissor rectangle, no blend and an added one"
+                 (equal cs '(#xFF0000 #x00FFFF #x0000FF)) (hex cs)))
+        ;; the texture across the view, nearest then linear, clamped, drawn by 32-bit indices
+        (dolist (filter '(:nearest :linear))
+          (frame (lambda ()
+                   (kiln-gpu:with-gpu-pass (pass view :clear 0)
+                     (kiln-gpu:gpu-use pass textured)
+                     (kiln-gpu:gpu-bind-texture pass tex 0 :filter filter :wrap :clamp)
+                     (kiln-gpu:gpu-draw-indexed pass indices 3))))
+          (let* ((cs (view-pixels view '((0.45 0.5) (0.55 0.5) (0.02 0.5) (0.98 0.5))))
+                 (g (mapcar (lambda (c) (ldb (byte 8 8) c)) cs)))
+            (check (format nil "gpu: a ~(~A~) sampler, clamped" filter)
+                   (and (< (third g) 16) (> (fourth g) 240)
+                        (if (eq filter :nearest)
+                            (and (< (first g) 16) (> (second g) 240))
+                            (and (< 64 (first g) 160) (< 96 (second g) 192))))
+                   (hex cs))))))
+    (kiln-gpu:gpu-free indices)))
+
 (checking "gpu"
   (check "gpu: GLSL" (eq (kiln-gpu:gpu-language) :glsl) (kiln-gpu:gpu-language))
   (let* ((view (kiln-gpu:gpu-view 24 200 200 200))
@@ -433,6 +507,7 @@
               (check "gpu: the clear colour at a corner" (= (px 0.02 0.02) #x102030) (format nil "~6,'0X" (px 0.02 0.02)))
               (check "gpu: the triangle in the middle" (/= (px 0.5 0.5) #x102030) (format nil "~6,'0X" (px 0.5 0.5))))
             (jfree bm))))
+    (gpu-more view)
     (kiln-swift:ui-remove view))
   (let* ((src "layout(local_size_x = 64) in;
 layout(std430, binding = 0) buffer Data { float d[]; };
