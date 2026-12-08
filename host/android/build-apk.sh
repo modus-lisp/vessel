@@ -96,10 +96,17 @@ put('  </application>', '''    <meta-data android:name="com.oculus.supportedDevi
 open(sys.argv[2], 'w').write(s)
 PY
 fi
+# MODUS_ANDROID_INPROC=1: the image runs INSIDE the app's process (modus-inproc.c), built with MODUS_HOST_SHIM=1
+# (modus mvm/hosted-layout-env.lisp); otherwise it is the launcher's child process.
+INPROC_SRC=
+if [ "${MODUS_ANDROID_INPROC:-0}" = 1 ]; then
+  XRFLAGS="$XRFLAGS -DMODUS_INPROC"
+  INPROC_SRC="$HERE/modus-inproc.c $HERE/inproc-stub.S"
+fi
 "$CLANG" --target=$TRIPLE$API --sysroot="$NDK_SYSROOT" -fuse-ld=lld \
-  -O2 -fPIC -shared -nostdlib -Wall -I"$W" $XRFLAGS \
+  -O2 -fPIC -shared -nostdlib -Wall -I"$W" -I"$HERE" $XRFLAGS \
   -o "$W/apk/lib/$ABI/libmodusapp.so" \
-  "$L/crtbegin_so.o" "$HERE/modus-launcher.c" -L"$L" -landroid -laaudio -lcamera2ndk -lmediandk -lEGL -lGLESv3 -llog -ldl -lc "$L/crtend_so.o" \
+  "$L/crtbegin_so.o" "$HERE/modus-launcher.c" $INPROC_SRC -L"$L" -landroid -laaudio -lcamera2ndk -lmediandk -lEGL -lGLESv3 -llog -ldl -lc "$L/crtend_so.o" \
   -Wl,-soname,libmodusapp.so -Wl,-z,max-page-size=16384
 cp "$IMAGE" "$W/apk/lib/$ABI/libmodus.so"
 # The app's own Java classes, framework subclasses whose methods are the launcher's C (app-dex.py)

@@ -55,6 +55,12 @@
 //                                1004's type 5 says a listener was called (its request q)
 // A socket rather than a shared-memory ring: every record is a syscall, which
 // orders memory on a weakly-ordered CPU without a barrier primitive in Lisp.
+//
+// IN THIS PROCESS (built with MODUS_INPROC, build-apk.sh's MODUS_ANDROID_INPROC=1): the image is no child but
+// runs inside the app (modus-inproc.c; the image built with MODUS_HOST_SHIM=1), and the same records and
+// payloads are its reads and writes of fd 3, which the shim hands to inproc_io: a request is served as soon as
+// it is whole, on the image's own thread, and its reply waits for the image's next read.  No Lisp changes; no
+// process switch per request.  The image can also call C here directly (C-CALL, pseudo-syscall 1041).
 // Filling is native, so the (interpreted) Lisp only decides WHAT to draw.
 //
 // WHAT RUNS.  An asset modus.args (one argument per line; "@NAME" is NAME in
@@ -99,6 +105,9 @@
 #include <unistd.h>
 
 #include "modus-script.h"   // generated: modus_script[], modus_script_len
+#ifdef MODUS_INPROC
+#include "modus-inproc.h"
+#endif
 
 #define TAG "modus"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -298,7 +307,28 @@ static void pad_axes(int32_t dev, float (*axis)(void *, int), void *ev) {
 
 static float queue_axis(void *ev, int a) { return AMotionEvent_getAxisValue(ev, a, 0); }
 
+#ifdef MODUS_INPROC
+// IN-PROCESS (MODUS_INPROC): the image runs in this process (modus-inproc.c) and its fd 3 is no socket.  Its writes
+// to fd 3 land in CH_RQ; each request, once whole, is served at once ON THE IMAGE'S THREAD, by the same handlers,
+// which "write" their replies into CH_RP for the image's next reads.  SOCK is INPROC_SOCK then, and read_full and
+// write_full below take that for the channel.
+#define INPROC_SOCK (-100)
+struct chbuf { uint8_t *p; size_t n, cap, off; };
+static struct chbuf ch_rq, ch_rp;
+static void ch_put(struct chbuf *b, const void *p, size_t n) {
+    if (b->n + n > b->cap) {
+        size_t cap = b->cap ? b->cap : 65536;
+        while (cap < b->n + n) cap *= 2;
+        b->p = realloc(b->p, cap); b->cap = cap;
+    }
+    memcpy(b->p + b->n, p, n); b->n += n;
+}
+#endif
+
 static int write_full(int fd, const void *p, size_t n) {
+#ifdef MODUS_INPROC
+    if (fd == INPROC_SOCK) { ch_put(&ch_rp, p, n); return 0; }
+#endif
     for (size_t off = 0; off < n;) {
         ssize_t k = write(fd, (const char *)p + off, n - off);
         if (k <= 0) { if (k < 0 && errno == EINTR) continue; return -1; }
@@ -308,6 +338,13 @@ static int write_full(int fd, const void *p, size_t n) {
 }
 
 static int read_full(int fd, void *p, size_t n) {
+#ifdef MODUS_INPROC
+    if (fd == INPROC_SOCK) {           // a request's payload: whole, or the request was not served yet
+        if (ch_rq.n - ch_rq.off < n) return -1;
+        memcpy(p, ch_rq.p + ch_rq.off, n); ch_rq.off += n;
+        return 0;
+    }
+#endif
     for (size_t got = 0; got < n;) {
         ssize_t k = read(fd, (char *)p + got, n - got);
         if (k == 0) return -1;
@@ -2016,124 +2053,175 @@ static int gpu_request(uint32_t sub, uint32_t n) {
     return write_full(sock, &reply, 8);
 }
 
+// One request <op a b c>, its payload still to read; nonzero when the connection failed.
+static int serve_one(const uint32_t *rec) {
+    uint64_t reply = 0;
+    switch (rec[0]) {
+    case 1001:
+        pthread_mutex_lock(&lk);
+        while (!fb) pthread_cond_wait(&ready_cv, &lk);   // like iOS: wait for the view
+        reply = rec[1] == 0 ? (uint64_t)fb_w : rec[1] == 1 ? (uint64_t)fb_h : (uint64_t)ui_scale;
+        pthread_mutex_unlock(&lk);
+        write_full(sock, &reply, 8);
+        break;
+    case 1002: fill(rec[1], rec[2], rec[3]); break;
+    case 1003:
+        pthread_mutex_lock(&lk); present_locked(); dirty = 0; pthread_mutex_unlock(&lk);
+        break;
+    case 1004:
+        pthread_mutex_lock(&lk);
+        if (ev_head != ev_tail) reply = events[ev_head++ % NEV];
+        pthread_mutex_unlock(&lk);
+        write_full(sock, &reply, 8);
+        break;
+    case 1005: {
+        uint64_t *px = malloc(rec[3] ? rec[3] : 1);
+        if (!px || read_full(sock, px, rec[3])) { free(px); goto done; }
+        {   // 4 bytes a pixel sent: packed words; 8: tagged ones
+            uint64_t n = (uint64_t)(rec[1] & 0xFFFF) * (rec[1] >> 16);
+            if (n * 8 <= rec[3]) blit(rec[1], rec[2], px, 0);
+            else if (n * 4 == rec[3]) blit(rec[1], rec[2], px, 1);
+        }
+        free(px);
+        break;
+    }
+    case 1006: {
+        char c = rec[1] ? '1' : '0';
+        LOGI("keyboard %s", rec[1] ? "on" : "off");
+        if (ime_pipe[1] >= 0) write(ime_pipe[1], &c, 1);
+        break;
+    }
+    case 1010:
+        reply = (uint64_t)(int64_t)audio_open((int)rec[1]);
+        write_full(sock, &reply, 8);
+        break;
+    case 1011: {
+        size_t n = rec[1];
+        int64_t *w = malloc(n * 8 + 8);
+        if (!w || read_full(sock, w, n * 8)) { free(w); goto done; }
+        pthread_mutex_lock(&lk);
+        for (size_t i = 0; i < n && a_in - a_out < ARING; i++) aring[a_in++ % ARING] = (int16_t)(w[i] >> 1);
+        pthread_mutex_unlock(&lk);
+        free(w);
+        break;
+    }
+    case 1012:
+        pthread_mutex_lock(&lk); reply = a_in - a_out; pthread_mutex_unlock(&lk);
+        write_full(sock, &reply, 8);
+        break;
+    case 1013:
+        reply = motion(rec[1]);
+        write_full(sock, &reply, 8);
+        break;
+    case 1014:
+        if (rec[1] == 2) {                 // read: the count, then the samples
+            pthread_mutex_lock(&lk);
+            uint64_t n = m_in - m_out;
+            if (n > rec[2]) n = rec[2];
+            int16_t *t = malloc(n * 2 + 2);
+            for (uint64_t i = 0; i < n; i++) t[i] = mring[m_out++ % MRING];
+            pthread_mutex_unlock(&lk);
+            write_full(sock, &n, 8);
+            if (n && write_full(sock, t, n * 2)) { free(t); goto done; }
+            free(t);
+            break;
+        }
+        pthread_mutex_lock(&lk);
+        reply = rec[1] == 3 ? m_in - m_out : rec[1] == 4 ? m_dropped : rec[1] == 5 ? (uint64_t)(m_level * 1e6) : 0;
+        pthread_mutex_unlock(&lk);
+        if (rec[1] == 1) reply = (uint64_t)(int64_t)mic_open((int)rec[2]);
+        else if (rec[1] == 0) mic_close();
+        write_full(sock, &reply, 8);
+        break;
+    case 1015: {
+        int16_t st[9] = {0};
+        uint64_t n = 9;
+        pthread_mutex_lock(&lk);
+        for (int i = 0; i < n_pads; i++)
+            if (pads[i].dev == (int32_t)rec[2]) {
+                for (int k = 0; k < 8; k++) {
+                    float a = pads[i].ax[k] < -1 ? -1 : pads[i].ax[k] > 1 ? 1 : pads[i].ax[k];
+                    st[k] = (int16_t)(a * 32767);
+                }
+                st[8] = (int16_t)pads[i].buttons;
+            }
+        pthread_mutex_unlock(&lk);
+        if (write_full(sock, &n, 8) || write_full(sock, st, sizeof st)) goto done;
+        break;
+    }
+    case 1016:
+        if (camera_request(rec[1], rec[2], rec[3])) goto done;
+        break;
+    case 1017:
+        if (gpu_request(rec[1], rec[2])) goto done;
+        break;
+    case 1030:
+        if (jni_request(rec[1])) goto done;
+        break;
+    default:
+        LOGE("unknown request %u", rec[0]);
+        reply = (uint64_t)-38;
+        write_full(sock, &reply, 8);
+    }
+    return 0;
+done:
+    return 1;
+}
+
 // The child's requests, in order, until it closes its end.
 static void *serve(void *arg) {
     (void)arg;
     uint32_t rec[4];
-    while (read_full(sock, rec, sizeof rec) == 0) {
-        uint64_t reply = 0;
-        switch (rec[0]) {
-        case 1001:
-            pthread_mutex_lock(&lk);
-            while (!fb) pthread_cond_wait(&ready_cv, &lk);   // like iOS: wait for the view
-            reply = rec[1] == 0 ? (uint64_t)fb_w : rec[1] == 1 ? (uint64_t)fb_h : (uint64_t)ui_scale;
-            pthread_mutex_unlock(&lk);
-            write(sock, &reply, 8);
-            break;
-        case 1002: fill(rec[1], rec[2], rec[3]); break;
-        case 1003:
-            pthread_mutex_lock(&lk); present_locked(); dirty = 0; pthread_mutex_unlock(&lk);
-            break;
-        case 1004:
-            pthread_mutex_lock(&lk);
-            if (ev_head != ev_tail) reply = events[ev_head++ % NEV];
-            pthread_mutex_unlock(&lk);
-            write(sock, &reply, 8);
-            break;
-        case 1005: {
-            uint64_t *px = malloc(rec[3] ? rec[3] : 1);
-            if (!px || read_full(sock, px, rec[3])) { free(px); goto done; }
-            {   // 4 bytes a pixel sent: packed words; 8: tagged ones
-                uint64_t n = (uint64_t)(rec[1] & 0xFFFF) * (rec[1] >> 16);
-                if (n * 8 <= rec[3]) blit(rec[1], rec[2], px, 0);
-                else if (n * 4 == rec[3]) blit(rec[1], rec[2], px, 1);
-            }
-            free(px);
-            break;
-        }
-        case 1006: {
-            char c = rec[1] ? '1' : '0';
-            LOGI("keyboard %s", rec[1] ? "on" : "off");
-            if (ime_pipe[1] >= 0) write(ime_pipe[1], &c, 1);
-            break;
-        }
-        case 1010:
-            reply = (uint64_t)(int64_t)audio_open((int)rec[1]);
-            write(sock, &reply, 8);
-            break;
-        case 1011: {
-            size_t n = rec[1];
-            int64_t *w = malloc(n * 8 + 8);
-            if (!w || read_full(sock, w, n * 8)) { free(w); goto done; }
-            pthread_mutex_lock(&lk);
-            for (size_t i = 0; i < n && a_in - a_out < ARING; i++) aring[a_in++ % ARING] = (int16_t)(w[i] >> 1);
-            pthread_mutex_unlock(&lk);
-            free(w);
-            break;
-        }
-        case 1012:
-            pthread_mutex_lock(&lk); reply = a_in - a_out; pthread_mutex_unlock(&lk);
-            write(sock, &reply, 8);
-            break;
-        case 1013:
-            reply = motion(rec[1]);
-            write(sock, &reply, 8);
-            break;
-        case 1014:
-            if (rec[1] == 2) {                 // read: the count, then the samples
-                pthread_mutex_lock(&lk);
-                uint64_t n = m_in - m_out;
-                if (n > rec[2]) n = rec[2];
-                int16_t *t = malloc(n * 2 + 2);
-                for (uint64_t i = 0; i < n; i++) t[i] = mring[m_out++ % MRING];
-                pthread_mutex_unlock(&lk);
-                write(sock, &n, 8);
-                if (n && write_full(sock, t, n * 2)) { free(t); goto done; }
-                free(t);
-                break;
-            }
-            pthread_mutex_lock(&lk);
-            reply = rec[1] == 3 ? m_in - m_out : rec[1] == 4 ? m_dropped : rec[1] == 5 ? (uint64_t)(m_level * 1e6) : 0;
-            pthread_mutex_unlock(&lk);
-            if (rec[1] == 1) reply = (uint64_t)(int64_t)mic_open((int)rec[2]);
-            else if (rec[1] == 0) mic_close();
-            write(sock, &reply, 8);
-            break;
-        case 1015: {
-            int16_t st[9] = {0};
-            uint64_t n = 9;
-            pthread_mutex_lock(&lk);
-            for (int i = 0; i < n_pads; i++)
-                if (pads[i].dev == (int32_t)rec[2]) {
-                    for (int k = 0; k < 8; k++) {
-                        float a = pads[i].ax[k] < -1 ? -1 : pads[i].ax[k] > 1 ? 1 : pads[i].ax[k];
-                        st[k] = (int16_t)(a * 32767);
-                    }
-                    st[8] = (int16_t)pads[i].buttons;
-                }
-            pthread_mutex_unlock(&lk);
-            if (write_full(sock, &n, 8) || write_full(sock, st, sizeof st)) goto done;
-            break;
-        }
-        case 1016:
-            if (camera_request(rec[1], rec[2], rec[3])) goto done;
-            break;
-        case 1017:
-            if (gpu_request(rec[1], rec[2])) goto done;
-            break;
-        case 1030:
-            if (jni_request(rec[1])) goto done;
-            break;
-        default:
-            LOGE("unknown request %u", rec[0]);
-            reply = (uint64_t)-38;
-            write(sock, &reply, 8);
-        }
-    }
-done:
+    while (read_full(sock, rec, sizeof rec) == 0)
+        if (serve_one(rec)) break;
     LOGI("modus closed the UI socket");
     return NULL;
 }
+
+#ifdef MODUS_INPROC
+// How many payload bytes follow request REC (the table at the top of this file).
+static size_t payload_bytes(const uint32_t *rec) {
+    switch (rec[0]) {
+    case 1005: return rec[3];
+    case 1011: return (size_t)rec[1] * 8;
+    case 1016: return rec[1] == 5 ? rec[3] : 0;
+    case 1017: return rec[2];
+    case 1030: return rec[1];
+    default:   return 0;
+    }
+}
+
+static pthread_mutex_t ch_lk = PTHREAD_MUTEX_INITIALIZER;
+
+// modus-inproc.c's hook: the image's read (63) and write (64) of fd 3.  One request at a time, as the socket
+// ordered them; the image's own lock (android-jni's callers) keeps a request and its reply together.
+static int inproc_io(int64_t nr, int64_t fd, int64_t buf, int64_t n, int64_t *res) {
+    if (fd != 3 || (nr != 63 && nr != 64)) return 0;
+    pthread_mutex_lock(&ch_lk);
+    if (nr == 64) {
+        ch_put(&ch_rq, (const void *)(uintptr_t)buf, (size_t)n);
+        while (ch_rq.n - ch_rq.off >= 16) {
+            uint32_t rec[4];
+            memcpy(rec, ch_rq.p + ch_rq.off, 16);
+            if (ch_rq.n - ch_rq.off - 16 < payload_bytes(rec)) break;   // the rest is still to come
+            ch_rq.off += 16;
+            if (serve_one(rec)) LOGE("in-process request %u failed", rec[0]);
+        }
+        if (ch_rq.off == ch_rq.n) ch_rq.off = ch_rq.n = 0;
+        *res = n;
+    } else {
+        size_t k = ch_rp.n - ch_rp.off;
+        if (k > (size_t)n) k = (size_t)n;
+        memcpy((void *)(uintptr_t)buf, ch_rp.p + ch_rp.off, k);
+        ch_rp.off += k;
+        if (ch_rp.off == ch_rp.n) ch_rp.off = ch_rp.n = 0;
+        if (!k) LOGE("in-process read of fd 3 with no reply waiting");
+        *res = (int64_t)k;
+    }
+    pthread_mutex_unlock(&ch_lk);
+    return 1;
+}
+#endif
 
 // Child stdout/stderr -> logcat, a line at a time.
 static void *pump(void *arg) {
@@ -2243,6 +2331,26 @@ static void start_modus(ANativeActivity *act) {
     } else { argv[argc++] = "--script"; argv[argc++] = script; }
     argv[argc] = NULL;
 
+#ifdef MODUS_INPROC
+    {
+        // In this process (modus-inproc.c): stdout and stderr -- the app's, which go nowhere -- become a pipe to
+        // logcat; fd 3 is held, so no file the image opens can be it (its reads and writes are the channel's).
+        int out[2];
+        if (pipe2(out, O_CLOEXEC)) { LOGE("pipe: %s", strerror(errno)); return; }
+        dup2(out[1], 1); dup2(out[1], 2); close(out[1]);
+        if (fcntl(3, F_GETFD) < 0) { int z = open("/dev/null", O_RDWR); if (z >= 0 && z != 3) { dup2(z, 3); close(z); } }
+        setenv("HOME", act->internalDataPath, 1);
+        chdir(act->internalDataPath);
+        sock = INPROC_SOCK;
+        modus_inproc_io = inproc_io;
+        pthread_t t;
+        pthread_create(&t, NULL, pump, (void *)(intptr_t)out[0]); pthread_detach(t);
+        extern char **environ;
+        if (!modus_inproc_start(image, argc, argv, environ)) { LOGE("could not start %s in this process", image); return; }
+        LOGI("started modus in this process: %s (%d args)", image, argc);
+        return;
+    }
+#endif
     int sp[2], out[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) || pipe2(out, O_CLOEXEC)) {
         LOGE("socketpair/pipe: %s", strerror(errno)); return;
@@ -2434,7 +2542,7 @@ static void onNativeWindowDestroyed(ANativeActivity *a, ANativeWindow *w) {
 static void onDestroy(ANativeActivity *a) {
     (void)a;
     if (child > 0) { kill(child, SIGTERM); waitpid(child, NULL, 0); child = -1; }
-    if (sock >= 0) { close(sock); sock = -1; }
+    if (sock >= 0) { close(sock); sock = -1; }   // (in-process: the image goes with the process)
 }
 
 JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *act, void *saved, size_t saved_size) {
