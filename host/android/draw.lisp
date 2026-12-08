@@ -10,7 +10,7 @@
 ;;;; function; a script's own SYSCALL6 is the interpreter's stub).  aarch64
 ;;;; Linux: mmap 222, read 63, write 64.
 
-(defun %sc (n a b c d) (%gc-safe-block-6 n a b c d))
+(defun %sc (n a b c d) (modus-int::%gc-safe-block-6 n a b c d))
 (defvar *ui-buf* (%sc 222 0 4096 3 #x22))           ; one anonymous RW page
 (defun sys (op a b c)
   (setf (mem-ref *ui-buf* :u32) op
@@ -69,7 +69,7 @@
   (loop
     (let ((e (next-event)))
       (if (zerop e)
-          (%sleep-ms 8)
+          (sleep 0.008)
           (let ((type (floor e 1099511627776))                 ; >> 40
                 (y (logand (floor e 1048576) #xFFFFF))          ; >> 20
                 (x (logand e #xFFFFF)))
