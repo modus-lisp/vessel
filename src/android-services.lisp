@@ -482,6 +482,183 @@
 (defswift "pad_light" (i rgb) (declare (ignore i rgb)) 0)
 (defswift "pad_rumble" (i strength ms) (pad-rumble i strength ms))
 
+;;; ---- the camera (camera.lisp's cam_* calls) ----------------------------------------------------------------------------
+;;; The launcher's NDK camera (1016): one camera open at a time, a capture session whose frames it keeps as BGRA (the
+;;; latest), a preview into a TextureView's Surface, a still as a JPEG written by the launcher, and a recording by a
+;;; MediaRecorder whose Surface the session feeds (H.264 in MPEG-4; video only, as on Windows).  CAMERA is asked for
+;;; as the microphone is, at the first open; :camera answers.
+
+(defparameter +camera+ "android.permission.CAMERA")
+
+(defvar *cam* nil "The open camera's handle, or NIL.")
+(defvar *main-handler* nil)
+
+(defun after-ms (ms fn)
+  "FN on the main thread's turn, MS milliseconds from now (from the event loop's callbacks)."
+  (unless *main-handler*
+    (let ((main (jcall "android.os.Looper" "getMainLooper" "()Landroid/os/Looper;")))
+      (setf *main-handler* (jnew "android.os.Handler" "(Landroid/os/Looper;)V" main))
+      (jfree main)))
+  (let ((id nil))
+    (setf id (listener-id (lambda (method args)
+                            (declare (ignore args))
+                            (when (string= method "run") (remhash id *listeners*) (funcall fn)))))
+    (let ((r (jproxy "java.lang.Runnable" id nil)))
+      (jcall *main-handler* "postDelayed" "(Ljava/lang/Runnable;J)Z" r ms)
+      (jfree r))))
+
+(defun cam-data (h) (let ((ctl (gethash h *ctls*))) (and ctl (eq (ctl-kind ctl) :camera) ctl)))
+(defun cam-live-p (h) (and h (eql h *cam*) (cam-data h) (getf (ctl-data (cam-data h)) :open)))
+
+(defun cam-devices ()
+  (modus-jni:ui-send 1016 9 0 0)
+  (let ((n (modus-jni:ui-reply)))
+    (if (plusp n)
+        (let ((p (modus-jni::%buf n)))
+          (modus-jni::%read-all p n)
+          (let ((s (make-string n)))
+            (dotimes (i n s) (setf (char s i) (code-char (mem-ref (+ p i) :u8))))))
+        "")))
+
+(defun cam-surface (surface)
+  "Point the launcher's preview at SURFACE (a JREF, or NIL: none)."
+  (cl-user::%kiln-sys 1016 4 (if surface (jref-id surface) 0) 0))
+
+(defun cam-open (index)
+  (when *cam* (cam-close *cam*))
+  (let ((h (new-handle (make-ctl :kind :camera))))
+    (setf *cam* h)
+    (with-permission +camera+
+      (lambda (ok)
+        (let ((ctl (cam-data h)))
+          (when ctl
+            (let ((opened (and ok (eql h *cam*) (zerop (cl-user::%kiln-sys 1016 1 index 0)))))
+              (when opened
+                (setf (getf (ctl-data ctl) :open) t)
+                (let ((s (getf (ctl-data ctl) :surface))) (when s (cam-surface s))))
+              (ui-event (list :camera h (if opened 1 0))))))))
+    h))
+
+(defun cam-preview-new (h x y w hh)
+  "A TextureView whose Surface, once there is one, the camera previews into."
+  (let* ((tv (jnew "android.view.TextureView" "(Landroid/content/Context;)V" +activity+))
+         (handle (add-view :label tv x y w hh)))
+    (jcall tv "setSurfaceTextureListener" "(Landroid/view/TextureView$SurfaceTextureListener;)V"
+           (listener "android.view.TextureView$SurfaceTextureListener"
+                     (lambda (method args)
+                       (let ((ctl (cam-data h)))
+                         (cond ((string= method "onSurfaceTextureAvailable")
+                                (let ((s (jnew "android.view.Surface" "(Landroid/graphics/SurfaceTexture;)V" (first args))))
+                                  (when ctl (setf (getf (ctl-data ctl) :surface) s))
+                                  (when (cam-live-p h) (cam-surface s))))
+                               ((string= method "onSurfaceTextureDestroyed")
+                                (when ctl
+                                  (when (cam-live-p h) (cam-surface nil))
+                                  (jfree (getf (ctl-data ctl) :surface))
+                                  (setf (getf (ctl-data ctl) :surface) nil))))))
+                     t))
+    handle))
+
+(defun cam-frame-size (h)
+  (if (cam-live-p h) (max 0 (cl-user::%kiln-sys 1016 2 0 0)) 0))
+
+(defun cam-frame (h buf cap)
+  "The latest frame's BGRA rows into the octet vector BUF: its bytes, or 0 when none has come since the last read."
+  (let ((v (token-array buf)))
+    (if (not (and (cam-live-p h) (vectorp v)))
+        0
+        (progn
+          (modus-jni:ui-send 1016 3 0 0)
+          (let ((n (modus-jni:ui-reply)))
+            (cond ((<= n 0) 0)
+                  ((> n (min cap (length v)))           ; the size changed since cam_frame_size: drop this one
+                   (modus-jni::%read-all (modus-jni::%buf n) n)
+                   0)
+                  (t                                    ; straight into the vector: nothing allocates till it is read
+                   (modus-jni::%read-all (+ (modus-int::%gc-word-of v (modus-int::%conv-addr #x100050A0)) 7) n)
+                   n)))))))
+
+(defun cam-photo (h path)
+  "A still as a JPEG at PATH (the launcher writes it), then :photo with the path, or \"\"."
+  (let ((ok nil))
+    (when (cam-live-p h)
+      (let* ((bytes (map 'vector #'char-code path)) (n (length bytes)) (p (modus-jni::%buf n)))
+        (dotimes (i n) (setf (mem-ref (+ p i) :u8) (aref bytes i)))
+        (modus-jni:ui-send 1016 5 0 n)
+        (modus-jni:ui-write-all p n)
+        (setf ok (zerop (modus-jni:ui-reply)))))
+    (if (not ok)
+        (ui-event (list :photo h ""))
+        (let ((tries 0))
+          (labels ((poll ()
+                     (let ((st (if (cam-live-p h) (cl-user::%kiln-sys 1016 6 0 0) -1)))
+                       (cond ((= st 1) (ui-event (list :photo h path)))
+                             ((or (minusp st) (> (incf tries) 100)) (ui-event (list :photo h "")))
+                             (t (after-ms 100 #'poll))))))
+            (after-ms 100 #'poll))))
+    1))
+
+(defun cam-record (h path)
+  "Record to PATH (H.264 in MPEG-4) from a MediaRecorder's Surface the camera feeds, then :recording with the path."
+  (let ((ctl (cam-data h)) (rec nil))
+    (if (not (and (cam-live-p h) (null (getf (ctl-data ctl) :recorder))))
+        (ui-event (list :recorded h ""))
+        (handler-case
+            (let ((size (cam-frame-size h)))
+              (setf rec (jnew "android.media.MediaRecorder" "(Landroid/content/Context;)V" +activity+))
+              (jcall rec "setVideoSource" "(I)V" 2)                       ; SURFACE
+              (jcall rec "setOutputFormat" "(I)V" 2)                      ; MPEG_4
+              (jcall rec "setOutputFile" "(Ljava/lang/String;)V" path)
+              (jcall rec "setVideoEncoder" "(I)V" 2)                      ; H264
+              (jcall rec "setVideoEncodingBitRate" "(I)V" 2000000)
+              (jcall rec "setVideoFrameRate" "(I)V" 30)
+              (jcall rec "setVideoSize" "(II)V" (if (plusp size) (logand size #xFFFF) 640) (if (plusp size) (ash size -16) 480))
+              (jcall rec "prepare" "()V")
+              (let ((surface (jcall rec "getSurface" "()Landroid/view/Surface;")))
+                (if (zerop (cl-user::%kiln-sys 1016 7 (jref-id surface) 0))
+                    (progn
+                      (jcall rec "start" "()V")
+                      (setf (getf (ctl-data ctl) :recorder) (list rec surface path))
+                      (ui-event (list :recording h path)))
+                    (progn (jcall rec "release" "()V") (jfree rec surface)
+                           (ui-event (list :recorded h ""))))))
+          (error (e)
+            (format t "~&vessel-android: recording: ~A~%" e)
+            (when rec (ignore-errors (jcall rec "release" "()V")) (jfree rec))
+            (ui-event (list :recorded h ""))))))
+  1)
+
+(defun cam-stop (h)
+  "The recording ends: the recorder stopped, the camera back to its frames alone, then :recorded."
+  (let* ((ctl (cam-data h)) (r (and ctl (getf (ctl-data ctl) :recorder))))
+    (when r
+      (setf (getf (ctl-data ctl) :recorder) nil)
+      (destructuring-bind (rec surface path) r
+        (let ((ok (handler-case (progn (jcall rec "stop" "()V") t) (error () nil))))
+          (when (cam-live-p h) (cl-user::%kiln-sys 1016 7 0 0))
+          (ignore-errors (jcall rec "release" "()V"))
+          (jfree rec surface)
+          (ui-event (list :recorded h (if ok path "")))))))
+  1)
+
+(defun cam-close (h)
+  (cam-stop h)
+  (when (eql h *cam*)
+    (cl-user::%kiln-sys 1016 0 0 0)
+    (setf *cam* nil))
+  (let ((ctl (cam-data h))) (when ctl (setf (getf (ctl-data ctl) :open) nil)))
+  1)
+
+(defswift "cam_devices" (buf cap) (answer-text (cam-devices) buf cap))
+(defswift "cam_open" (index) (cam-open index))
+(defswift "cam_preview_new" (cam x y w h) (cam-preview-new cam x y w h))
+(defswift "cam_frame_size" (cam) (cam-frame-size cam))
+(defswift "cam_frame" (cam buf cap) (cam-frame cam buf cap))
+(defswift "cam_photo" (cam a n) (cam-photo cam (utf8-text a n)))
+(defswift "cam_record" (cam a n) (cam-record cam (utf8-text a n)))
+(defswift "cam_stop" (cam) (cam-stop cam))
+(defswift "cam_close" (cam) (cam-close cam))
+
 ;;; ---- what Android does not have ------------------------------------------------------------------------------------------
 ;;; The watch's link (link.lisp: WatchConnectivity) is Google Play services' Wearable layer here, not the platform's:
 ;;; no link.  Spatial sound (sound.lisp's spatial_*): Android's Spatializer makes multichannel sound binaural, but

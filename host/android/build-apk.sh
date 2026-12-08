@@ -59,7 +59,7 @@ mkdir -p "$W/apk/lib/$ABI"
 "$CLANG" --target=$TRIPLE$API --sysroot="$NDK_SYSROOT" -fuse-ld=lld \
   -O2 -fPIC -shared -nostdlib -Wall -I"$W" \
   -o "$W/apk/lib/$ABI/libmodusapp.so" \
-  "$L/crtbegin_so.o" "$HERE/modus-launcher.c" -L"$L" -landroid -laaudio -llog -ldl -lc "$L/crtend_so.o" \
+  "$L/crtbegin_so.o" "$HERE/modus-launcher.c" -L"$L" -landroid -laaudio -lcamera2ndk -lmediandk -llog -ldl -lc "$L/crtend_so.o" \
   -Wl,-soname,libmodusapp.so -Wl,-z,max-page-size=16384
 cp "$IMAGE" "$W/apk/lib/$ABI/libmodus.so"
 # The app's own Java classes, framework subclasses whose methods are the launcher's C (app-dex.py)

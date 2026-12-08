@@ -40,6 +40,14 @@
 //                                then nine s16 -- left x y, right x y, left and right trigger, d-pad x y (*32767,
 //                                up and right positive), and the buttons (bit 0 A, B, X, Y, L1, R1, left stick,
 //                                right stick, start, select, 10 mode)
+//   1016 CAM op b [c]            the camera (one open at a time; the image has asked for CAMERA): op 9 its names,
+//                                reply a byte count, then the names, a line each; 1 open camera b, reply 0 or < 0;
+//                                0 close; 2 the latest frame's size, reply w | h << 16 when one has come since the
+//                                last read, else 0; 3 that frame: reply a byte count (0: none new), then its BGRA
+//                                rows; 4 preview into the Surface that is JNI handle b (0: none), reply 0; 5 a photo,
+//                                its path's c bytes following the record: reply 0 when it is being taken; 6 the photo:
+//                                reply 0 taking, 1 written, -1 failed; 7 record from the Surface that is handle b (a
+//                                MediaRecorder's; 0: stop), reply 0 once the camera feeds it
 //   1030 JNI nbytes              Java by name, on the main thread: the request follows,
 //                                a u64 length and the reply come back (the JNI bridge, below);
 //                                1004's type 5 says a listener was called (its request q)
@@ -56,6 +64,14 @@
 
 #define _GNU_SOURCE
 #include <aaudio/AAudio.h>
+#include <android/native_window_jni.h>
+#include <camera/NdkCameraCaptureSession.h>
+#include <camera/NdkCameraDevice.h>
+#include <camera/NdkCameraManager.h>
+#include <camera/NdkCameraMetadata.h>
+#include <camera/NdkCaptureRequest.h>
+#include <media/NdkImage.h>
+#include <media/NdkImageReader.h>
 #include <android/asset_manager.h>
 #include <android/configuration.h>
 #include <android/log.h>
@@ -1223,6 +1239,252 @@ static uint64_t motion(int op) {
     return r;
 }
 
+// ---- THE CAMERA (1016) ---------------------------------------------------------------------------------------------
+// The NDK's camera, all in C (Camera2's Java callbacks are abstract classes): a capture session whose repeating request
+// feeds a YUV reader (each frame made BGRA, the latest kept for the image), and a preview Surface and a recorder's
+// when the image gives them; a still is a JPEG reader's, written where the image said.  Rebuilt whenever its outputs
+// change.  The camera's callbacks come on its own threads; cam_lk keeps the state.
+static pthread_mutex_t cam_lk = PTHREAD_MUTEX_INITIALIZER;
+static ACameraManager *cam_mgr;
+static ACameraDevice *cam_dev;
+static ACameraCaptureSession *cam_session;
+static ACaptureSessionOutputContainer *cam_outputs;
+static ACaptureRequest *cam_request;
+static AImageReader *cam_frames, *cam_stills;
+static ANativeWindow *cam_preview, *cam_recorder;
+static uint8_t *cam_bgra;                 // the latest frame
+static int cam_w, cam_h, cam_new;
+static char cam_photo_path[1024];
+static int cam_photo_state;               // 0 taking, 1 written, -1 failed
+
+static int cam_ids(ACameraIdList **ids) {
+    if (!cam_mgr) cam_mgr = ACameraManager_create();
+    return ACameraManager_getCameraIdList(cam_mgr, ids) == ACAMERA_OK ? 0 : -1;
+}
+
+static void cam_on_frame(void *ctx, AImageReader *r) {
+    (void)ctx;
+    AImage *im = NULL;
+    if (AImageReader_acquireLatestImage(r, &im) != AMEDIA_OK || !im) return;
+    int32_t w, h, ys, us, vs, ups, vps; uint8_t *y, *u, *v; int yn, un, vn;
+    AImage_getWidth(im, &w); AImage_getHeight(im, &h);
+    AImage_getPlaneData(im, 0, &y, &yn); AImage_getPlaneData(im, 1, &u, &un); AImage_getPlaneData(im, 2, &v, &vn);
+    AImage_getPlaneRowStride(im, 0, &ys); AImage_getPlaneRowStride(im, 1, &us); AImage_getPlaneRowStride(im, 2, &vs);
+    AImage_getPlanePixelStride(im, 1, &ups); AImage_getPlanePixelStride(im, 2, &vps);
+    pthread_mutex_lock(&cam_lk);
+    if (!cam_bgra || cam_w != w || cam_h != h) { free(cam_bgra); cam_bgra = malloc((size_t)w * h * 4); cam_w = w; cam_h = h; }
+    for (int j = 0; j < h; j++) {                          // BT.601, video range
+        uint8_t *o = cam_bgra + (size_t)j * w * 4;
+        for (int i = 0; i < w; i++) {
+            int Y = y[j * ys + i] - 16, U = u[(j / 2) * us + (i / 2) * ups] - 128, V = v[(j / 2) * vs + (i / 2) * vps] - 128;
+            int c = 298 * (Y < 0 ? 0 : Y);
+            int R = (c + 409 * V + 128) >> 8, G = (c - 100 * U - 208 * V + 128) >> 8, B = (c + 516 * U + 128) >> 8;
+            o[4 * i] = B < 0 ? 0 : B > 255 ? 255 : B; o[4 * i + 1] = G < 0 ? 0 : G > 255 ? 255 : G;
+            o[4 * i + 2] = R < 0 ? 0 : R > 255 ? 255 : R; o[4 * i + 3] = 255;
+        }
+    }
+    cam_new = 1;
+    pthread_mutex_unlock(&cam_lk);
+    AImage_delete(im);
+}
+
+static void cam_on_still(void *ctx, AImageReader *r) {
+    (void)ctx;
+    AImage *im = NULL;
+    if (AImageReader_acquireNextImage(r, &im) != AMEDIA_OK || !im) return;
+    uint8_t *d; int n;
+    int ok = AImage_getPlaneData(im, 0, &d, &n) == AMEDIA_OK;
+    pthread_mutex_lock(&cam_lk);
+    FILE *f = ok && cam_photo_path[0] ? fopen(cam_photo_path, "wb") : NULL;
+    if (f) { ok = fwrite(d, 1, n, f) == (size_t)n; ok = fclose(f) == 0 && ok; } else ok = 0;
+    cam_photo_state = ok ? 1 : -1;
+    pthread_mutex_unlock(&cam_lk);
+    AImage_delete(im);
+}
+
+static void cam_dev_gone(void *c, ACameraDevice *d) { (void)c; (void)d; LOGI("camera disconnected"); }
+static void cam_dev_error(void *c, ACameraDevice *d, int e) { (void)c; (void)d; LOGE("camera error %d", e); }
+static void cam_nothing(void *c, ACameraCaptureSession *s) { (void)c; (void)s; }
+
+// A size the camera gives FORMAT in: the largest no bigger than MAXW x MAXH (else the smallest).
+static void cam_size(const char *id, int32_t format, int maxw, int maxh, int32_t *w, int32_t *h) {
+    ACameraMetadata *m = NULL; ACameraMetadata_const_entry e;
+    *w = 640; *h = 480;
+    if (ACameraManager_getCameraCharacteristics(cam_mgr, id, &m) != ACAMERA_OK) return;
+    if (ACameraMetadata_getConstEntry(m, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, &e) == ACAMERA_OK) {
+        int64_t best = -1, least = -1; int32_t bw = 0, bh = 0, lw = 0, lh = 0;
+        for (uint32_t i = 0; i + 3 < e.count; i += 4) {
+            const int32_t *q = e.data.i32 + i;
+            if (q[0] != format || q[3]) continue;          // an output of FORMAT
+            int64_t a = (int64_t)q[1] * q[2];
+            if (q[1] <= maxw && q[2] <= maxh && a > best) { best = a; bw = q[1]; bh = q[2]; }
+            if (least < 0 || a < least) { least = a; lw = q[1]; lh = q[2]; }
+        }
+        if (best > 0) { *w = bw; *h = bh; } else if (least > 0) { *w = lw; *h = lh; }
+    }
+    ACameraMetadata_free(m);
+}
+
+static void cam_drop_session(void) {          // under cam_lk
+    if (cam_session) { ACameraCaptureSession_close(cam_session); cam_session = NULL; }
+    if (cam_request) { ACaptureRequest_free(cam_request); cam_request = NULL; }
+    if (cam_outputs) { ACaptureSessionOutputContainer_free(cam_outputs); cam_outputs = NULL; }
+}
+
+// The session again, with the frames, the stills, and the preview and recorder when there are: 0, or < 0.
+static int cam_rebuild(void) {                // under cam_lk
+    static ACameraCaptureSession_stateCallbacks scb = { NULL, cam_nothing, cam_nothing, cam_nothing };
+    cam_drop_session();
+    if (!cam_dev) return -1;
+    ANativeWindow *fw = NULL, *sw = NULL;
+    AImageReader_getWindow(cam_frames, &fw); AImageReader_getWindow(cam_stills, &sw);
+    ANativeWindow *outs[4] = { fw, sw, cam_preview, cam_recorder };
+    ACaptureSessionOutputContainer_create(&cam_outputs);
+    for (int i = 0; i < 4; i++) if (outs[i]) {
+        ACaptureSessionOutput *o; ACaptureSessionOutput_create(outs[i], &o);
+        ACaptureSessionOutputContainer_add(cam_outputs, o);
+    }
+    if (ACameraDevice_createCaptureSession(cam_dev, cam_outputs, &scb, &cam_session) != ACAMERA_OK) {
+        LOGE("camera: no capture session"); cam_drop_session(); return -2;
+    }
+    ACameraDevice_createCaptureRequest(cam_dev, cam_recorder ? TEMPLATE_RECORD : TEMPLATE_PREVIEW, &cam_request);
+    ANativeWindow *targets[3] = { fw, cam_preview, cam_recorder };
+    for (int i = 0; i < 3; i++) if (targets[i]) {
+        ACameraOutputTarget *t; ACameraOutputTarget_create(targets[i], &t); ACaptureRequest_addTarget(cam_request, t);
+    }
+    if (ACameraCaptureSession_setRepeatingRequest(cam_session, NULL, 1, &cam_request, NULL) != ACAMERA_OK) {
+        LOGE("camera: no repeating request"); cam_drop_session(); return -3;
+    }
+    return 0;
+}
+
+// Under cam_lk, which it lets go of meanwhile: closing the device and deleting a reader wait for their callbacks,
+// which take cam_lk.
+static void cam_close(void) {
+    cam_drop_session();
+    ACameraDevice *dev = cam_dev; AImageReader *fr = cam_frames, *st = cam_stills;
+    cam_dev = NULL; cam_frames = cam_stills = NULL;
+    if (cam_preview) { ANativeWindow_release(cam_preview); cam_preview = NULL; }
+    if (cam_recorder) { ANativeWindow_release(cam_recorder); cam_recorder = NULL; }
+    cam_new = 0;
+    pthread_mutex_unlock(&cam_lk);
+    if (dev) ACameraDevice_close(dev);
+    if (fr) AImageReader_delete(fr);
+    if (st) AImageReader_delete(st);
+    pthread_mutex_lock(&cam_lk);
+}
+
+static int cam_open(int index) {              // under cam_lk
+    static ACameraDevice_StateCallbacks dcb = { NULL, cam_dev_gone, cam_dev_error };
+    cam_close();
+    ACameraIdList *ids = NULL;
+    if (cam_ids(&ids) || index < 0 || index >= ids->numCameras) {
+        LOGE("camera %d: not there (%d cameras)", index, ids ? ids->numCameras : -1);
+        if (ids) ACameraManager_deleteCameraIdList(ids);
+        return -1;
+    }
+    const char *id = ids->cameraIds[index];
+    int32_t fw, fh, sw, sh;
+    cam_size(id, AIMAGE_FORMAT_YUV_420_888, 640, 480, &fw, &fh);
+    cam_size(id, AIMAGE_FORMAT_JPEG, 1920, 1080, &sw, &sh);
+    int r = -2;
+    if (AImageReader_new(fw, fh, AIMAGE_FORMAT_YUV_420_888, 3, &cam_frames) == AMEDIA_OK
+        && AImageReader_new(sw, sh, AIMAGE_FORMAT_JPEG, 2, &cam_stills) == AMEDIA_OK) {
+        static AImageReader_ImageListener fl = { NULL, cam_on_frame }, sl = { NULL, cam_on_still };
+        AImageReader_setImageListener(cam_frames, &fl);
+        AImageReader_setImageListener(cam_stills, &sl);
+        camera_status_t st = ACameraManager_openCamera(cam_mgr, id, &dcb, &cam_dev);
+        if (st != ACAMERA_OK) { LOGE("camera %s: open: %d", id, st); r = -3; }
+        else { r = cam_rebuild(); if (!r) LOGI("camera %s: frames %dx%d, stills %dx%d", id, fw, fh, sw, sh); }
+    } else LOGE("camera %s: no image readers (%dx%d, %dx%d)", id, fw, fh, sw, sh);
+    ACameraManager_deleteCameraIdList(ids);
+    if (r) cam_close();
+    return r;
+}
+
+static ANativeWindow *window_of_handle(uint32_t h) {    // a Surface's window (acquired), from the serve thread
+    JNIEnv *env = NULL;
+    if (!h || !the_act || (*the_act->vm)->AttachCurrentThread(the_act->vm, &env, NULL) != JNI_OK) return NULL;
+    jobject o = handle_obj(h);
+    return o ? ANativeWindow_fromSurface(env, o) : NULL;
+}
+
+static void cam_names(struct buf *b) {
+    ACameraIdList *ids = NULL;
+    if (cam_ids(&ids)) return;
+    for (int i = 0; i < ids->numCameras; i++) {
+        ACameraMetadata *m = NULL; ACameraMetadata_const_entry e;
+        const char *name = "Camera";
+        if (ACameraManager_getCameraCharacteristics(cam_mgr, ids->cameraIds[i], &m) == ACAMERA_OK
+            && ACameraMetadata_getConstEntry(m, ACAMERA_LENS_FACING, &e) == ACAMERA_OK && e.count)
+            name = e.data.u8[0] == ACAMERA_LENS_FACING_FRONT ? "Front Camera"
+                 : e.data.u8[0] == ACAMERA_LENS_FACING_BACK ? "Back Camera" : "External Camera";
+        if (m) ACameraMetadata_free(m);
+        char line[64]; snprintf(line, sizeof line, "%s%s", i ? "\n" : "", name);
+        put(b, line, strlen(line));
+    }
+    ACameraManager_deleteCameraIdList(ids);
+}
+
+// One 1016 request; nonzero when the socket failed.
+static int camera_request(uint32_t op, uint32_t b, uint32_t c) {
+    uint64_t reply = 0;
+    if (op == 9) {
+        struct buf t = {0};
+        cam_names(&t);
+        uint64_t n = t.n;
+        int bad = write_full(sock, &n, 8) || (n && write_full(sock, t.p, n));
+        free(t.p);
+        return bad;
+    }
+    if (op == 3) {
+        pthread_mutex_lock(&cam_lk);
+        uint64_t n = cam_new && cam_bgra ? (uint64_t)cam_w * cam_h * 4 : 0;
+        uint8_t *copy = n ? malloc(n) : NULL;
+        if (copy) { memcpy(copy, cam_bgra, n); cam_new = 0; } else n = 0;
+        pthread_mutex_unlock(&cam_lk);
+        int bad = write_full(sock, &n, 8) || (n && write_full(sock, copy, n));
+        free(copy);
+        return bad;
+    }
+    if (op == 5) {                                // the path follows
+        char path[1024] = {0};
+        if (c >= sizeof path || read_full(sock, path, c)) return 1;
+        pthread_mutex_lock(&cam_lk);
+        ACaptureRequest *still = NULL; ANativeWindow *sw = NULL;
+        reply = (uint64_t)-1;
+        if (cam_session && cam_stills && AImageReader_getWindow(cam_stills, &sw) == AMEDIA_OK
+            && ACameraDevice_createCaptureRequest(cam_dev, TEMPLATE_STILL_CAPTURE, &still) == ACAMERA_OK) {
+            ACameraOutputTarget *t; ACameraOutputTarget_create(sw, &t); ACaptureRequest_addTarget(still, t);
+            snprintf(cam_photo_path, sizeof cam_photo_path, "%s", path);
+            cam_photo_state = 0;
+            if (ACameraCaptureSession_capture(cam_session, NULL, 1, &still, NULL) == ACAMERA_OK) reply = 0;
+            else cam_photo_state = -1;
+        }
+        if (still) ACaptureRequest_free(still);
+        pthread_mutex_unlock(&cam_lk);
+        return write_full(sock, &reply, 8);
+    }
+    ANativeWindow *w = (op == 4 || op == 7) ? window_of_handle(b) : NULL;
+    pthread_mutex_lock(&cam_lk);
+    switch (op) {
+    case 0: cam_close(); break;
+    case 1: reply = (uint64_t)(int64_t)cam_open((int)b); break;
+    case 2: reply = cam_new && cam_bgra ? (uint64_t)cam_w | (uint64_t)cam_h << 16 : 0; break;
+    case 4: case 7: {
+        ANativeWindow **slot = op == 4 ? &cam_preview : &cam_recorder;
+        if (*slot) ANativeWindow_release(*slot);
+        *slot = w;
+        reply = (uint64_t)(int64_t)(cam_dev ? cam_rebuild() : -1);
+        break;
+    }
+    case 6: reply = (uint64_t)(int64_t)cam_photo_state; break;
+    default: reply = (uint64_t)-38;
+    }
+    pthread_mutex_unlock(&cam_lk);
+    return write_full(sock, &reply, 8);
+}
+
 // The child's requests, in order, until it closes its end.
 static void *serve(void *arg) {
     (void)arg;
@@ -1322,6 +1584,9 @@ static void *serve(void *arg) {
             if (write_full(sock, &n, 8) || write_full(sock, st, sizeof st)) goto done;
             break;
         }
+        case 1016:
+            if (camera_request(rec[1], rec[2], rec[3])) goto done;
+            break;
         case 1030:
             if (jni_request(rec[1])) goto done;
             break;
