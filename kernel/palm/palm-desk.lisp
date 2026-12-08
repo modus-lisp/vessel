@@ -1,0 +1,848 @@
+;;;; palm-desk.lisp -- a handheld's desk on the Palm Tungsten|E2 (board palmte2): a launcher and
+;;;; small applications under the pen, around the serial REPL.
+;;;;
+;;;;   y  0..21   the title: the application's name on a tab (tap it: home), the time at the right
+;;;;      22..319 the application
+;;;;
+;;;; Home is a grid of icons; the pen opens one, so does the 5-way (move, centre).  The application
+;;;; buttons open Date (calendar), Memo (notes), Calc (tasks) and Lisp (contacts).
+;;;;   Clock      glass's railway station clock, the time and the date
+;;;;   Date       the month, today marked; the arrows or the 5-way turn it
+;;;;   Memo       notes, typed on the pop-up keyboard (in RAM: gone at a reset)
+;;;;   Calc       a four-function calculator in exact rationals
+;;;;   Sketch     ink under the pen
+;;;;   Lisp       a REPL: the transcript, the line, the keyboard with a symbol layer
+;;;;   Prefs      the date and the time, set by hand; the pen's calibration
+;;;;   Info       the machine: RAM, the pen's chip, the battery, the uptime
+;;;;   Digitizer  two targets to tap: the pen's calibration (kernel/palm/palm-input.lisp PM-CAL)
+;;;;
+;;;; THE SCREEN is drawn where the LCD controller reads it (kernel/palm/palm-screen.lisp): no second
+;;;; buffer, so a picture is drawn once and then only what changes.  Text is IosevkaTerm (glass's
+;;;; face), rasterised on the build machine into two KFNT atlases (vessel host/kindle/make-font.lisp:
+;;;; a cell a glyph, 0..255 coverage), blended between ink and paper through a 16-step palette.
+;;;; THE REPL: the build sets the compiler's write-char-serial hook, so every WRITE-CHAR-SERIAL
+;;;; reaches %CONSOLE-WRITE-CHAR -- the serial port always, the Lisp application's transcript too
+;;;; while it is open; lib/serial-repl.lisp reads through %CONSOLE-READ-CHAR, which runs the desk
+;;;; (the buttons, the pen, the application's tick) while no byte waits on FFUART.  Nothing runs
+;;;; while a form evaluates.  The build defines PD-FONT-HEX and PD-BIG-FONT-HEX.
+
+(defstruct (pd-font (:constructor %make-pd-font)) cw ch data)
+(defstruct (pd-app (:constructor make-pd-app (name icon open &key event tick close)))
+  name icon open event tick close)
+
+(defvar *pd-on* nil)        (defvar *pd-font* nil)     (defvar *pd-big* nil)
+(defvar *pd-app* nil)       (defvar *pd-apps* '())     (defvar *pd-buttons* '())
+(defvar *pd-pressed* nil)   (defvar *pd-pen* nil)      (defvar *pd-keys* 0)
+(defvar *pd-last-ut* -1)    (defvar *pd-pals* '())     (defvar *pd-tab-w* 0)
+(defvar *pd-home-sel* 0)    (defvar *pd-boot-ut* 0)    (defvar *pd-ticks* 0)
+(defvar *pd-home* nil)      (defvar *pd-minute* -1)
+;; colours, RGB565 (PD-INIT sets them: a DEFVAR's initform is not run before the desk may be)
+(defvar *pd-paper* 0) (defvar *pd-ink* 0) (defvar *pd-accent* 0) (defvar *pd-red* 0)
+(defvar *pd-grey* 0)  (defvar *pd-light* 0) (defvar *pd-white* 0)
+
+;;; ---- drawing ---------------------------------------------------------------------------------
+
+(defun pd-fill (x y w h c)
+  "The rectangle X Y W H in RGB565 C, clipped to the screen."
+  (let ((x0 (max 0 x)) (y0 (max 0 y)) (x1 (min +ip-w+ (+ x w))) (y1 (min +ip-h+ (+ y h))))
+    (declare (fixnum x0 y0 x1 y1))
+    (loop for yy fixnum from y0 below y1
+          do (let ((a (+ +ip-fb+ (* 2 (+ (* yy +ip-w+) x0)))))
+               (declare (fixnum a))
+               (loop repeat (- x1 x0) do (setf (mem-ref a :u16) c) (incf a 2))))))
+
+(defun pd-px (x y c)
+  (when (and (>= x 0) (>= y 0) (< x +ip-w+) (< y +ip-h+))
+    (setf (mem-ref (+ +ip-fb+ (* 2 (+ (* y +ip-w+) x))) :u16) c)))
+
+(defun pd-frame (x y w h c &optional (th 1))
+  (pd-fill x y w th c) (pd-fill x (- (+ y h) th) w th c)
+  (pd-fill x y th h c) (pd-fill (- (+ x w) th) y th h c))
+
+(defun pd-rrect (x y w h c)
+  "A filled rectangle, its corners rounded by 2 pixels."
+  (pd-fill (+ x 2) y (- w 4) 1 c) (pd-fill (+ x 1) (+ y 1) (- w 2) 1 c)
+  (pd-fill x (+ y 2) w (- h 4) c)
+  (pd-fill (+ x 1) (- (+ y h) 2) (- w 2) 1 c) (pd-fill (+ x 2) (- (+ y h) 1) (- w 4) 1 c))
+
+(defun pd-isqrt (n)
+  (if (<= n 0) 0
+      (let ((x n))
+        (loop (let ((y (floor (+ x (floor n x)) 2)))
+                (when (>= y x) (return x))
+                (setq x y))))))
+
+(defun pd-disc (cx cy r c)
+  (loop for dy from (- r) to r
+        do (let ((dx (pd-isqrt (- (* r r) (* dy dy)))))
+             (pd-fill (- cx dx) (+ cy dy) (+ 1 (* 2 dx)) 1 c))))
+
+(defun pd-line (x0 y0 x1 y1 c &optional (th 2))
+  "From X0 Y0 to X1 Y1, TH pixels thick (Bresenham, a TH-square a step)."
+  (let* ((dx (abs (- x1 x0))) (dy (- (abs (- y1 y0))))
+         (sx (if (< x0 x1) 1 -1)) (sy (if (< y0 y1) 1 -1))
+         (err (+ dx dy)) (x x0) (y y0) (h (floor th 2)))
+    (loop
+      (pd-fill (- x h) (- y h) th th c)
+      (when (and (= x x1) (= y y1)) (return))
+      (let ((e2 (* 2 err)))
+        (when (>= e2 dy) (incf err dy) (incf x sx))
+        (when (<= e2 dx) (incf err dx) (incf y sy))))))
+
+;;; ---- text ------------------------------------------------------------------------------------
+
+(defun pd-hex-bytes (hex)
+  (let ((v (make-array (floor (length hex) 2) :element-type '(unsigned-byte 8))))
+    (flet ((nib (c) (let ((k (char-code c))) (if (< k 65) (- k 48) (- k 55)))))
+      (dotimes (i (length v) v)
+        (setf (aref v i) (+ (* 16 (nib (char hex (* 2 i)))) (nib (char hex (1+ (* 2 i))))))))))
+
+(defun pd-make-font (hex)
+  "A KFNT atlas from its bytes as hex: cell W H, then 95 cells of coverage from code 32."
+  (let ((v (pd-hex-bytes hex)))
+    (%make-pd-font :cw (+ (aref v 4) (* 256 (aref v 5))) :ch (+ (aref v 6) (* 256 (aref v 7)))
+                   :data v)))
+
+(defun pd-mix (bg fg k)
+  "RGB565 BG to FG by K sixteenths... K of 15."
+  (flet ((ch (shift bits)
+           (let ((a (logand (ash bg (- shift)) bits)) (b (logand (ash fg (- shift)) bits)))
+             (ash (+ a (floor (* (- b a) k) 15)) shift))))
+    (logior (ch 11 31) (ch 5 63) (ch 0 31))))
+
+(defun pd-pal (fg bg)
+  "Sixteen RGB565 steps from BG to FG, made once a pair."
+  (let ((row (assoc fg *pd-pals*)))
+    (unless row (setq row (list fg)) (push row *pd-pals*))
+    (or (cdr (assoc bg (cdr row)))
+        (let ((v (make-array 16)))
+          (dotimes (k 16) (setf (svref v k) (pd-mix bg fg k)))
+          (push (cons bg v) (cdr row))
+          v))))
+
+(defun pd-glyph (f x y code pal)
+  (let* ((cw (pd-font-cw f)) (ch (pd-font-ch f)) (data (pd-font-data f))
+         (i (- code 32)) (i (if (and (>= i 0) (< i 95)) i 0))
+         (off (+ 14 (* i cw ch))))
+    (declare (fixnum cw ch off))
+    (when (and (>= x 0) (>= y 0) (<= (+ x cw) +ip-w+) (<= (+ y ch) +ip-h+))
+      (dotimes (r ch)
+        (let ((a (+ +ip-fb+ (* 2 (+ (* (+ y r) +ip-w+) x)))) (s (+ off (* r cw))))
+          (declare (fixnum a s))
+          (dotimes (c cw)
+            (setf (mem-ref a :u16) (svref pal (ash (aref data s) -4)))
+            (incf a 2) (incf s)))))))
+
+(defun pd-text (x y string &key (fg *pd-ink*) (bg *pd-paper*) big)
+  "STRING with its cells' top left at X Y; the X past it."
+  (let ((f (if big *pd-big* *pd-font*)) (pal (pd-pal fg bg)))
+    (dotimes (i (length string))
+      (pd-glyph f x y (char-code (char string i)) pal)
+      (incf x (pd-font-cw f)))
+    x))
+
+(defun pd-text-w (string &optional big) (* (length string) (pd-font-cw (if big *pd-big* *pd-font*))))
+(defun pd-line-h (&optional big) (pd-font-ch (if big *pd-big* *pd-font*)))
+
+(defun pd-text-c (x w y string &rest keys)
+  "STRING centred in the W pixels from X."
+  (apply #'pd-text (+ x (floor (- w (pd-text-w string (getf keys :big))) 2)) y string keys))
+
+(defun %pd-2 (n) (if (< n 10) (format nil "0~D" n) (format nil "~D" n)))
+
+;;; ---- buttons ---------------------------------------------------------------------------------
+
+(defun pd-draw-button (b &optional pressed)
+  (destructuring-bind (x y w h label fn &optional style) b
+    (declare (ignore fn))
+    (let ((solid (or pressed (eq style :solid))))
+      (if (eq style :flat)
+          (pd-fill x y w h (if pressed *pd-light* *pd-paper*))
+          (progn (pd-rrect x y w h (if solid *pd-accent* *pd-ink*))
+                 (unless solid (pd-rrect (+ x 1) (+ y 1) (- w 2) (- h 2) *pd-white*))))
+      (when (plusp (length label))
+        (let ((ty (+ y (floor (- h (pd-line-h)) 2)))
+              (fg (if solid *pd-white* *pd-ink*))
+              (bg (cond (solid *pd-accent*) ((eq style :flat) (if pressed *pd-light* *pd-paper*))
+                        (t *pd-white*))))
+          (if (eq style :flat)                     ; a list's row: its text from the left
+              (pd-text (+ x 6) ty label :fg fg :bg bg)
+              (pd-text-c x w ty label :fg fg :bg bg)))))))
+
+(defun pd-button (x y w h label fn &optional style)
+  "A button, drawn and registered: FN when the pen lifts inside it."
+  (let ((b (list x y w h label fn style)))
+    (push b *pd-buttons*)
+    (pd-draw-button b)
+    b))
+
+(defun pd-in (b x y)
+  (destructuring-bind (bx by bw bh &rest r) b
+    (declare (ignore r))
+    (and (>= x bx) (< x (+ bx bw)) (>= y by) (< y (+ by bh)))))
+
+;;; ---- the title, the screen -------------------------------------------------------------------
+
+(defun pd-clear () (pd-fill 0 22 +ip-w+ (- +ip-h+ 22) *pd-paper*))
+
+(defun pd-title-time ()
+  (multiple-value-bind (s m h) (decode-universal-time (get-universal-time) 0)
+    (declare (ignore s))
+    (let ((txt (format nil "~A:~A" (%pd-2 h) (%pd-2 m))))
+      (pd-text (- +ip-w+ (pd-text-w txt) 4) 0 txt))))
+
+(defun pd-title (name)
+  (pd-fill 0 0 +ip-w+ 22 *pd-paper*)
+  (setq *pd-tab-w* (+ 16 (pd-text-w name)))
+  (pd-rrect 0 0 *pd-tab-w* 24 *pd-accent*)
+  (pd-fill 0 20 +ip-w+ 2 *pd-accent*)
+  (pd-text 8 0 name :fg *pd-white* :bg *pd-accent*)
+  (pd-title-time))
+
+(defun pd-open (app)
+  "APP on the screen: the last one closed, the buttons dropped, the title, APP's own picture."
+  (when (and *pd-app* (pd-app-close *pd-app*)) (funcall (pd-app-close *pd-app*)))
+  (setq *pd-app* app *pd-buttons* '() *pd-pressed* nil)
+  (pd-title (pd-app-name app))
+  (pd-clear)
+  (funcall (pd-app-open app)))
+
+(defun pd-find-app (name)
+  (if (string= name "Home") *pd-home* (find name *pd-apps* :key #'pd-app-name :test #'string=)))
+(defun pd-go (name) (pd-open (pd-find-app name)))
+
+;;; ---- home ------------------------------------------------------------------------------------
+
+(defun pd-home-cell (i) (values (* 80 (mod i 4)) (+ 26 (* 98 (floor i 4)))))
+
+(defun pd-home-draw-cell (i)
+  (multiple-value-bind (x y) (pd-home-cell i)
+    (let ((app (nth i *pd-apps*)) (bg (if (= i *pd-home-sel*) *pd-light* *pd-paper*)))
+      (pd-fill (+ x 2) y 76 94 bg)
+      (funcall (pd-app-icon app) (+ x 16) (+ y 8))
+      (pd-text-c x 80 (+ y 64) (pd-app-name app) :bg bg))))
+
+(defun pd-home-open ()
+  (dotimes (i (length *pd-apps*))
+    (pd-home-draw-cell i)
+    (let ((i i))
+      (multiple-value-bind (x y) (pd-home-cell i)
+        (push (list x y 80 96 "" (lambda () (pd-open (nth i *pd-apps*))) :invisible) *pd-buttons*)))))
+
+(defun pd-home-event (ev)
+  (when (eq (first ev) :key)
+    (let ((old *pd-home-sel*) (n (length *pd-apps*)))
+      (case (second ev)
+        (19 (setq *pd-home-sel* (mod (1- old) n)))          ; the 5-way (palm-input.lisp's bits)
+        (20 (setq *pd-home-sel* (mod (1+ old) n)))
+        (22 (setq *pd-home-sel* (mod (- old 4) n)))
+        (21 (setq *pd-home-sel* (mod (+ old 4) n)))
+        (14 (pd-open (nth old *pd-apps*)) (return-from pd-home-event t)))
+      (unless (= old *pd-home-sel*) (pd-home-draw-cell old) (pd-home-draw-cell *pd-home-sel*))
+      t)))
+
+;;; ---- icons: 48 x 48 at X Y -------------------------------------------------------------------
+
+(defun pd-icon-clock (x y)
+  (pd-disc (+ x 24) (+ y 24) 23 *pd-ink*) (pd-disc (+ x 24) (+ y 24) 20 *pd-white*)
+  (dotimes (k 12)
+    (let ((dx (svref #(0 9 16 18 16 9 0 -9 -16 -18 -16 -9) k))
+          (dy (svref #(-18 -16 -9 0 9 16 18 16 9 0 -9 -16) k)))
+      (pd-fill (+ x 23 dx) (+ y 23 dy) 2 2 *pd-ink*)))
+  (pd-line (+ x 24) (+ y 24) (+ x 24) (+ y 10) *pd-ink* 3)
+  (pd-line (+ x 24) (+ y 24) (+ x 34) (+ y 28) *pd-ink* 3)
+  (pd-line (+ x 24) (+ y 30) (+ x 24) (+ y 8) *pd-red* 1)
+  (pd-disc (+ x 24) (+ y 8) 3 *pd-red*))
+
+(defun pd-icon-date (x y)
+  (pd-rrect (+ x 4) (+ y 4) 40 40 *pd-ink*) (pd-fill (+ x 5) (+ y 15) 38 28 *pd-white*)
+  (pd-fill (+ x 5) (+ y 5) 38 10 *pd-red*)
+  (pd-text-c (+ x 4) 40 (+ y 19) "31" :bg *pd-white*))
+
+(defun pd-icon-memo (x y)
+  (pd-fill (+ x 8) (+ y 2) 32 44 *pd-ink*) (pd-fill (+ x 9) (+ y 3) 30 42 #xFFF0)
+  (dotimes (k 6) (pd-fill (+ x 13) (+ y 10 (* 6 k)) 22 1 *pd-grey*))
+  (pd-line (+ x 30) (+ y 38) (+ x 44) (+ y 14) *pd-accent* 3))
+
+(defun pd-icon-calc (x y)
+  (pd-rrect (+ x 8) (+ y 2) 32 44 *pd-ink*) (pd-fill (+ x 12) (+ y 6) 24 9 #x9F33)
+  (dotimes (r 3) (dotimes (c 3) (pd-fill (+ x 12 (* 9 c)) (+ y 19 (* 8 r)) 6 5 *pd-white*)))
+  nil)
+
+(defun pd-icon-sketch (x y)
+  (pd-frame (+ x 4) (+ y 6) 40 36 *pd-ink*) (pd-fill (+ x 5) (+ y 7) 38 34 *pd-white*)
+  (pd-line (+ x 9) (+ y 34) (+ x 18) (+ y 14) *pd-red* 2)
+  (pd-line (+ x 18) (+ y 14) (+ x 26) (+ y 30) *pd-red* 2)
+  (pd-line (+ x 26) (+ y 30) (+ x 38) (+ y 12) *pd-red* 2))
+
+(defun pd-icon-lisp (x y)
+  (pd-rrect (+ x 2) (+ y 4) 44 40 *pd-accent*)
+  (pd-text-c (+ x 2) 44 (+ y 6) "()" :fg *pd-white* :bg *pd-accent* :big t))
+
+(defun pd-icon-prefs (x y)
+  (dotimes (k 3)
+    (pd-fill (+ x 6) (+ y 10 (* 14 k)) 36 3 *pd-grey*)
+    (pd-disc (+ x (svref #(14 32 22) k)) (+ y 11 (* 14 k)) 5 *pd-accent*)))
+
+(defun pd-icon-info (x y)
+  (pd-disc (+ x 24) (+ y 24) 21 *pd-accent*)
+  (pd-fill (+ x 22) (+ y 21) 5 15 *pd-white*) (pd-fill (+ x 22) (+ y 12) 5 5 *pd-white*))
+
+(defun pd-icon-digitizer (x y)
+  (pd-disc (+ x 24) (+ y 24) 18 *pd-red*) (pd-disc (+ x 24) (+ y 24) 15 *pd-white*)
+  (pd-disc (+ x 24) (+ y 24) 9 *pd-red*) (pd-disc (+ x 24) (+ y 24) 6 *pd-white*)
+  (pd-fill (+ x 4) (+ y 23) 40 2 *pd-ink*) (pd-fill (+ x 23) (+ y 4) 2 40 *pd-ink*))
+
+;;; ---- Clock -----------------------------------------------------------------------------------
+
+(defvar *pd-clock* nil) (defvar *pd-clock-fb* nil) (defvar *pd-clock-boxes* '())
+(defconstant +pd-clock-size+ 220)
+(defconstant +pd-clock-x+ 50)
+(defconstant +pd-clock-y+ 28)
+
+(defun pd-clock-open ()
+  (setq *station-clock-bg* #xF7F5F0)
+  (setq *pd-clock-fb* (psfb-make +pd-clock-size+ +pd-clock-size+ #xF7F5F0) *pd-clock-boxes* '())
+  (setq *pd-clock*
+        (third (multiple-value-list
+                (station-clock-app *pd-clock-fb* :zone 0 :lean t
+                                   :damage (lambda (x0 y0 x1 y1)
+                                             (push (list x0 y0 x1 y1) *pd-clock-boxes*))))))
+  (setq *pd-last-ut* -1))
+
+(defun pd-clock-tick ()
+  (setq *pd-clock-boxes* '())
+  (when (funcall *pd-clock*)
+    (dolist (b *pd-clock-boxes*)
+      (iphone-lcd-blit *pd-clock-fb* +pd-clock-x+ +pd-clock-y+ (first b) (second b) (third b) (fourth b))))
+  (let ((ut (get-universal-time)))
+    (unless (eql ut *pd-last-ut*)
+      (setq *pd-last-ut* ut)
+      (multiple-value-bind (s m h d mo y dow) (decode-universal-time ut 0)
+        (pd-text-c 0 +ip-w+ 252 (format nil "~A:~A:~A" (%pd-2 h) (%pd-2 m) (%pd-2 s)) :big t)
+        (pd-text-c 0 +ip-w+ 292 (format nil "~A ~D ~A ~D"
+                                        (svref #("Monday" "Tuesday" "Wednesday" "Thursday" "Friday"
+                                                 "Saturday" "Sunday") dow)
+                                        d (pd-month-name mo) y))))))
+
+(defun pd-clock-close () (setq *pd-clock* nil *pd-clock-fb* nil))
+
+;;; ---- Date ------------------------------------------------------------------------------------
+
+(defvar *pd-date-y* 2026) (defvar *pd-date-m* 1)
+
+(defun pd-month-name (m)
+  (svref #("January" "February" "March" "April" "May" "June" "July" "August" "September"
+           "October" "November" "December") (1- m)))
+
+(defun pd-month-days (m y)
+  (if (= m 2)
+      (if (and (zerop (mod y 4)) (or (plusp (mod y 100)) (zerop (mod y 400)))) 29 28)
+      (svref #(31 28 31 30 31 30 31 31 30 31 30 31) (1- m))))
+
+(defun pd-date-open ()
+  (multiple-value-bind (s mi h d mo y) (decode-universal-time (get-universal-time) 0)
+    (declare (ignore s mi h d))
+    (setq *pd-date-y* y *pd-date-m* mo))
+  (pd-button 4 26 40 30 "<" (lambda () (pd-date-turn -1)))
+  (pd-button 276 26 40 30 ">" (lambda () (pd-date-turn 1)))
+  (pd-date-draw))
+
+(defun pd-date-turn (k)
+  (let ((m (+ *pd-date-m* k)))
+    (cond ((< m 1) (setq m 12) (decf *pd-date-y*))
+          ((> m 12) (setq m 1) (incf *pd-date-y*)))
+    (setq *pd-date-m* m))
+  (pd-date-draw))
+
+(defun pd-date-draw ()
+  (pd-fill 46 26 228 30 *pd-paper*)
+  (pd-text-c 0 +ip-w+ 30 (format nil "~A ~D" (pd-month-name *pd-date-m*) *pd-date-y*))
+  (pd-fill 0 60 +ip-w+ 260 *pd-paper*)
+  (dotimes (k 7) (pd-text-c (+ 6 (* 44 k)) 44 64 (svref #("Mo" "Tu" "We" "Th" "Fr" "Sa" "Su") k)
+                            :fg (if (>= k 5) *pd-red* *pd-ink*)))
+  (pd-fill 6 86 308 1 *pd-grey*)
+  (multiple-value-bind (s mi h today tm ty) (decode-universal-time (get-universal-time) 0)
+    (declare (ignore s mi h))
+    (let ((first-dow (nth 6 (multiple-value-list
+                             (decode-universal-time
+                              (encode-universal-time 0 0 12 1 *pd-date-m* *pd-date-y* 0) 0)))))
+      (dotimes (d (pd-month-days *pd-date-m* *pd-date-y*))
+        (let* ((cell (+ d first-dow)) (x (+ 6 (* 44 (mod cell 7)))) (y (+ 92 (* 36 (floor cell 7))))
+               (now (and (= (1+ d) today) (= tm *pd-date-m*) (= ty *pd-date-y*))))
+          (when now (pd-rrect (+ x 4) (+ y 2) 36 28 *pd-accent*))
+          (pd-text-c x 44 (+ y 6) (format nil "~D" (1+ d))
+                     :fg (if now *pd-white* *pd-ink*) :bg (if now *pd-accent* *pd-paper*)))))))
+
+(defun pd-date-event (ev)
+  (when (eq (first ev) :key)
+    (case (second ev)
+      ((19 22) (pd-date-turn -1) t)                       ; left, up
+      ((20 21) (pd-date-turn 1) t))))
+
+;;; ---- the keyboard ----------------------------------------------------------------------------
+
+(defvar *pd-kbd-layer* 0)   ; 0 lower, 1 upper, 2 symbols
+(defvar *pd-kbd-sink* nil)  ; (lambda (char-or-keyword))
+(defconstant +pd-kbd-y+ 190)
+
+(defparameter +pd-kbd-rows+
+  #(#("1234567890" "qwertyuiop" "asdfghjkl'" "^zxcvbnm.<")
+    #("1234567890" "QWERTYUIOP" "ASDFGHJKL\"" "^ZXCVBNM,<")
+    #("!@#$%&*+-=" "()[]{}<>/\\" "'\"`,;:?|~_" "^.:;#'`!?<"))
+  "Each layer's four rows of ten: ^ shifts, < deletes (the last row's ends).")
+
+(defun pd-kbd-key (ch)
+  (cond ((and (eql ch #\^)) (setq *pd-kbd-layer* (if (= *pd-kbd-layer* 0) 1 0)) (pd-kbd-draw))
+        (t (funcall *pd-kbd-sink* ch)
+           (when (= *pd-kbd-layer* 1) (setq *pd-kbd-layer* 0) (pd-kbd-draw)))))
+
+(defun pd-kbd-draw ()
+  "The keyboard at the screen's foot, its keys registered (the old ones dropped)."
+  (setq *pd-buttons* (remove :key *pd-buttons* :key (lambda (b) (nth 7 b))))
+  (pd-fill 0 (- +pd-kbd-y+ 2) +ip-w+ (- +ip-h+ +pd-kbd-y+ -2) *pd-grey*)
+  (let ((rows (svref +pd-kbd-rows+ *pd-kbd-layer*)))
+    (flet ((key (x y w label action)
+             (let ((b (list x y w 25 label action nil :key)))
+               (push b *pd-buttons*) (pd-draw-button b))))
+      (dotimes (r 4)
+        (let ((row (svref rows r)))
+          (dotimes (c 10)
+            (let* ((ch (char row c))
+                   (special (and (= r 3) (or (= c 0) (= c 9))))
+                   (label (cond ((not special) (string ch)) ((= c 0) "Sh") (t "Del")))
+                   (ch ch))
+              (key (+ 1 (* 32 c)) (+ +pd-kbd-y+ (* 26 r)) 30 label
+                   (if (and special (= c 9))
+                       (lambda () (funcall *pd-kbd-sink* :delete))
+                       (lambda () (pd-kbd-key ch))))))))
+      (let ((y (+ +pd-kbd-y+ 104)))
+        (key 1 y 62 (if (= *pd-kbd-layer* 2) "abc" "sym")
+             (lambda () (setq *pd-kbd-layer* (if (= *pd-kbd-layer* 2) 0 2)) (pd-kbd-draw)))
+        (key 65 y 30 "(" (lambda () (funcall *pd-kbd-sink* #\()))
+        (key 97 y 30 ")" (lambda () (funcall *pd-kbd-sink* #\))))
+        (key 129 y 126 "space" (lambda () (funcall *pd-kbd-sink* #\Space)))
+        (key 257 y 62 "Enter" (lambda () (funcall *pd-kbd-sink* :enter)))))))
+
+;;; ---- a text area -----------------------------------------------------------------------------
+
+(defun pd-wrap (string cols)
+  "STRING as lines of at most COLS characters: its newlines, and long lines broken."
+  (let ((lines '()) (start 0))
+    (loop
+      (let* ((nl (position #\Newline string :start start))
+             (end (or nl (length string))))
+        (loop while (> (- end start) cols)
+              do (push (subseq string start (+ start cols)) lines) (incf start cols))
+        (push (subseq string start end) lines)
+        (if nl (setq start (1+ nl)) (return))))
+    (nreverse lines)))
+
+(defun pd-text-area (x y cols rows string &key cursor (bg *pd-paper*))
+  "The last ROWS lines of STRING wrapped at COLS, from X Y; a cursor bar after it if CURSOR."
+  (let* ((lines (pd-wrap string cols)) (n (length lines))
+         (shown (nthcdr (max 0 (- n rows)) lines)) (lh (pd-line-h)))
+    (pd-fill x y (* cols (pd-font-cw *pd-font*)) (* rows lh) bg)
+    (let ((yy y) (last nil))
+      (dolist (l shown) (setq last (pd-text x yy l :bg bg)) (incf yy lh))
+      (when (and cursor last) (pd-fill last (- yy lh -3) 2 (- lh 6) *pd-accent*)))))
+
+;;; ---- Memo ------------------------------------------------------------------------------------
+
+(defvar *pd-memos* '()) (defvar *pd-memo* nil) (defvar *pd-memo-text* "")
+
+(defun pd-memo-open ()
+  (setq *pd-memo* nil)
+  (pd-memo-list))
+
+(defun pd-memo-list ()
+  (setq *pd-buttons* '()) (pd-clear)
+  (let ((y 28) (i 0))
+    (dolist (m *pd-memos*)
+      (let ((i i) (title (let ((l (first (pd-wrap m 34)))) (if (plusp (length l)) l "(empty)"))))
+        (pd-button 4 y 312 24 (format nil "~D. ~A" (1+ i) title) (lambda () (pd-memo-edit i)) :flat))
+      (incf y 26) (incf i)
+      (when (> y 250) (return))))
+  (when (null *pd-memos*) (pd-text-c 0 +ip-w+ 120 "No memos yet." :fg *pd-grey*))
+  (pd-button 4 286 70 28 "New" (lambda () (push "" *pd-memos*) (pd-memo-edit 0)) :solid))
+
+(defun pd-memo-edit (i)
+  (setq *pd-memo* i *pd-memo-text* (nth i *pd-memos*) *pd-buttons* '() *pd-kbd-layer* 0)
+  (pd-clear)
+  (pd-button 250 26 66 26 "Done" (lambda ()
+                                   (setf (nth *pd-memo* *pd-memos*) *pd-memo-text*)
+                                   (unless (plusp (length *pd-memo-text*))
+                                     (setq *pd-memos* (remove "" *pd-memos* :test #'string= :count 1)))
+                                   (setq *pd-memo* nil) (pd-memo-list))
+             :solid)
+  (setq *pd-kbd-sink*
+        (lambda (k)
+          (setq *pd-memo-text*
+                (cond ((eq k :delete) (subseq *pd-memo-text* 0 (max 0 (1- (length *pd-memo-text*)))))
+                      ((eq k :enter) (concatenate 'string *pd-memo-text* (string #\Newline)))
+                      (t (concatenate 'string *pd-memo-text* (string k)))))
+          (pd-memo-draw)))
+  (pd-memo-draw)
+  (pd-kbd-draw))
+
+(defun pd-memo-draw () (pd-text-area 4 56 38 6 *pd-memo-text* :cursor t))
+
+;;; ---- Calc ------------------------------------------------------------------------------------
+
+(defvar *pd-calc-acc* 0) (defvar *pd-calc-op* nil) (defvar *pd-calc-entry* "")
+(defvar *pd-calc-shown* "0")
+
+(defun pd-calc-format (q)
+  "Q, a rational, in at most 16 characters: an integer as itself, otherwise decimals."
+  (if (integerp q)
+      (let ((s (format nil "~D" q))) (if (> (length s) 16) "Too big" s))
+      (let* ((neg (minusp q)) (q (abs q)) (ip (floor q)) (frac (- q ip))
+             (head (format nil "~A~D." (if neg "-" "") ip))
+             (room (max 1 (- 16 (length head)))) (digits '()))
+        (if (> (length head) 16) "Too big"
+            (progn
+              (dotimes (k room)
+                (setq frac (* frac 10))
+                (push (floor frac) digits)
+                (setq frac (- frac (floor frac))))
+              (let* ((dl (nreverse digits))
+                     (n (let ((k (length dl))) (loop while (and (> k 0) (zerop (nth (1- k) dl))) do (decf k)) k))
+                     (ds (make-string n)))
+                (dotimes (i n) (setf (char ds i) (code-char (+ 48 (nth i dl)))))
+                (concatenate 'string head (if (plusp (length ds)) ds "0"))))))))
+
+(defun pd-calc-parse (s)
+  (let ((dot (position #\. s)))
+    (if (null dot)
+        (if (plusp (length s)) (parse-integer s) 0)
+        (let ((ip (subseq s 0 dot)) (fp (subseq s (1+ dot))))
+          (+ (if (plusp (length ip)) (parse-integer ip) 0)
+             (if (plusp (length fp)) (/ (parse-integer fp) (expt 10 (length fp))) 0))))))
+
+(defun pd-calc-show (s)
+  (setq *pd-calc-shown* s)
+  (pd-fill 8 30 304 44 *pd-white*)
+  (pd-text (- 308 (pd-text-w s t)) 34 s :big t :bg *pd-white*)
+  (pd-text 12 32 (if *pd-calc-op* (string *pd-calc-op*) " ") :fg *pd-accent* :bg *pd-white*))
+
+(defun pd-calc-apply (a op b)
+  (case op (#\+ (+ a b)) (#\- (- a b)) (#\* (* a b)) (#\/ (if (zerop b) :error (/ a b))) (t b)))
+
+(defun pd-calc-key (k)
+  (cond ((digit-char-p k)
+         (when (< (length *pd-calc-entry*) 15)
+           (setq *pd-calc-entry* (concatenate 'string (if (string= *pd-calc-entry* "0") "" *pd-calc-entry*)
+                                              (string k))))
+         (pd-calc-show *pd-calc-entry*))
+        ((char= k #\.)
+         (unless (position #\. *pd-calc-entry*)
+           (setq *pd-calc-entry* (concatenate 'string (if (plusp (length *pd-calc-entry*)) *pd-calc-entry* "0") ".")))
+         (pd-calc-show *pd-calc-entry*))
+        ((char= k #\<)
+         (setq *pd-calc-entry* (subseq *pd-calc-entry* 0 (max 0 (1- (length *pd-calc-entry*)))))
+         (pd-calc-show (if (plusp (length *pd-calc-entry*)) *pd-calc-entry* "0")))
+        ((char= k #\C)
+         (setq *pd-calc-acc* 0 *pd-calc-op* nil *pd-calc-entry* "") (pd-calc-show "0"))
+        ((char= k #\~)
+         (if (plusp (length *pd-calc-entry*))
+             (setq *pd-calc-entry* (if (char= (char *pd-calc-entry* 0) #\-) (subseq *pd-calc-entry* 1)
+                                       (concatenate 'string "-" *pd-calc-entry*)))
+             (setq *pd-calc-acc* (- *pd-calc-acc*)))
+         (pd-calc-show (if (plusp (length *pd-calc-entry*)) *pd-calc-entry* (pd-calc-format *pd-calc-acc*))))
+        ((char= k #\%)
+         (let ((v (/ (pd-calc-parse *pd-calc-entry*) 100)))
+           (setq *pd-calc-entry* "")
+           (setq *pd-calc-acc* (if *pd-calc-op* (pd-calc-apply *pd-calc-acc* *pd-calc-op* (* *pd-calc-acc* v)) v)
+                 *pd-calc-op* nil)
+           (pd-calc-show (pd-calc-format *pd-calc-acc*))))
+        (t                                      ; + - * / =
+         (let ((r (if (plusp (length *pd-calc-entry*))
+                      (pd-calc-apply *pd-calc-acc* *pd-calc-op* (pd-calc-parse *pd-calc-entry*))
+                      *pd-calc-acc*)))
+           (setq *pd-calc-entry* "")
+           (if (eq r :error)
+               (progn (setq *pd-calc-acc* 0 *pd-calc-op* nil) (pd-calc-show "Error"))
+               (progn (setq *pd-calc-acc* r *pd-calc-op* (if (char= k #\=) nil k))
+                      (pd-calc-show (pd-calc-format r))))))))
+
+(defun pd-calc-open ()
+  (pd-frame 6 28 308 48 *pd-ink*) (pd-fill 7 29 306 46 *pd-white*)
+  (pd-calc-show *pd-calc-shown*)
+  (let ((keys "C~%/789*456-123+0.<="))
+    (dotimes (i 20)
+      (let* ((k (char keys i)) (x (+ 6 (* 78 (mod i 4)))) (y (+ 84 (* 46 (floor i 4))))
+             (label (case k (#\~ "+/-") (#\< "Del") (#\* "x") (t (string k)))))
+        (pd-button x y 74 42 label (lambda () (pd-calc-key k))
+                   (if (or (find k "+-*/=") (char= k #\C)) :solid nil))))))
+
+;;; ---- Sketch ----------------------------------------------------------------------------------
+
+(defvar *pd-sketch-last* nil)
+
+(defun pd-sketch-open ()
+  (pd-fill 0 22 +ip-w+ (- +ip-h+ 22) *pd-white*)
+  (setq *pd-sketch-last* nil)
+  (pd-button 200 1 64 19 "Clear" (lambda () (pd-fill 0 22 +ip-w+ (- +ip-h+ 22) *pd-white*)) :solid))
+
+(defun pd-sketch-event (ev)
+  (destructuring-bind (kind &optional x y &rest r) ev
+    (declare (ignore r))
+    (when (and (member kind '(:down :move)) (> y 23))
+      (if (and (eq kind :move) *pd-sketch-last*)
+          (pd-line (car *pd-sketch-last*) (cdr *pd-sketch-last*) x y *pd-ink* 3)
+          (pd-fill (- x 1) (- y 1) 3 3 *pd-ink*))
+      (setq *pd-sketch-last* (cons x y))
+      t)))
+
+;;; ---- Lisp ------------------------------------------------------------------------------------
+
+(defvar *pd-lisp-out* "") (defvar *pd-lisp-line* "") (defvar *pd-lisp-dirty* nil)
+
+(defun pd-lisp-open ()
+  (setq *pd-kbd-layer* 0)
+  (when (zerop (length *pd-lisp-out*))
+    (setq *pd-lisp-out* (format nil "Modus Common Lisp~%")))
+  (setq *pd-kbd-sink*
+        (lambda (k)
+          (cond ((eq k :delete)
+                 (setq *pd-lisp-line* (subseq *pd-lisp-line* 0 (max 0 (1- (length *pd-lisp-line*))))))
+                ((eq k :enter) (pd-lisp-eval))
+                (t (setq *pd-lisp-line* (concatenate 'string *pd-lisp-line* (string k)))))
+          (pd-lisp-draw-line)))
+  (pd-lisp-draw-out) (pd-lisp-draw-line) (pd-kbd-draw))
+
+(defun pd-lisp-draw-out ()
+  (let ((n (length *pd-lisp-out*)))
+    (when (> n 2000) (setq *pd-lisp-out* (subseq *pd-lisp-out* (- n 1500)))))
+  (pd-text-area 2 24 39 6 *pd-lisp-out* :bg *pd-white*)
+  (setq *pd-lisp-dirty* nil))
+
+(defun pd-lisp-draw-line ()
+  (pd-fill 0 146 +ip-w+ 40 *pd-paper*)
+  (pd-text-area 2 146 39 2 (concatenate 'string "> " *pd-lisp-line*) :cursor t))
+
+(defun pd-lisp-eval ()
+  (let ((line *pd-lisp-line*))
+    (setq *pd-lisp-line* "")
+    (pd-lisp-add (format nil "> ~A~%" line))
+    (handler-case
+        (let ((form (read-from-string line)))
+          (pd-lisp-add (format nil "~A~%" (prin1-to-string (eval form)))))
+      (t (c) (pd-lisp-add (format nil "error: ~A~%" (handler-case (princ-to-string c)
+                                                          (t () "(unprintable)"))))))
+    (pd-lisp-draw-out)))
+
+(defun pd-lisp-add (s) (setq *pd-lisp-out* (concatenate 'string *pd-lisp-out* s) *pd-lisp-dirty* t))
+
+(defun pd-lisp-tick () (when *pd-lisp-dirty* (pd-lisp-draw-out)))
+
+;;; ---- Prefs -----------------------------------------------------------------------------------
+
+(defvar *pd-set* nil "Second minute hour day month year, as being set.")
+
+(defun pd-prefs-open ()
+  (multiple-value-bind (s mi h d mo y) (decode-universal-time (get-universal-time) 0)
+    (declare (ignore s))
+    (setq *pd-set* (list 0 mi h d mo y)))
+  (pd-text 8 28 "Date and time")
+  (pd-fill 8 48 304 1 *pd-grey*)
+  (let ((fields '(("Hour" 2 0 23) ("Minute" 1 0 59) ("Day" 3 1 31) ("Month" 4 1 12) ("Year" 5 2000 2099)))
+        (y 56))
+    (dolist (f fields)
+      (let ((f f) (y y))
+        (pd-text 12 (+ y 4) (first f))
+        (pd-button 150 y 40 28 "-" (lambda () (pd-prefs-step f -1)) nil)
+        (pd-button 270 y 40 28 "+" (lambda () (pd-prefs-step f 1)) nil)
+        (pd-prefs-field f y))
+      (incf y 34)))
+  (pd-button 8 230 100 30 "Set" #'pd-prefs-set :solid)
+  (pd-button 160 230 152 30 "Calibrate pen" (lambda () (pd-go "Digitizer")) nil)
+  (pd-text 8 280 (if *pm-touch-ok* "Pen: WM9712 on the AC97 link" "Pen: no digitiser answered")
+           :fg *pd-grey*))
+
+(defun pd-prefs-field (f y)
+  (pd-fill 194 y 72 28 *pd-paper*)
+  (pd-text-c 194 72 (+ y 4) (format nil "~D" (nth (second f) *pd-set*))))
+
+(defun pd-prefs-step (f k)
+  (destructuring-bind (name i lo hi) f
+    (let ((v (+ k (nth i *pd-set*))))
+      (setf (nth i *pd-set*) (cond ((< v lo) hi) ((> v hi) lo) (t v))))
+    (pd-prefs-field f (+ 56 (* 34 (position name '("Hour" "Minute" "Day" "Month" "Year")
+                                              :test #'string=))))))
+
+(defun pd-prefs-set ()
+  (destructuring-bind (s mi h d mo y) *pd-set*
+    (let ((d (min d (pd-month-days mo y))))
+      (set-universal-time (encode-universal-time s mi h d mo y 0))))
+  (pd-title-time)
+  (pd-fill 120 236 30 20 *pd-paper*)
+  (pd-text 116 236 "set" :fg *pd-accent*))
+
+;;; ---- Info ------------------------------------------------------------------------------------
+
+(defun pd-battery-mv ()
+  "The battery, mV: the WM9712's AUX input 3 (Linux palmte2: x 1000 / 414), or NIL."
+  (when *pm-touch-ok*
+    (pm-codec-write #x76 (logior #x6000 #x8000 #x30))
+    (dotimes (i 40) (let ((d (pm-codec-read #x76))) (when (and d (not (logtest d #x8000))) (return))))
+    (let ((d (pm-codec-read #x7A)))
+      (when (and d (= (logand d #x7000) #x6000)) (floor (* (logand d #xFFF) 1000) 414)))))
+
+(defun pd-info-open ()
+  (let ((y 28) (lh 22))
+    (flet ((line (s &optional (fg *pd-ink*)) (pd-text 8 y s :fg fg) (incf y lh)))
+      (line "Modus on the Palm Tungsten|E2" *pd-accent*)
+      (line "Intel PXA255 (XScale, ARMv5TE)")
+      (line (format nil "RAM: ~D MB, 1 MB of it the screen"
+                    (floor (+ (* 65536 (mem-ref #x101E :u16)) (mem-ref #x101C :u16) #x100000) #x100000)))
+      (line (format nil "Garbage collections: ~D" (mem-ref #x10000060 :u16)))
+      (line (if *pm-touch-ok* "Pen: WM9712 digitiser" "Pen: none found"))
+      (let ((mv (pd-battery-mv))) (line (if mv (format nil "Battery: ~D mV" mv) "Battery: unknown")))
+      (incf y 8)
+      (line "Desk ticks:") (line "Up:"))))
+
+(defun pd-info-tick ()
+  (let ((ut (get-universal-time)))
+    (unless (eql ut *pd-last-ut*)
+      (setq *pd-last-ut* ut)
+      (let ((up (- ut *pd-boot-ut*)))
+        (pd-text 120 (+ 28 (* 22 6) 8) (format nil "~D     " *pd-ticks*))
+        (pd-text 120 (+ 28 (* 22 7) 8)
+                 (format nil "~D:~A:~A   " (floor up 3600) (%pd-2 (mod (floor up 60) 60)) (%pd-2 (mod up 60))))))))
+
+;;; ---- Digitizer -------------------------------------------------------------------------------
+
+(defvar *pd-cal-step* 0) (defvar *pd-cal-a* nil)
+
+(defun pd-target (x y c)
+  (pd-disc x y 12 c) (pd-disc x y 9 *pd-paper*) (pd-disc x y 4 c)
+  (pd-fill (- x 16) y 33 1 *pd-ink*) (pd-fill x (- y 16) 1 33 *pd-ink*))
+
+(defun pd-cal-open ()
+  (setq *pd-cal-step* 0 *pd-cal-a* nil)
+  (pd-text-c 0 +ip-w+ 140 "Tap the centre of the target")
+  (pd-target 32 32 *pd-red*))
+
+(defun pd-cal-event (ev)
+  "The pen's lifts, while a target is up: its raw reading there."
+  (when (< *pd-cal-step* 2)
+    (when (eq (first ev) :up)
+      (destructuring-bind (kind x y rx ry) ev
+        (declare (ignore kind x y))
+        (if (= *pd-cal-step* 0)
+            (progn (setq *pd-cal-a* (cons rx ry) *pd-cal-step* 1)
+                   (pd-fill 0 22 70 50 *pd-paper*) (pd-target 288 288 *pd-red*))
+            (let* ((ax (car *pd-cal-a*)) (ay (cdr *pd-cal-a*))
+                   (sx (/ (- rx ax) 256)) (sy (/ (- ry ay) 256)))
+              (unless (or (zerop sx) (zerop sy))
+                (setq *pm-cal* (list (round (- ax (* sx 32))) (round (+ rx (* sx 32)))
+                                     (round (- ay (* sy 32))) (round (+ ry (* sy 32))))))
+              (setq *pd-cal-step* 2)
+              (pd-clear)
+              (pd-text-c 0 +ip-w+ 120 "Done.")
+              (pd-button 110 160 100 30 "Home" (lambda () (pd-go "Home")) :solid)))))
+    t))
+
+;;; ---- the loop --------------------------------------------------------------------------------
+
+(defun pd-apps ()
+  (list (make-pd-app "Clock" #'pd-icon-clock #'pd-clock-open :tick #'pd-clock-tick :close #'pd-clock-close)
+        (make-pd-app "Date" #'pd-icon-date #'pd-date-open :event #'pd-date-event)
+        (make-pd-app "Memo" #'pd-icon-memo #'pd-memo-open)
+        (make-pd-app "Calc" #'pd-icon-calc #'pd-calc-open)
+        (make-pd-app "Sketch" #'pd-icon-sketch #'pd-sketch-open :event #'pd-sketch-event)
+        (make-pd-app "Lisp" #'pd-icon-lisp #'pd-lisp-open :tick #'pd-lisp-tick)
+        (make-pd-app "Prefs" #'pd-icon-prefs #'pd-prefs-open)
+        (make-pd-app "Info" #'pd-icon-info #'pd-info-open :tick #'pd-info-tick)
+        (make-pd-app "Digitizer" #'pd-icon-digitizer #'pd-cal-open :event #'pd-cal-event)))
+
+(defparameter +pd-app-keys+
+  '((11 . "Date") (5 . "Memo") (7 . "Calc") (13 . "Lisp") (4 . "Home"))
+  "The application buttons (calendar, notes, tasks, contacts) and HotSync: GPIO bits.")
+
+(defun pd-dispatch (ev)
+  (let ((app *pd-app*))
+    (cond
+      ;; the application buttons, everywhere
+      ((and (eq (first ev) :key) (assoc (second ev) +pd-app-keys+))
+       (pd-go (cdr (assoc (second ev) +pd-app-keys+))))
+      ;; the application's own handling first
+      ((and (pd-app-event app) (funcall (pd-app-event app) ev)))
+      ((eq (first ev) :down)
+       (let ((x (second ev)) (y (third ev)))
+         (if (and (< y 22) (< x *pd-tab-w*))
+             (setq *pd-pressed* :title)
+             (let ((b (find-if (lambda (b) (pd-in b x y)) *pd-buttons*)))
+               (setq *pd-pressed* b)
+               (when (and b (not (eq (nth 6 b) :invisible))) (pd-draw-button b t))))))
+      ((eq (first ev) :up)
+       (let ((b *pd-pressed*) (x (second ev)) (y (third ev)))
+         (setq *pd-pressed* nil)
+         (cond ((eq b :title) (when (< y 30) (pd-go "Home")))
+               (b (unless (eq (nth 6 b) :invisible) (pd-draw-button b))
+                  (when (pd-in b x y) (funcall (nth 5 b))))))))))
+
+(defun pd-poll ()
+  "The buttons pressed since the last look, then the pen: each an event, dispatched."
+  (let* ((k (pm-keys)) (new (logand k (lognot *pd-keys*))))
+    (setq *pd-keys* k)
+    (unless (zerop new)
+      (dotimes (bit 23) (when (logbitp bit new) (pd-dispatch (list :key bit))))))
+  (multiple-value-bind (rx ry) (pm-pen-raw)
+    (if rx
+        (destructuring-bind (x0 x1 y0 y1) *pm-cal*
+          (let ((x (pm-cal-map rx x0 x1 +ip-w+)) (y (pm-cal-map ry y0 y1 +ip-h+)))
+            (cond ((null *pd-pen*) (setq *pd-pen* (list x y rx ry)) (pd-dispatch (list :down x y rx ry)))
+                  ((or (/= x (first *pd-pen*)) (/= y (second *pd-pen*)))
+                   (setq *pd-pen* (list x y rx ry)) (pd-dispatch (list :move x y rx ry))))))
+        (when *pd-pen*
+          (let ((p *pd-pen*)) (setq *pd-pen* nil) (pd-dispatch (list* :up p)))))))
+
+(defun pd-tick ()
+  "One step of the desk while the REPL waits."
+  (incf *pd-ticks*)
+  (pd-poll)
+  (when (and *pd-app* (pd-app-tick *pd-app*)) (funcall (pd-app-tick *pd-app*)))
+  (let ((m (floor (get-universal-time) 60)))
+    (unless (eql m *pd-minute*) (setq *pd-minute* m) (pd-title-time))))
+
+(defun palm-desk-start ()
+  "The desk up: the colours, the fonts, the pen, the applications, home."
+  (iphone-lcd-init #xF7F5F0)
+  (setq *pd-paper* (%pm-565 #xF7F5F0) *pd-ink* (%pm-565 #x1B1B1F) *pd-accent* (%pm-565 #x1F4E8C)
+        *pd-red* (%pm-565 #xC8102E) *pd-grey* (%pm-565 #xA8A49A) *pd-light* (%pm-565 #xDDE6F2)
+        *pd-white* (%pm-565 #xFFFFFF) *pd-pals* '())
+  (setq *pd-font* (pd-make-font (pd-font-hex)) *pd-big* (pd-make-font (pd-big-font-hex)))
+  (handler-case (pm-touch-init) (t () (setq *pm-touch-ok* nil)))
+  (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1
+        *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0
+        ;; Home is reached by name (PD-FIND-APP), not in its own grid
+        *pd-home* (make-pd-app "Home" #'pd-icon-info #'pd-home-open :event #'pd-home-event))
+  (pd-open *pd-home*)
+  (setq *pd-on* t))
+
+(defun pd-payload-p ()
+  "A boot payload in flash (QEMU's glass.wm): then not this desk."
+  (and (= (mem-ref #x0C000000 :u16) #x444D) (= (mem-ref #x0C000002 :u16) #x4C50)))
+
+(defun %console-init ()
+  (unless (pd-payload-p)
+    (let ((ut (board-universal-time))) (when ut (set-universal-time ut)))
+    (palm-desk-start))
+  t)
+
+(defun %console-write-char (code)
+  "The write-char-serial hook: the serial port always, the Lisp application's transcript too."
+  (write-char-serial code)
+  (when (and *pd-on* *pd-app* (string= (pd-app-name *pd-app*) "Lisp"))
+    (pd-lisp-add (string (code-char code)))))
+
+(defun %console-read-char ()
+  "A byte from FFUART (LSR +#x14, DR bit 0), the desk running while none waits.  Return arrives as
+   13, which the REPL's line reader wants as 10."
+  (loop
+    (when (logtest (%ip-in32 (+ +ip-uart+ #x14)) 1)
+      (let ((c (logand (%ip-in32 +ip-uart+) #xFF)))
+        (return (if (= c 13) 10 c))))
+    (when *pd-on* (handler-case (pd-tick) (t () nil)))))

@@ -1,0 +1,108 @@
+;;;; palm-input.lisp -- the Palm Tungsten|E2's buttons and pen, for a bare arm32 image (board
+;;;; palmte2).  Linux's arch/arm/mach-pxa/palmte2.c has the wiring, drivers/input/touchscreen/
+;;;; wm9712.c and sound/arm/pxa2xx-ac97-lib.c the protocol; vessel's QEMU machine palmte2
+;;;; (tools/palm/qemu-palmte2.patch) models both.
+;;;;
+;;;; THE BUTTONS are GPIOs, low while pressed: the 5-way's left 19, right 20, down 21, up 22 and
+;;;; centre 14; the four application buttons (contacts 13, calendar 11, tasks 7, notes 5); HotSync 4.
+;;;; GPLR0 (GPIO block +0, mapped at +PM-GPIO+) has them all.
+;;;;
+;;;; THE PEN is a resistive panel on a Wolfson WM9712, an AC97 codec, so every register access is a
+;;;; trip over the AC97 link through the PXA255's controller (PA #x40500000, mapped at +PM-AC97+): the
+;;;; primary codec's register R is the word at +#x200 + 2R.  A read is two-phase on the PXA255 -- the
+;;;; first load starts the slot and returns stale data, GSR.SDONE says the answer came, the second
+;;;; load has it (and starts another read, whose SDONE is waited for too); a write waits for CDONE.
+;;;; The digitiser is polled: DIGITISER1 (#x76) POLL with ADCSEL X or Y starts one conversion, POLL
+;;;; clears when it is done, DIGITISER_RD (#x7A) has PEN_DOWN (bit 15), ADCSEL (14..12) and 12 bits.
+;;;; Palm OS leaves the controller's clock (CKEN bit 2) as Cocoboot left it -- off (its mask keeps
+;;;; #x580200) -- so it is turned on here, and the link cold-reset if the codec is not ready.
+;;;; Raw readings are the panel's, not the screen's: PM-CAL maps them, linearly, from two raw values
+;;;; an axis at the screen's two edges; a calibration (the desk's Digitizer) measures them.
+
+(defconstant +pm-ac97+ #x0E400000 "VA of the AC97 controller, PA #x40500000.")
+(defconstant +pm-clk+  #x0E500000 "VA of the clock manager, PA #x41300000 (CKEN +4).")
+
+(defconstant +pm-key-notes+ 5)    (defconstant +pm-key-tasks+ 7)
+(defconstant +pm-key-calendar+ 11) (defconstant +pm-key-contacts+ 13)
+(defconstant +pm-key-center+ 14)  (defconstant +pm-key-left+ 19)  (defconstant +pm-key-right+ 20)
+(defconstant +pm-key-down+ 21)    (defconstant +pm-key-up+ 22)    (defconstant +pm-key-hotsync+ 4)
+(defconstant +pm-key-mask+ #x0078E8B0 "The GPLR0 bits of all ten.")
+
+(defvar *pm-touch-ok* nil "True once the WM9712 answered with its ID.")
+(defvar *pm-cal* (list #x0F0 #xF10 #xF10 #x0F0)
+  "Raw X at the screen's left and right edges, raw Y at its top and bottom (QEMU's panel until a
+   calibration measures the device's).")
+
+(defun pm-keys ()
+  "The buttons held now: their GPIO bits (+PM-KEY-...+ are the bit numbers)."
+  (logand (lognot (%ip-in32 +pm-gpio+)) +pm-key-mask+))
+
+;;; ---- the AC97 link ---------------------------------------------------------------------------
+
+(defun %pm-gsr-wait (bit)
+  "True once GSR has BIT, NIL after a few thousand looks."
+  (dotimes (i 4000 nil)
+    (when (logtest (%ip-in32 (+ +pm-ac97+ #x1C)) bit) (return t))))
+
+(defun pm-codec-read (reg)
+  "The WM9712's register REG (even), or NIL if the link did not answer."
+  (let ((a (+ +pm-ac97+ #x200 (* 2 reg))) (gsr (+ +pm-ac97+ #x1C)))
+    (%ip-out32 gsr #xC0000)                      ; CDONE SDONE clear
+    (%ip-in32 a)                                 ; the slot asked for
+    (when (%pm-gsr-wait #x40000)
+      (%ip-out32 gsr #xC0000)
+      (let ((v (logand (%ip-in32 a) #xFFFF)))
+        (%pm-gsr-wait #x40000)                   ; the read that load started
+        v))))
+
+(defun pm-codec-write (reg value)
+  (%ip-out32 (+ +pm-ac97+ #x1C) #xC0000)
+  (%ip-out32 (+ +pm-ac97+ #x200 (* 2 reg)) value)
+  (%pm-gsr-wait #x80000))
+
+(defun pm-touch-init ()
+  "The AC97 clock on, the link out of reset if the codec is not ready, the WM9712 found and its
+   digitiser set for polling: detect and digitise on, wake on pen down, the pen pull-up Linux uses.
+   True if the codec answered."
+  (%ip-out32 (+ +pm-clk+ 4) (logior (%ip-in32 (+ +pm-clk+ 4)) 4))
+  (let ((gcr (+ +pm-ac97+ #x0C)) (gsr (+ +pm-ac97+ #x1C)))
+    (unless (logtest (%ip-in32 gsr) #x100)       ; PCR: the primary codec ready
+      (%ip-out32 gcr 0)                          ; nCRST low: cold reset
+      (dotimes (i 2000) (%ip-in32 gsr))
+      (%ip-out32 gcr 2)                          ; and released
+      (dotimes (i 50) (when (%pm-gsr-wait #x100) (return)))))
+  (setq *pm-touch-ok* (eql (pm-codec-read #x7C) #x574D))
+  (when *pm-touch-ok*
+    (pm-codec-write #x76 0)
+    (pm-codec-write #x78 (logior #xC000 #x2000 8)))
+  *pm-touch-ok*)
+
+(defun %pm-convert (adcsel)
+  "One polled conversion of ADCSEL (#x1000 X, #x2000 Y): its 12 bits, or NIL (the pen went up,
+   or the codec gave another channel's sample)."
+  (pm-codec-write #x76 (logior adcsel #x8000 #x30))         ; POLL, the settling delay Linux uses
+  (dotimes (i 40)
+    (let ((d1 (pm-codec-read #x76)))
+      (when (and d1 (not (logtest d1 #x8000))) (return))))
+  (let ((d (pm-codec-read #x7A)))
+    (and d (logtest d #x8000) (= (logand d #x7000) adcsel) (logand d #xFFF))))
+
+(defun pm-pen-raw ()
+  "The pen's raw X and Y (two values) while it is down, NIL when it is up."
+  (when *pm-touch-ok*
+    (let ((d (pm-codec-read #x7A)))
+      (when (and d (logtest d #x8000))
+        (let* ((x (%pm-convert #x1000)) (y (and x (%pm-convert #x2000))))
+          (when y (values x y)))))))
+
+(defun pm-cal-map (raw lo hi n)
+  "RAW on an axis whose edges read LO and HI, as a pixel 0 .. N-1 (outside: the silk-screen area
+   below the screen reads past N)."
+  (if (= hi lo) 0 (floor (* (- raw lo) n) (- hi lo))))
+
+(defun pm-pen ()
+  "The pen's screen X and Y (two values) while it is down, NIL when it is up."
+  (multiple-value-bind (rx ry) (pm-pen-raw)
+    (when rx
+      (destructuring-bind (x0 x1 y0 y1) *pm-cal*
+        (values (pm-cal-map rx x0 x1 +ip-w+) (pm-cal-map ry y0 y1 +ip-h+))))))

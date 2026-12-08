@@ -1,0 +1,330 @@
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index f1817734..31d9ac40 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -20,6 +20,7 @@ arm_ss.add(when: 'CONFIG_CHEETAH', if_true: files('palm.c'))
+ arm_ss.add(when: 'CONFIG_GUMSTIX', if_true: files('gumstix.c'))
+ arm_ss.add(when: 'CONFIG_SPITZ', if_true: files('spitz.c'))
+ arm_ss.add(when: 'CONFIG_TOSA', if_true: files('tosa.c'))
++arm_ss.add(when: 'CONFIG_TOSA', if_true: files('palmte2.c'))
+ arm_ss.add(when: 'CONFIG_Z2', if_true: files('z2.c'))
+ arm_ss.add(when: 'CONFIG_REALVIEW', if_true: files('realview.c'))
+ arm_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
+diff --git a/hw/arm/palmte2.c b/hw/arm/palmte2.c
+new file mode 100644
+index 00000000..4785d486
+--- /dev/null
++++ b/hw/arm/palmte2.c
+@@ -0,0 +1,312 @@
++/*
++ * Palm Tungsten|E2 (2005): Intel PXA255, 320x320 16 bpp LCD on the PXA's own controller, SD on the
++ * PXA MMC controller, GPIO keys, and a Wolfson WM9712 touch digitiser on the AC97 link.
++ * Linux: arch/arm/mach-pxa/palmte2.c (to 5.x).  Machine number 844.
++ *
++ * What is modelled beyond the PXA255 core (pxa255_init: LCD, MMC, OS timer, RTC, UARTs, GPIO):
++ *   - the keys, active low as the device's: the 5-way (left 19, right 20, down 21, up 22, centre
++ *     14), the four application buttons (contacts 13, calendar 11, tasks 7, notes 5) and HotSync
++ *     (4), from the keyboard: arrows, Return or space, F1-F4, H;
++ *   - the PXA255 AC97 controller, as far as codec register access goes (GCR, GSR's PCR SDONE
++ *     CDONE, CAR, the primary codec's registers at +#x200: register R at +#x200 + 2R), with a
++ *     WM9712 behind it: its digitiser in polling mode (DIGITISER1 POLL with ADCSEL X, Y or
++ *     pressure, or COO; the sample in DIGITISER_RD: PEN_DOWN, ADCSEL, 12 bits), fed by an
++ *     absolute pointer (QMP input-send-event abs/btn, or a display's tablet);
++ *   - 8 MB of ROM at 0, as tosa's (a payload is loaded there).
++ * The digitiser's raw range: X #x0F0 (left) .. #xF10 (right), Y #xF10 (top) .. #x0F0 (bottom) --
++ * like a real panel, not the screen's pixels; software calibrates.  RAM: -m, 16 MB by default (the
++ * device's).
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "hw/arm/pxa.h"
++#include "hw/arm/boot.h"
++#include "hw/boards.h"
++#include "hw/irq.h"
++#include "hw/sysbus.h"
++#include "exec/address-spaces.h"
++#include "ui/input.h"
++#include "qemu/units.h"
++#include "qom/object.h"
++
++#define PALMTE2_ROM     (8 * MiB)
++
++/* ---- the AC97 controller and the WM9712 ------------------------------------------------------- */
++
++#define TYPE_PALMTE2_AC97 "palmte2-ac97"
++OBJECT_DECLARE_SIMPLE_TYPE(PalmAC97State, PALMTE2_AC97)
++
++#define GSR_CDONE (1 << 19)
++#define GSR_SDONE (1 << 18)
++#define GSR_PCR   (1 << 8)
++#define GCR_COLD_RST (1 << 1)
++
++#define WM_DIG1   0x76
++#define WM_DIG2   0x78
++#define WM_DIGRD  0x7a
++#define WM_POLL   0x8000
++#define WM_COO    0x0800
++#define WM_ADCSEL_MASK 0x7000
++#define WM_ADCSEL_X    0x1000
++#define WM_ADCSEL_Y    0x2000
++#define WM_ADCSEL_PRES 0x3000
++#define WM_PEN_DOWN    0x8000
++
++struct PalmAC97State {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    uint32_t gcr, gsr;
++    uint16_t codec[64];
++    bool coo_y;              /* COO mode: the next DIGITISER_RD read is Y */
++    /* the pointer: 0..0x7fff each way, and the button */
++    int ax, ay;
++    bool pen;
++};
++
++static uint16_t wm_raw_x(PalmAC97State *s) { return 0x0f0 + (s->ax * (0xf10 - 0x0f0)) / 0x7fff; }
++static uint16_t wm_raw_y(PalmAC97State *s) { return 0xf10 - (s->ay * (0xf10 - 0x0f0)) / 0x7fff; }
++
++static uint16_t wm_sample(PalmAC97State *s, uint16_t adcsel)
++{
++    uint16_t v = 0;
++    switch (adcsel) {
++    case WM_ADCSEL_X:    v = s->pen ? wm_raw_x(s) : 0; break;
++    case WM_ADCSEL_Y:    v = s->pen ? wm_raw_y(s) : 0; break;
++    case WM_ADCSEL_PRES: v = s->pen ? 0x200 : 0; break;
++    default:             v = 0x800; break;          /* AUX inputs: mid-scale (the battery) */
++    }
++    return (s->pen ? WM_PEN_DOWN : 0) | adcsel | (v & 0xfff);
++}
++
++static uint16_t wm_read(PalmAC97State *s, unsigned reg)
++{
++    switch (reg) {
++    case 0x7c: return 0x574d;                       /* vendor ID1 "WM" */
++    case 0x7e: return 0x4c12;                       /* ID2: WM9712 */
++    case WM_DIGRD: {
++        uint16_t d = s->codec[WM_DIGRD >> 1];
++        if (s->codec[WM_DIG1 >> 1] & WM_COO) {
++            /* coordinate mode: X, then Y */
++            d = wm_sample(s, s->coo_y ? WM_ADCSEL_Y : WM_ADCSEL_X);
++            s->coo_y = !s->coo_y;
++        }
++        /* the pen bit is live even between polls */
++        return (d & ~WM_PEN_DOWN) | (s->pen ? WM_PEN_DOWN : 0);
++    }
++    default:
++        return s->codec[(reg >> 1) & 63];
++    }
++}
++
++static void wm_write(PalmAC97State *s, unsigned reg, uint16_t v)
++{
++    if (reg == 0x00) {                              /* reset */
++        memset(s->codec, 0, sizeof(s->codec));
++        return;
++    }
++    if (reg == WM_DIG1) {
++        s->coo_y = false;
++        if (v & WM_POLL) {
++            /* the conversion is done by the time anyone looks: POLL reads back clear */
++            if (!(v & WM_COO)) {
++                s->codec[WM_DIGRD >> 1] = wm_sample(s, v & WM_ADCSEL_MASK);
++            }
++            v &= ~WM_POLL;
++        }
++    }
++    s->codec[(reg >> 1) & 63] = v;
++}
++
++static uint64_t palm_ac97_read(void *opaque, hwaddr addr, unsigned size)
++{
++    PalmAC97State *s = opaque;
++    switch (addr) {
++    case 0x0c: return s->gcr;
++    case 0x1c: return s->gsr;
++    case 0x20: return 0;                            /* CAR: no access in progress */
++    }
++    if (addr >= 0x200 && addr < 0x400) {           /* primary audio and modem codec */
++        s->gsr |= GSR_SDONE;
++        return wm_read(s, (addr & 0xff) >> 1);
++    }
++    return 0;
++}
++
++static void palm_ac97_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    PalmAC97State *s = opaque;
++    switch (addr) {
++    case 0x0c:
++        s->gcr = value;
++        if (value & GCR_COLD_RST) {
++            s->gsr |= GSR_PCR;                      /* out of reset: the codec is ready */
++        } else {
++            s->gsr &= ~GSR_PCR;
++        }
++        return;
++    case 0x1c:
++        s->gsr &= ~(value & 0x000fff07);            /* write 1 to clear the status bits */
++        s->gsr |= (s->gcr & GCR_COLD_RST) ? GSR_PCR : 0;
++        return;
++    case 0x20:
++        return;
++    }
++    if (addr >= 0x200 && addr < 0x400) {
++        wm_write(s, (addr & 0xff) >> 1, value);
++        s->gsr |= GSR_CDONE;
++    }
++}
++
++static const MemoryRegionOps palm_ac97_ops = {
++    .read = palm_ac97_read,
++    .write = palm_ac97_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++};
++
++static void palm_touch_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
++{
++    PalmAC97State *s = PALMTE2_AC97(dev);
++    InputMoveEvent *move;
++    InputBtnEvent *btn;
++
++    switch (evt->type) {
++    case INPUT_EVENT_KIND_ABS:
++        move = evt->u.abs.data;
++        if (move->axis == INPUT_AXIS_X) {
++            s->ax = move->value;
++        } else if (move->axis == INPUT_AXIS_Y) {
++            s->ay = move->value;
++        }
++        break;
++    case INPUT_EVENT_KIND_BTN:
++        btn = evt->u.btn.data;
++        if (btn->button == INPUT_BUTTON_LEFT) {
++            s->pen = btn->down;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static QemuInputHandler palm_touch_handler = {
++    .name  = "Palm Tungsten|E2 digitiser",
++    .mask  = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
++    .event = palm_touch_event,
++};
++
++static void palm_ac97_realize(DeviceState *dev, Error **errp)
++{
++    PalmAC97State *s = PALMTE2_AC97(dev);
++    memory_region_init_io(&s->iomem, OBJECT(s), &palm_ac97_ops, s, "palmte2-ac97", 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    qemu_input_handler_activate(qemu_input_handler_register(dev, &palm_touch_handler));
++}
++
++static void palm_ac97_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->realize = palm_ac97_realize;
++}
++
++static const TypeInfo palm_ac97_info = {
++    .name          = TYPE_PALMTE2_AC97,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(PalmAC97State),
++    .class_init    = palm_ac97_class_init,
++};
++
++/* ---- the keys ------------------------------------------------------------------------------- */
++
++typedef struct {
++    PXA2xxState *mpu;
++} PalmKeys;
++
++static PalmKeys palm_keys;
++
++static int palm_key_gpio(QKeyCode q)
++{
++    switch (q) {
++    case Q_KEY_CODE_LEFT:  return 19;
++    case Q_KEY_CODE_RIGHT: return 20;
++    case Q_KEY_CODE_DOWN:  return 21;
++    case Q_KEY_CODE_UP:    return 22;
++    case Q_KEY_CODE_RET:
++    case Q_KEY_CODE_KP_ENTER:
++    case Q_KEY_CODE_SPC:   return 14;
++    case Q_KEY_CODE_F1:    return 13;               /* contacts */
++    case Q_KEY_CODE_F2:    return 11;               /* calendar */
++    case Q_KEY_CODE_F3:    return 7;                /* tasks */
++    case Q_KEY_CODE_F4:    return 5;                /* notes */
++    case Q_KEY_CODE_H:     return 4;                /* HotSync */
++    default:               return -1;
++    }
++}
++
++static void palm_key_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
++{
++    InputKeyEvent *key = evt->u.key.data;
++    int n = palm_key_gpio(qemu_input_key_value_to_qcode(key->key));
++    if (n >= 0) {
++        qemu_set_irq(qdev_get_gpio_in(palm_keys.mpu->gpio, n), !key->down);   /* active low */
++    }
++}
++
++static QemuInputHandler palm_key_handler = {
++    .name  = "Palm Tungsten|E2 keys",
++    .mask  = INPUT_EVENT_MASK_KEY,
++    .event = palm_key_event,
++};
++
++/* ---- the machine ---------------------------------------------------------------------------- */
++
++static struct arm_boot_info palmte2_binfo = {
++    .loader_start = PXA2XX_SDRAM_BASE,
++    .board_id = 844,
++};
++
++static void palmte2_init(MachineState *machine)
++{
++    MemoryRegion *address_space_mem = get_system_memory();
++    MemoryRegion *rom = g_new(MemoryRegion, 1);
++    PXA2xxState *mpu;
++    static const int keys[] = { 4, 5, 7, 11, 13, 14, 19, 20, 21, 22 };
++    int i;
++
++    mpu = pxa255_init(address_space_mem, machine->ram_size);
++
++    memory_region_init_rom(rom, NULL, "palmte2.rom", PALMTE2_ROM, &error_fatal);
++    memory_region_add_subregion(address_space_mem, 0, rom);
++
++    sysbus_create_simple(TYPE_PALMTE2_AC97, 0x40500000, NULL);
++
++    palm_keys.mpu = mpu;
++    for (i = 0; i < ARRAY_SIZE(keys); i++) {
++        qemu_set_irq(qdev_get_gpio_in(mpu->gpio, keys[i]), 1);   /* released */
++    }
++    qemu_set_irq(qdev_get_gpio_in(mpu->gpio, 10), 0);             /* SD card present */
++    qemu_input_handler_activate(qemu_input_handler_register(NULL, &palm_key_handler));
++
++    palmte2_binfo.ram_size = machine->ram_size;
++    if (machine->kernel_filename) {
++        arm_load_kernel(mpu->cpu, machine, &palmte2_binfo);
++    }
++}
++
++static void palmte2_machine_init(MachineClass *mc)
++{
++    mc->desc = "Palm Tungsten|E2 (PXA255)";
++    mc->init = palmte2_init;
++    mc->default_ram_size = 16 * MiB;
++    mc->ignore_memory_transaction_failures = true;
++}
++
++DEFINE_MACHINE("palmte2", palmte2_machine_init)
++
++static void palmte2_register_types(void)
++{
++    type_register_static(&palm_ac97_info);
++}
++
++type_init(palmte2_register_types)

@@ -1,10 +1,11 @@
 ;;;; palm-screen.lisp -- the Palm Tungsten|E2's screen: where it is and how it is turned on (board
-;;;; palmte2: a PXA255; under QEMU, -M tosa, whose PXA LCD controller is the same).
+;;;; palmte2: a PXA255; under QEMU, vessel's machine palmte2 (tools/palm/qemu-palmte2.patch) or
+;;;; -M tosa, whose PXA LCD controller is the same).
 ;;;; kernel/palm/palm-lcd.lisp (the blit, the station clock) draws on it.
 ;;;;
 ;;;; 320 x 320, 16 bits a pixel (RGB565: the PXA255's LCD controller has no 24- or 32-bit mode).  The
-;;;; frame buffer is RAM's top megabyte (PA #xA3F00000 on QEMU's 64 MB, #xA1F00000 on the device's
-;;;; 32: the boot stub keeps it from the heap, :RAM-TOP-RESERVE, and maps it here); the controller
+;;;; frame buffer is RAM's top megabyte (PA #xA3F00000 on QEMU's 64 MB, #xA0F00000 on the device's
+;;;; 16: the boot stub keeps it from the heap, :RAM-TOP-RESERVE, and maps it here); the controller
 ;;;; fetches it through one DMA descriptor that points at itself, just past the pixels.  The timing
 ;;;; and mode registers are what Linux's palmte2 (arch/arm/mach-pxa/palmte2.c, pxafb) sets, read
 ;;;; under QEMU: LCCR0 #x003008F9, LCCR1 #x1B060D3F, LCCR2 #x0705013F, LCCR3 #x04700007.  All mapped
