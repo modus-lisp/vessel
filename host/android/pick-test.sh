@@ -4,9 +4,11 @@
 # the app is started, and when the suite says "== permission up" the system's permission dialog is allowed, and at
 # "== picker up" the system's picker is worked (its roots, Downloads, the file) -- the way a finger would, found by
 # their text in uiautomator's dump.  At "== pad up" a game controller is plugged in (uinput: an Xbox 360 pad), holds A
-# and its left stick up and right, then lets go.  Prints the suite's "== " lines.
+# and its left stick up and right, then lets go.  At "== ble up", BLE_PEER (when it is set) is run: a Bluetooth LE peer
+# on the device's radio (ble-peer.py), its output in ble-peer.log here.  Prints the suite's "== " lines.
 #
 #   ADB="adb -s SERIAL" host/android/pick-test.sh sb.apk
+#   BLE_PEER="python3 ble-peer.py tcp-client:127.0.0.1:7300 SERVICE CHARACTERISTIC" ... (the suite's UUIDs)
 #
 # SPEECH_APK=test-speech.apk (test-speech-apk.sh) installs that speech engine and recognizer first and makes them the
 # defaults, for a device without either.
@@ -84,6 +86,10 @@ until said "== storybook-android:"; do
   case $asked in *pad*) ;; *) if said "== pad up"; then
     $ADB shell uinput /data/local/tmp/modus-pad.json >/dev/null 2>&1 &
     asked="$asked pad"
+  fi ;; esac
+  case $asked in *ble*) ;; *) if said "== ble up"; then
+    [ -z "${BLE_PEER:-}" ] || { $BLE_PEER > ble-peer.log 2>&1 & }
+    asked="$asked ble"
   fi ;; esac
   case $asked in *picker*) ;; *) if said "== picker up"; then
     sleep 3

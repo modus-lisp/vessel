@@ -20,8 +20,19 @@
 #       int id; native onPlay(), onPause(), onStop(), onSkipToNext(), onSkipToPrevious(), onSeekTo(long)
 #     A media session's buttons: each call becomes listener ID's call of the same name.  (An abstract class, which
 #     the JNI bridge's proxies -- interfaces only -- cannot stand in for.)
+#
+#   org.modus_lisp.GattCallback extends android.bluetooth.BluetoothGattCallback
+#   org.modus_lisp.GattServerCallback extends android.bluetooth.BluetoothGattServerCallback (BluetoothGattServer server)
+#   org.modus_lisp.ScanCallback extends android.bluetooth.le.ScanCallback
+#   org.modus_lisp.AdvertiseCallback extends android.bluetooth.le.AdvertiseCallback
+#       int id; native the calls Bluetooth LE's links need (modus-launcher.c's ble_*)
+#     Bluetooth LE's callbacks, abstract classes too.  Each call becomes listener ID's, its device an address, not
+#     the object; the server's requests are answered in the launcher at once (field server), as the remote waits.
 import sys
 from dexfile import dex, PROTECTED, PUBLIC, STATIC, CONSTRUCTOR
+
+G, C = "Landroid/bluetooth/BluetoothGatt;", "Landroid/bluetooth/BluetoothGattCharacteristic;"
+D, DEV = "Landroid/bluetooth/BluetoothGattDescriptor;", "Landroid/bluetooth/BluetoothDevice;"
 
 # static { System.loadLibrary("modusapp"); } -- the launcher's JNI_OnLoad registers the natives, so a Picker made in a
 # process the app's activity has not started (a notification tapped after the process went) has them too
@@ -39,6 +50,33 @@ CLASSES = [
      "fields": [("id", "I")],
      "natives": [(m, "V", [], PUBLIC) for m in ("onPlay", "onPause", "onStop", "onSkipToNext", "onSkipToPrevious")]
                 + [("onSeekTo", "V", ["J"], PUBLIC)]},
+    {"name": "Lorg/modus_lisp/GattCallback;", "super": "Landroid/bluetooth/BluetoothGattCallback;",
+     "fields": [("id", "I")],
+     "natives": [("onConnectionStateChange", "V", [G, "I", "I"], PUBLIC),
+                 ("onServicesDiscovered", "V", [G, "I"], PUBLIC),
+                 ("onMtuChanged", "V", [G, "I", "I"], PUBLIC),
+                 ("onDescriptorWrite", "V", [G, D, "I"], PUBLIC),
+                 ("onCharacteristicWrite", "V", [G, C, "I"], PUBLIC),
+                 ("onCharacteristicChanged", "V", [G, C], PUBLIC),          # before Android 13
+                 ("onCharacteristicChanged", "V", [G, C, "[B"], PUBLIC)]},
+    {"name": "Lorg/modus_lisp/GattServerCallback;", "super": "Landroid/bluetooth/BluetoothGattServerCallback;",
+     "fields": [("id", "I"), ("server", "Landroid/bluetooth/BluetoothGattServer;")],
+     "natives": [("onConnectionStateChange", "V", [DEV, "I", "I"], PUBLIC),
+                 ("onServiceAdded", "V", ["I", "Landroid/bluetooth/BluetoothGattService;"], PUBLIC),
+                 ("onMtuChanged", "V", [DEV, "I"], PUBLIC),
+                 ("onNotificationSent", "V", [DEV, "I"], PUBLIC),
+                 ("onCharacteristicReadRequest", "V", [DEV, "I", "I", C], PUBLIC),
+                 ("onDescriptorReadRequest", "V", [DEV, "I", "I", D], PUBLIC),
+                 ("onCharacteristicWriteRequest", "V", [DEV, "I", C, "Z", "Z", "I", "[B"], PUBLIC),
+                 ("onDescriptorWriteRequest", "V", [DEV, "I", D, "Z", "Z", "I", "[B"], PUBLIC)]},
+    {"name": "Lorg/modus_lisp/ScanCallback;", "super": "Landroid/bluetooth/le/ScanCallback;",
+     "fields": [("id", "I")],
+     "natives": [("onScanResult", "V", ["I", "Landroid/bluetooth/le/ScanResult;"], PUBLIC),
+                 ("onScanFailed", "V", ["I"], PUBLIC)]},
+    {"name": "Lorg/modus_lisp/AdvertiseCallback;", "super": "Landroid/bluetooth/le/AdvertiseCallback;",
+     "fields": [("id", "I")],
+     "natives": [("onStartSuccess", "V", ["Landroid/bluetooth/le/AdvertiseSettings;"], PUBLIC),
+                 ("onStartFailure", "V", ["I"], PUBLIC)]},
 ]
 
 open(sys.argv[1], "wb").write(dex(CLASSES))

@@ -834,6 +834,354 @@
 (defswift "gpu_compute_bytes" (pass a n index) (declare (ignore pass)) (gpu-send 15 (list index) (token-array a) n) 0)
 (defswift "gpu_dispatch" (pass x y z) (declare (ignore pass)) (gpu-send 22 (list x y z)) 0)
 
+;;; ---- Bluetooth LE (ble_*: ios-native.lisp's BLE-START, chirp's mesh) ---------------------------------------------------
+;;; As darwin-ble.lisp is on Apple's: this phone a central (it finds those offering the service, connects, subscribes to
+;;; the characteristic and writes to it) and a peripheral (a GATT server offering the service, advertised, whose
+;;; characteristic a peer writes to and is notified from), each link a number.  Its events go on as :ble, handle 0:
+;;; (:state on) (:link link up max) (:data link bytes) (:log text).  Android's callbacks are abstract classes:
+;;; app-dex.py's, whose calls come to listeners here with the device as its address (the server's requests the
+;;; launcher has answered already).  A link does one GATT operation at a time, so what is sent waits in the link's
+;;; queue for the answer to the last write or notification.  The permissions are Android 12's "nearby devices".
+
+(defun ble-permissions ()
+  (if (>= (sdk-int) 31)
+      '("android.permission.BLUETOOTH_SCAN" "android.permission.BLUETOOTH_CONNECT" "android.permission.BLUETOOTH_ADVERTISE")
+      '("android.permission.ACCESS_FINE_LOCATION")))
+(defparameter +cccd+ "00002902-0000-1000-8000-00805f9b34fb" "The client characteristic configuration descriptor.")
+
+(defstruct (ble-link (:conc-name bl-)) kind address gatt characteristic (max 20) (queue '()) (busy nil))
+
+(defstruct (ble-radio (:conc-name ble-))
+  service-uuid char-uuid manager adapter scanner advertiser server characteristic
+  gatt-cb server-cb scan-cb adv-cb (listeners '())
+  (links (make-hash-table)) (next 1)
+  (to (make-hash-table :test 'equal))            ; address -> link, this side the central
+  (from (make-hash-table :test 'equal))          ; address -> link, this side the peripheral
+  (connecting (make-hash-table :test 'equal))    ; address -> (gatt characteristic . early), not yet a link
+  (mtu-to (make-hash-table :test 'equal)) (mtu-from (make-hash-table :test 'equal)))
+
+(defvar *ble* nil "The radio, while it is on.")
+
+(defun ble-event (&rest value) (ui-event (list :ble 0 value)))
+(defun ble-log (control &rest args) (ble-event :log (apply #'format nil control args)))
+(defvar *sdk-int* nil)
+(defun sdk-int () (or *sdk-int* (setf *sdk-int* (jget "android.os.Build$VERSION" "SDK_INT" "I"))))
+
+(defun ble-uuid-text (text)
+  "TEXT as a whole UUID: a 16- or 32-bit one (\"FFF0\") on the Bluetooth base."
+  (if (<= (length text) 8)
+      (format nil "~8,'0X-0000-1000-8000-00805F9B34FB" (parse-integer text :radix 16))
+      text))
+
+(defun juuid (text) (jcall "java.util.UUID" "fromString" "(Ljava/lang/String;)Ljava/util/UUID;" text))
+
+(defun jbuild (class &rest calls)
+  "A new CLASS (a builder), each of CALLS -- (name sig args...) -- made on it, then its build (SIG the last)."
+  (let ((b (jnew class "()V")))
+    (loop for (name sig . args) in (butlast calls)
+          do (jfree (apply #'jcall b name sig args)))
+    (prog1 (jcall b "build" (first (last calls))) (jfree b))))
+
+(defun ble-start (service characteristic)
+  (when *ble* (ble-stop))
+  (let ((r (make-ble-radio :service-uuid (ble-uuid-text service) :char-uuid (ble-uuid-text characteristic))))
+    (setf *ble* r)
+    (with-permission (first (ble-permissions))
+      (lambda (ok)
+        (when (eq *ble* r)
+          (if (and ok (every #'permitted-p (ble-permissions)))
+              (handler-case (ble-open r)
+                (error (e) (ble-log "~A" e) (ble-event :state 0)))
+              (progn (ble-log "nearby devices: not allowed") (ble-event :state 0)))))
+      (rest (ble-permissions)))
+    1))
+
+(defun ble-callback (r class fn)
+  "A new CLASS (app-dex.py's) whose calls are FN's, (FN radio method args), while R is the radio."
+  (let ((cb (jnew class "()V"))
+        (id (listener-id (lambda (method args) (when (eq *ble* r) (funcall fn r method args))))))
+    (push id (ble-listeners r))
+    (jset cb "id" "I" id)
+    cb))
+
+(defun ble-open (r)
+  (let* ((m (jcall +activity+ "getSystemService" "(Ljava/lang/String;)Ljava/lang/Object;" "bluetooth"))
+         (a (and m (jcall m "getAdapter" "()Landroid/bluetooth/BluetoothAdapter;"))))
+    (setf (ble-manager r) m (ble-adapter r) a)
+    (cond ((not (and a (jcall a "isEnabled" "()Z")))
+           (ble-log "Bluetooth is off")
+           (ble-event :state 0))
+          (t
+           (ble-event :state 1)
+           (setf (ble-gatt-cb r) (ble-callback r "org.modus_lisp.GattCallback" #'ble-central-call)
+                 (ble-scan-cb r) (ble-callback r "org.modus_lisp.ScanCallback" #'ble-central-call)
+                 (ble-server-cb r) (ble-callback r "org.modus_lisp.GattServerCallback" #'ble-peripheral-call)
+                 (ble-adv-cb r) (ble-callback r "org.modus_lisp.AdvertiseCallback" #'ble-peripheral-call))
+           (ble-offer r)
+           (ble-scan r)
+           (pushnew 'ble-tick cl-user::*kiln-frame-hooks*)))))
+
+;;; the peripheral: the service offered, then advertised
+
+(defun ble-offer (r)
+  (let ((server (jcall (ble-manager r) "openGattServer"
+                       "(Landroid/content/Context;Landroid/bluetooth/BluetoothGattServerCallback;)Landroid/bluetooth/BluetoothGattServer;"
+                       +activity+ (ble-server-cb r))))
+    (if (null server)
+        (ble-log "no GATT server")
+        (let* ((su (juuid (ble-service-uuid r))) (cu (juuid (ble-char-uuid r))) (du (juuid +cccd+))
+               (service (jnew "android.bluetooth.BluetoothGattService" "(Ljava/util/UUID;I)V" su 0))   ; primary
+               ;; read, write, write without a response, notify; readable and writable
+               (ch (jnew "android.bluetooth.BluetoothGattCharacteristic" "(Ljava/util/UUID;II)V" cu (logior 2 4 8 16) (logior 1 16)))
+               (cccd (jnew "android.bluetooth.BluetoothGattDescriptor" "(Ljava/util/UUID;I)V" du (logior 1 16))))
+          (jset (ble-server-cb r) "server" "Landroid/bluetooth/BluetoothGattServer;" server)
+          (jcall ch "addDescriptor" "(Landroid/bluetooth/BluetoothGattDescriptor;)Z" cccd)
+          (jcall service "addCharacteristic" "(Landroid/bluetooth/BluetoothGattCharacteristic;)Z" ch)
+          (setf (ble-server r) server (ble-characteristic r) ch)
+          (jcall server "addService" "(Landroid/bluetooth/BluetoothGattService;)Z" service)
+          (jfree su cu du service cccd)))))
+
+(defun ble-advertise (r)
+  (let ((adv (jcall (ble-adapter r) "getBluetoothLeAdvertiser" "()Landroid/bluetooth/le/BluetoothLeAdvertiser;")))
+    (if (null adv)
+        (ble-log "no advertiser")
+        (let* ((pu (jcall "android.os.ParcelUuid" "fromString" "(Ljava/lang/String;)Landroid/os/ParcelUuid;" (ble-service-uuid r)))
+               (settings (jbuild "android.bluetooth.le.AdvertiseSettings$Builder"
+                                 '("setAdvertiseMode" "(I)Landroid/bluetooth/le/AdvertiseSettings$Builder;" 2)  ; low latency
+                                 '("setConnectable" "(Z)Landroid/bluetooth/le/AdvertiseSettings$Builder;" t)
+                                 '("setTimeout" "(I)Landroid/bluetooth/le/AdvertiseSettings$Builder;" 0)
+                                 "()Landroid/bluetooth/le/AdvertiseSettings;"))
+               ;; no name: as bitchat advertises, the service only
+               (data (jbuild "android.bluetooth.le.AdvertiseData$Builder"
+                             (list "addServiceUuid" "(Landroid/os/ParcelUuid;)Landroid/bluetooth/le/AdvertiseData$Builder;" pu)
+                             '("setIncludeDeviceName" "(Z)Landroid/bluetooth/le/AdvertiseData$Builder;" :false)
+                             "()Landroid/bluetooth/le/AdvertiseData;")))
+          (setf (ble-advertiser r) adv)
+          (jcall adv "startAdvertising" "(Landroid/bluetooth/le/AdvertiseSettings;Landroid/bluetooth/le/AdvertiseData;Landroid/bluetooth/le/AdvertiseCallback;)V"
+                 settings data (ble-adv-cb r))
+          (jfree pu settings data)))))
+
+(defun ble-new-link (r link)
+  (let ((l (ble-next r)))
+    (incf (ble-next r))
+    (setf (gethash l (ble-links r)) link)
+    (ble-event :link l 1 (bl-max link))
+    l))
+
+(defun ble-link-down (r l)
+  (let ((k (gethash l (ble-links r))))
+    (when k
+      (remhash l (ble-links r))
+      (ble-event :link l 0 0))))
+
+(defun ble-from-link (r address)
+  "ADDRESS's link to this side's service: a write from a central that has not subscribed (yet) makes it too."
+  (or (gethash address (ble-from r))
+      (setf (gethash address (ble-from r))
+            (ble-new-link r (make-ble-link :kind :from :address address
+                                           :max (- (gethash address (ble-mtu-from r) 23) 3))))))
+
+(defun ble-peripheral-call (r method args)
+  (flet ((is (s) (string= method s))
+         (drop (address)
+           (let ((l (gethash address (ble-from r))))
+             (remhash address (ble-from r))
+             (when l (ble-link-down r l)))))
+    (cond ((is "onServiceAdded")
+           (if (eql (first args) 0) (ble-advertise r) (ble-log "service: ~D" (first args))))
+          ((is "onStartSuccess") (ble-log "advertising"))
+          ((is "onStartFailure") (ble-log "advertising failed: ~D" (first args)))
+          ((is "onMtuChanged")
+           (destructuring-bind (address mtu) args
+             (setf (gethash address (ble-mtu-from r)) mtu)
+             (let ((k (gethash (gethash address (ble-from r)) (ble-links r))))
+               (when k (setf (bl-max k) (- mtu 3))))))
+          ((is "onConnectionStateChange")
+           (destructuring-bind (address status state) args
+             (declare (ignore status))
+             (when (eql state 0)
+               (remhash address (ble-mtu-from r))
+               (drop address))))
+          ((is "onDescriptorWriteRequest")                      ; the central subscribing, or not
+           (destructuring-bind (address bytes) args
+             (if (and (vectorp bytes) (plusp (length bytes)) (logtest 3 (aref bytes 0)))
+                 (ble-from-link r address)
+                 (drop address))))
+          ((is "onCharacteristicWriteRequest")
+           (destructuring-bind (address bytes) args
+             (when (and (vectorp bytes) (plusp (length bytes)))
+               (ble-event :data (ble-from-link r address) bytes))))
+          ((is "onNotificationSent")
+           (let ((l (gethash (first args) (ble-from r)))) (when l (ble-sent r l)))))))
+
+;;; the central: finding those that offer the service, connecting, subscribing
+
+(defun ble-scan (r)
+  (let ((scanner (jcall (ble-adapter r) "getBluetoothLeScanner" "()Landroid/bluetooth/le/BluetoothLeScanner;")))
+    (if (null scanner)
+        (ble-log "no scanner")
+        (let* ((pu (jcall "android.os.ParcelUuid" "fromString" "(Ljava/lang/String;)Landroid/os/ParcelUuid;" (ble-service-uuid r)))
+               (filter (jbuild "android.bluetooth.le.ScanFilter$Builder"
+                               (list "setServiceUuid" "(Landroid/os/ParcelUuid;)Landroid/bluetooth/le/ScanFilter$Builder;" pu)
+                               "()Landroid/bluetooth/le/ScanFilter;"))
+               (settings (jbuild "android.bluetooth.le.ScanSettings$Builder"
+                                 '("setScanMode" "(I)Landroid/bluetooth/le/ScanSettings$Builder;" 2)          ; low latency
+                                 "()Landroid/bluetooth/le/ScanSettings;"))
+               (filters (jcall "java.util.Collections" "singletonList" "(Ljava/lang/Object;)Ljava/util/List;" filter)))
+          (setf (ble-scanner r) scanner)
+          (jcall scanner "startScan" "(Ljava/util/List;Landroid/bluetooth/le/ScanSettings;Landroid/bluetooth/le/ScanCallback;)V"
+                 filters settings (ble-scan-cb r))
+          (jfree pu filter settings filters)))))
+
+(defun ble-forget (r address)
+  "ADDRESS's connection as a central, its link (if it came to one) down: closed."
+  (let* ((c (gethash address (ble-connecting r)))
+         (l (gethash address (ble-to r)))
+         (k (and l (gethash l (ble-links r))))
+         (gatt (or (car c) (and k (bl-gatt k)))))
+    (remhash address (ble-connecting r)) (remhash address (ble-to r)) (remhash address (ble-mtu-to r))
+    (when l (ble-link-down r l))
+    (when gatt (ignore-errors (jcall gatt "close" "()V")))
+    (jfree gatt (cadr c) (and k (bl-characteristic k)))))
+
+(defun ble-central-call (r method args)
+  (flet ((is (s) (string= method s)))
+    (let* ((address (first args))
+           (c (and (stringp address) (gethash address (ble-connecting r))))
+           (gatt (car c)))
+      (cond
+        ((is "onScanResult")
+         (unless (or (gethash address (ble-to r)) c)
+           (when (< (+ (hash-table-count (ble-to r)) (hash-table-count (ble-connecting r))) 6)
+             (ble-log "found ~A rssi ~D" address (second args))
+             (let* ((device (jcall (ble-adapter r) "getRemoteDevice" "(Ljava/lang/String;)Landroid/bluetooth/BluetoothDevice;" address))
+                    (g (jcall device "connectGatt"
+                              "(Landroid/content/Context;ZLandroid/bluetooth/BluetoothGattCallback;I)Landroid/bluetooth/BluetoothGatt;"
+                              +activity+ :false (ble-gatt-cb r) 2)))                                  ; TRANSPORT_LE
+               (jfree device)
+               (when g (setf (gethash address (ble-connecting r)) (list g nil)))))))
+        ((is "onScanFailed") (ble-log "scan failed: ~D" (first args)))
+        ((is "onConnectionStateChange")
+         (destructuring-bind (status state) (rest args)
+           (cond ((and (eql state 2) gatt) (jcall gatt "requestMtu" "(I)Z" 517))
+                 ((eql state 0)
+                  (unless (eql status 0) (ble-log "connection to ~A: ~D" address status))
+                  (ble-forget r address)))))
+        ((is "onMtuChanged")
+         (setf (gethash address (ble-mtu-to r)) (second args))
+         (when gatt (jcall gatt "discoverServices" "()Z")))
+        ((is "onServicesDiscovered")
+         (when gatt
+           (let* ((su (juuid (ble-service-uuid r))) (cu (juuid (ble-char-uuid r))) (du (juuid +cccd+))
+                  (s (jcall gatt "getService" "(Ljava/util/UUID;)Landroid/bluetooth/BluetoothGattService;" su))
+                  (ch (and s (jcall s "getCharacteristic" "(Ljava/util/UUID;)Landroid/bluetooth/BluetoothGattCharacteristic;" cu)))
+                  (d (and ch (jcall ch "getDescriptor" "(Ljava/util/UUID;)Landroid/bluetooth/BluetoothGattDescriptor;" du))))
+             (cond ((null d)
+                    (ble-log "~A: no service to subscribe to" address)
+                    (jfree ch)
+                    (jcall gatt "disconnect" "()V"))
+                   (t
+                    (setf (cadr c) ch)
+                    (jcall gatt "setCharacteristicNotification" "(Landroid/bluetooth/BluetoothGattCharacteristic;Z)Z" ch t)
+                    (if (>= (sdk-int) 33)
+                        (jcall gatt "writeDescriptor" "(Landroid/bluetooth/BluetoothGattDescriptor;[B)I" d #(1 0))
+                        (progn (jcall d "setValue" "([B)Z" #(1 0))
+                               (jcall gatt "writeDescriptor" "(Landroid/bluetooth/BluetoothGattDescriptor;)Z" d)))))
+             (jfree su cu du s d))))
+        ((is "onDescriptorWrite")                               ; subscribed: the link
+         (when (and c (cadr c))
+           (remhash address (ble-connecting r))
+           (let ((l (ble-new-link r (make-ble-link :kind :to :address address :gatt gatt :characteristic (cadr c)
+                                                   :max (- (gethash address (ble-mtu-to r) 23) 3)))))
+             (setf (gethash address (ble-to r)) l)
+             (dolist (bytes (reverse (cddr c))) (ble-event :data l bytes)))))
+        ((is "onCharacteristicChanged")
+         ;; a peer may notify as soon as it sees the subscription, before Android says the descriptor is written:
+         ;; held until the link is there
+         (let ((l (gethash address (ble-to r))) (bytes (second args)))
+           (when (vectorp bytes)
+             (cond (l (ble-event :data l bytes))
+                   ((and c (cadr c)) (push bytes (cddr c)))))))
+        ((is "onCharacteristicWrite")
+         (let ((l (gethash address (ble-to r)))) (when l (ble-sent r l))))))))
+
+;;; sending: one at a time on each link
+
+(defun ble-write (r k bytes)
+  "BYTES on link K: true if the write or the notification went."
+  (let ((new (>= (sdk-int) 33)))
+    (ecase (bl-kind k)
+      (:to
+       (let* ((ch (bl-characteristic k))
+              (type (if (and (<= (length bytes) (bl-max k)) (logtest 4 (jcall ch "getProperties" "()I"))) 1 2)))
+         (if new
+             (eql 0 (jcall (bl-gatt k) "writeCharacteristic" "(Landroid/bluetooth/BluetoothGattCharacteristic;[BI)I" ch bytes type))
+             (progn (jcall ch "setWriteType" "(I)V" type)
+                    (jcall ch "setValue" "([B)Z" bytes)
+                    (jcall (bl-gatt k) "writeCharacteristic" "(Landroid/bluetooth/BluetoothGattCharacteristic;)Z" ch)))))
+      (:from
+       (let ((device (jcall (ble-adapter r) "getRemoteDevice" "(Ljava/lang/String;)Landroid/bluetooth/BluetoothDevice;" (bl-address k)))
+             (ch (ble-characteristic r)))
+         (prog1 (if new
+                    (eql 0 (jcall (ble-server r) "notifyCharacteristicChanged"
+                                  "(Landroid/bluetooth/BluetoothDevice;Landroid/bluetooth/BluetoothGattCharacteristic;Z[B)I"
+                                  device ch :false bytes))
+                    (progn (jcall ch "setValue" "([B)Z" bytes)
+                           (jcall (ble-server r) "notifyCharacteristicChanged"
+                                  "(Landroid/bluetooth/BluetoothDevice;Landroid/bluetooth/BluetoothGattCharacteristic;Z)Z"
+                                  device ch :false)))
+           (jfree device)))))))
+
+(defun ble-pump (r l)
+  (let ((k (gethash l (ble-links r))))
+    (when (and k (bl-queue k) (not (bl-busy k)))
+      (when (ble-write r k (first (bl-queue k)))           ; refused (busy): the next frame tries again
+        (pop (bl-queue k))
+        (setf (bl-busy k) (get-internal-real-time))))))
+
+(defun ble-sent (r l)
+  (let ((k (gethash l (ble-links r))))
+    (when k (setf (bl-busy k) nil) (ble-pump r l))))
+
+(defun ble-tick ()
+  "Each frame: each link's next, and an answer two seconds late taken as lost."
+  (let ((r *ble*))
+    (if (null r)
+        (setf cl-user::*kiln-frame-hooks* (remove 'ble-tick cl-user::*kiln-frame-hooks*))
+        (loop for l being the hash-keys of (ble-links r) using (hash-value k)
+              do (when (and (bl-busy k) (> (- (get-internal-real-time) (bl-busy k)) (* 2 internal-time-units-per-second)))
+                   (setf (bl-busy k) nil))
+                 (ble-pump r l)))))
+
+(defun ble-send (link a n)
+  (let* ((r *ble*) (k (and r (gethash link (ble-links r)))) (arr (token-array a)))
+    (cond ((or (null k) (null arr) (not (plusp n))) 0)
+          (t (setf (bl-queue k) (append (bl-queue k) (list (coerce (subseq arr 0 n) '(simple-array (unsigned-byte 8) (*))))))
+             (ble-pump r link)
+             1))))
+
+(defun ble-stop ()
+  (let ((r *ble*))
+    (when r
+      (setf *ble* nil)
+      (ignore-errors (when (ble-scanner r)
+                       (jcall (ble-scanner r) "stopScan" "(Landroid/bluetooth/le/ScanCallback;)V" (ble-scan-cb r))))
+      (ignore-errors (when (ble-advertiser r)
+                       (jcall (ble-advertiser r) "stopAdvertising" "(Landroid/bluetooth/le/AdvertiseCallback;)V" (ble-adv-cb r))))
+      (dolist (address (append (loop for a being the hash-keys of (ble-to r) collect a)
+                               (loop for a being the hash-keys of (ble-connecting r) collect a)))
+        (ble-forget r address))
+      (ignore-errors (when (ble-server r) (jcall (ble-server r) "close" "()V")))
+      (dolist (l (loop for l being the hash-keys of (ble-links r) collect l)) (ble-link-down r l))
+      (dolist (id (ble-listeners r)) (remhash id *listeners*))
+      (jfree (ble-manager r) (ble-adapter r) (ble-scanner r) (ble-advertiser r) (ble-server r) (ble-characteristic r)
+             (ble-gatt-cb r) (ble-server-cb r) (ble-scan-cb r) (ble-adv-cb r))))
+  0)
+
+(defswift "ble_start" (sa sn ca cn) (ble-start (utf8-text sa sn) (utf8-text ca cn)))
+(defswift "ble_send" (link a n) (ble-send link a n))
+(defswift "ble_stop" () (ble-stop) 1)
+
 ;;; ---- what Android does not have ------------------------------------------------------------------------------------------
 ;;; The watch's link (link.lisp: WatchConnectivity) is Google Play services' Wearable layer here, not the platform's:
 ;;; no link.  Spatial sound (sound.lisp's spatial_*): Android's Spatializer makes multichannel sound binaural, but

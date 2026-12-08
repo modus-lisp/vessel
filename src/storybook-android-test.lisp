@@ -544,6 +544,68 @@ void twice() { uint i = gl_GlobalInvocationID.x; d[i] = d[i] * 2.0 + k; }
              (and px (= (aref px 0) #xFF0000) (= (aref px (1- (* w h))) #x0000FF))
              (and px (list (aref px 0) (aref px (1- (* w h)))))))))
 
+;; Bluetooth LE (a test-pick-ble build): the test script starts a peer at "== ble up" (ble-peer.py: both roles, on
+;; the emulator's radio).  This
+;; side connects to the peer's service and the peer to this side's -- two links -- each saying hello first; what each
+;; side sends on a link, the peer sends back with "echo:" before it.  Then the radio goes off and the links go down.
+(defparameter +ble-service+ "4D6F6475-7300-4000-8000-00000000B1E0")
+(defparameter +ble-characteristic+ "4D6F6475-7300-4000-8000-00000000B1E1")
+
+(when (cl-user::asset-text "storybook-test-ble")
+  (checking "ble"
+    (let ((events '()))
+      (flet ((saw (test) (find-if (lambda (e) (ignore-errors (funcall test e))) events))
+             (bytes (text) (map '(vector (unsigned-byte 8)) #'char-code text))
+             (text (v) (map 'string #'code-char v))
+             (kind (link) (let ((k (gethash link (vessel-android::ble-links vessel-android::*ble*))))
+                            (and k (vessel-android::bl-kind k)))))
+        (kiln-swift:on-event :ble 0 (lambda (value h) (declare (ignore h)) (push value events)))
+        (let ((asking (not (every #'vessel-android::permitted-p (vessel-android::ble-permissions)))))
+          (kiln-native:ble-start +ble-service+ +ble-characteristic+)
+          (when asking (format t "~&== permission up~%") (finish-output)))
+        (wait-while 60 (lambda () (not (saw (lambda (e) (eq (first e) :state))))))
+        (check "ble: on" (saw (lambda (e) (equal e '(:state 1)))) (reverse events))
+        (format t "~&== ble up~%") (finish-output)
+        (let ((to nil) (from nil))
+          ;; both links, each with its hello
+          (wait-while 90 (lambda ()
+                           (dolist (e events)
+                             (when (and (eq (first e) :link) (eql (third e) 1))
+                               (case (kind (second e)) (:to (setf to (second e))) (:from (setf from (second e))))))
+                           (not (and to from
+                                     (saw (lambda (e) (and (eq (first e) :data) (eql (second e) to)
+                                                           (string= (text (third e)) "hello from a peripheral"))))
+                                     (saw (lambda (e) (and (eq (first e) :data) (eql (second e) from)
+                                                           (string= (text (third e)) "hello from a central"))))))))
+          (check "ble: this side subscribed to the peer's service, its hello came"
+                 (and to (saw (lambda (e) (and (eq (first e) :data) (eql (second e) to)
+                                               (string= (text (third e)) "hello from a peripheral")))))
+                 (reverse events))
+          (check "ble: the peer subscribed to this side's, its hello came"
+                 (and from (saw (lambda (e) (and (eq (first e) :data) (eql (second e) from)
+                                                 (string= (text (third e)) "hello from a central")))))
+                 (reverse events))
+          (check "ble: a link's most at a time" (and to (let ((l (saw (lambda (e) (and (eq (first e) :link) (eql (second e) to))))))
+                                                          (>= (fourth l) 20)))
+                 (saw (lambda (e) (and (eq (first e) :link) (eql (second e) to)))))
+          (when (and to from)
+            ;; a write and a notification, each a few times, and back
+            (dotimes (i 3)
+              (kiln-native:ble-send to (bytes (format nil "to ~D" i)))
+              (kiln-native:ble-send from (bytes (format nil "from ~D" i))))
+            (flet ((echoed (link want) (saw (lambda (e) (and (eq (first e) :data) (eql (second e) link)
+                                                             (string= (text (third e)) want))))))
+              (wait-while 20 (lambda () (not (and (echoed to "echo:to 2") (echoed from "echo:from 2")))))
+              (check "ble: writes to the peer, its answers" (every (lambda (i) (echoed to (format nil "echo:to ~D" i))) '(0 1 2))
+                     (reverse events))
+              (check "ble: notifications to the peer, its answers"
+                     (every (lambda (i) (echoed from (format nil "echo:from ~D" i))) '(0 1 2)) (reverse events))))
+          (kiln-native:ble-stop)
+          (wait-while 3 (lambda () (not (saw (lambda (e) (equal e (list :link from 0 0)))))))
+          (check "ble: off, the links down"
+                 (and to from (saw (lambda (e) (equal e (list :link to 0 0)))) (saw (lambda (e) (equal e (list :link from 0 0)))))
+                 (reverse events)))))))
+
 ;; a game controller: the test script plugs one in (uinput) at "== pad up", holds A and the left stick up and right,
 ;; then lets go
 (when (cl-user::asset-text "storybook-test-pick")

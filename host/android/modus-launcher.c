@@ -88,6 +88,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -958,6 +959,140 @@ static void JNICALL media_next(JNIEnv *e, jobject s) { media_forward(e, s, "onSk
 static void JNICALL media_previous(JNIEnv *e, jobject s) { media_forward(e, s, "onSkipToPrevious", 0, 0); }
 static void JNICALL media_seek(JNIEnv *e, jobject s, jlong ms) { media_forward(e, s, "onSeekTo", 1, ms); }
 
+// ---- Bluetooth LE's callbacks (app-dex.py's GattCallback, GattServerCallback, ScanCallback, AdvertiseCallback) -------
+// Each call is its listener's (field id), on a binder thread: the device as its address (the image keeps its own
+// objects, by address), then the call's numbers and bytes as FMT says -- i an int, z a boolean, b a byte[] (or null).
+// The server's requests are answered here at once, success, from the callback's field server: the remote waits.
+static void ble_forward(JNIEnv *env, jobject self, const char *name, jobject device, const char *fmt, ...) {
+    jint id = (*env)->GetIntField(env, self, (*env)->GetFieldID(env, (*env)->GetObjectClass(env, self), "id", "I"));
+    if (!id) return;
+    struct buf b = {0};
+    put_i64(&b, id);
+    put_string(env, &b, (*env)->NewStringUTF(env, name));
+    put_i64(&b, (device ? 1 : 0) + (int)strlen(fmt));
+    if (device) {
+        jstring a = (*env)->CallObjectMethod(env, device,
+            (*env)->GetMethodID(env, (*env)->GetObjectClass(env, device), "getAddress", "()Ljava/lang/String;"));
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); a = NULL; }
+        put_object(env, &b, a);
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    for (const char *f = fmt; *f; f++)
+        if (*f == 'i') put_i64(&b, va_arg(ap, jint));
+        else if (*f == 'z') { put_u8(&b, 'Z'); put_u8(&b, va_arg(ap, jint) != 0); }
+        else { jobject o = va_arg(ap, jobject); if (o) put_bytes(env, &b, o); else put_u8(&b, 'N'); }
+    va_end(ap);
+    queue_callback(&b);
+}
+static jobject gatt_device(JNIEnv *env, jobject gatt) {
+    return (*env)->CallObjectMethod(env, gatt,
+        (*env)->GetMethodID(env, (*env)->GetObjectClass(env, gatt), "getDevice", "()Landroid/bluetooth/BluetoothDevice;"));
+}
+static void JNICALL gatt_state(JNIEnv *e, jobject s, jobject g, jint status, jint state) {
+    ble_forward(e, s, "onConnectionStateChange", gatt_device(e, g), "ii", status, state);
+}
+static void JNICALL gatt_services(JNIEnv *e, jobject s, jobject g, jint status) {
+    ble_forward(e, s, "onServicesDiscovered", gatt_device(e, g), "i", status);
+}
+static void JNICALL gatt_mtu(JNIEnv *e, jobject s, jobject g, jint mtu, jint status) {
+    ble_forward(e, s, "onMtuChanged", gatt_device(e, g), "ii", mtu, status);
+}
+static void JNICALL gatt_descriptor_write(JNIEnv *e, jobject s, jobject g, jobject d, jint status) {
+    (void)d; ble_forward(e, s, "onDescriptorWrite", gatt_device(e, g), "i", status);
+}
+static void JNICALL gatt_write(JNIEnv *e, jobject s, jobject g, jobject c, jint status) {
+    (void)c; ble_forward(e, s, "onCharacteristicWrite", gatt_device(e, g), "i", status);
+}
+static void JNICALL gatt_changed(JNIEnv *e, jobject s, jobject g, jobject c, jbyteArray v) {
+    (void)c; ble_forward(e, s, "onCharacteristicChanged", gatt_device(e, g), "b", v);
+}
+static void JNICALL gatt_changed_old(JNIEnv *e, jobject s, jobject g, jobject c) {   // before Android 13
+    jbyteArray v = (*e)->CallObjectMethod(e, c, (*e)->GetMethodID(e, (*e)->GetObjectClass(e, c), "getValue", "()[B"));
+    gatt_changed(e, s, g, c, v);
+}
+static void server_respond(JNIEnv *e, jobject self, jobject device, jint request, jint offset, jbyteArray value) {
+    jobject server = (*e)->GetObjectField(e, self,
+        (*e)->GetFieldID(e, (*e)->GetObjectClass(e, self), "server", "Landroid/bluetooth/BluetoothGattServer;"));
+    if (!server) return;
+    (*e)->CallBooleanMethod(e, server, (*e)->GetMethodID(e, (*e)->GetObjectClass(e, server), "sendResponse",
+                            "(Landroid/bluetooth/BluetoothDevice;III[B)Z"), device, request, 0, offset, value);
+    if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+}
+static void JNICALL server_state(JNIEnv *e, jobject s, jobject d, jint status, jint state) {
+    ble_forward(e, s, "onConnectionStateChange", d, "ii", status, state);
+}
+static void JNICALL server_added(JNIEnv *e, jobject s, jint status, jobject service) {
+    (void)service; ble_forward(e, s, "onServiceAdded", NULL, "i", status);
+}
+static void JNICALL server_mtu(JNIEnv *e, jobject s, jobject d, jint mtu) { ble_forward(e, s, "onMtuChanged", d, "i", mtu); }
+static void JNICALL server_sent(JNIEnv *e, jobject s, jobject d, jint status) {
+    ble_forward(e, s, "onNotificationSent", d, "i", status);
+}
+static void JNICALL server_read(JNIEnv *e, jobject s, jobject d, jint request, jint offset, jobject c) {
+    (void)c; server_respond(e, s, d, request, offset, (*e)->NewByteArray(e, 0));
+}
+static void JNICALL server_descriptor_read(JNIEnv *e, jobject s, jobject d, jint request, jint offset, jobject c) {
+    (void)c; jbyteArray v = (*e)->NewByteArray(e, offset ? 0 : 2);         // notifications: as they were asked for
+    server_respond(e, s, d, request, offset, v);
+}
+static void JNICALL server_write(JNIEnv *e, jobject s, jobject d, jint request, jobject c, jboolean prepared,
+                                 jboolean reply, jint offset, jbyteArray v) {
+    (void)c; (void)prepared;
+    if (reply) server_respond(e, s, d, request, offset, v);
+    ble_forward(e, s, "onCharacteristicWriteRequest", d, "b", v);
+}
+static void JNICALL server_descriptor_write(JNIEnv *e, jobject s, jobject d, jint request, jobject c, jboolean prepared,
+                                            jboolean reply, jint offset, jbyteArray v) {
+    (void)c; (void)prepared;
+    if (reply) server_respond(e, s, d, request, offset, v);
+    ble_forward(e, s, "onDescriptorWriteRequest", d, "b", v);
+}
+static void JNICALL scan_result(JNIEnv *e, jobject s, jint type, jobject r) {
+    (void)type;
+    jclass rc = (*e)->GetObjectClass(e, r);
+    jobject d = (*e)->CallObjectMethod(e, r, (*e)->GetMethodID(e, rc, "getDevice", "()Landroid/bluetooth/BluetoothDevice;"));
+    jint rssi = (*e)->CallIntMethod(e, r, (*e)->GetMethodID(e, rc, "getRssi", "()I"));
+    ble_forward(e, s, "onScanResult", d, "i", rssi);
+}
+static void JNICALL scan_failed(JNIEnv *e, jobject s, jint code) { ble_forward(e, s, "onScanFailed", NULL, "i", code); }
+static void JNICALL advertise_ok(JNIEnv *e, jobject s, jobject settings) {
+    (void)settings; ble_forward(e, s, "onStartSuccess", NULL, "");
+}
+static void JNICALL advertise_failed(JNIEnv *e, jobject s, jint code) { ble_forward(e, s, "onStartFailure", NULL, "i", code); }
+
+#define BG "Landroid/bluetooth/BluetoothGatt;"
+#define BC "Landroid/bluetooth/BluetoothGattCharacteristic;"
+#define BD "Landroid/bluetooth/BluetoothGattDescriptor;"
+#define BV "Landroid/bluetooth/BluetoothDevice;"
+static const JNINativeMethod gatt_natives[] = {
+    { "onConnectionStateChange", "(" BG "II)V", (void *)gatt_state },
+    { "onServicesDiscovered", "(" BG "I)V", (void *)gatt_services },
+    { "onMtuChanged", "(" BG "II)V", (void *)gatt_mtu },
+    { "onDescriptorWrite", "(" BG BD "I)V", (void *)gatt_descriptor_write },
+    { "onCharacteristicWrite", "(" BG BC "I)V", (void *)gatt_write },
+    { "onCharacteristicChanged", "(" BG BC ")V", (void *)gatt_changed_old },
+    { "onCharacteristicChanged", "(" BG BC "[B)V", (void *)gatt_changed } };
+static const JNINativeMethod server_natives[] = {
+    { "onConnectionStateChange", "(" BV "II)V", (void *)server_state },
+    { "onServiceAdded", "(ILandroid/bluetooth/BluetoothGattService;)V", (void *)server_added },
+    { "onMtuChanged", "(" BV "I)V", (void *)server_mtu },
+    { "onNotificationSent", "(" BV "I)V", (void *)server_sent },
+    { "onCharacteristicReadRequest", "(" BV "II" BC ")V", (void *)server_read },
+    { "onDescriptorReadRequest", "(" BV "II" BD ")V", (void *)server_descriptor_read },
+    { "onCharacteristicWriteRequest", "(" BV "I" BC "ZZI[B)V", (void *)server_write },
+    { "onDescriptorWriteRequest", "(" BV "I" BD "ZZI[B)V", (void *)server_descriptor_write } };
+static const JNINativeMethod scan_natives[] = {
+    { "onScanResult", "(ILandroid/bluetooth/le/ScanResult;)V", (void *)scan_result },
+    { "onScanFailed", "(I)V", (void *)scan_failed } };
+static const JNINativeMethod advertise_natives[] = {
+    { "onStartSuccess", "(Landroid/bluetooth/le/AdvertiseSettings;)V", (void *)advertise_ok },
+    { "onStartFailure", "(I)V", (void *)advertise_failed } };
+#undef BG
+#undef BC
+#undef BD
+#undef BV
+
 // ---- org.modus_lisp.Picker (app-dex.py): an activity that asks another for a result, for the image ----------------
 // The image starts it with an intent whose extras are "modus.intent" (the intent to ask with) and "modus.id" (the
 // listener whose onActivityResult(request, result, data, picker) the answer becomes).  Nothing shows of it: it asks
@@ -1069,6 +1204,34 @@ static void JNICALL picker_on_permissions(JNIEnv *env, jobject self, jint reques
 
 // The natives of the app's own classes (app-dex.py).  From bridge_init, and from JNI_OnLoad when the Picker loads this
 // library itself (a Picker made in a process the activity did not start).
+// an app class (classes.dex) by its name, through LOADER's loadClass (LC) or, with no loader, FindClass
+static jclass app_class(JNIEnv *env, jobject loader, jmethodID lc, const char *dotted) {
+    jclass c;
+    if (loader) c = (*env)->CallObjectMethod(env, loader, lc, (*env)->NewStringUTF(env, dotted));
+    else {
+        char n[128]; snprintf(n, sizeof n, "%s", dotted);
+        for (char *p = n; *p; p++) if (*p == '.') *p = '/';
+        c = (*env)->FindClass(env, n);
+    }
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); c = NULL; }
+    return c;
+}
+
+static void register_ble_natives(JNIEnv *env, jobject loader, jmethodID lc) {
+    struct { const char *name; const JNINativeMethod *m; int n; } k[] = {
+        { "org.modus_lisp.GattCallback", gatt_natives, sizeof gatt_natives / sizeof *gatt_natives },
+        { "org.modus_lisp.GattServerCallback", server_natives, sizeof server_natives / sizeof *server_natives },
+        { "org.modus_lisp.ScanCallback", scan_natives, sizeof scan_natives / sizeof *scan_natives },
+        { "org.modus_lisp.AdvertiseCallback", advertise_natives, sizeof advertise_natives / sizeof *advertise_natives } };
+    for (unsigned i = 0; i < sizeof k / sizeof *k; i++) {
+        jclass c = app_class(env, loader, lc, k[i].name);
+        if (!c || (*env)->RegisterNatives(env, c, k[i].m, k[i].n) != 0) {
+            (*env)->ExceptionClear(env);
+            if (loader) LOGE("no %s: no Bluetooth LE", k[i].name);    // (JNI_OnLoad's try may not see them)
+        }
+    }
+}
+
 static void register_app_natives(JNIEnv *env, jclass pc, jclass mc2) {
     JNINativeMethod pm[] = {
         { "onCreate", "(Landroid/os/Bundle;)V", (void *)picker_on_create },
@@ -1095,6 +1258,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     jclass mc2 = (*env)->FindClass(env, "org/modus_lisp/MediaCallback");
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); mc2 = NULL; }
     register_app_natives(env, pc, mc2);
+    register_ble_natives(env, NULL, NULL);
     return JNI_VERSION_1_6;
 }
 
@@ -1169,6 +1333,7 @@ static void bridge_init(ANativeActivity *act) {
     jclass mc2 = (*env)->CallObjectMethod(env, act_loader, lc, (*env)->NewStringUTF(env, "org.modus_lisp.MediaCallback"));
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); mc2 = NULL; }
     register_app_natives(env, pc, mc2);
+    register_ble_natives(env, act_loader, lc);
     LOGI("JNI bridge ready");
 }
 
