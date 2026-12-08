@@ -981,9 +981,29 @@
 
 ;;; ---- a Lightning invoice ---------------------------------------------------------------------------------------------
 ;;;
-;;; APP-INVOICE: the amount, the invoice's text (selectable; no QR code -- Windows draws none and nothing here encodes
-;;; one), Copy and Open in Wallet (its lightning: link, to whichever wallet Windows has for it), and a status line
+;;; APP-INVOICE: the amount, its QR code (qr.lisp's), the invoice's text (selectable), Copy and Open in Wallet (its
+;;; lightning: link, to whichever wallet Windows has for it), and a status line
 ;;; (APP-INVOICE-STATUS).  Done closes it: an :invoice event.
+
+(defun xa-qr-xaml (text)
+  "TEXT's QR code as XAML: a white square, a quiet zone of four modules, the dark modules one path (a rectangle a
+   run of them in a row), scaled to 260 points.  Empty if there is no text or it is too long for a code."
+  (let ((m (and (plusp (length text)) (vessel-qr:qr-matrix text :ecc :m))))
+    (if (null m)
+        ""
+        (let ((n (array-dimension m 0)))
+          (format nil "<Viewbox Width='260' Height='260' HorizontalAlignment='Center' Margin='0,0,0,12'>~
+                       <Canvas Width='~d' Height='~d' Background='White'><Path Fill='Black' Data='~a'/></Canvas></Viewbox>"
+                  (+ n 8) (+ n 8)
+                  (with-output-to-string (o)
+                    (dotimes (y n)
+                      (let ((x 0))
+                        (loop while (< x n)
+                              do (if (zerop (aref m y x))
+                                     (incf x)
+                                     (let ((x0 x))
+                                       (loop while (and (< x n) (= 1 (aref m y x))) do (incf x))
+                                       (format o "M~d,~dh~dv1h-~dz" (+ x0 4) (+ y 4) (- x x0) (- x x0)))))))))))))
 
 (defun xa-invoice (spec)
   (let* ((h (xa-part :xa-invoice nil))
@@ -993,13 +1013,14 @@
   <Grid Margin='0,0,0,12'><TextBlock Text=\"~a\" FontSize='18' FontWeight='SemiBold'/>
     <Button x:Name='done' Content='Done' HorizontalAlignment='Right' Style='{StaticResource AccentButtonStyle}'/></Grid>
   <TextBlock Text=\"~a\" FontSize='28' TextAlignment='Center' Margin='0,8,0,12'/>
+  ~a
   <TextBlock Text=\"~a\" FontFamily='Consolas' FontSize='11' Opacity='0.7' TextWrapping='Wrap' IsTextSelectionEnabled='True'/>
   <StackPanel Orientation='Horizontal' HorizontalAlignment='Center' Margin='0,16,0,0'>
     <Button x:Name='copy' Content='Copy' Margin='0,0,8,0'/>
     <Button x:Name='wallet' Content='Open in Wallet' Style='{StaticResource AccentButtonStyle}'/></StackPanel>
   <TextBlock x:Name='status' Text='Waiting for payment...' Opacity='0.7' TextAlignment='Center' TextWrapping='Wrap' Margin='0,12,0,0'/>
 </StackPanel></Border>" +xa-ns+ (xa-hex *xaml-window-rgb*) (xaml-esc (or (getf spec :title) "Invoice"))
-                       (xaml-esc (or (getf spec :amount) "")) (xaml-esc bolt11)))
+                       (xaml-esc (or (getf spec :amount) "")) (xa-qr-xaml (string-upcase bolt11)) (xaml-esc bolt11)))
          (island (xaml-cover :app-invoice t))
          (status (xf panel "status")))
     (xadd (xd island :grid) panel)
