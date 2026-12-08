@@ -24,12 +24,13 @@
 
 (defun active-p ()
   "True where the host is modus's toolchain-free one (it answers 1050) on UIKit: the screen is this file's to make.
-   (The Mac's is mac-host.lisp's; a world for both loads both.)"
-  (let ((here (kiln-c::%lookup "dlsym")) (cell *probe*))
-    (unless (= (svref cell 1) here)
-      (setf (svref cell 0) (if (and (plusp (kiln-c:objc-class "UIApplication")) (>= (%raw 1050) 0)) 1 -1)
-            (svref cell 1) here))
-    (plusp (svref cell 0))))
+   (The Mac's is mac-host.lisp's; a world for both loads both.)  Never on a host without darwin-c's shim (Android's)."
+  (and kiln-c::*host-c*
+       (let ((here (kiln-c::%lookup "dlsym")) (cell *probe*))
+         (unless (= (svref cell 1) here)
+           (setf (svref cell 0) (if (and (plusp (kiln-c:objc-class "UIApplication")) (>= (%raw 1050) 0)) 1 -1)
+                 (svref cell 1) here))
+         (plusp (svref cell 0)))))
 
 (defmacro with-objects ((&rest bindings) &body body)
   `(let ,bindings (unwind-protect (progn ,@body) (mapc #'kiln-c:objc-release (list ,@(mapcar #'first bindings))))))

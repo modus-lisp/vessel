@@ -71,6 +71,13 @@
 ;; #+kiln-c sections are read only after this file
 (pushnew :kiln-c *features*)
 
+;; A HOST WITHOUT THE SHIM: Android's.  Its app is the same world (kiln's ios-world.lisp loads this file for both),
+;; and there a pseudo-syscall goes to the kernel, whose filter kills the process for a number it does not know --
+;; not the ENOSYS a plain Linux answers.  So there the calls below answer ENOSYS here: C-SYMBOL finds nothing, and
+;; what calls C does without it.  vessel's android.lisp is loaded before this file.
+(defvar *host-c* (not (find-package "VESSEL-ANDROID")) "True where the host answers the pseudo-syscalls below.")
+(defmacro %sys (n &rest args)
+  `(if *host-c* (modus-int::syscall6 ,n ,@args) -38))
 (defconstant +record-bytes+ 256)
 
 (defun %addr (array)
@@ -139,7 +146,7 @@
   (let ((here (svref *process* 0)) (cell *word*))
     (if (and (plusp (svref cell 0)) (= (svref cell 1) here))
         (svref cell 0)
-        (let ((w (if (= 4 (modus-int::syscall6 1046 0 0 0 0 0 0)) 4 8)))
+        (let ((w (if (= 4 (%sys 1046 0 0 0 0 0 0)) 4 8)))
           (setf (svref cell 0) w (svref cell 1) here)
           w))))
 
@@ -148,7 +155,7 @@
 
 (defun %lookup (name)
   (let ((b (%octets name)))
-    (modus-int::syscall6 1042 (%addr b) 0 0 0 0 0)))
+    (%sys 1042 (%addr b) 0 0 0 0 0)))
 
 (defun %address (name cell)
   "NAME's address, kept in CELL (address, process) while this is the process that found it."
@@ -245,7 +252,7 @@
       (multiple-value-bind (r vectors) (%record fn return args)
         ;; FROM HERE TO THE CALL, NOTHING ALLOCATES: the vectors' addresses hold until C returns
         (%addresses r vectors)
-        (modus-int::syscall6 1041 (%addr r) 0 0 0 0 0)
+        (%sys 1041 (%addr r) 0 0 0 0 0)
         (if (eq return :retained)
             (let ((v (%result r return)))
               ;; here nothing drains between this call and the next: retained now, as the main thread's host does
@@ -261,7 +268,7 @@
          (multiple-value-bind (r vectors) (%record fn return args)
            (%put-word r 208 place)
            (%addresses r vectors)
-           (modus-int::syscall6 1041 (%addr r) 0 0 0 0 0)
+           (%sys 1041 (%addr r) 0 0 0 0 0)
            (loop for i below (second return) collect (%bits-double (c-ref place (* 8 i)))))
       (c-free place))))
 
@@ -332,9 +339,9 @@
              (unless (zerop place) (%put-word r 208 place))
              (c-copy-in r rec)
              (c-set done 0 0)
-             (modus-int::syscall6 1043 rec done 0 0 0 0)
-             (loop (let ((w (modus-int::syscall6 1044 done 1000 (if (%ui-thread-p) 1 0) 0 0 0)))
-                     (cond ((zerop w) (return))
+             (%sys 1043 rec done 0 0 0 0)
+             (loop (let ((w (%sys 1044 done 1000 (if (%ui-thread-p) 1 0) 0 0 0)))
+                     (cond ((or (zerop w) (not *host-c*)) (return))
                            ((plusp w) (%serve w)))))
              (c-copy-out rec r)
              (dolist (c copies)
@@ -390,13 +397,13 @@
       (t (c-set cb 104 (cond ((null answer) 0) ((eq answer t) 1)
                              ((integerp answer) (ldb (byte 64 0) answer)) (t 0)))
          (c-set cb 112 0)))
-    (modus-int::syscall6 1045 cb 0 0 0 0 0)))
+    (%sys 1045 cb 0 0 0 0 0)))
 
 (defun serve-callbacks ()
   "Answer every callback waiting now (from the frame loop, say), without waiting for one."
   (when (%mailbox-p)
     (setf (svref *ui-thread* 0) (c-call "pthread_self" :pointer))   ; this is the thread that answers
-    (loop (let ((w (modus-int::syscall6 1044 0 0 1 0 0 0)))
+    (loop (let ((w (%sys 1044 0 0 1 0 0 0)))
             (if (plusp w) (%serve w) (return))))))
 
 (defun objc-callback-method (class selector encoding fn &key override)
@@ -518,11 +525,11 @@
   "Wait for the display's next refresh (pseudo-syscall 1008), answering callbacks as they come: the main thread is
    waiting in each, and a frame's wait must not keep it waiting."
   (setf (svref *ui-thread* 0) (c-call "pthread_self" :pointer))   ; the frame loop's thread answers callbacks, from now
-  (loop (let ((r (modus-int::syscall6 1008 34 0 0 0 0 0)))
+  (loop (let ((r (%sys 1008 34 0 0 0 0 0)))
           (if (= r 2) (serve-callbacks) (return r)))))
 
 (defvar cl-user::*kiln-vsync-wait* nil)
-(setf cl-user::*kiln-vsync-wait* 'wait-frame-serving)   ; the app's frame loop (app.lisp) waits by it
+(when *host-c* (setf cl-user::*kiln-vsync-wait* 'wait-frame-serving))   ; the app's frame loop (app.lisp) waits by it
 
 (defun %call-main (fn return args)
   ;; already there (the CLI's image runs on the process's main thread): dispatch_sync onto the queue it is on traps
@@ -543,7 +550,7 @@
                ;; FROM HERE TO THE CALL, NOTHING ALLOCATES
                (%addresses r vectors)
                (%put-word outer 16 (%addr r))
-               (modus-int::syscall6 1041 (%addr outer) 0 0 0 0 0)
+               (%sys 1041 (%addr outer) 0 0 0 0 0)
                (if (consp return)
                    (loop for i below (second return) collect (%bits-double (c-ref place (* 8 i))))
                    (%result r return)))
