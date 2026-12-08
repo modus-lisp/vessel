@@ -17,6 +17,8 @@
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <!-- the microphone (mic_*, ear_*): asked for when first used -->
   <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <!-- notifications (notify_*): asked for when first used -->
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <!-- where the device is (location_*): asked for when first used; approximate is enough -->
   <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
   <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />

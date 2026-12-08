@@ -851,14 +851,43 @@ static void JNICALL media_seek(JNIEnv *e, jobject s, jlong ms) { media_forward(e
 // at once, and the image finishes it once it has used the answer -- a document's read grant is this activity's, and
 // goes when it does.  With "modus.permissions" (a String[]) instead of "modus.intent" it asks for those permissions,
 // and the answer is the listener's onRequestPermissionsResult(request, granted, picker): granted's bit i set when
-// the i-th permission was granted.
+// the i-th permission was granted.  With "modus.notified" (a notification's handle: the Picker is what a notification
+// opens when tapped) it tells the listener onNotified(handle, picker).  Where no app is running -- a notification
+// tapped after the process went, the Picker made first -- it starts the app instead.
 static void JNICALL picker_on_create(JNIEnv *env, jobject self, jobject saved) {
     jclass act = find_class(env, "android/app/Activity");
     (*env)->CallNonvirtualVoidMethod(env, self, act,
         (*env)->GetMethodID(env, act, "onCreate", "(Landroid/os/Bundle;)V"), saved);
     if (saved) return;                                     // made again after its process went: it asked before
+    if (!handler_class) {                                  // no app running (a notification tapped after it went):
+        jobject pm = (*env)->CallObjectMethod(env, self,   // start it, which is what the tap asks for
+            (*env)->GetMethodID(env, act, "getPackageManager", "()Landroid/content/pm/PackageManager;"));
+        jobject name = (*env)->CallObjectMethod(env, self, (*env)->GetMethodID(env, act, "getPackageName", "()Ljava/lang/String;"));
+        jobject launch = (*env)->CallObjectMethod(env, pm, (*env)->GetMethodID(env, (*env)->GetObjectClass(env, pm),
+            "getLaunchIntentForPackage", "(Ljava/lang/String;)Landroid/content/Intent;"), name);
+        if (launch) (*env)->CallVoidMethod(env, self,
+            (*env)->GetMethodID(env, act, "startActivity", "(Landroid/content/Intent;)V"), launch);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); }
+        (*env)->CallVoidMethod(env, self, (*env)->GetMethodID(env, act, "finish", "()V"));
+        return;
+    }
     jclass ic = find_class(env, "android/content/Intent");
     jobject intent = (*env)->CallObjectMethod(env, self, (*env)->GetMethodID(env, act, "getIntent", "()Landroid/content/Intent;"));
+    jint notified = intent ? (*env)->CallIntMethod(env, intent,
+        (*env)->GetMethodID(env, ic, "getIntExtra", "(Ljava/lang/String;I)I"), (*env)->NewStringUTF(env, "modus.notified"), 0) : 0;
+    if (notified) {                                        // a notification tapped: the listener's onNotified(h, picker)
+        jint id = (*env)->CallIntMethod(env, intent,
+            (*env)->GetMethodID(env, ic, "getIntExtra", "(Ljava/lang/String;I)I"), (*env)->NewStringUTF(env, "modus.id"), 0);
+        if (!id) { (*env)->CallVoidMethod(env, self, (*env)->GetMethodID(env, act, "finish", "()V")); return; }
+        struct buf b = {0};
+        put_i64(&b, id);
+        put_string(env, &b, (*env)->NewStringUTF(env, "onNotified"));
+        put_i64(&b, 2);
+        put_i64(&b, notified);
+        put_u8(&b, 'H'); put_u32(&b, new_handle(env, self));
+        queue_callback(&b);
+        return;
+    }
     jobject perms = intent ? (*env)->CallObjectMethod(env, intent,
         (*env)->GetMethodID(env, ic, "getStringArrayExtra", "(Ljava/lang/String;)[Ljava/lang/String;"),
         (*env)->NewStringUTF(env, "modus.permissions")) : NULL;
@@ -925,6 +954,37 @@ static void JNICALL picker_on_permissions(JNIEnv *env, jobject self, jint reques
     } else (*env)->CallVoidMethod(env, self, (*env)->GetMethodID(env, act, "finish", "()V"));
 }
 
+// The natives of the app's own classes (app-dex.py).  From bridge_init, and from JNI_OnLoad when the Picker loads this
+// library itself (a Picker made in a process the activity did not start).
+static void register_app_natives(JNIEnv *env, jclass pc, jclass mc2) {
+    JNINativeMethod pm[] = {
+        { "onCreate", "(Landroid/os/Bundle;)V", (void *)picker_on_create },
+        { "onActivityResult", "(IILandroid/content/Intent;)V", (void *)picker_on_result },
+        { "onRequestPermissionsResult", "(I[Ljava/lang/String;[I)V", (void *)picker_on_permissions } };
+    if (!pc || (*env)->RegisterNatives(env, pc, pm, 3) != 0) {
+        (*env)->ExceptionClear(env); LOGE("no picker activity: no answers from other apps");
+    }
+    JNINativeMethod mm[] = {
+        { "onPlay", "()V", (void *)media_play }, { "onPause", "()V", (void *)media_pause },
+        { "onStop", "()V", (void *)media_stop }, { "onSkipToNext", "()V", (void *)media_next },
+        { "onSkipToPrevious", "()V", (void *)media_previous }, { "onSeekTo", "(J)V", (void *)media_seek } };
+    if (!mc2 || (*env)->RegisterNatives(env, mc2, mm, 6) != 0) {
+        (*env)->ExceptionClear(env); LOGE("no media callback: no media keys");
+    }
+}
+
+JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)reserved;
+    JNIEnv *env;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_VERSION_1_6;
+    jclass pc = (*env)->FindClass(env, "org/modus_lisp/Picker");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); pc = NULL; }
+    jclass mc2 = (*env)->FindClass(env, "org/modus_lisp/MediaCallback");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); mc2 = NULL; }
+    register_app_natives(env, pc, mc2);
+    return JNI_VERSION_1_6;
+}
+
 // On the main thread, in onCreate: the handle table, the handler class, the method ids.
 static void bridge_init(ANativeActivity *act) {
     JNIEnv *env = act->env;
@@ -984,27 +1044,13 @@ static void bridge_init(ANativeActivity *act) {
         (*env)->ExceptionClear(env); LOGE("RegisterNatives failed: no listeners"); return;
     }
     handler_class = (*env)->NewGlobalRef(env, hc);
-    // the picker activity, from the app's own classes.dex
-    jclass pc = (*env)->CallObjectMethod(env, act_loader,
-        (*env)->GetMethodID(env, (*env)->GetObjectClass(env, act_loader), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
-        (*env)->NewStringUTF(env, "org.modus_lisp.Picker"));
-    JNINativeMethod pm[] = {
-        { "onCreate", "(Landroid/os/Bundle;)V", (void *)picker_on_create },
-        { "onActivityResult", "(IILandroid/content/Intent;)V", (void *)picker_on_result },
-        { "onRequestPermissionsResult", "(I[Ljava/lang/String;[I)V", (void *)picker_on_permissions } };
-    if ((*env)->ExceptionCheck(env) || !pc || (*env)->RegisterNatives(env, pc, pm, 3) != 0) {
-        (*env)->ExceptionClear(env); LOGE("no picker activity: no answers from other apps");
-    }
-    jclass mc2 = (*env)->CallObjectMethod(env, act_loader,
-        (*env)->GetMethodID(env, (*env)->GetObjectClass(env, act_loader), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
-        (*env)->NewStringUTF(env, "org.modus_lisp.MediaCallback"));
-    JNINativeMethod mm[] = {
-        { "onPlay", "()V", (void *)media_play }, { "onPause", "()V", (void *)media_pause },
-        { "onStop", "()V", (void *)media_stop }, { "onSkipToNext", "()V", (void *)media_next },
-        { "onSkipToPrevious", "()V", (void *)media_previous }, { "onSeekTo", "(J)V", (void *)media_seek } };
-    if ((*env)->ExceptionCheck(env) || !mc2 || (*env)->RegisterNatives(env, mc2, mm, 6) != 0) {
-        (*env)->ExceptionClear(env); LOGE("no media callback: no media keys");
-    }
+    // the app's own classes (classes.dex), found through the activity's class loader
+    jmethodID lc = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, act_loader), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    jclass pc = (*env)->CallObjectMethod(env, act_loader, lc, (*env)->NewStringUTF(env, "org.modus_lisp.Picker"));
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); pc = NULL; }
+    jclass mc2 = (*env)->CallObjectMethod(env, act_loader, lc, (*env)->NewStringUTF(env, "org.modus_lisp.MediaCallback"));
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); mc2 = NULL; }
+    register_app_natives(env, pc, mc2);
     LOGI("JNI bridge ready");
 }
 

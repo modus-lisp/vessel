@@ -361,6 +361,46 @@
       (check "location: a fix" (and lat (<= -90 lat 90) (<= -180 lon 180) (plusp acc)) (list lat lon acc)))
     (kiln-location:location-stop)))
 
+;; notifications: asked for, posted, tapped (its intent sent as the shade would), and one for later
+(defun active-notification (h)
+  "The app's notification for handle H, if it is showing: a StatusBarNotification."
+  (let* ((nm (vessel-android::notification-manager))
+         (arr (jcall nm "getActiveNotifications" "()[Landroid/service/notification/StatusBarNotification;"))
+         (l (jcall "java.util.Arrays" "asList" "([Ljava/lang/Object;)Ljava/util/List;" arr)))
+    (prog1 (loop for i below (jcall l "size" "()I")
+                 for sbn = (jcall l "get" "(I)Ljava/lang/Object;" i)
+                 if (eql (jcall sbn "getId" "()I") (+ 1000 h)) return sbn
+                 else do (jfree sbn))
+      (jfree nm arr l))))
+
+(when (or (vessel-android::permitted-p vessel-android::+post-notifications+) (cl-user::asset-text "storybook-test-pick"))
+  (checking "notify"
+    (let ((answer :none))
+      (kiln-notify:notify-ask (lambda (ok) (setf answer ok)))
+      (when (eq answer :none) (format t "~&== permission up~%") (finish-output))
+      (wait-while 60 (lambda () (eq answer :none)))
+      (check "notify: allowed" (and (eq answer t) (eq (kiln-notify:notify-permission) :allowed))
+             (list answer (kiln-notify:notify-permission))))
+    (let* ((tapped nil)
+           (h (kiln-notify:notify "From modus" "A test notification" :on-click (lambda () (setf tapped t)))))
+      (vessel-android:frames 10)
+      (let ((sbn (active-notification h)))
+        (check "notify: posted" sbn)
+        (when sbn
+          (let* ((n (jcall sbn "getNotification" "()Landroid/app/Notification;"))
+                 (tap (jget n "contentIntent" "Landroid/app/PendingIntent;")))
+            (jcall tap "send" "()V")
+            (jfree n tap sbn))
+          (wait-while 10 (lambda () (not tapped)))
+          (check "notify: its tap comes back" tapped))))
+    (let ((h (kiln-notify:notify "Later" "A second on" :after 1)))
+      (vessel-android:frames 5)
+      (let ((early (active-notification h)))
+        (wait-while 4 (lambda () (not (let ((sbn (active-notification h))) (when sbn (jfree sbn) t)))))
+        (let ((late (active-notification h)))
+          (check "notify: one for later, later" (and (null early) late) (list early late))
+          (when late (jfree late)))))))
+
 ;; the picker needs a finger in another app: storybook-test-pick (an asset) says one will come (the test script's)
 (when (cl-user::asset-text "storybook-test-pick")
   (checking "pick: a file"

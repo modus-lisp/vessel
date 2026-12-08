@@ -338,6 +338,88 @@
         (progn (loop for x in *fix* for i from 0 below (length v) do (setf (aref v i) (coerce x 'single-float))) 1)
         0)))
 
+;;; ---- notifications (notify.lisp's notify_* calls) ----------------------------------------------------------------------
+;;; The system's notifications, in a channel of the app's own; POST_NOTIFICATIONS is asked for as the microphone is.
+;;; A tapped one opens the Picker activity with its handle (an activity, since a tap may not start one from a
+;;; broadcast), which says so to *NOTIFY-ID*'s listener: a :notified event.  One for later waits on a Handler (while
+;;; the app runs).  The badge: Android has no number of its own to set; the launcher counts notifications.
+
+(defparameter +post-notifications+ "android.permission.POST_NOTIFICATIONS")
+
+(defvar *notify-refused* nil)
+(defvar *notify-id* nil "The listener a tapped notification's Picker tells.")
+(defvar *notify-handler* nil "A Handler on the main looper, for notifications later.")
+
+(defun notification-manager () (jcall +activity+ "getSystemService" "(Ljava/lang/String;)Ljava/lang/Object;" "notification"))
+
+(defun notify-permission ()
+  (let ((nm (notification-manager)))
+    (prog1 (cond ((jcall nm "areNotificationsEnabled" "()Z") 1) (*notify-refused* 2) (t 0))
+      (jfree nm))))
+
+(defun notify-ask ()
+  (with-permission +post-notifications+
+    (lambda (ok)
+      (setf *notify-refused* (not ok))
+      (ui-event (list :notifyask 0 (if ok 1 0))))))
+
+(defun notify-id ()
+  (or *notify-id*
+      (setf *notify-id* (listener-id (lambda (method args)
+                                       (when (string= method "onNotified")
+                                         (jcall (second args) "finish" "()V")
+                                         (ui-event (list :notified (first args) 1))))))))
+
+(defun notify-show (h title body)
+  (let* ((nm (notification-manager))
+         (channel (jnew "android.app.NotificationChannel" "(Ljava/lang/String;Ljava/lang/CharSequence;I)V"
+                        "notes" "Notifications" 3))                             ; IMPORTANCE_DEFAULT
+         (pk (jnew "android.content.Intent" "()V"))
+         (pkg (jcall +activity+ "getPackageName" "()Ljava/lang/String;"))
+         (b (jnew "android.app.Notification$Builder" "(Landroid/content/Context;Ljava/lang/String;)V" +activity+ "notes")))
+    (jcall nm "createNotificationChannel" "(Landroid/app/NotificationChannel;)V" channel)
+    (jfree (jcall pk "setClassName" "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;" pkg "org.modus_lisp.Picker")
+           (jcall pk "putExtra" "(Ljava/lang/String;I)Landroid/content/Intent;" "modus.notified" h)
+           (jcall pk "putExtra" "(Ljava/lang/String;I)Landroid/content/Intent;" "modus.id" (notify-id))
+           (jcall pk "addFlags" "(I)Landroid/content/Intent;" #x10000000))         ; FLAG_ACTIVITY_NEW_TASK
+    (let ((tap (jcall "android.app.PendingIntent" "getActivity"
+                      "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;"
+                      +activity+ h pk (logior #x04000000 #x08000000))))          ; IMMUTABLE, UPDATE_CURRENT
+      (flet ((set (name sig &rest args) (jfree (apply #'jcall b name sig args))))
+        (set "setSmallIcon" "(I)Landroid/app/Notification$Builder;" (jget "android.R$drawable" "ic_dialog_info" "I"))
+        (set "setContentTitle" "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;" title)
+        (set "setContentText" "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;" body)
+        (set "setContentIntent" "(Landroid/app/PendingIntent;)Landroid/app/Notification$Builder;" tap)
+        (set "setAutoCancel" "(Z)Landroid/app/Notification$Builder;" t))
+      (let ((n (jcall b "build" "()Landroid/app/Notification;")))
+        (jcall nm "notify" "(ILandroid/app/Notification;)V" (+ 1000 h) n)
+        (jfree n tap)))
+    (jfree nm channel pk b)))
+
+(defun notify-post (title body after)
+  "A notification now, or AFTER seconds from now: its handle."
+  (let ((h (new-handle (make-ctl :kind :notification))))
+    (if (plusp after)
+        (let ((id nil))
+          (unless *notify-handler*
+            (let ((main (jcall "android.os.Looper" "getMainLooper" "()Landroid/os/Looper;")))
+              (setf *notify-handler* (jnew "android.os.Handler" "(Landroid/os/Looper;)V" main))
+              (jfree main)))
+          (setf id (listener-id (lambda (method args)
+                                  (declare (ignore args))
+                                  (when (string= method "run")
+                                    (remhash id *listeners*)
+                                    (notify-show h title body)))))
+          (jcall *notify-handler* "postDelayed" "(Ljava/lang/Runnable;J)Z" (jproxy "java.lang.Runnable" id nil)
+                 (* 1000 after)))
+        (notify-show h title body))
+    h))
+
+(defswift "notify_permission" () (notify-permission))
+(defswift "notify_ask" () (notify-ask) 0)
+(defswift "notify_post" (ta tn ba bn after) (notify-post (utf8-text ta tn) (utf8-text ba bn) after))
+(defswift "notify_badge" (count) (declare (ignore count)) 0)
+
 ;;; ---- motion (motion.lisp's device_* calls) ----------------------------------------------------------------------------
 ;;; The device's game rotation vector, kept by the launcher (1013) and read when asked: its quaternion, the device's
 ;;; axes to the world's.  As CoreMotion's way in motion.lisp: the first half second's reports settle the neutral pose,

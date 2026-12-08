@@ -12,17 +12,26 @@
 #     extra "modus.intent" is the intent to ask with, and "modus.id" the listener the answer goes to); the launcher
 #     asks, then hands the answer back as that listener's onActivityResult(request, result, data, picker), and the
 #     image finishes the picker when it is done with the answer.  Permissions asked for at run time ("modus.permissions")
-#     answer the same way, as onRequestPermissionsResult.
+#     answer the same way, as onRequestPermissionsResult; a notification tapped ("modus.notified") as onNotified.
+#     It loads the launcher's library itself, whose JNI_OnLoad registers these natives: in a process the app's
+#     activity did not start (a notification tapped after it went) there is nothing else to.
 #
 #   org.modus_lisp.MediaCallback extends android.media.session.MediaSession$Callback
 #       int id; native onPlay(), onPause(), onStop(), onSkipToNext(), onSkipToPrevious(), onSeekTo(long)
 #     A media session's buttons: each call becomes listener ID's call of the same name.  (An abstract class, which
 #     the JNI bridge's proxies -- interfaces only -- cannot stand in for.)
 import sys
-from dexfile import dex, PROTECTED, PUBLIC
+from dexfile import dex, PROTECTED, PUBLIC, STATIC, CONSTRUCTOR
+
+# static { System.loadLibrary("modusapp"); } -- the launcher's JNI_OnLoad registers the natives, so a Picker made in a
+# process the app's activity has not started (a notification tapped after the process went) has them too
+LOAD = ("Ljava/lang/System;", "loadLibrary", ("V", ("Ljava/lang/String;",)))
+clinit = {"registers": 1, "ins": 0, "outs": 1, "refs": [("s", "modusapp"), ("m", LOAD)],
+          "insns": lambda r: [0x001a, r.s("modusapp"), 0x1071, r.m(LOAD), 0x0000, 0x000e]}
 
 CLASSES = [
     {"name": "Lorg/modus_lisp/Picker;", "super": "Landroid/app/Activity;", "fields": [],
+     "methods": [("<clinit>", "V", [], STATIC | CONSTRUCTOR, clinit)],
      "natives": [("onCreate", "V", ["Landroid/os/Bundle;"], PROTECTED),
                  ("onActivityResult", "V", ["I", "I", "Landroid/content/Intent;"], PROTECTED),
                  ("onRequestPermissionsResult", "V", ["I", "[Ljava/lang/String;", "[I"], PUBLIC)]},

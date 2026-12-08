@@ -5,13 +5,13 @@
 #   dex(CLASSES) -> bytes, where each class is
 #     {"name": "Lpkg/Cls;", "super": "Lpkg/Super;", "fields": [(name, type)],
 #      "natives": [(name, ret, [param types], access)],
-#      "methods": [(name, ret, [param types], access, code)]}
+#      "methods": [(name, ret, [param types], access, code)]}     (STATIC ones, <clinit> among them, are direct)
 #   and code is {"registers": n, "ins": n, "outs": n, "refs": [...], "insns": fn}: refs are what the
 #   instructions name -- ("s", string), ("t", type) or ("m", (class, name, (ret, (params...)))) -- and fn(r) gives
 #   the instructions as 16-bit units, r.s(string), r.t(type) and r.m(method) being their indices.
 import hashlib, struct, zlib
 
-PROTECTED, PUBLIC, NATIVE, CONSTRUCTOR = 0x0004, 0x0001, 0x0100, 0x10000
+PROTECTED, PUBLIC, STATIC, NATIVE, CONSTRUCTOR = 0x0004, 0x0001, 0x0008, 0x0100, 0x10000
 
 def uleb(n):
     out = bytearray()
@@ -102,8 +102,8 @@ def dex(CLASSES):
         virtual = [(mi[(c["name"], m, (ret, tuple(p)))], acc | NATIVE, 0) for m, ret, p, acc in c["natives"]]
         for m, ret, p, acc, code in c["methods"]:
             off = code_item(code["registers"], code["ins"], code["outs"], code["insns"](r))
-            virtual.append((mi[(c["name"], m, (ret, tuple(p)))], acc, off))
-        c["_direct"], c["_virtual"] = direct, sorted(virtual)
+            (direct if acc & STATIC else virtual).append((mi[(c["name"], m, (ret, tuple(p)))], acc, off))
+        c["_direct"], c["_virtual"] = sorted(direct), sorted(virtual)
 
     for c in CLASSES:
         class_datas[c["name"]] = here()
