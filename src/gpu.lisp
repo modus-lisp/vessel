@@ -33,8 +33,19 @@
 ;;;;   (gpu-constants pass floats index)        a few KB of constants for the next draws (a model matrix): copied
 ;;;;   (gpu-texture rgba width height)          an RGBA8 texture, mipmapped; RGBA an (unsigned-byte 8) vector
 ;;;;   (gpu-bind-texture pass texture index)    and a linear, repeating sampler at the same index
-;;;;   (gpu-indices list-or-vector)             an index buffer of 16-bit indices
+;;;;   (gpu-indices list-or-vector)             an index buffer: 16-bit indices, or 32-bit when one is past 65535
 ;;;;   (gpu-draw-indexed pass indices count)
+;;;;
+;;;; MORE THAN ONE PASS A FRAME, as WebGPU's loadOp 'load': a pass begun with :CLEAR NIL keeps what the frame's passes
+;;;; before it drew, and only the last pass, ended with :PRESENT T (the default), shows the frame.  Every pass starts
+;;;; with its depth cleared -- a second camera's pass draws over the first one's picture, not into its depth.
+;;;;   (gpu-pass-end pass :present nil)         this pass submitted; the frame goes on in the next one
+;;;;   (gpu-viewport pass x y w h)              draw into that rectangle of the view (pixels, from its top left),
+;;;;                                            clipped to it: the viewport and the scissor rectangle both
+;;;;   (gpu-scissor pass x y w h)               the scissor rectangle alone
+;;;;   (gpu-pipeline shader "v" "f" :blend :add)  how its colour goes over what is there: :ALPHA (the default),
+;;;;                                            :ADD (source times its alpha, added), :PREMULTIPLIED, or :NONE
+;;;;   (gpu-bind-texture pass tex 0 :filter :nearest :wrap :clamp)   the sampler: :LINEAR / :NEAREST, :REPEAT / :CLAMP
 ;;;;
 ;;;; COMPUTE, as WebGPU's compute passes: a shader's kernel run over a grid of thread groups, reading and writing
 ;;;; storage buffers, then read back.  (Direct3D 11 and OpenGL ES so far -- Android's: GLSL compute shaders, buffers and
@@ -54,7 +65,7 @@
            #:gpu-pass-begin #:gpu-pass-end #:with-gpu-pass #:gpu-use #:gpu-bind #:gpu-draw #:floats
            #:gpu-view-size #:gpu-depth #:gpu-cull #:gpu-constants #:gpu-texture #:gpu-bind-texture
            #:gpu-indices #:gpu-draw-indexed #:gpu-print #:gpu-free #:gpu-view-hdr #:gpu-headroom
-           #:gpu-language
+           #:gpu-language #:gpu-viewport #:gpu-scissor #:gpu-index-bits
            #:gpu-compute #:gpu-storage #:gpu-compute-begin #:gpu-compute-end #:with-gpu-compute #:gpu-dispatch
            #:gpu-read))
 
@@ -73,13 +84,15 @@
 (progn
 (defconstant +bgra8+ 80) (defconstant +rgba8+ 70) (defconstant +rgba16f+ 115) (defconstant +depth32f+ 252)
 
-(defvar *metal* (make-array 6 :initial-element 0)
-  "0 the device, 1 the queue, 2..4 the depth states (none, test and write, test only), 5 the sampler")
+(defvar *metal* (make-array 9 :initial-element 0)
+  "0 the device, 1 the queue, 2..4 the depth states (none, test and write, test only), 5..8 the samplers (+1
+   nearest, +2 clamped: %SAMPLER)")
 
 (defstruct (gview (:constructor %make-gview)) view layer (depth 0) (depth-w 0) (depth-h 0) (pixel 1) fill
-  (fitted nil) (print nil))
+  (fitted nil) (print nil)
+  (frame 0 :documentation "The drawable a frame's earlier passes drew into (retained), until a pass presents it."))
 (defstruct (gpipeline (:constructor %make-gpipeline)) descriptor (states '()))
-(defstruct (gpass (:constructor %make-gpass)) pool drawable commands encoder view format)
+(defstruct (gpass (:constructor %make-gpass)) pool drawable commands encoder view format (w 0) (h 0))
 (defstruct (gbuffer (:constructor %make-gbuffer)) buffer length)
 
 (defun %mac-p () (zerop (kiln-c:objc-class "UIApplication")))
@@ -102,13 +115,18 @@
         (setf (svref *metal* 2) (depth 7 nil)          ; always, no write
               (svref *metal* 3) (depth 3 t)            ; less-or-equal, written
               (svref *metal* 4) (depth 3 nil)))        ; less-or-equal, tested only
-      (let ((sd (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "MTLSamplerDescriptor") "alloc" :pointer) "init" :pointer)))
-        (kiln-c:objc-send sd "setMinFilter:" :void 1) (kiln-c:objc-send sd "setMagFilter:" :void 1)   ; linear
-        (kiln-c:objc-send sd "setMipFilter:" :void 2)                                                  ; linear
-        (kiln-c:objc-send sd "setSAddressMode:" :void 2) (kiln-c:objc-send sd "setTAddressMode:" :void 2)   ; repeat
-        (kiln-c:objc-send sd "setMaxAnisotropy:" :void 8)
-        (setf (svref *metal* 5) (kiln-c:objc-send d "newSamplerStateWithDescriptor:" :pointer sd))
-        (kiln-c:objc-release sd))))
+      ;; THE SAMPLERS: linear (mipmapped, anisotropic) or nearest (pixels kept square), repeating or clamped
+      (dotimes (k 4)
+        (let ((sd (kiln-c:objc-send (kiln-c:objc-send (kiln-c:objc-class "MTLSamplerDescriptor") "alloc" :pointer) "init" :pointer))
+              (nearest (logbitp 0 k)) (clamp (logbitp 1 k)))
+          (kiln-c:objc-send sd "setMinFilter:" :void (if nearest 0 1))
+          (kiln-c:objc-send sd "setMagFilter:" :void (if nearest 0 1))
+          (kiln-c:objc-send sd "setMipFilter:" :void (if nearest 1 2))                ; nearest level / linear
+          (kiln-c:objc-send sd "setSAddressMode:" :void (if clamp 0 2))               ; clamp to edge / repeat
+          (kiln-c:objc-send sd "setTAddressMode:" :void (if clamp 0 2))
+          (unless nearest (kiln-c:objc-send sd "setMaxAnisotropy:" :void 8))
+          (setf (svref *metal* (+ 5 k)) (kiln-c:objc-send d "newSamplerStateWithDescriptor:" :pointer sd))
+          (kiln-c:objc-release sd)))))
   (svref *metal* 0))
 
 (defun %d-view (x y w h)
@@ -194,7 +212,7 @@
                      (progn (push (cons format st) (gpipeline-states p)) st))))
           (kiln-c:c-free err)))))
 
-(defun %d-pipeline (shader vertex-fn fragment-fn)
+(defun %d-pipeline (shader vertex-fn fragment-fn blend)
   (kiln-c:with-autorelease-pool ()
     (let ((v (kiln-c:objc-send shader "newFunctionWithName:" :pointer (kiln-c:objc-string vertex-fn)))
           (f (kiln-c:objc-send shader "newFunctionWithName:" :pointer (kiln-c:objc-string fragment-fn))))
@@ -205,11 +223,13 @@
           (kiln-c:objc-send d "setVertexFunction:" :void v)
           (kiln-c:objc-send d "setFragmentFunction:" :void f)
           (kiln-c:objc-release v) (kiln-c:objc-release f)
-          (kiln-c:objc-send colour "setBlendingEnabled:" :void 1)                 ; straight alpha, over
-          (kiln-c:objc-send colour "setSourceRGBBlendFactor:" :void 4)           ; source alpha
-          (kiln-c:objc-send colour "setDestinationRGBBlendFactor:" :void 5)      ; one minus source alpha
-          (kiln-c:objc-send colour "setSourceAlphaBlendFactor:" :void 1)         ; one
-          (kiln-c:objc-send colour "setDestinationAlphaBlendFactor:" :void 5)
+          ;; THE BLEND (%BLEND): MTLBlendFactor 0 zero, 1 one, 4 source alpha, 5 one minus source alpha
+          (destructuring-bind (src dst src-a dst-a) (svref #((1 0 1 0) (4 5 1 5) (4 1 1 1) (1 5 1 5)) blend)
+            (kiln-c:objc-send colour "setBlendingEnabled:" :void (if (zerop blend) 0 1))
+            (kiln-c:objc-send colour "setSourceRGBBlendFactor:" :void src)
+            (kiln-c:objc-send colour "setDestinationRGBBlendFactor:" :void dst)
+            (kiln-c:objc-send colour "setSourceAlphaBlendFactor:" :void src-a)
+            (kiln-c:objc-send colour "setDestinationAlphaBlendFactor:" :void dst-a))
           (kiln-c:objc-send d "setDepthAttachmentPixelFormat:" :void +depth32f+)  ; every view has one
           (let ((p (%make-gpipeline :descriptor d)))
             (and (%pipeline-state p +bgra8+) p)))))))          ; built now, so an error is said now
@@ -231,7 +251,8 @@
   (%device)
   (when (and g (gview-view g) (%fit g))                    ; a view UI-REMOVE took: no pass
     (let* ((pool (kiln-c:c-call "objc_autoreleasePoolPush" :pointer))
-           (drawable (kiln-c:objc-send (gview-layer g) "nextDrawable" :pointer))
+           ;; a frame's later pass draws into the drawable its first pass took (kept, retained, by GVIEW-FRAME)
+           (drawable (if (plusp (gview-frame g)) (gview-frame g) (kiln-c:objc-send (gview-layer g) "nextDrawable" :pointer)))
            (commands (if (zerop drawable) 0 (kiln-c:objc-send (svref *metal* 1) "commandBuffer" :pointer))))
       (if (zerop commands)
           (progn (kiln-c:c-call "objc_autoreleasePoolPop" :void pool) nil)
@@ -240,10 +261,11 @@
                  (d (kiln-c:objc-send (kiln-c:objc-class "MTLRenderPassDescriptor") "renderPassDescriptor" :pointer))
                  (colour (kiln-c:objc-send (kiln-c:objc-send d "colorAttachments" :pointer) "objectAtIndexedSubscript:" :pointer 0)))
             (kiln-c:objc-send colour "setTexture:" :void tex)
-            (kiln-c:objc-send colour "setLoadAction:" :void 2)       ; clear
+            (kiln-c:objc-send colour "setLoadAction:" :void (if clear 2 1))    ; clear, or load what is there
             (kiln-c:objc-send colour "setStoreAction:" :void 1)      ; store
-            (kiln-c:objc-send colour "setClearColor:" :void (/ (ldb (byte 8 16) clear) 255d0) (/ (ldb (byte 8 8) clear) 255d0)
-                              (/ (ldb (byte 8 0) clear) 255d0) 1d0)
+            (when clear
+              (kiln-c:objc-send colour "setClearColor:" :void (/ (ldb (byte 8 16) clear) 255d0) (/ (ldb (byte 8 8) clear) 255d0)
+                                (/ (ldb (byte 8 0) clear) 255d0) 1d0))
             ;; THE DEPTH BUFFER, made again when the drawable's size changes (the window resized)
             (unless (and (plusp (gview-depth g)) (= w (gview-depth-w g)) (= h (gview-depth-h g)))
               (kiln-c:objc-release (gview-depth g))
@@ -264,7 +286,7 @@
               ;; COUNTER-CLOCKWISE IS THE FRONT, as Lisp's geometry is wound (OpenGL's way)
               (kiln-c:objc-send enc "setFrontFacingWinding:" :void 1)
               (kiln-c:objc-send enc "setCullMode:" :void 0)
-              (%make-gpass :pool pool :drawable drawable :commands commands :encoder enc :view g
+              (%make-gpass :pool pool :drawable drawable :commands commands :encoder enc :view g :w w :h h
                            :format (kiln-c:objc-send tex "pixelFormat" :u64))))))))
 
 (defun %d-use (pass p)
@@ -317,8 +339,8 @@
         (kiln-c:c-free region)
         (and (plusp tex) tex)))))
 
-(defun %d-bind-texture (pass tex index stage)
-  (let ((e (gpass-encoder pass)) (sampler (svref *metal* 5)))
+(defun %d-bind-texture (pass tex index stage sampler-index)
+  (let ((e (gpass-encoder pass)) (sampler (svref *metal* (+ 5 sampler-index))))
     (unless (= stage 1)
       (kiln-c:objc-send e "setVertexTexture:atIndex:" :void tex index)
       (kiln-c:objc-send e "setVertexSamplerState:atIndex:" :void sampler index))
@@ -327,15 +349,48 @@
       (kiln-c:objc-send e "setFragmentSamplerState:atIndex:" :void sampler index))
     1))
 
-(defun %d-draw-indexed (pass primitive indices count first)
-  (when (<= (* 2 (+ first count)) (gbuffer-length indices))
+(defun %d-draw-indexed (pass primitive indices count first bytes)
+  (when (<= (* bytes (+ first count)) (gbuffer-length indices))
     (kiln-c:objc-send (gpass-encoder pass) "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:" :void
-                      (%primitive primitive) count 0 (gbuffer-buffer indices) (* 2 first))   ; 16-bit indices
+                      (%primitive primitive) count (if (= bytes 4) 1 0)      ; MTLIndexTypeUInt16 0, UInt32 1
+                      (gbuffer-buffer indices) (* bytes first))
     1))
 
-(defun %d-pass-end (pass)
+(defun %clip-rect (pass x y w h)
+  "X Y W H (pixels) cut to PASS's drawable: (values x y w h), W and H at least 0."
+  (let* ((x0 (max 0 (min x (gpass-w pass)))) (y0 (max 0 (min y (gpass-h pass))))
+         (x1 (max x0 (min (+ x w) (gpass-w pass)))) (y1 (max y0 (min (+ y h) (gpass-h pass)))))
+    (values x0 y0 (- x1 x0) (- y1 y0))))
+
+(defun %d-scissor (pass x y w h)
+  ;; an MTLScissorRect, four NSUIntegers (32 bytes), goes by its address (AAPCS64: a struct over 16 bytes); Metal
+  ;; refuses one outside the drawable, so it is cut to it first
+  (multiple-value-bind (x y w h) (%clip-rect pass x y w h)
+    (let ((r (kiln-c:c-alloc 32)))
+      (kiln-c:c-set r 0 x) (kiln-c:c-set r 8 y) (kiln-c:c-set r 16 (max w 1)) (kiln-c:c-set r 24 (max h 1))
+      (kiln-c:objc-send (gpass-encoder pass) "setScissorRect:" :void r)
+      (kiln-c:c-free r)))
+  1)
+
+(defun %d-viewport (pass x y w h)
+  ;; an MTLViewport, six doubles (48 bytes, not a homogeneous aggregate of four or fewer): by its address
+  (let ((v (kiln-c:c-alloc 48)))
+    (loop for value in (list x y w h 0 1) for off from 0 by 8
+          do (kiln-c:c-set v off (kiln-c::%double-bits (float value 1d0))))
+    (kiln-c:objc-send (gpass-encoder pass) "setViewport:" :void v)
+    (kiln-c:c-free v))
+  (%d-scissor pass x y w h))
+
+(defun %d-pass-end (pass present)
   (let ((g (gpass-view pass)) (commands (gpass-commands pass)) (printing nil))
     (kiln-c:objc-send (gpass-encoder pass) "endEncoding" :void)
+    ;; NOT THE FRAME'S LAST PASS: submitted, and its drawable kept (retained past this pass's pool) for the next
+    (unless present
+      (when (zerop (gview-frame g))
+        (setf (gview-frame g) (kiln-c:objc-send (gpass-drawable pass) "retain" :pointer)))
+      (kiln-c:objc-send commands "commit" :void)
+      (kiln-c:c-call "objc_autoreleasePoolPop" :void (gpass-pool pass))
+      (return-from %d-pass-end 1))
     ;; A FRAME TO PRINT: copied out of the drawable before it is presented, printed once the GPU has done
     (when (and (gview-print g) (= (gpass-format pass) +bgra8+))
       (setf (gview-print g) nil)
@@ -352,6 +407,9 @@
         (setf printing (list buffer w h))))
     (kiln-c:objc-send commands "presentDrawable:" :void (gpass-drawable pass))
     (kiln-c:objc-send commands "commit" :void)
+    (when (plusp (gview-frame g))                        ; the command buffer holds it now
+      (kiln-c:objc-release (gview-frame g))
+      (setf (gview-frame g) 0))
     (when printing
       (kiln-c:objc-send commands "waitUntilCompleted" :void)
       (apply #'%print-frame printing))
@@ -463,6 +521,7 @@
   (when (gview-view g)
     (kiln-c:objc-send-main (gview-view g) "removeFromSuperview" :void)
     (kiln-c:objc-release (gview-depth g))
+    (when (plusp (gview-frame g)) (kiln-c:objc-release (gview-frame g)) (setf (gview-frame g) 0))
     (kiln-c:objc-release (gview-layer g))
     (kiln-c:objc-release (gview-view g))
     ;; all of it forgotten: a frame hook still drawing into G finds no view and no pass begins (its WITH-GPU-PASS
@@ -474,6 +533,10 @@
     (kiln-c:objc-release (gbuffer-buffer buffer))
     (setf (gbuffer-length buffer) 0)))
 )   ; #+kiln-c
+
+;; 32-bit indices: the buffer and its width together, so GPU-DRAW-INDEXED knows; a 16-bit index buffer is the plain
+;; buffer, as it always was
+(defstruct (%indices32 (:constructor %indices32 (buffer))) buffer)
 
 (defun %bytes (data)
   "DATA's length in bytes: a single-float vector's lanes are 4 bytes, a byte vector's 1."
@@ -526,14 +589,19 @@
              (h (%call "gpu_shader_new" (kiln-swift::%addr b) (length b))))
         (and (plusp h) h))))
 
-(defun gpu-pipeline (shader vertex-fn fragment-fn)
-  "A render pipeline: SHADER's VERTEX-FN and FRAGMENT-FN, drawing over what is there (alpha blended)."
-  (if (%darwin-p)
-      (and shader (%d-pipeline shader vertex-fn fragment-fn))
-      (let* ((v (kiln-swift::%octets vertex-fn))
-             (f (kiln-swift::%octets fragment-fn))
-             (h (%call "gpu_pipeline_new" shader (kiln-swift::%addr v) (length v) (kiln-swift::%addr f) (length f))))
-        (and (plusp h) h))))
+(defun %blend (blend) (ecase blend (:none 0) (:alpha 1) ((:add :additive) 2) (:premultiplied 3)))
+
+(defun gpu-pipeline (shader vertex-fn fragment-fn &key (blend :alpha))
+  "A render pipeline: SHADER's VERTEX-FN and FRAGMENT-FN, drawing over what is there as BLEND says: :ALPHA (straight
+   alpha, over), :ADD (the colour times its alpha, added: light, fire), :PREMULTIPLIED (over, the colour already
+   times its alpha) or :NONE (replacing)."
+  (let ((b (%blend blend)))
+    (if (%darwin-p)
+        (and shader (%d-pipeline shader vertex-fn fragment-fn b))
+        (let* ((v (kiln-swift::%octets vertex-fn))
+               (f (kiln-swift::%octets fragment-fn))
+               (h (%call "gpu_pipeline_new" shader (kiln-swift::%addr v) (length v) (kiln-swift::%addr f) (length f) (1+ b))))
+          (and (plusp h) h)))))
 
 (defun gpu-buffer (data)
   "A buffer holding a copy of DATA, or of SIZE zero bytes when DATA is an integer."
@@ -547,6 +615,7 @@
 (defun gpu-free (buffer)
   "BUFFER (GPU-BUFFER's or GPU-INDICES's) given back: drawn from no more.  A frame still drawing from it keeps it
    until it is done.  NIL is let be."
+  (when (%indices32-p buffer) (setf buffer (%indices32-buffer buffer)))
   (when buffer
     (if (%darwin-p)
         (%d-free buffer)
@@ -560,22 +629,33 @@
         (%call "gpu_buffer_write" buffer offset a n))))
 
 (defun gpu-pass-begin (view &key (clear 0))
-  "This frame's render pass on VIEW, cleared to the colour CLEAR (#xRRGGBB); NIL when the view is gone."
+  "A render pass on VIEW, cleared to the colour CLEAR (#xRRGGBB), or keeping what this frame's passes before it drew
+   when CLEAR is NIL; its depth cleared either way.  NIL when the view is gone."
   (if (%darwin-p)
       (%d-pass-begin view clear)
-      (let ((h (%call "gpu_pass_begin" view clear)))
+      (let ((h (%call "gpu_pass_begin" view (or clear -1))))
         (and (plusp h) h))))
 
-(defun gpu-pass-end (pass)
-  "Submit PASS: the GPU draws it and the view shows it."
-  (if (%darwin-p) (%d-pass-end pass) (%call "gpu_pass_end" pass)))
+(defun gpu-pass-end (pass &key (present t))
+  "Submit PASS: the GPU draws it, and with PRESENT (the frame's last pass) the view shows the frame."
+  (if (%darwin-p) (%d-pass-end pass present) (%call "gpu_pass_end" pass (if present 1 2))))
 
-(defmacro with-gpu-pass ((pass view &key (clear 0)) &body body)
-  "Record BODY into a render pass on VIEW and submit it.  NIL, doing nothing, when the view is gone."
+(defmacro with-gpu-pass ((pass view &key (clear 0) (present t)) &body body)
+  "Record BODY into a render pass on VIEW and submit it (showing the frame, unless PRESENT is NIL).  NIL, doing
+   nothing, when the view is gone."
   `(let ((,pass (gpu-pass-begin ,view :clear ,clear)))
      (when ,pass
-       (unwind-protect (progn ,@body) (gpu-pass-end ,pass))
+       (unwind-protect (progn ,@body) (gpu-pass-end ,pass :present ,present))
        t)))
+
+(defun gpu-viewport (pass x y width height)
+  "The draws that follow land in the rectangle X Y WIDTH HEIGHT of the view (pixels, from its top left): mapped to it
+   and clipped to it (the scissor rectangle too)."
+  (if (%darwin-p) (%d-viewport pass x y width height) (%call "gpu_set_viewport" pass x y width height)))
+
+(defun gpu-scissor (pass x y width height)
+  "The draws that follow are clipped to the rectangle X Y WIDTH HEIGHT (pixels, from the view's top left)."
+  (if (%darwin-p) (%d-scissor pass x y width height) (%call "gpu_set_scissor" pass x y width height)))
 
 (defstruct (%cpass (:constructor %cpass (host))) host)
 
@@ -677,27 +757,40 @@
       (let ((h (%call "gpu_texture_new" (kiln-swift::%addr rgba) width height)))
         (and (plusp h) h))))
 
-(defun gpu-bind-texture (pass texture index &key (stage :fragment))
-  "TEXTURE at INDEX, and the sampler (linear, mipmapped, repeating) at the same index."
-  (if (%darwin-p)
-      (%d-bind-texture pass texture index (%stage stage))
-      (%call "gpu_set_texture" pass texture index (%stage stage))))
+(defun %sampler (filter wrap)
+  (+ (ecase filter (:linear 0) (:nearest 1)) (ecase wrap (:repeat 0) ((:clamp :clamp-to-edge) 2))))
 
-(defun gpu-indices (indices)
-  "An index buffer of INDICES (a list or vector of integers below 65536), as 16-bit indices."
+(defun gpu-bind-texture (pass texture index &key (stage :fragment) (filter :linear) (wrap :repeat))
+  "TEXTURE at INDEX, and a sampler at the same index: FILTER :LINEAR (mipmapped) or :NEAREST (square pixels), WRAP
+   :REPEAT or :CLAMP (to the edge)."
+  (let ((s (%sampler filter wrap)))
+    (if (%darwin-p)
+        (%d-bind-texture pass texture index (%stage stage) s)
+        (%call "gpu_set_texture" pass texture index (%stage stage) s))))
+
+
+(defun gpu-index-bits (indices) "16 or 32: how wide INDICES' (GPU-INDICES's) entries are." (if (%indices32-p indices) 32 16))
+
+(defun gpu-indices (indices &key bits)
+  "An index buffer of INDICES (a list or vector of integers): 16-bit indices, or 32-bit when one is 65536 or more
+   (or BITS says 32)."
   (let* ((n (length indices))
-         (b (make-array (* 2 n) :element-type '(unsigned-byte 8))))
+         (bytes (if (or (eql bits 32) (and (null bits) (plusp n) (>= (reduce #'max indices) 65536))) 4 2))
+         (b (make-array (* bytes n) :element-type '(unsigned-byte 8))))
     (let ((i 0))
-      (map nil (lambda (x) (setf (aref b i) (ldb (byte 8 0) x) (aref b (1+ i)) (ldb (byte 8 8) x)) (incf i 2))
+      (map nil (lambda (x) (dotimes (k bytes) (setf (aref b (+ i k)) (ldb (byte 8 (* 8 k)) x))) (incf i bytes))
            indices))
-    (gpu-buffer b)))
+    (let ((buffer (gpu-buffer b)))
+      (if (and buffer (= bytes 4)) (%indices32 buffer) buffer))))
 
 (defun gpu-draw-indexed (pass indices count &key (first 0) (primitive :triangles))
-  "Draw COUNT of the 16-bit INDICES (a GPU-INDICES buffer) from FIRST."
-  (let ((p (ecase primitive (:triangles 0) (:triangle-strip 1) (:lines 2) (:points 3))))
+  "Draw COUNT of INDICES (a GPU-INDICES buffer) from FIRST."
+  (let ((p (ecase primitive (:triangles 0) (:triangle-strip 1) (:lines 2) (:points 3)))
+        (bits (gpu-index-bits indices))
+        (buffer (if (%indices32-p indices) (%indices32-buffer indices) indices)))
     (if (%darwin-p)
-        (%d-draw-indexed pass p indices count first)
-        (%call "gpu_draw_indexed" pass p indices count first 0))))
+        (%d-draw-indexed pass p buffer count first (floor bits 8))
+        (%call "gpu_draw_indexed" pass p buffer count first 0 bits))))
 
 (defun gpu-print (view)
   "VIEW's next frame, copied out of the GPU, to the system's print panel."

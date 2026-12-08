@@ -1790,7 +1790,7 @@
 ;;; ID3D11DeviceContext 7 VSSetConstantBuffers, 8 PSSetShaderResources, 9 PSSetShader, 10 PSSetSamplers, 11
 ;;; VSSetShader, 12 DrawIndexed, 13 Draw, 14 Map, 15 Unmap, 16 PSSetConstantBuffers, 17 IASetInputLayout, 19
 ;;; IASetIndexBuffer, 24 IASetPrimitiveTopology, 25 VSSetShaderResources, 33 OMSetRenderTargets, 35
-;;; OMSetBlendState, 36 OMSetDepthStencilState, 43 RSSetState, 44 RSSetViewports, 47 CopyResource, 48
+;;; OMSetBlendState, 36 OMSetDepthStencilState, 43 RSSetState, 44 RSSetViewports, 45 RSSetScissorRects, 47 CopyResource, 48
 ;;; UpdateSubresource, 50 ClearRenderTargetView, 53 ClearDepthStencilView, 54 GenerateMips.  IDXGIDevice 7
 ;;; GetAdapter; IDXGIObject 6 GetParent; IDXGIFactory 8 MakeWindowAssociation, 10 CreateSwapChain.  IDXGISwapChain
 ;;; 8 Present, 9 GetBuffer, 13 ResizeBuffers.  ID3DBlob 3 GetBufferPointer, 4 GetBufferSize.
@@ -1800,8 +1800,8 @@
 (defvar *factory* 0)
 (defvar *rasters* (make-array 3 :initial-element 0))
 (defvar *depths* (make-array 3 :initial-element 0))
-(defvar *blend* 0)
-(defvar *sampler* 0)
+(defvar *blends* (make-array 4 :initial-element 0) "None, alpha, additive, premultiplied (gpu.lisp's %BLEND).")
+(defvar *samplers* (make-array 4 :initial-element 0) "+1 nearest, +2 clamped (gpu.lisp's %SAMPLER).")
 (defvar *cbufs* (make-array 16 :initial-element 0))
 (defvar *first-vertex* nil "The first vertex b13 holds now (NIL: not written this pass; FIRST-VERTEX).")
 
@@ -1829,11 +1829,12 @@
 (defun guid-at (a text) (modus-int::w32-put-guid a text) a)
 
 (defun create-states ()
-  ;; rasterizer: solid, cull none / back / front, counter-clockwise in front, depth clip on
+  ;; rasterizer: solid, cull none / back / front, counter-clockwise in front, depth clip on, scissor on (a pass
+  ;; begins with the scissor rectangle the whole view: SET-RECTS)
   (dotimes (i 3)
     (let ((d (area 0)))
       (zero d 40)
-      (poke32 d 3) (poke32 (+ d 4) (aref #(1 3 2) i)) (poke32 (+ d 8) 1) (poke32 (+ d 24) 1)
+      (poke32 d 3) (poke32 (+ d 4) (aref #(1 3 2) i)) (poke32 (+ d 8) 1) (poke32 (+ d 24) 1) (poke32 (+ d 28) 1)
       (setf (aref *rasters* i) (created (m *dev* 22 d (out0)) "CreateRasterizerState"))))
   ;; depth: off / test and write (less) / test only
   (dotimes (i 3)
@@ -1845,20 +1846,36 @@
       (dolist (face '(20 36))                            ; stencil off, but its ops must be valid: KEEP, ALWAYS
         (poke32 (+ d face) 1) (poke32 (+ d face 4) 1) (poke32 (+ d face 8) 1) (poke32 (+ d face 12) 8))
       (setf (aref *depths* i) (created (m *dev* 21 d (out0)) "CreateDepthStencilState"))))
-  ;; blend: source over
-  (let ((d (area 0)))
-    (zero d 264)
-    (dotimes (k 8)                                       ; every target alike
-      (let ((rt (+ d 8 (* 32 k))))
-        (poke32 rt 1) (poke32 (+ rt 4) 5) (poke32 (+ rt 8) 6) (poke32 (+ rt 12) 1)
-        (poke32 (+ rt 16) 2) (poke32 (+ rt 20) 6) (poke32 (+ rt 24) 1) (poke8 (+ rt 28) #xF)))
-    (setf *blend* (created (m *dev* 20 d (out0)) "CreateBlendState")))
-  ;; sampler: anisotropic, mipmapped, repeating
-  (let ((d (area 0)))
-    (zero d 52)
-    (poke32 d #x55) (poke32 (+ d 4) 1) (poke32 (+ d 8) 1) (poke32 (+ d 12) 1)
-    (poke32 (+ d 20) 8) (poke32 (+ d 24) 1) (poke32 (+ d 48) #x7F7FFFFF)
-    (setf *sampler* (created (m *dev* 23 d (out0)) "CreateSamplerState"))))
+  ;; blends: none, source over, additive (source times its alpha, added), premultiplied over.  D3D11_BLEND: 1 ZERO,
+  ;; 2 ONE, 5 SRC_ALPHA, 6 INV_SRC_ALPHA
+  (loop for (on src dst src-a dst-a) in '((0 2 1 2 1) (1 5 6 2 6) (1 5 2 2 2) (1 2 6 2 6))
+        for i from 0
+        do (let ((d (area 0)))
+             (zero d 264)
+             (dotimes (k 8)                                       ; every target alike
+               (let ((rt (+ d 8 (* 32 k))))
+                 (poke32 rt on) (poke32 (+ rt 4) src) (poke32 (+ rt 8) dst) (poke32 (+ rt 12) 1)
+                 (poke32 (+ rt 16) src-a) (poke32 (+ rt 20) dst-a) (poke32 (+ rt 24) 1) (poke8 (+ rt 28) #xF)))
+             (setf (aref *blends* i) (created (m *dev* 20 d (out0)) "CreateBlendState"))))
+  ;; samplers: anisotropic and mipmapped, or point (MIN_MAG_MIP_POINT); repeating (WRAP 1) or clamped (CLAMP 3)
+  (dotimes (k 4)
+    (let ((d (area 0)) (address (if (logbitp 1 k) 3 1)))
+      (zero d 52)
+      (poke32 d (if (logbitp 0 k) 0 #x55)) (poke32 (+ d 4) address) (poke32 (+ d 8) address) (poke32 (+ d 12) address)
+      (poke32 (+ d 20) (if (logbitp 0 k) 1 8)) (poke32 (+ d 24) 1) (poke32 (+ d 48) #x7F7FFFFF)
+      (setf (aref *samplers* k) (created (m *dev* 23 d (out0)) "CreateSamplerState")))))
+
+(defun set-rects (x y w h &key (viewport t))
+  "The viewport (when VIEWPORT) and the scissor rectangle: X Y W H pixels from the target's top left."
+  (when viewport
+    (let ((vp (area 3)))
+      (poke32 vp (fbits (float x))) (poke32 (+ vp 4) (fbits (float y)))
+      (poke32 (+ vp 8) (fbits (float w))) (poke32 (+ vp 12) (fbits (float h)))
+      (poke32 (+ vp 16) 0) (poke32 (+ vp 20) (fbits 1.0))
+      (m *ctx* 44 1 vp)))
+  (let ((r (area 3)))                                    ; D3D11_RECT: left top right bottom
+    (poke32 r (max 0 x)) (poke32 (+ r 4) (max 0 y)) (poke32 (+ r 8) (max 0 (+ x w))) (poke32 (+ r 12) (max 0 (+ y h)))
+    (m *ctx* 45 1 r)))
 
 (defun gpu-init ()
   (when (zerop *dev*)
@@ -1968,6 +1985,7 @@
 (defun ptr-cell (i v) (poke64 (cell i) v) (cell i))
 
 (defun pass-begin (h clear)
+  ;; CLEAR: #xRRGGBB, or negative to keep what the frame's passes before this one drew (gpu.lisp's :CLEAR NIL)
   (let ((v (view-of h)))
     (when (and *debug* (not (eq v *main-view*)) (< (mod *frames* 120) 1))
       (format t "~&vessel-windows: a pass on the view in ~D, ~S~%" (view-hwnd v) (multiple-value-list (hwnd-size (view-hwnd v)))))
@@ -1977,21 +1995,19 @@
         (return-from pass-begin 0))
       (unless (and (= w (view-w v)) (= hh (view-h v))) (resize-targets v)))
     (m *ctx* 33 1 (ptr-cell 4 (view-rtv v)) (view-dsv v))
-    (let ((vp (area 3)))
-      (poke32 vp 0) (poke32 (+ vp 4) 0) (poke32 (+ vp 8) (fbits (view-w v))) (poke32 (+ vp 12) (fbits (view-h v)))
-      (poke32 (+ vp 16) 0) (poke32 (+ vp 20) (fbits 1.0))
-      (m *ctx* 44 1 vp))
-    (let ((col (area 3)))
-      (poke32 col (fbits (/ (ldb (byte 8 16) clear) 255.0)))
-      (poke32 (+ col 4) (fbits (/ (ldb (byte 8 8) clear) 255.0)))
-      (poke32 (+ col 8) (fbits (/ (ldb (byte 8 0) clear) 255.0)))
-      (poke32 (+ col 12) (fbits 1.0))
-      (m *ctx* 50 (view-rtv v) col))
+    (set-rects 0 0 (view-w v) (view-h v))
+    (unless (minusp clear)
+      (let ((col (area 3)))
+        (poke32 col (fbits (/ (ldb (byte 8 16) clear) 255.0)))
+        (poke32 (+ col 4) (fbits (/ (ldb (byte 8 8) clear) 255.0)))
+        (poke32 (+ col 8) (fbits (/ (ldb (byte 8 0) clear) 255.0)))
+        (poke32 (+ col 12) (fbits 1.0))
+        (m *ctx* 50 (view-rtv v) col)))
     (m *ctx* 53 (view-dsv v) 1 (fbits 1.0) 0)     ; ClearDepthStencilView(DEPTH, 1.0, 0)
     (m *ctx* 43 (aref *rasters* 0))
     (m *ctx* 36 (aref *depths* 1) 0)
     (m *ctx* 17 0)
-    (dotimes (i 4) (m *ctx* 10 i 1 (ptr-cell 5 *sampler*)))
+    (dotimes (i 4) (m *ctx* 10 i 1 (ptr-cell 5 (aref *samplers* 0))))
     (setf *first-vertex* nil)
     (first-vertex 0)
     h))
@@ -2128,8 +2144,10 @@
     (unwind-protect (print-pixels bits w h)
       (modus-int::w32-free bits size))))
 
-(defun pass-end (h)
+(defun pass-end (h &optional (present 1))
   (let ((v (view-of h)))
+    ;; NOT THE FRAME'S LAST PASS: what it drew stays in the target for the next; nothing is shown yet
+    (when (eql present 0) (return-from pass-end 0))
     (when (eq v *main-view*)
       (incf *frames*) (incf *stat-frames*)
       (let ((now (get-internal-real-time)))
@@ -2223,7 +2241,7 @@
       (release errors)
       code)))
 
-(defun pipeline-new (shader vaddr vn faddr fn)
+(defun pipeline-new (shader vaddr vn faddr fn &optional (blend 1))
   (destructuring-bind (src n) (gpu-data shader)
     (let ((vb (compile-hlsl src n (utf8-text vaddr vn) "vs_5_0"))
           (pb (compile-hlsl src n (utf8-text faddr fn) "ps_5_0")))
@@ -2232,7 +2250,7 @@
           (let ((vs (created (m *dev* 12 (m vb 3) (m vb 4) 0 (out0)) "CreateVertexShader"))
                 (ps (created (m *dev* 15 (m pb 3) (m pb 4) 0 (out0)) "CreatePixelShader")))
             (release vb) (release pb)
-            (gpu-handle :pipeline vs ps))))))
+            (gpu-handle :pipeline vs ps blend))))))
 
 (defun shader-new (addr n)
   (let ((copy (modus-int::w32-alloc (+ n 1))))
@@ -2408,6 +2426,8 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
     (m *ctx* 15 k 0)
     (m *ctx* 16 12 1 (ptr-cell 6 k)))                                    ; PSSetConstantBuffers b12
   (m *ctx* 43 (aref *rasters* 0))
+  (set-rects 0 0 (view-w v) (view-h v))                                   ; a camera's rectangle may be in force
+  (m *ctx* 35 (aref *blends* 0) 0 #xFFFFFFFF)                             ; replacing, whatever the last draw's
   (m *ctx* 36 (aref *depths* 0) 0)
   (m *ctx* 17 0)
   (m *ctx* 24 4)                                                          ; a triangle list
@@ -4787,11 +4807,13 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
   (if (and (not (equal (modus-int::%cli-getenv "VESSEL_HDR") "0")) (view-hdr-set (view-of view) (eql on 1))) 1 0))
 (defswift "gpu_headroom" () (round (* 1000 (hdr-headroom))))
 (defswift "gpu_shader_new" (a n) (shader-new a n))
-(defswift "gpu_pipeline_new" (s va vn fa fn) (pipeline-new s va vn fa fn))
+;; BLEND is gpu.lisp's %BLEND + 1, so a caller from before it (no argument: 0) gets source-over, as it always did
+(defswift "gpu_pipeline_new" (s va vn fa fn blend) (pipeline-new s va vn fa fn (if (<= 1 blend 4) (1- blend) 1)))
 (defswift "gpu_buffer_new" (a n) (buffer-new a n))
 (defswift "gpu_buffer_write" (b off a n) (buffer-write (first (gpu-data b)) off a n))
 (defswift "gpu_pass_begin" (view clear) (pass-begin view clear))
-(defswift "gpu_pass_end" (pass) (pass-end pass))
+;; PRESENT 2: not the frame's last pass; anything else (a caller from before it passes nothing: 0) shows the frame
+(defswift "gpu_pass_end" (pass present) (pass-end pass (if (eql present 2) 0 1)))
 (defswift "gpu_compute_new" (s fa fn) (compute-new s fa fn))
 (defswift "gpu_storage_new" (a n) (storage-new a n))
 (defswift "gpu_compute_begin" () (gpu-init) 1)
@@ -4811,10 +4833,10 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
       (remhash b *ctls*)))
   0)
 (defswift "gpu_set_pipeline" (pass p)
-  (destructuring-bind (vs ps) (gpu-data p)
+  (destructuring-bind (vs ps &optional (blend 1)) (gpu-data p)
     (m *ctx* 11 vs 0 0)
     (m *ctx* 9 ps 0 0)
-    (m *ctx* 35 *blend* 0 #xFFFFFFFF))
+    (m *ctx* 35 (aref *blends* blend) 0 #xFFFFFFFF))
   0)
 (defswift "gpu_set_buffer" (pass b index stage)
   (let ((srv (second (gpu-data b))))
@@ -4826,9 +4848,9 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
   (m *ctx* 24 (topology prim))
   (m *ctx* 13 count start)
   0)
-(defswift "gpu_draw_indexed" (pass prim indices count first base)
+(defswift "gpu_draw_indexed" (pass prim indices count first base bits)
   (first-vertex base)
-  (m *ctx* 19 (first (gpu-data indices)) 57 0)    ; R16_UINT
+  (m *ctx* 19 (first (gpu-data indices)) (if (eql bits 32) 42 57) 0)    ; R32_UINT, else R16_UINT
   (m *ctx* 24 (topology prim))
   (m *ctx* 12 count first base)
   0)
@@ -4836,10 +4858,12 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 (defswift "gpu_set_cull" (pass mode) (m *ctx* 43 (aref *rasters* mode)) 0)
 (defswift "gpu_set_bytes" (pass a n index stage) (set-bytes a n index stage))
 (defswift "gpu_texture_new" (a w h) (texture-new a w h))
-(defswift "gpu_set_texture" (pass tex index stage)
+(defswift "gpu_set_texture" (pass tex index stage sampler)
   (m *ctx* 8 (+ 8 index) 1 (ptr-cell 7 (second (gpu-data tex))))
-  (m *ctx* 10 index 1 (ptr-cell 5 *sampler*))
+  (m *ctx* 10 index 1 (ptr-cell 5 (aref *samplers* (if (<= 0 sampler 3) sampler 0))))
   0)
+(defswift "gpu_set_viewport" (pass x y w h) (set-rects x y w h) 0)
+(defswift "gpu_set_scissor" (pass x y w h) (set-rects x y w h :viewport nil) 0)
 
 (defvar *missing* (make-hash-table :test 'equal))
 
