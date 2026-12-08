@@ -32,6 +32,13 @@
 | 2 and polls every half second (scripts/mac68k-disk2.s's way).  The drive it
 | finds is the one the blocks are read from (RDRIVE, RREF).
 |
+| RAMTAIL (--defsym RAMTAIL=1): every compressed block is in RAM, and TABLE[i]
+| is its address.  The blocks the boot floppy has room for ride in the blob the
+| boot blocks read; FIND reads the rest -- R2LEN bytes after the label on disk 2
+| -- to R2ADDR.  A block is then unpacked from RAM: no floppy read after boot,
+| no CBUF, and a small block (64 KB) costs only its unpacking.  For a threaded
+| image, whose session touches many small streams all over the tail.
+|
 | INSTALL (the first byte; called by the loader once the image is unpacked):
 | _DrvrInstall at a free unit (39 -- SCSI ID 7 is the Mac -- or the first free
 | from 40), a locked, non-ejectable drive numbered past every drive in the
@@ -251,6 +258,10 @@ fetch:  lea     nreq(%pc), %a0
         move.l  #-1, (%a0,%d2.l*4)      | (a failed unpack leaves it empty)
         move.l  %d2, -(%sp)             | the slot
         move.l  %d1, -(%sp)             | the block
+        .ifdef  RAMTAIL
+        lea     table(%pc), %a0         | the compressed block is in RAM
+        move.l  (%a0,%d1.l*4), %a2
+        .else
         lea     table(%pc), %a0
         move.l  (%a0,%d1.l*4), %d2      | the block's first byte on the floppy
         move.l  4(%a0,%d1.l*4), %d3     | and its end
@@ -281,6 +292,7 @@ fetch:  lea     nreq(%pc), %a0
         add.l   #CBUF_OFF, %a2          |   place in its sector
         and.l   #511, %d2
         add.l   %d2, %a2
+        .endif
         lea     bufs(%pc), %a3
         add.l   #PROBS_OFF, %a3
         move.l  dictend(%pc), -16(%a3)  | DICTEND: the resident code's end
@@ -345,6 +357,24 @@ fwait:  move.l  0x16A, %d1              | Ticks: half a second
 ffound: lea     rdrive(%pc), %a0
         move.w  6(%a3), (%a0)           | dQDrive
         move.w  8(%a3), 2(%a0)          | dQRefNum
+        .ifdef  RAMTAIL
+        | the blocks this disk holds, after its label, into RAM at R2ADDR: from
+        | here on nothing is read from a floppy
+        move.l  r2len(%pc), %d0
+        beq     1f
+        bsr     pbinit
+        move.w  6(%a3), 22(%a0)
+        move.w  8(%a3), 24(%a0)
+        move.l  r2addr(%pc), 32(%a0)    | ioBuffer
+        move.l  r2len(%pc), 36(%a0)     | ioReqCount
+        move.l  labeloff(%pc), %d0
+        add.l   #512, %d0
+        move.l  %d0, 46(%a0)            | ioPosOffset: after the label
+        .word   0xA002                  | _Read
+        tst.w   %d0
+        bne     fwait                   | a bad read: try again
+1:
+        .endif
         movem.l (%sp)+, %d0-%d7/%a0-%a6
         rts
 
@@ -489,6 +519,8 @@ cblk:   .rept   NCACHE                  | the block in each cache slot, or -1
 cuse:   .space  4 * NCACHE              | each slot's last use (TICK)
 labeloff: .long 0                       | the label sector's byte on its floppy
 setid:  .long   0                       | this set's id, in the label
+r2addr: .long   0                       | RAMTAIL: where the label disk's blocks go
+r2len:  .long   0                       |   and how many bytes (0: all in the blob)
 fbuf:   .long   0                       | FIND's buffer
 rdrive: .word   0                       | the floppy's drive number
 rref:   .word   0                       |   and its driver's refNum
