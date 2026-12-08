@@ -21,12 +21,12 @@
   "The data volume once opened: a plist (:volume :device :offset :sectors :type :label), or NIL.")
 (defvar *t4-data-why* nil "Why the last T4-DATA-OPEN found no volume.")
 
-(defun %t4v-fs (name &rest args)
+(defun %t4fs-fs (name &rest args)
   "Call fs-fat's function NAME (a string) on ARGS."
   (let ((pkg (or (find-package "FS-FAT") (error "fs-fat is not loaded (kiln t420 --with=fs-fat)"))))
     (apply (symbol-function (or (find-symbol name pkg) (error "fs-fat has no ~A" name))) args)))
 
-(defun %t4v-read-bytes (lun off n)
+(defun %t4fs-read-bytes (lun off n)
   "N bytes at byte offset OFF of LUN, as a fresh vector (64 sectors at a time through #x30000)."
   (let ((out (make-array n :element-type '(unsigned-byte 8))) (done 0))
     (loop while (< done n)
@@ -39,7 +39,7 @@
                (incf done take)))
     out))
 
-(defun %t4v-write-bytes (lun off bytes)
+(defun %t4fs-write-bytes (lun off bytes)
   "BYTES at byte offset OFF of LUN, within one sector (fs-fat's promise): the sector is read,
    changed and written back."
   (let* ((lba (floor off 512)) (skip (- off (* lba 512))) (n (length bytes)))
@@ -50,7 +50,7 @@
     (unless (t4d-lun-write lun lba 1) (error "data volume: write of sector ~D failed" lba))
     n))
 
-(defun %t4v-fat-boot-p (sector)
+(defun %t4fs-fat-boot-p (sector)
   "Whether the 512 bytes SECTOR are a FAT boot sector: the jump, 512-byte sectors, the signature."
   (and (member (aref sector 0) '(#xEB #xE9))
        (= (logior (aref sector 11) (ash (aref sector 12) 8)) 512)
@@ -65,37 +65,40 @@
     (unless (t4d-lun-ready lun) (no (format nil "no logical unit ~D on the boot disk" lun)))
     (multiple-value-bind (sectors size) (t4d-lun-capacity lun)
       (unless (eql size 512) (no (format nil "unit ~D: ~:[no capacity~;~:*~D-byte sectors~]" lun size)))
-      (let* ((s0 (%t4v-read-bytes lun 0 512))
-             (offset (cond ((%t4v-fat-boot-p s0) 0)
+      (let* ((s0 (%t4fs-read-bytes lun 0 512))
+             (offset (cond ((%t4fs-fat-boot-p s0) 0)
                            ((and (= (aref s0 510) #x55) (= (aref s0 511) #xAA)
                                  (member (aref s0 450) '(#x01 #x04 #x06 #x0B #x0C #x0E)))
                             (* 512 (logior (aref s0 454) (ash (aref s0 455) 8)
                                            (ash (aref s0 456) 16) (ash (aref s0 457) 24))))
                            (t (no (format nil "unit ~D holds no FAT volume" lun)))))
              (bytes (- (* sectors 512) offset))
-             (dev (%t4v-fs "MAKE-FAT32-BLOCK-DEVICE" bytes
-                           (lambda (off n) (%t4v-read-bytes lun (+ offset off) n))
-                           (lambda (off b) (%t4v-write-bytes lun (+ offset off) b))
+             (dev (%t4fs-fs "MAKE-FAT32-BLOCK-DEVICE" bytes
+                           (lambda (off n) (%t4fs-read-bytes lun (+ offset off) n))
+                           (lambda (off b) (%t4fs-write-bytes lun (+ offset off) b))
                            (lambda () t)))
-             (vol (handler-case (%t4v-fs "FAT-OPEN" (%t4v-fs "DEVICE-READ" dev 0 512) dev)
+             (vol (handler-case (%t4fs-fs "FAT-OPEN" (%t4fs-fs "DEVICE-READ" dev 0 512) dev)
                     (error (c) (no (format nil "unit ~D: ~A" lun c)))))
-             (boot (%t4v-fs "DEVICE-READ" dev 0 512))
-             (type (%t4v-fs "FAT-TYPE" vol))
+             (boot (%t4fs-fs "DEVICE-READ" dev 0 512))
+             (type (%t4fs-fs "FAT-TYPE" vol))
              (label (string-right-trim " " (map 'string #'code-char
                                                 (subseq boot (if (= type 32) 71 43) (if (= type 32) 82 54))))))
         (setq *t4-data* (list :volume vol :device dev :offset offset :sectors sectors
                               :type type :label label))))))
 
-(defun %t4v-volume ()
-  (getf (or *t4-data* (t4-data-open) (error "no data volume: ~A" *t4-data-why*)) :volume))
+(declaim (ftype function %t4fs-flush-all))
+(defun %t4fs-volume ()
+  "The volume, with anything CL's file functions buffered for it written first."
+  (prog1 (getf (or *t4-data* (t4-data-open) (error "no data volume: ~A" *t4-data-why*)) :volume)
+    (%t4fs-flush-all)))
 
 (defun t4-data-list (&optional (path "/"))
   "The entries of the directory PATH: (NAME DIRP SIZE FIRST-CLUSTER) each, or NIL."
-  (%t4v-fs "FAT32-DIRECTORY" (%t4v-volume) path))
+  (%t4fs-fs "FAT32-DIRECTORY" (%t4fs-volume) path))
 
 (defun t4-data-read (path)
   "The file at PATH as bytes, or NIL."
-  (%t4v-fs "FAT32-READ-FILE" (%t4v-volume) path))
+  (%t4fs-fs "FAT32-READ-FILE" (%t4fs-volume) path))
 
 (defun t4-data-read-string (path)
   "The file at PATH as a string (bytes as Latin-1; UTF-8 text reads as its bytes), or NIL."
@@ -104,12 +107,12 @@
 (defun t4-data-write (path data)
   "Write DATA (bytes, or a string of 8-bit characters) to PATH, creating or replacing it."
   (let ((b (if (stringp data) (map '(vector (unsigned-byte 8)) #'char-code data) data)))
-    (%t4v-fs "FAT32-WRITE-FILE" (%t4v-volume) path b)
-    (%t4v-fs "FAT32-SYNC" (%t4v-volume))
+    (%t4fs-fs "FAT32-WRITE-FILE" (%t4fs-volume) path b)
+    (%t4fs-fs "FAT32-SYNC" (%t4fs-volume))
     (length b)))
 
-(defun t4-data-delete (path) (%t4v-fs "FAT32-DELETE" (%t4v-volume) path))
-(defun t4-data-mkdir (path) (%t4v-fs "FAT32-MKDIR" (%t4v-volume) path))
+(defun t4-data-delete (path) (%t4fs-fs "FAT32-DELETE" (%t4fs-volume) path))
+(defun t4-data-mkdir (path) (%t4fs-fs "FAT32-MKDIR" (%t4fs-volume) path))
 
 (defun t4-settings ()
   "The settings file's plist (*T4-DATA-SETTINGS*), or NIL: no volume, no file, or not a plist."
@@ -130,3 +133,159 @@
                                                           (if (plusp (length l)) l "(no label)"))
               (getf *t4-data* :type) (floor (getf *t4-data* :sectors) 2048) (plusp (getf *t4-data* :offset)))
       (format nil "none (~A)" (or *t4-data-why* "not opened"))))
+
+;;; ---- the data volume as the desk's file system ----------------------------------------------
+;;;
+;;; modus's file layer (cl-fileio.lisp) has one seam for a machine with no operating system under
+;;; it: MODUS-INT::*CAB-CALL*, a function of (OP &rest ARGS) that every file primitive calls when it
+;;; is set -- OPEN, LOAD, PROBE-FILE, DIRECTORY, so UIOP and everything above them.  The cabinet
+;;; filesystem is what usually answers it (modus lib/cabinet-fs.lisp); here the data volume does,
+;;; so on the desk "/" is the volume: (load "/tools.lisp"), (with-open-file (s "/tests/a.txt") ...),
+;;; and warren, the Files window, browsing it with UIOP.  T4-DATA-MOUNT puts it there (the desk does
+;;; at startup when the volume opens), T4-DATA-UNMOUNT takes it away.
+;;;
+;;; The stream layer moves bytes a buffer at a time and has no close op, so this keeps
+;;; lib/cabinet-fs.lisp's two caches: writes go to a per-file buffer, and reads of one file are
+;;; served from one cached copy.  A file's buffer reaches the volume when that file is next asked
+;;; about, when any directory is listed or changed, when T4-DATA-* is called, and from the desk's
+;;; idle hook within about a second -- so nothing written stays only in memory for long.
+
+(defvar *t4fs-wcache* nil "Files being written: alist (PATH . (BYTES . LENGTH)).")
+(defvar *t4fs-rpath* nil "The path whose bytes *T4V-RBYTES* holds.")
+(defvar *t4fs-rbytes* nil)
+(defvar *t4fs-dirty-at* nil "When the oldest unflushed write was made (internal real time), or NIL.")
+
+(defun %t4fs-norm (path)
+  "PATH as the volume names it: absolute, no trailing slash (the root is \"/\")."
+  (let* ((p (if (and (plusp (length path)) (char= (char path 0) #\/)) path (concatenate 'string "/" path)))
+         (n (length p)))
+    (if (and (> n 1) (char= (char p (1- n)) #\/)) (subseq p 0 (1- n)) p)))
+
+(defun %t4fs-entry (path) (%t4fs-fs "FAT32-LOOKUP" (getf *t4-data* :volume) path))
+
+(defun %t4fs-rdrop (&optional path)
+  (when (or (null path) (equal path *t4fs-rpath*)) (setq *t4fs-rpath* nil *t4fs-rbytes* nil)))
+
+(defun %t4fs-mkdirs (path)
+  "Make directory PATH and any missing above it."
+  (loop for i = (position #\/ path :start 1) then (position #\/ path :start (1+ i))
+        for at = (subseq path 0 (or i (length path)))
+        do (unless (or (string= at "") (%t4fs-entry at))
+             (%t4fs-fs "FAT32-MKDIR" (getf *t4-data* :volume) at))
+        while i))
+
+(defun %t4fs-flush (path)
+  "Write PATH's buffered bytes to the volume, if any."
+  (let ((e (assoc path *t4fs-wcache* :test #'equal)))
+    (when e
+      (setq *t4fs-wcache* (remove e *t4fs-wcache*))
+      (%t4fs-rdrop path)
+      (let ((vol (getf *t4-data* :volume)))
+        (%t4fs-fs "FAT32-WRITE-FILE" vol path (subseq (cadr e) 0 (cddr e)))
+        (%t4fs-fs "FAT32-SYNC" vol))))
+  (unless *t4fs-wcache* (setq *t4fs-dirty-at* nil)))
+
+(defun %t4fs-flush-all ()
+  (dolist (p (mapcar #'car *t4fs-wcache*)) (%t4fs-flush p)))
+
+(defun %t4fs-cell (path)
+  "PATH's write buffer, made from its present contents on first use."
+  (or (cdr (assoc path *t4fs-wcache* :test #'equal))
+      (let* ((old (let ((e (%t4fs-entry path)))
+                    (and e (not (second e)) (%t4fs-fs "FAT32-READ-FILE" (getf *t4-data* :volume) path))))
+             (n (length old))
+             (v (make-array (max 256 (* 2 n)) :element-type '(unsigned-byte 8) :initial-element 0))
+             (cell (cons v n)))
+        (when old (replace v old))
+        (push (cons path cell) *t4fs-wcache*)
+        (unless *t4fs-dirty-at* (setq *t4fs-dirty-at* (get-internal-real-time)))
+        cell)))
+
+(defun %t4fs-put (path pos seq start end)
+  "SEQ[START,END) into PATH's buffer at POS."
+  (%t4fs-rdrop path)
+  (let* ((cell (%t4fs-cell path)) (v (car cell)) (top (+ pos (- end start))))
+    (when (> top (length v))
+      (let ((nv (make-array (max 256 (* 2 top)) :element-type '(unsigned-byte 8) :initial-element 0)))
+        (replace nv v) (setf (car cell) nv v nv)))
+    (replace v seq :start1 pos :start2 start :end2 end)
+    (when (> top (cdr cell)) (setf (cdr cell) top))
+    (- end start)))
+
+(defun %t4fs-cab (op &rest args)
+  "MODUS-INT::*CAB-CALL* over the data volume: the protocol cl-fileio's %CAB speaks."
+  (let* ((a (and args (stringp (first args)) (%t4fs-norm (first args))))
+         (vol (getf *t4-data* :volume)))
+    (case op
+      ;; a trailing slash asks for a directory (DIRECTORY's */ glob, on a modus without :DIR-P)
+      (:exists (%t4fs-flush a)
+       (let ((e (%t4fs-entry a)) (p (first args)))
+         (and e (or (second e) (not (and (plusp (length p)) (char= (char p (1- (length p))) #\/)))) t)))
+      (:dir-p (let ((e (%t4fs-entry a))) (and e (second e) t)))
+      (:size (%t4fs-flush a) (let ((e (%t4fs-entry a))) (if (and e (not (second e))) (third e) -1)))
+      (:read (%t4fs-flush a)
+       (if (equal a *t4fs-rpath*)
+           *t4fs-rbytes*
+           (let ((b (or (ignore-errors (%t4fs-fs "FAT32-READ-FILE" vol a))
+                        (make-array 0 :element-type '(unsigned-byte 8)))))
+             (setq *t4fs-rpath* a *t4fs-rbytes* b))))
+      (:create
+       (setq *t4fs-wcache* (remove a *t4fs-wcache* :key #'car :test #'equal))
+       (%t4fs-rdrop a)
+       (ignore-errors
+        (let ((i (position #\/ a :from-end t))) (when (plusp i) (%t4fs-mkdirs (subseq a 0 i))))
+        (%t4fs-fs "FAT32-WRITE-FILE" vol a (make-array 0 :element-type '(unsigned-byte 8)))
+        (%t4fs-fs "FAT32-SYNC" vol))
+       0)
+      (:write-byte (%t4fs-put a (second args) (vector (third args)) 0 1))
+      (:write-bytes (destructuring-bind (pos seq start end) (rest args) (%t4fs-put a pos seq start end)))
+      (:mkdir (%t4fs-flush-all) (ignore-errors (%t4fs-mkdirs a) (%t4fs-fs "FAT32-SYNC" vol)) 0)
+      (:unlink (%t4fs-flush-all) (%t4fs-rdrop)
+       (if (ignore-errors (%t4fs-fs "FAT32-DELETE" vol a) (%t4fs-fs "FAT32-SYNC" vol) t) 0 -1))
+      (:rename (%t4fs-flush-all) (%t4fs-rdrop)
+       (if (ignore-errors (%t4fs-fs "FAT32-RENAME" vol a (%t4fs-norm (second args)))
+                          (%t4fs-fs "FAT32-SYNC" vol) t)
+           0 -1))
+      ;; SIGNALS for anything but a directory: cl-fileio's %DIRECTORY-PATH-P takes a :READDIR that
+      ;; returns, even NIL, for a directory (so a file answering NIL listed as "name/")
+      (:readdir (%t4fs-flush-all)
+       (let ((e (%t4fs-entry a)))
+         (unless (and e (second e)) (error "data volume: ~A is not a directory" a))
+         (mapcar #'first (%t4fs-fs "FAT32-DIRECTORY" vol a))))
+      ;; fs-fat keeps no times: FILE-WRITE-DATE answers NIL, as for a file with no date
+      (:mtime 0)
+      (t (error "data volume: no file operation ~S" op)))))
+
+(defun %t4fs-kernel-var (name)
+  "Kernel global NAME's symbol.  INTERN, not FIND-SYMBOL: a kernel name nothing has typed has no
+   symbol yet (zero-card.lisp's %KERNEL), and FIND-SYMBOL then answers NIL for a variable that is
+   there."
+  (and (find-package "MODUS-INT") (intern name "MODUS-INT")))
+(defun %t4fs-cab-var () (%t4fs-kernel-var "*CAB-CALL*"))
+
+(defun t4-data-mounted-p ()
+  (let ((s (%t4fs-cab-var))) (and s (eq (symbol-value s) #'%t4fs-cab))))
+
+(defun t4-data-mount ()
+  "Make the data volume the desk's file system (OPEN, LOAD, DIRECTORY ... on \"/\").  T, or NIL
+   when there is no volume or this modus has no file seam."
+  (let ((s (%t4fs-cab-var)))
+    (when (and s (or *t4-data* (t4-data-open)))
+      (setq *t4fs-wcache* nil *t4fs-dirty-at* nil) (%t4fs-rdrop)
+      (setf (symbol-value (%t4fs-kernel-var "*CAB-FDS*")) nil
+            (symbol-value s) #'%t4fs-cab)
+      (when (boundp '*t4-idle-hooks*) (pushnew '%t4fs-idle *t4-idle-hooks*))
+      t)))
+
+(defun t4-data-unmount ()
+  "Write what is buffered and take the volume away from CL's file functions."
+  (when (t4-data-mounted-p)
+    (%t4fs-flush-all)
+    (setf (symbol-value (%t4fs-cab-var)) nil (symbol-value (%t4fs-kernel-var "*CAB-FDS*")) nil)
+    t))
+
+(defun %t4fs-idle ()
+  "The desk's idle hook: buffered writes reach the volume a second after they were made."
+  (when (and *t4fs-dirty-at*
+             (> (- (get-internal-real-time) *t4fs-dirty-at*) internal-time-units-per-second))
+    (%t4fs-flush-all)))
