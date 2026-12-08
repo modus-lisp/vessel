@@ -490,3 +490,162 @@
           :ch24 (loop for c from 1 to 14
                       collect (list c (aref *t4i-otp* (+ reg 8 (* 2 (1- c))))
                                     (aref *t4i-otp* (+ reg 9 (* 2 (1- c)))))))))
+
+;;; ---- calibration and the runtime configuration (iwl6205-scan-spec.md §3, §4) -------------------
+
+(defvar *t4i-calib* nil "Calibration results to replay to the runtime image: byte lists, in order.")
+
+(defun %t4i-le (n v) (loop for i below n collect (ldb (byte 8 (* 8 i)) v)))
+(defun %t4i-zeros (n) (make-list n :initial-element 0))
+
+(defun %t4i-calib-cfg (is-enable start send-res flags)
+  "CALIBRATION_CFG_CMD's 92 bytes (§3.2)."
+  (append (%t4i-le 4 is-enable) (%t4i-le 4 start) (%t4i-le 4 send-res) (%t4i-zeros 28)
+          (%t4i-le 4 flags) (%t4i-zeros 48)))
+
+(defun %t4i-wait-note (cmd ms)
+  "Collect packets into *T4I-NOTES* until one with CMD arrives (T), or MS pass (NIL)."
+  (%t4u-wait (lambda ()
+               (setq *t4i-notes* (append *t4i-notes* (%t4i-rx-take)))
+               (find cmd *t4i-notes* :key #'first))
+             ms))
+
+(defun t4i-calibrate ()
+  "The INIT image: XTAL from the OTP, every calibration, results kept in *T4I-CALIB* (with the
+   XTAL and temperature-offset entries first).  The number of results, or NIL."
+  (unless (or *t4i-otp* (t4i-read-otp)) (return-from t4i-calibrate nil))
+  (unless (t4i-up :init) (return-from t4i-calibrate nil))
+  (let* ((info (t4i-otp-info))
+         (xtal (list 15 0 1 1 (logand (first (getf info :xtal)) #xFF)
+                     (logand (second (getf info :xtal)) #xFF) 0 0))
+         (temp (append (list 18 0 1 1)
+                       (%t4i-le 2 (let ((r (getf info :raw-temp))) (if (zerop r) 2700 r)))
+                       (list 0 0)))
+         (results nil))
+    (t4i-cmd #x5A (%t4i-zeros 68))
+    (t4i-cmd #xB0 xtal)
+    (t4i-cmd #x65 (%t4i-calib-cfg #x5F #x5F #x5F 1))
+    (unless (%t4i-wait-note #x67 2000)
+      (%t4i-say "calibration: no CALIBRATION_COMPLETE (~D results)"
+                (count #x66 *t4i-notes* :key #'first))
+      (return-from t4i-calibrate nil))
+    (dolist (p (t4i-notes-take #x66))
+      (let* ((b (coerce (third p) 'list)) (old (find (first b) results :key #'first)))
+        (if old (setf (car (member old results)) b) (setq results (append results (list b))))))
+    (t4i-notes-take)
+    (setq *t4i-calib* (append (list xtal temp) results))
+    (%t4i-say "calibration: ~D results (op codes ~{~D~^ ~})" (length results) (mapcar #'first results))
+    (length results)))
+
+(defun %t4i-rxon (channel)
+  "An unassociated RXON on 2.4 GHz CHANNEL (§4.5): 50 bytes."
+  (append (coerce (getf (t4i-otp-info) :mac) 'list) (%t4i-zeros 2)    ; node
+          (%t4i-zeros 8) (%t4i-zeros 8)                               ; bssid, wlap bssid
+          (list 3 0) (%t4i-le 2 #x2406) (list #x15 #x0F) (%t4i-le 2 0)
+          (%t4i-le 4 #x8005) (%t4i-le 4 #x4) (%t4i-le 2 channel)
+          (list #xFF #xFF #xFF 0) (%t4i-zeros 4)))
+
+(defun %t4i-add-bcast ()
+  "ADD_STA for the broadcast station (15) and its link quality (§4.6, §4.7).  T when added."
+  (let ((r (t4i-cmd #x18 (append (%t4i-zeros 4) (%t4i-zeros 0) (list #xFF #xFF #xFF #xFF #xFF #xFF)
+                                 (%t4i-zeros 2) (list 15 0) (%t4i-zeros 2) (%t4i-zeros 76)))))
+    (t4i-cmd #x4E (append (list 15 0 0 0 0 0 1 3) (%t4i-zeros 4) (%t4i-le 2 4000) (list 3 0)
+                          (%t4i-zeros 4)
+                          (loop repeat 16 append (%t4i-le 4 #x420A))
+                          (%t4i-zeros 4)))
+    (and r (plusp (length r)) (= (aref r 0) 1))))
+
+(defun t4i-start (&optional (channel 1))
+  "Calibrate, then bring the runtime image up to an idle, scannable state on CHANNEL (§4.1's
+   minimal set).  T, or NIL (see *T4I-LOG*)."
+  (unless (or *t4i-calib* (t4i-calibrate)) (return-from t4i-start nil))
+  (unless (t4i-up :runtime) (return-from t4i-start nil))
+  (t4i-cmd #x5A (%t4i-zeros 68))
+  (dolist (c *t4i-calib*) (t4i-cmd #xB0 c))
+  (t4i-cmd #x65 (%t4i-calib-cfg #x5DF 2 0 0))
+  (t4i-cmd #x98 (%t4i-le 4 (getf (t4i-otp-info) :tx-ant)))
+  (unless (t4i-cmd #x10 (%t4i-rxon channel)) (return-from t4i-start nil))
+  (unless (%t4i-add-bcast) (%t4i-say "broadcast station not added") (return-from t4i-start nil))
+  (%t4i-w #x05C 8)
+  (t4i-cmd #xA4 (append (%t4i-le 4 95) (%t4i-le 4 0) (%t4i-le 4 114)))
+  (t4i-cmd #x77 (append (%t4i-le 2 8) (%t4i-zeros 34)))
+  (%t4i-say "runtime ready on channel ~D (~D notes)" channel (length *t4i-notes*))
+  t)
+
+;;; ---- scanning (iwl6205-scan-spec.md §5) ---------------------------------------------------------
+
+(defvar *t4i-bss* nil "The last scan's networks: plists (:bssid :ssid :channel :rssi :rsn :privacy).")
+
+(defun %t4i-probe-req ()
+  "A wildcard probe request (§5.2): 42 bytes."
+  (append (list #x40 0 0 0) (%t4i-zeros 0) (make-list 6 :initial-element #xFF)
+          (coerce (getf (t4i-otp-info) :mac) 'list) (make-list 6 :initial-element #xFF)
+          (list 0 0) (list 0 0)
+          (list 1 8 #x82 #x84 #x8B #x96 #x0C #x12 #x18 #x24) (list 50 4 #x30 #x48 #x60 #x6C)))
+
+(defun %t4i-scan-cmd ()
+  "REPLY_SCAN_CMD's payload for channels 1..13 as the OTP allows them (§5.1, §5.3)."
+  (let* ((probe (%t4i-probe-req))
+         (chans (loop for (c flags) in (getf (t4i-otp-info) :ch24)
+                      when (logbitp 0 flags)
+                        collect (append (%t4i-le 4 (if (logtest flags #xA) 1 0)) (%t4i-le 2 c)
+                                        (list #x28 110) (%t4i-le 2 33) (%t4i-le 2 120))))
+         (len (+ 764 (length probe) (* 12 (length chans))))
+         (tx (append (%t4i-le 2 (length probe)) (%t4i-le 2 0) (%t4i-le 4 #x2000) (%t4i-le 4 0)
+                     (%t4i-le 4 #x420A) (list 15) (%t4i-zeros 23) (%t4i-le 4 #xFFFFFFFF)
+                     (%t4i-zeros 12))))
+    (append (%t4i-le 2 len) (list 0 (length chans)) (%t4i-le 2 10) (%t4i-le 2 1) (%t4i-le 2 1)
+            (%t4i-le 2 #x01B7) (%t4i-le 4 0) (%t4i-le 4 0) (%t4i-le 4 5) (%t4i-le 4 #x44)
+            tx (%t4i-zeros (* 20 34))
+            probe (apply #'append chans))))
+
+(defun %t4i-v16 (v o) (logior (aref v o) (ash (aref v (1+ o)) 8)))
+(defun %t4i-v32 (v o) (logior (%t4i-v16 v o) (ash (%t4i-v16 v (+ o 2)) 16)))
+
+(defun %t4i-parse-beacon (f rssi)
+  "A beacon or probe response F (the 802.11 frame, a byte vector) as a plist, or NIL."
+  (when (and (>= (length f) 36) (member (aref f 0) '(#x80 #x50)))
+    (let ((ssid "") (chan nil) (rsn nil) (wpa nil) (o 36))
+      (loop while (<= (+ o 2) (length f))
+            do (let ((id (aref f o)) (n (aref f (1+ o))))
+                 (when (> (+ o 2 n) (length f)) (return))
+                 (case id
+                   (0 (setq ssid (map 'string #'code-char (subseq f (+ o 2) (+ o 2 n)))))
+                   (3 (setq chan (aref f (+ o 2))))
+                   (48 (setq rsn (subseq f (+ o 2) (+ o 2 n))))
+                   (221 (when (and (>= n 4) (equalp (subseq f (+ o 2) (+ o 6)) #(0 #x50 #xF2 1)))
+                          (setq wpa t))))
+                 (incf o (+ 2 n))))
+      (list :bssid (subseq f 16 22) :ssid ssid :channel chan :rssi rssi
+            :privacy (logbitp 4 (%t4i-v16 f 34)) :rsn rsn :wpa wpa))))
+
+(defun t4i-scan (&key (ms 6000))
+  "Scan 2.4 GHz.  The networks seen (also in *T4I-BSS*), strongest first, or NIL."
+  (t4i-notes-take)
+  (let ((r (t4i-cmd #x80 (%t4i-scan-cmd))))
+    (unless (and r (>= (length r) 4) (= (%t4i-v32 r 0) 1))
+      (%t4i-say "scan refused (~A)" r)
+      (return-from t4i-scan nil)))
+  (unless (%t4i-wait-note #x84 ms) (%t4i-say "scan: no SCAN_COMPLETE"))
+  (let ((rssi nil) (seen nil))
+    (dolist (p (t4i-notes-take))
+      (let ((v (third p)))
+        (case (first p)
+          (#xC0 (when (>= (length v) 36)
+                  (let ((agc (ash (logand (%t4i-v32 v 24) #xFE00) -9)) (w (%t4i-v32 v 28)))
+                    (setq rssi (- (max (logand w #xFF) (logand (ash w -16) #xFF)
+                                       (logand (%t4i-v32 v 32) #xFF))
+                                  agc 44)))))
+          (#xC1 (let ((n (%t4i-v16 v 0)))
+                  (when (and (>= (length v) (+ 8 n)) (= (logand (%t4i-v32 v (+ 4 n)) 3) 3))
+                    (let ((b (%t4i-parse-beacon (subseq v 4 (+ 4 n)) rssi)))
+                      (when b
+                        (let ((old (find (getf b :bssid) seen :key (lambda (x) (getf x :bssid))
+                                                               :test #'equalp)))
+                          (if old
+                              (when (and rssi (> rssi (or (getf old :rssi) -999)))
+                                (setf (getf old :rssi) rssi))
+                              (push b seen)))))))))))
+    (setq *t4i-bss* (sort seen #'> :key (lambda (b) (or (getf b :rssi) -999))))
+    (%t4i-say "scan: ~D networks" (length *t4i-bss*))
+    *t4i-bss*))
