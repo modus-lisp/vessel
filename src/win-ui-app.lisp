@@ -437,7 +437,7 @@
 ;;;
 ;;; A file's size and time (GetFileAttributesExW; the time in seconds since 1970), its time set (SetFileTime); a
 ;;; picture decoded and scaled by WIC -- what ImageIO is on Apple's -- as pixels or a JPEG; a name resolved
-;;; (getaddrinfo); sharing a file shows it in Explorer, selected.  WIC's IWICImagingFactory: 3
+;;; (getaddrinfo); sharing a file (below, after printing).  WIC's IWICImagingFactory: 3
 ;;; CreateDecoderFromFilename, 8 CreateEncoder, 10 CreateFormatConverter, 11 CreateBitmapScaler, 14 CreateStream;
 ;;; IWICBitmapDecoder 13 GetFrame; IWICBitmapSource 3 GetSize, 7 CopyPixels; the scaler's and the converter's 8
 ;;; Initialize.
@@ -556,15 +556,191 @@
   (let ((h (new-handle (make-ctl :kind :resolve))))
     (ui-event (list :resolved h (ap-resolve (utf8-text a n))))
     h))
-(defswift "app_share_file" (a n)
-  ;; no share sheet for a desktop window's file here: Explorer, the file selected, to send on from there
-  (c (modus-int::w32-proc "shell32.dll" "ShellExecuteW") 0 (wide1 "open") (wide2 "explorer.exe")
-     (wide-at (+ *cb* #x4800) (format nil "/select,\"~A\"" (substitute #\\ #\/ (utf8-text a n)))) 0 1)
-  1)
+(defswift "app_share_file" (a n) (share-file (utf8-text a n)))
 (defswift "app_quit" () (sb-ext:exit :code 0))
 (defswift "app_orientation" (which) (declare (ignore which)) 0)         ; a window turns with its screen
-(defswift "print_window" (a n) (declare (ignore a n)) 0)                ; printing: not yet
+(defswift "print_window" (a n) (if (print-window-picture (utf8-text a n)) 1 0))
 ;; a watch's heart rate: no sensor here; the state says so (0, unavailable)
 (defswift "heart_rate" () 0)
 (defswift "heart_start" () 0)
 (defswift "heart_state" () 0)
+
+;;; ---- printing the window ---------------------------------------------------------------------------------------------
+;;;
+;;; PRINT_WINDOW: the window's picture, as it looks (CALL-WITH-WINDOW-PIXELS), through Windows' Print dialog, fitted to
+;;; the page and centred -- landscape when the window is wider than tall, as the Mac's print panel is set.  The
+;;; dialog starts from the default printer with that orientation (a first PrintDlg, no dialog, for its settings).
+;;; VESSEL_PRINT_TO=FILE (or *PRINT-TO*) prints to the default printer into FILE with no dialog (Microsoft Print to
+;;; PDF writes a PDF there): for a test.
+
+(defvar *print-to* nil "A file the window is printed into, by the default printer and with no dialog; NIL: ask.")
+
+(defun %w32 (fn &rest args) (values (apply #'modus-int::w32-call* :u64 fn args)))
+(defun %w32-int (fn &rest args) (values (apply #'modus-int::w32-call* :s32 fn args)))
+
+(defun print-window-picture (title)
+  "The window's picture printed, titled TITLE (\"\": Window).  T if it was sent to a printer."
+  (let ((to (or *print-to* (modus-int::%cli-getenv "VESSEL_PRINT_TO"))) (pd (modus-int::w32-alloc 120)) (dc 0) (ok nil))
+    (when (and to (zerop (length to))) (setq to nil))
+    (unwind-protect
+         (multiple-value-bind (w h) (hwnd-size *hwnd*)
+           (when (and (plusp w) (plusp h))
+             ;; the default printer's settings, landscape for a wide window
+             (poke32 pd 120) (poke64 (+ pd 8) *hwnd*) (poke32 (+ pd 40) #x400)          ; PD_RETURNDEFAULT
+             (when (/= 0 (%w32-int "comdlg32.dll!PrintDlgW" pd))
+               (let ((mode (peek64 (+ pd 16))))
+                 (unless (zerop mode)
+                   (let ((dm (%w32 "kernel32.dll!GlobalLock" mode)))
+                     (poke32 (+ dm 72) (logior (peek32 (+ dm 72)) 1))                  ; DM_ORIENTATION
+                     (poke16 (+ dm 76) (if (> w h) 2 1))                               ; landscape, portrait
+                     (%w32 "kernel32.dll!GlobalUnlock" mode))))
+               (setq dc (if to
+                            (print-dc-of pd)
+                            (progn (poke32 (+ pd 40) (logior #x100 #x8 #x4))          ; RETURNDC NOPAGENUMS NOSELECTION
+                                   (poke16 (+ pd 52) 1)                                ; one copy
+                                   (if (/= 0 (%w32-int "comdlg32.dll!PrintDlgW" pd)) (peek64 (+ pd 32)) 0))))
+               (unless (zerop dc)
+                 (setq ok (print-picture dc (if (plusp (length title)) title "Window") to))))))
+      (unless (zerop dc) (%w32 "gdi32.dll!DeleteDC" dc))
+      (dolist (off '(16 24)) (let ((g (peek64 (+ pd off)))) (unless (zerop g) (%w32 "kernel32.dll!GlobalFree" g))))
+      (modus-int::w32-free pd 120))
+    ok))
+
+(defun print-dc-of (pd)
+  "A DC for the printer PD's DEVNAMES and DEVMODE name, made without a dialog."
+  (let ((names (peek64 (+ pd 24))) (mode (peek64 (+ pd 16))))
+    (if (zerop names)
+        0
+        (let* ((dn (%w32 "kernel32.dll!GlobalLock" names))
+               (dm (if (zerop mode) 0 (%w32 "kernel32.dll!GlobalLock" mode)))
+               (dc (%w32 "gdi32.dll!CreateDCW" (+ dn (* 2 (peek16 dn))) (+ dn (* 2 (peek16 (+ dn 2)))) 0 dm)))
+          (%w32 "kernel32.dll!GlobalUnlock" names)
+          (unless (zerop mode) (%w32 "kernel32.dll!GlobalUnlock" mode))
+          dc))))
+
+(defun print-picture (dc title to)
+  "The window's picture on one page of DC, fitted and centred; the document TITLE, into the file TO if given."
+  (call-with-window-pixels
+   *hwnd*
+   (lambda (bits w h)
+     (let ((di (modus-int::w32-alloc 40)) (bmi (modus-int::w32-alloc 64))
+           (name (modus-int::w32-alloc (* 2 (1+ (length title)))))
+           (out (and to (modus-int::w32-alloc (* 2 (1+ (length to)))))))
+       (unwind-protect
+            (progn
+              (wide-at name title) (when out (wide-at out (substitute #\\ #\/ to)))
+              (poke32 di 40) (poke64 (+ di 8) name) (poke64 (+ di 16) (or out 0))
+              (poke32 bmi 40) (poke32 (+ bmi 4) w) (poke32 (+ bmi 8) (- h)) (poke16 (+ bmi 12) 1) (poke16 (+ bmi 14) 32)
+              (let* ((pw (%w32-int "gdi32.dll!GetDeviceCaps" dc 8)) (ph (%w32-int "gdi32.dll!GetDeviceCaps" dc 10))
+                     (scale (min (/ pw w) (/ ph h))) (dw (floor (* w scale))) (dh (floor (* h scale))))
+                (and (plusp (%w32-int "gdi32.dll!StartDocW" dc di))
+                     (plusp (%w32-int "gdi32.dll!StartPage" dc))
+                     (progn (%w32 "gdi32.dll!SetStretchBltMode" dc 4)                    ; HALFTONE
+                            (%w32 "gdi32.dll!StretchDIBits" dc (floor (- pw dw) 2) (floor (- ph dh) 2) dw dh
+                                  0 0 w h bits bmi 0 #xCC0020)
+                            t)
+                     (plusp (%w32-int "gdi32.dll!EndPage" dc))
+                     (plusp (%w32-int "gdi32.dll!EndDoc" dc)))))
+         (modus-int::w32-free di 40) (modus-int::w32-free bmi 64)
+         (modus-int::w32-free name (* 2 (1+ (length title))))
+         (when out (modus-int::w32-free out (* 2 (1+ (length to))))))))))
+
+;;; ---- sharing a file ----------------------------------------------------------------------------------------------------
+;;;
+;;; APP_SHARE_FILE: Windows' share sheet (DataTransferManager, for this window through IDataTransferManagerInterop) with
+;;; the file in it, then (:share h 1) once an app is chosen to take it.  The sheet wants the file as a list of storage
+;;; items, which WinRT makes only by listing a folder: so the file gets a folder of its own (a hard link to it, or a
+;;; copy) and the folder's items are what is shared.  Where Windows has no share sheet (Server: the call succeeds and
+;;; nothing asks for the data), Explorer is opened with the file selected, after 1.5 s, and (:share h 0).
+
+(defparameter +dtm+ "Windows.ApplicationModel.DataTransfer.DataTransferManager")
+(defparameter +dtm-interop-iid+ "3A3DCD6C-3EAB-43DC-BCDE-45671CE800C8")
+(defvar *dtm* nil "this window's DataTransferManager (its handlers on), once there is one")
+(defvar *dtm-interop* nil "IDataTransferManagerInterop, once asked for")
+(defvar *share* nil "the share being asked for: (handle items name asked-p)")
+
+(defun share-explorer (path)
+  "Explorer, PATH selected in its folder: to send on from there."
+  (c (modus-int::w32-proc "shell32.dll" "ShellExecuteW") 0 (wide1 "open") (wide2 "explorer.exe")
+     (wide-at (+ *cb* #x4800) (format nil "/select,\"~A\"" (substitute #\\ #\/ path))) 0 1))
+
+(defun share-dtm ()
+  "The window's DataTransferManager, its DataRequested and TargetApplicationChosen handled (once); 0 if none."
+  (or *dtm*
+      (let ((interop (setf *dtm-interop* (or *dtm-interop* (ignore-errors (modus-int::%wrt-factory +dtm+ +dtm-interop-iid+))))))
+        (if (null interop)
+            0
+            (multiple-value-bind (hr err dtm)
+                (modus-int::w32-com-call interop 3 *hwnd* (list :guid (modus-int::wrt-iid "Windows.ApplicationModel.DataTransfer.IDataTransferManager"))
+                                         '(:out :ptr))
+              (declare (ignore err))
+              (if (or (not (modus-int::w32-succeeded-p hr)) (zerop dtm))
+                  0
+                  (progn
+                    (modus-int::wrt-declare dtm "Windows.ApplicationModel.DataTransfer.IDataTransferManager")
+                    (modus-int::wrt-on dtm "DataRequested" (list :fn 0 (lambda (args d) (declare (ignore d)) (share-requested args)) nil))
+                    (modus-int::wrt-on dtm "TargetApplicationChosen"
+                                       (list :fn 0 (lambda (args d) (declare (ignore args d))
+                                                     (when *share* (ui-event (list :share (first *share*) 1)) (setf *share* nil)))
+                                             nil))
+                    (setf *dtm* dtm))))))))
+
+(defun share-requested (args)
+  "The sheet asks for the data: the file's name as the title, the file as the one storage item."
+  (when *share*
+    (destructuring-bind (h items name asked) *share*
+      (declare (ignore h asked))
+      (setf (fourth *share*) t)
+      (let* ((req (modus-int::wrt-get args "Request")) (data (modus-int::wrt-get req "Data"))
+             (props (modus-int::wrt-get data "Properties")))
+        (modus-int::wrt-set props "Title" name)
+        (modus-int::wrt-send data "SetStorageItems" items)
+        (mapc #'modus-int::wrt-unref (list props data req))))))
+
+(defun share-folder (path h)
+  "A new folder holding PATH (a hard link, else a copy): its path, or NIL."
+  (let* ((name (let ((k (position-if (lambda (c) (member c '(#\/ #\\))) path :from-end t))) (if k (subseq path (1+ k)) path)))
+         (temp (or (modus-int::%cli-getenv "TEMP") "C:/Windows/Temp"))
+         (dir (format nil "~a\\vessel-share-~d" (substitute #\\ #\/ temp) h))
+         (to (format nil "~a\\~a" dir name)) (from (substitute #\\ #\/ path)))
+    (modus-int::w32-call* :s32 "kernel32.dll!CreateDirectoryW" dir 0)
+    (modus-int::w32-call* :s32 "kernel32.dll!DeleteFileW" to)                  ; an earlier share's, with this handle
+    (when (or (/= 0 (modus-int::w32-call* :s32 "kernel32.dll!CreateHardLinkW" to from 0))
+              (/= 0 (modus-int::w32-call* :s32 "kernel32.dll!CopyFileW" from to 0)))
+      (values dir name))))
+
+(defun share-items (path h fn)
+  "FN with the storage items of a folder holding only PATH (an IVectorView of one) and its name; NIL if it fails."
+  (multiple-value-bind (dir name) (share-folder path h)
+    (if (null dir)
+        (funcall fn nil name)
+        (let ((op (ignore-errors (modus-int::wrt-static "Windows.Storage.StorageFolder" "GetFolderFromPathAsync" dir))))
+          (if (null op)
+              (funcall fn nil name)
+              (when-done op (lambda (ok folder)
+                              (if (or (not ok) (zerop folder))
+                                  (funcall fn nil name)
+                                  (let ((op2 (modus-int::wrt-send folder "GetItemsAsync")))
+                                    (modus-int::wrt-unref folder)
+                                    (when-done op2 (lambda (ok items)
+                                                    (funcall fn (and ok (/= items 0)
+                                                                     (modus-int::wrt-declare
+                                                                      items "Windows.Foundation.Collections.IVectorView`1<Windows.Storage.IStorageItem>"))
+                                                             name))))))))))))
+
+(defun share-file (path)
+  (let ((h (new-handle (make-ctl :kind :share))))
+    (share-items path h
+                 (lambda (items name)
+                   (let ((dtm (if items (share-dtm) 0)))
+                     (if (zerop dtm)
+                         (progn (share-explorer path) (ui-event (list :share h 0)))
+                         (progn
+                           (setf *share* (list h items name nil))
+                           (modus-int::w32-com-call *dtm-interop* 4 *hwnd*)          ; ShowShareUIForWindow
+                           (after 1.5 (lambda ()
+                                        (when (and *share* (eql (first *share*) h) (not (fourth *share*)))
+                                          (setf *share* nil)
+                                          (share-explorer path)
+                                          (ui-event (list :share h 0))))))))))
+    h))
