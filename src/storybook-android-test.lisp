@@ -467,7 +467,20 @@ void twice() { uint i = gl_GlobalInvocationID.x; d[i] = d[i] * 2.0 + k; }
            (asking (not (vessel-android::permitted-p vessel-android::+camera+))))
       (when asking (format t "~&== permission up~%") (finish-output))
       (check "camera: allowed and open" (eql (wait-for :camera cam 60) 1))
-      (kiln-camera:camera-preview cam 10 300 160 120)
+      (let* ((preview (kiln-camera:camera-preview cam 10 300 160 120))
+             (tv (vessel-android::ctl-view (gethash preview vessel-android::*ctls*)))
+             (colours nil))
+        ;; the preview's own pixels: the emulator's scene, not one colour
+        (wait-while 5 (lambda ()
+                        (let ((bm (jcall tv "getBitmap" "()Landroid/graphics/Bitmap;")))
+                          (when bm
+                            (let ((w (jcall bm "getWidth" "()I")) (h (jcall bm "getHeight" "()I")))
+                              (setf colours (remove-duplicates
+                                             (loop for i from 1 below 8
+                                                   collect (jcall bm "getPixel" "(II)I" (floor (* i w) 8) (floor h 2))))))
+                            (jfree bm)))
+                        (< (length colours) 3)))
+        (check "camera: the preview shows the scene" (>= (length colours) 3) colours))
       (let ((w nil) (h nil) (bytes nil) (frames 0))
         (wait-while 10 (lambda ()
                          (multiple-value-bind (b fw fh) (kiln-camera:camera-frame cam)

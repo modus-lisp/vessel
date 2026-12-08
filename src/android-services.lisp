@@ -482,6 +482,45 @@
 (defswift "pad_light" (i rgb) (declare (ignore i rgb)) 0)
 (defswift "pad_rumble" (i strength ms) (pad-rumble i strength ms))
 
+;;; ---- a TextureView's surface ------------------------------------------------------------------------------------------
+;;; The camera's preview and the GPU's views draw into a TextureView's Surface, which comes once the view is first
+;;; drawn: onSurfaceTextureAvailable says so, and each frame also asks the views still waiting (isAvailable), as that
+;;; call has been seen not to reach Lisp once in a while.
+
+(defvar *surface-waiters* '() "(TEXTURE-VIEW . FN): views whose surface has not come; FN gets it, a Surface.")
+
+(defun surface-arrived (tv st)
+  "TV's SurfaceTexture ST has come: its waiter, if it is still waiting, gets a Surface of it."
+  (let ((w (assoc tv *surface-waiters*)))
+    (when w
+      (setf *surface-waiters* (remove w *surface-waiters*))
+      (funcall (cdr w) (jnew "android.view.Surface" "(Landroid/graphics/SurfaceTexture;)V" st)))))
+
+(defun surface-watch ()
+  (dolist (w *surface-waiters*)
+    (let ((tv (car w)))
+      (when (jcall tv "isAvailable" "()Z")
+        (let ((st (jcall tv "getSurfaceTexture" "()Landroid/graphics/SurfaceTexture;")))
+          (surface-arrived tv st)
+          (jfree st)))))
+  (unless *surface-waiters*
+    (setf cl-user::*kiln-frame-hooks* (remove 'surface-watch cl-user::*kiln-frame-hooks*))))
+
+(defun texture-surface (tv handle on-surface on-gone)
+  "Call ON-SURFACE with TV's Surface once it has one, and ON-GONE when it goes (the view leaving the screen).
+   HANDLE is TV's: removed, it waits no more."
+  (push (cons tv on-surface) *surface-waiters*)
+  (push (lambda () (setf *surface-waiters* (remove tv *surface-waiters* :key #'car))) (gethash handle *on-remove*))
+  (pushnew 'surface-watch cl-user::*kiln-frame-hooks*)
+  (jcall tv "setSurfaceTextureListener" "(Landroid/view/TextureView$SurfaceTextureListener;)V"
+         (listener "android.view.TextureView$SurfaceTextureListener"
+                   (lambda (method args)
+                     (cond ((string= method "onSurfaceTextureAvailable") (surface-arrived tv (first args)))
+                           ((string= method "onSurfaceTextureDestroyed")
+                            (setf *surface-waiters* (remove tv *surface-waiters* :key #'car))
+                            (funcall on-gone))))
+                   t)))
+
 ;;; ---- the camera (camera.lisp's cam_* calls) ----------------------------------------------------------------------------
 ;;; The launcher's NDK camera (1016): one camera open at a time, a capture session whose frames it keeps as BGRA (the
 ;;; latest), a preview into a TextureView's Surface, a still as a JPEG written by the launcher, and a recording by a
@@ -543,20 +582,19 @@
   "A TextureView whose Surface, once there is one, the camera previews into."
   (let* ((tv (jnew "android.view.TextureView" "(Landroid/content/Context;)V" +activity+))
          (handle (add-view :label tv x y w hh)))
-    (jcall tv "setSurfaceTextureListener" "(Landroid/view/TextureView$SurfaceTextureListener;)V"
-           (listener "android.view.TextureView$SurfaceTextureListener"
-                     (lambda (method args)
+    (texture-surface tv handle
+                     (lambda (s)
                        (let ((ctl (cam-data h)))
-                         (cond ((string= method "onSurfaceTextureAvailable")
-                                (let ((s (jnew "android.view.Surface" "(Landroid/graphics/SurfaceTexture;)V" (first args))))
-                                  (when ctl (setf (getf (ctl-data ctl) :surface) s))
-                                  (when (cam-live-p h) (cam-surface s))))
-                               ((string= method "onSurfaceTextureDestroyed")
-                                (when ctl
-                                  (when (cam-live-p h) (cam-surface nil))
-                                  (jfree (getf (ctl-data ctl) :surface))
-                                  (setf (getf (ctl-data ctl) :surface) nil))))))
-                     t))
+                         (if (null ctl)
+                             (jfree s)
+                             (progn (setf (getf (ctl-data ctl) :surface) s)
+                                    (when (cam-live-p h) (cam-surface s))))))
+                     (lambda ()
+                       (let ((ctl (cam-data h)))
+                         (when ctl
+                           (when (cam-live-p h) (cam-surface nil))
+                           (jfree (getf (ctl-data ctl) :surface))
+                           (setf (getf (ctl-data ctl) :surface) nil)))))
     handle))
 
 (defun cam-frame-size (h)
@@ -714,20 +752,16 @@
         (jcall tv "setLayoutParams" "(Landroid/view/ViewGroup$LayoutParams;)V" lp)
         (jfree lp)))
     (flet ((let-go ()
-             (gpu-send 1 (list handle 0))
-             (jfree (getf (ctl-data ctl) :surface))
-             (setf (getf (ctl-data ctl) :surface) nil)))
-      (jcall tv "setSurfaceTextureListener" "(Landroid/view/TextureView$SurfaceTextureListener;)V"
-             (listener "android.view.TextureView$SurfaceTextureListener"
-                       (lambda (method args)
-                         (cond ((string= method "onSurfaceTextureAvailable")
-                                (let ((s (jnew "android.view.Surface" "(Landroid/graphics/SurfaceTexture;)V" (first args))))
-                                  (setf (getf (ctl-data ctl) :surface) s)
-                                  (gpu-send 1 (list handle (jref-id s)))))
-                               ((and (string= method "onSurfaceTextureDestroyed") (getf (ctl-data ctl) :surface))
-                                (let-go))))
-                       t))
-      (push (lambda () (when (getf (ctl-data ctl) :surface) (let-go))) (gethash handle *on-remove*)))
+             (when (getf (ctl-data ctl) :surface)
+               (gpu-send 1 (list handle 0))
+               (jfree (getf (ctl-data ctl) :surface))
+               (setf (getf (ctl-data ctl) :surface) nil))))
+      (texture-surface tv handle
+                       (lambda (s)
+                         (setf (getf (ctl-data ctl) :surface) s)
+                         (gpu-send 1 (list handle (jref-id s))))
+                       #'let-go)
+      (push #'let-go (gethash handle *on-remove*)))
     handle))
 
 (defun gpu-made (kind args data n &optional tail (sub 6))
@@ -777,7 +811,11 @@
 (defswift "gpu_buffer_read" (b off a n) (gpu-read-into b off a n))
 (defswift "gpu_buffer_free" (b) (gpu-send 9 (list b)) (remhash b *ctls*) 0)
 (defswift "gpu_texture_new" (a w h) (gpu-made :texture (list w h) (token-array a) (* 4 w h) nil 10))
-(defswift "gpu_pass_begin" (view clear) (if (zerop (gpu-send 11 (list view clear))) view 0))
+;; a view not yet on the screen (its TextureView's surface comes a frame or so after it) has a pass that draws nowhere:
+;; a pass that fails means the view is gone, and a frame hook takes that as its cue to stop
+(defswift "gpu_pass_begin" (view clear)
+  (let ((ok (zerop (gpu-send 11 (list view clear)))))
+    (if (or ok (gethash view *ctls*)) view 0)))
 (defswift "gpu_pass_end" (pass) (gpu-send 12 (list pass)) 0)
 (defswift "gpu_set_pipeline" (pass p) (declare (ignore pass)) (gpu-send 13 (list p)) 0)
 (defswift "gpu_set_buffer" (pass b index stage) (declare (ignore pass stage)) (gpu-send 14 (list b index)) 0)

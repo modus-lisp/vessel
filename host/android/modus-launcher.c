@@ -1480,6 +1480,7 @@ static int camera_request(uint32_t op, uint32_t b, uint32_t c) {
         if (*slot) ANativeWindow_release(*slot);
         *slot = w;
         reply = (uint64_t)(int64_t)(cam_dev ? cam_rebuild() : -1);
+        LOGI("camera: %s %s: %d", op == 4 ? "preview" : "recorder", w ? "on" : "off", (int)(int64_t)reply);
         break;
     }
     case 6: reply = (uint64_t)(int64_t)cam_photo_state; break;
