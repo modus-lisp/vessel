@@ -63,7 +63,7 @@ mkdir -p "$W/apk/lib/$ABI"
   -Wl,-soname,libmodusapp.so -Wl,-z,max-page-size=16384
 cp "$IMAGE" "$W/apk/lib/$ABI/libmodus.so"
 # The app's own Java classes, framework subclasses whose methods are the launcher's C (app-dex.py)
-python3 "$HERE/app-dex.py" "$W/apk/classes.dex"
+python3 -B "$HERE/app-dex.py" "$W/apk/classes.dex"
 
 # Assets: the caller's files, the list of them, and a build id (the stamp the
 # launcher compares before extracting them again).
