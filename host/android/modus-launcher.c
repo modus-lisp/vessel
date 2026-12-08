@@ -29,6 +29,9 @@
 // vector, so a pixel is word >> 1 (0xRRGGBB) and a sample is (int64)word >> 1 -- or, 4 bytes a pixel sent, a
 // packed (unsigned-byte 32) vector's raw word.
 //   1012 AUDIO-QUEUED            reply: samples queued and not yet played
+//   1030 JNI nbytes              Java by name, on the main thread: the request follows,
+//                                a u64 length and the reply come back (the JNI bridge, below);
+//                                1004's type 5 says a listener was called (its request q)
 // A socket rather than a shared-memory ring: every record is a syscall, which
 // orders memory on a weakly-ordered CPU without a barrier primitive in Lisp.
 // Filling is native, so the (interpreted) Lisp only decides WHAT to draw.
@@ -166,6 +169,649 @@ static int read_full(int fd, void *p, size_t n) {
     return 0;
 }
 
+// ---- the JNI bridge (1030), on the MAIN thread -----------------------------------
+// Java by name, as the Mac's bridge is AppKit by name: modus asks for a class, a
+// method and its JNI signature, with arguments, and this runs the call on the main
+// thread (whose looper the job pipe is on) -- where Android's views must be made and
+// driven.  A request is one record <1030 nbytes 0 0> and nbytes of request; the reply
+// is a u64 length and that many bytes.  Both are built of VALUES, a tag byte each:
+//   N        null (or 0)              Z u8      a boolean
+//   I i64    any integer type         D f64     float or double
+//   S u32 n  n bytes of UTF-8: a String (a CharSequence in, a String out)
+//   H u32    an object: a handle, an index into this file's table of global
+//            references (0 is null; 1 is the activity).  modus frees its own (F).
+//   A u32 n  n values: a Java array of the parameter's element type
+//   M u8 action f64 x f64 y f64 rawx f64 rawy   a MotionEvent (callbacks only)
+//   K u32 action u32 keycode u32 meta u32 char  a KeyEvent (callbacks only)
+// and the requests, each a tag byte and values:
+//   c TARGET S-name S-sig ARGS...   call: TARGET an H (an instance method) or
+//                                   an S class name (a static one), "a.b.C" or "a/b/C"
+//   n S-class S-sig ARGS...         a new object: SIG the constructor's, "(...)V"
+//   g TARGET S-name S-sig           a field's value     s TARGET S-name S-sig VALUE
+//   F H...                          free the handles
+//   p S-interfaces I-id I-ret       a java.lang.reflect.Proxy implementing the
+//                                   interfaces (comma-separated) whose every call is
+//                                   queued for modus as callback ID (see q); a call
+//                                   returning boolean returns RET != 0, others 0/null.
+//                                   ID -1: a touch listener that sends the touches
+//                                   to the desk (as 1004's); -2: a key listener, the same
+//   q                               the oldest queued callback: I id, S method, I n
+//                                   and n values (the arguments), or nothing
+// A reply is the result's value, or X and an S: the Java exception's toString.  A
+// queued callback also queues a 1004 event, type 5, so modus knows to ask (q).
+#include "modus-handler-dex.h"   // generated (handler-dex.py): org.modus_lisp.Handler
+
+static int job_pipe[2] = {-1, -1};
+static pthread_mutex_t job_lk = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t job_cv = PTHREAD_COND_INITIALIZER;
+static const unsigned char *job_req;
+static size_t job_req_n;
+static int job_done;
+
+struct buf { unsigned char *p; size_t n, cap; };
+static struct buf job_rep;
+
+static void put(struct buf *b, const void *p, size_t n) {
+    if (b->n + n > b->cap) {
+        size_t c = b->cap ? b->cap : 256;
+        while (c < b->n + n) c *= 2;
+        b->p = realloc(b->p, c); b->cap = c;
+    }
+    memcpy(b->p + b->n, p, n); b->n += n;
+}
+static void put_u8(struct buf *b, int v) { unsigned char c = v; put(b, &c, 1); }
+static void put_u32(struct buf *b, uint32_t v) { put(b, &v, 4); }
+static void put_i64(struct buf *b, int64_t v) { put_u8(b, 'I'); put(b, &v, 8); }
+static void put_f64(struct buf *b, double v) { put_u8(b, 'D'); put(b, &v, 8); }
+static void put_raw_f64(struct buf *b, double v) { put(b, &v, 8); }
+
+struct rd { const unsigned char *p, *end; int bad; };
+static int rd_u8(struct rd *r) { if (r->p >= r->end) { r->bad = 1; return 0; } return *r->p++; }
+static uint32_t rd_u32(struct rd *r) {
+    uint32_t v = 0;
+    if (r->end - r->p < 4) { r->bad = 1; r->p = r->end; return 0; }
+    memcpy(&v, r->p, 4); r->p += 4; return v;
+}
+static uint64_t rd_u64(struct rd *r) {
+    uint64_t v = 0;
+    if (r->end - r->p < 8) { r->bad = 1; r->p = r->end; return 0; }
+    memcpy(&v, r->p, 8); r->p += 8; return v;
+}
+
+// the handle table: global references; 0 is null, 1 the activity
+static jobject *handles;
+static uint32_t n_handles, cap_handles, free_hint = 2;
+
+static uint32_t new_handle(JNIEnv *env, jobject o) {
+    if (!o) return 0;
+    uint32_t i;
+    for (i = free_hint; i < n_handles && handles[i]; i++) ;
+    if (i == n_handles) {
+        if (n_handles == cap_handles) {
+            cap_handles = cap_handles ? cap_handles * 2 : 256;
+            handles = realloc(handles, cap_handles * sizeof *handles);
+        }
+        n_handles++;
+    }
+    handles[i] = (*env)->NewGlobalRef(env, o);
+    free_hint = i + 1;
+    return i;
+}
+static jobject handle_obj(uint32_t h) { return h < n_handles ? handles[h] : NULL; }
+static void free_handle(JNIEnv *env, uint32_t h) {
+    if (h < 2 || h >= n_handles || !handles[h]) return;
+    (*env)->DeleteGlobalRef(env, handles[h]); handles[h] = NULL;
+    if (h < free_hint) free_hint = h;
+}
+
+// UTF-8 <-> Java's UTF-16 (not JNI's "modified UTF-8", which mangles emoji)
+static jstring new_string(JNIEnv *env, const unsigned char *s, size_t n) {
+    jchar *u = malloc((n + 1) * sizeof *u);
+    size_t k = 0;
+    for (size_t i = 0; i < n;) {
+        uint32_t c = s[i++];
+        int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        if (more) c &= 0x3F >> more;
+        while (more-- && i < n) c = (c << 6) | (s[i++] & 0x3F);
+        if (c >= 0x10000) { c -= 0x10000; u[k++] = 0xD800 | (c >> 10); u[k++] = 0xDC00 | (c & 0x3FF); }
+        else u[k++] = c;
+    }
+    jstring j = (*env)->NewString(env, u, k);
+    free(u);
+    return j;
+}
+static void put_string(JNIEnv *env, struct buf *b, jstring j) {
+    jsize n = (*env)->GetStringLength(env, j);
+    const jchar *u = (*env)->GetStringChars(env, j, NULL);
+    struct buf t = {0};
+    for (jsize i = 0; i < n; i++) {
+        uint32_t c = u[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && u[i + 1] >= 0xDC00 && u[i + 1] < 0xE000)
+            c = 0x10000 + ((c - 0xD800) << 10) + (u[++i] - 0xDC00);
+        unsigned char e[4]; int k;
+        if (c < 0x80) { e[0] = c; k = 1; }
+        else if (c < 0x800) { e[0] = 0xC0 | c >> 6; e[1] = 0x80 | (c & 0x3F); k = 2; }
+        else if (c < 0x10000) { e[0] = 0xE0 | c >> 12; e[1] = 0x80 | ((c >> 6) & 0x3F); e[2] = 0x80 | (c & 0x3F); k = 3; }
+        else { e[0] = 0xF0 | c >> 18; e[1] = 0x80 | ((c >> 12) & 0x3F); e[2] = 0x80 | ((c >> 6) & 0x3F); e[3] = 0x80 | (c & 0x3F); k = 4; }
+        put(&t, e, k);
+    }
+    (*env)->ReleaseStringChars(env, j, u);
+    put_u8(b, 'S'); put_u32(b, t.n); if (t.n) put(b, t.p, t.n);
+    free(t.p);
+}
+
+// classes by name, kept
+static struct { char *name; jclass cls; } classes[256];
+static int n_classes;
+
+static jclass find_class(JNIEnv *env, const char *name) {
+    char n[256];
+    snprintf(n, sizeof n, "%s", name);
+    for (char *p = n; *p; p++) if (*p == '.') *p = '/';
+    for (int i = 0; i < n_classes; i++) if (!strcmp(classes[i].name, n)) return classes[i].cls;
+    jclass c = (*env)->FindClass(env, n);
+    if (!c) return NULL;
+    jclass g = (*env)->NewGlobalRef(env, c);
+    (*env)->DeleteLocalRef(env, c);
+    if (n_classes < 256) { classes[n_classes].name = strdup(n); classes[n_classes++].cls = g; }
+    return g;
+}
+
+static const char *sig_next(const char *s) {          // past one type in a signature
+    while (*s == '[') s++;
+    if (*s == 'L') { while (*s && *s != ';') s++; if (*s) s++; }
+    else if (*s) s++;
+    return s;
+}
+
+static jclass jc_integer, jc_long, jc_double, jc_float, jc_boolean, jc_number, jc_charseq, jc_string,
+    jc_character, jc_motion, jc_key, jc_object;
+
+static jobject box(JNIEnv *env, int tag, int64_t i, double d) {
+    if (tag == 'Z') return (*env)->CallStaticObjectMethod(env, jc_boolean,
+        (*env)->GetStaticMethodID(env, jc_boolean, "valueOf", "(Z)Ljava/lang/Boolean;"), (jboolean)(i != 0));
+    if (tag == 'D') return (*env)->CallStaticObjectMethod(env, jc_double,
+        (*env)->GetStaticMethodID(env, jc_double, "valueOf", "(D)Ljava/lang/Double;"), d);
+    if (i == (int32_t)i) return (*env)->CallStaticObjectMethod(env, jc_integer,
+        (*env)->GetStaticMethodID(env, jc_integer, "valueOf", "(I)Ljava/lang/Integer;"), (jint)i);
+    return (*env)->CallStaticObjectMethod(env, jc_long,
+        (*env)->GetStaticMethodID(env, jc_long, "valueOf", "(J)Ljava/lang/Long;"), (jlong)i);
+}
+
+// One value of the request, as a Java value of the type at SIG.
+static jvalue arg_value(JNIEnv *env, struct rd *r, const char *sig) {
+    jvalue v; memset(&v, 0, sizeof v);
+    int tag = rd_u8(r);
+    int64_t i = 0; double d = 0; jobject o = NULL;
+    switch (tag) {
+    case 'N': break;
+    case 'Z': i = rd_u8(r); d = i; break;
+    case 'I': i = (int64_t)rd_u64(r); d = (double)i; break;
+    case 'D': { uint64_t w = rd_u64(r); memcpy(&d, &w, 8); i = (int64_t)d; break; }
+    case 'S': { uint32_t n = rd_u32(r);
+                if ((size_t)(r->end - r->p) < n) { r->bad = 1; return v; }
+                o = new_string(env, r->p, n); r->p += n; break; }
+    case 'H': o = handle_obj(rd_u32(r)); break;
+    case 'A': {
+        uint32_t n = rd_u32(r);
+        const char *el = sig + 1;
+        switch (*el) {
+        case 'I': { jintArray a = (*env)->NewIntArray(env, n);
+                    for (uint32_t k = 0; k < n && !r->bad; k++) { jint x = arg_value(env, r, "I").i; (*env)->SetIntArrayRegion(env, a, k, 1, &x); }
+                    o = a; break; }
+        case 'F': { jfloatArray a = (*env)->NewFloatArray(env, n);
+                    for (uint32_t k = 0; k < n && !r->bad; k++) { jfloat x = arg_value(env, r, "F").f; (*env)->SetFloatArrayRegion(env, a, k, 1, &x); }
+                    o = a; break; }
+        case 'J': { jlongArray a = (*env)->NewLongArray(env, n);
+                    for (uint32_t k = 0; k < n && !r->bad; k++) { jlong x = arg_value(env, r, "J").j; (*env)->SetLongArrayRegion(env, a, k, 1, &x); }
+                    o = a; break; }
+        case 'Z': { jbooleanArray a = (*env)->NewBooleanArray(env, n);
+                    for (uint32_t k = 0; k < n && !r->bad; k++) { jboolean x = arg_value(env, r, "Z").z; (*env)->SetBooleanArrayRegion(env, a, k, 1, &x); }
+                    o = a; break; }
+        case 'B': { jbyteArray a = (*env)->NewByteArray(env, n);
+                    for (uint32_t k = 0; k < n && !r->bad; k++) { jbyte x = arg_value(env, r, "B").b; (*env)->SetByteArrayRegion(env, a, k, 1, &x); }
+                    o = a; break; }
+        case 'D': { jdoubleArray a = (*env)->NewDoubleArray(env, n);
+                    for (uint32_t k = 0; k < n && !r->bad; k++) { jdouble x = arg_value(env, r, "D").d; (*env)->SetDoubleArrayRegion(env, a, k, 1, &x); }
+                    o = a; break; }
+        default: {
+            char cn[256]; jclass ec;
+            if (*el == 'L') { const char *e = sig_next(el); snprintf(cn, sizeof cn, "%.*s", (int)(e - el - 2), el + 1); ec = find_class(env, cn); }
+            else { const char *e = sig_next(el); snprintf(cn, sizeof cn, "%.*s", (int)(e - el), el); ec = find_class(env, cn); }
+            if (!ec) { (*env)->ExceptionClear(env); ec = jc_object; }
+            jobjectArray a = (*env)->NewObjectArray(env, n, ec, NULL);
+            for (uint32_t k = 0; k < n && !r->bad; k++) {
+                jvalue x = arg_value(env, r, el);
+                (*env)->SetObjectArrayElement(env, a, k, x.l);
+            }
+            o = a;
+        }
+        }
+        break;
+    }
+    default: r->bad = 1; return v;
+    }
+    switch (*sig) {
+    case 'Z': v.z = i != 0; break;
+    case 'B': v.b = i; break;
+    case 'C': v.c = i; break;
+    case 'S': v.s = i; break;
+    case 'I': v.i = i; break;
+    case 'J': v.j = i; break;
+    case 'F': v.f = d; break;
+    case 'D': v.d = d; break;
+    default: v.l = (tag == 'I' || tag == 'D' || tag == 'Z') ? box(env, tag, i, d) : o;
+    }
+    return v;
+}
+
+static void put_object(JNIEnv *env, struct buf *b, jobject o) {
+    if (!o) put_u8(b, 'N');
+    else if ((*env)->IsInstanceOf(env, o, jc_string)) put_string(env, b, o);
+    else { put_u8(b, 'H'); put_u32(b, new_handle(env, o)); }
+}
+
+static void put_result(JNIEnv *env, struct buf *b, char ret, jvalue v) {
+    switch (ret) {
+    case 'V': put_u8(b, 'N'); break;
+    case 'Z': put_u8(b, 'Z'); put_u8(b, v.z); break;
+    case 'B': put_i64(b, v.b); break;
+    case 'C': put_i64(b, v.c); break;
+    case 'S': put_i64(b, v.s); break;
+    case 'I': put_i64(b, v.i); break;
+    case 'J': put_i64(b, v.j); break;
+    case 'F': put_f64(b, v.f); break;
+    case 'D': put_f64(b, v.d); break;
+    default: put_object(env, b, v.l);
+    }
+}
+
+// a string value of the request, into S (NUL-terminated); 0 when it is not one
+static int rd_str(struct rd *r, char *s, size_t cap) {
+    if (rd_u8(r) != 'S') { r->bad = 1; return 0; }
+    uint32_t n = rd_u32(r);
+    if ((size_t)(r->end - r->p) < n || n >= cap) { r->bad = 1; return 0; }
+    memcpy(s, r->p, n); s[n] = 0; r->p += n;
+    return 1;
+}
+
+// TARGET: an instance (H) or a class (S); *CLS its class, *OBJ the instance or NULL
+static int rd_target(JNIEnv *env, struct rd *r, jclass *cls, jobject *obj) {
+    if (r->p < r->end && *r->p == 'S') {
+        char n[256];
+        if (!rd_str(r, n, sizeof n)) return 0;
+        *obj = NULL; *cls = find_class(env, n);
+        return *cls != NULL;
+    }
+    if (rd_u8(r) != 'H') { r->bad = 1; return 0; }
+    *obj = handle_obj(rd_u32(r));
+    if (!*obj) return 0;
+    *cls = (*env)->GetObjectClass(env, *obj);
+    return 1;
+}
+
+// THE PROXIES: a handler (an org.modus_lisp.Handler) per proxy
+static jclass handler_class;
+static struct px { jobject handler; int id; int ret; } *pxs;
+static int n_px, cap_px;
+static jmethodID m_method_name, m_method_ret, m_class_name, m_tostring, m_newproxy, m_forname,
+    m_number_long, m_number_double, m_bool_value, m_char_value, m_ident_hash,
+    m_me_action, m_me_x, m_me_y, m_me_rawx, m_me_rawy, m_ke_action, m_ke_code, m_ke_meta, m_ke_char;
+static jobject class_loader;
+
+struct cb { struct cb *next; size_t n; unsigned char data[]; };
+static struct cb *cb_head, **cb_tail = &cb_head;           // under lk
+
+static void push_key(uint64_t ks);
+static uint64_t keysym_of(int code, int meta);
+static void push_event(int type, float x, float y);
+
+static void put_callback_arg(JNIEnv *env, struct buf *b, jobject o) {
+    if (!o) put_u8(b, 'N');
+    else if ((*env)->IsInstanceOf(env, o, jc_charseq)) {
+        jstring s = (*env)->CallObjectMethod(env, o, m_tostring);
+        put_string(env, b, s);
+    } else if ((*env)->IsInstanceOf(env, o, jc_boolean)) {
+        put_u8(b, 'Z'); put_u8(b, (*env)->CallBooleanMethod(env, o, m_bool_value));
+    } else if ((*env)->IsInstanceOf(env, o, jc_double) || (*env)->IsInstanceOf(env, o, jc_float)) {
+        put_f64(b, (*env)->CallDoubleMethod(env, o, m_number_double));
+    } else if ((*env)->IsInstanceOf(env, o, jc_number)) {
+        put_i64(b, (*env)->CallLongMethod(env, o, m_number_long));
+    } else if ((*env)->IsInstanceOf(env, o, jc_character)) {
+        put_i64(b, (*env)->CallCharMethod(env, o, m_char_value));
+    } else if ((*env)->IsInstanceOf(env, o, jc_motion)) {
+        put_u8(b, 'M'); put_u8(b, (*env)->CallIntMethod(env, o, m_me_action));
+        put_raw_f64(b, (*env)->CallFloatMethod(env, o, m_me_x)); put_raw_f64(b, (*env)->CallFloatMethod(env, o, m_me_y));
+        put_raw_f64(b, (*env)->CallFloatMethod(env, o, m_me_rawx)); put_raw_f64(b, (*env)->CallFloatMethod(env, o, m_me_rawy));
+    } else if ((*env)->IsInstanceOf(env, o, jc_key)) {
+        put_u8(b, 'K'); put_u32(b, (*env)->CallIntMethod(env, o, m_ke_action));
+        put_u32(b, (*env)->CallIntMethod(env, o, m_ke_code)); put_u32(b, (*env)->CallIntMethod(env, o, m_ke_meta));
+        put_u32(b, (*env)->CallIntMethod(env, o, m_ke_char));
+    } else { put_u8(b, 'H'); put_u32(b, new_handle(env, o)); }
+}
+
+static jobject JNICALL handler_invoke(JNIEnv *env, jobject self, jobject proxy, jobject method, jobjectArray args) {
+    struct px *p = NULL;
+    for (int i = 0; i < n_px; i++)
+        if ((*env)->IsSameObject(env, self, pxs[i].handler)) { p = &pxs[i]; break; }
+    jstring jname = (*env)->CallObjectMethod(env, method, m_method_name);
+    const char *name = (*env)->GetStringUTFChars(env, jname, NULL);
+    jsize nargs = args ? (*env)->GetArrayLength(env, args) : 0;
+    jobject result = NULL;
+    jstring jret = (*env)->CallObjectMethod(env, (*env)->CallObjectMethod(env, method, m_method_ret), m_class_name);
+    const char *ret = (*env)->GetStringUTFChars(env, jret, NULL);
+    if (!strcmp(name, "hashCode") && nargs == 0)
+        result = box(env, 'I', (*env)->CallStaticIntMethod(env, find_class(env, "java/lang/System"), m_ident_hash, proxy), 0);
+    else if (!strcmp(name, "equals") && nargs == 1)
+        result = box(env, 'Z', (*env)->IsSameObject(env, proxy, (*env)->GetObjectArrayElement(env, args, 0)), 0);
+    else if (!strcmp(name, "toString") && nargs == 0)
+        result = (*env)->NewStringUTF(env, "modus proxy");
+    else if (p && p->id == -1 && nargs == 2) {               // the desk's touches: onTouch(View, MotionEvent)
+        jobject ev = (*env)->GetObjectArrayElement(env, args, 1);
+        int a = (*env)->CallIntMethod(env, ev, m_me_action);
+        int type = a == 0 ? 1 : a == 2 ? 2 : (a == 1 || a == 3) ? 3 : 0;
+        if (type) push_event(type, (*env)->CallFloatMethod(env, ev, m_me_x), (*env)->CallFloatMethod(env, ev, m_me_y));
+        result = box(env, 'Z', 1, 0);
+    } else if (p && p->id == -2 && nargs == 3) {             // the desk's keys: onKey(View, int, KeyEvent)
+        jobject ev = (*env)->GetObjectArrayElement(env, args, 2);
+        uint64_t ks = keysym_of((*env)->CallIntMethod(env, ev, m_ke_code), (*env)->CallIntMethod(env, ev, m_ke_meta));
+        if (ks && (*env)->CallIntMethod(env, ev, m_ke_action) == 0) push_key(ks);
+        result = box(env, 'Z', ks != 0, 0);
+    } else if (p) {
+        struct buf b = {0};
+        put_i64(&b, p->id);
+        put_string(env, &b, jname);
+        put_i64(&b, nargs);
+        for (jsize i = 0; i < nargs; i++) {
+            jobject a = (*env)->GetObjectArrayElement(env, args, i);
+            put_callback_arg(env, &b, a);
+            (*env)->DeleteLocalRef(env, a);
+        }
+        struct cb *c = malloc(sizeof *c + b.n);
+        c->next = NULL; c->n = b.n; memcpy(c->data, b.p, b.n); free(b.p);
+        pthread_mutex_lock(&lk);
+        *cb_tail = c; cb_tail = &c->next;
+        if (ev_tail - ev_head < NEV) events[ev_tail++ % NEV] = 5ULL << 40;
+        pthread_mutex_unlock(&lk);
+        if (!strcmp(ret, "boolean")) result = box(env, 'Z', p->ret != 0, 0);
+    }
+    if (!result) {                                          // a primitive return must not be null
+        if (!strcmp(ret, "boolean")) result = box(env, 'Z', 0, 0);
+        else if (!strcmp(ret, "int") || !strcmp(ret, "short") || !strcmp(ret, "byte") || !strcmp(ret, "char"))
+            result = box(env, 'I', 0, 0);
+        else if (!strcmp(ret, "long")) result = box(env, 'I', 1LL << 40, 0);   // a Long
+        else if (!strcmp(ret, "float") || !strcmp(ret, "double")) result = box(env, 'D', 0, 0);
+    }
+    (*env)->ReleaseStringUTFChars(env, jret, ret);
+    (*env)->ReleaseStringUTFChars(env, jname, name);
+    return result;
+}
+
+static jobject new_proxy(JNIEnv *env, const char *ifaces, int id, int ret) {
+    jclass cc = find_class(env, "java/lang/Class");
+    int n = 1;
+    for (const char *s = ifaces; *s; s++) n += *s == ',';
+    jobjectArray arr = (*env)->NewObjectArray(env, n, cc, NULL);
+    const char *s = ifaces;
+    for (int i = 0; i < n; i++) {
+        const char *e = strchr(s, ',');
+        if (!e) e = s + strlen(s);
+        char nm[256];
+        snprintf(nm, sizeof nm, "%.*s", (int)(e - s), s);
+        for (char *q = nm; *q; q++) if (*q == '/') *q = '.';
+        jobject c = (*env)->CallStaticObjectMethod(env, cc, m_forname, (*env)->NewStringUTF(env, nm), JNI_FALSE,
+                                                  class_loader);
+        if ((*env)->ExceptionCheck(env)) return NULL;
+        (*env)->SetObjectArrayElement(env, arr, i, c);
+        s = *e ? e + 1 : e;
+    }
+    jobject h = (*env)->AllocObject(env, handler_class);
+    if (!h) return NULL;
+    jobject p = (*env)->CallStaticObjectMethod(env, find_class(env, "java/lang/reflect/Proxy"), m_newproxy,
+                                              class_loader, arr, h);
+    if ((*env)->ExceptionCheck(env) || !p) return NULL;
+    if (n_px == cap_px) { cap_px = cap_px ? cap_px * 2 : 64; pxs = realloc(pxs, cap_px * sizeof *pxs); }
+    pxs[n_px].handler = (*env)->NewGlobalRef(env, h); pxs[n_px].id = id; pxs[n_px].ret = ret; n_px++;
+    return p;
+}
+
+// One request (job_req), its reply into job_rep.  On the main thread.
+static void run_job(JNIEnv *env) {
+    struct rd r = { job_req, job_req + job_req_n, 0 };
+    struct buf *b = &job_rep;
+    char name[256], sig[1024];
+    (*env)->PushLocalFrame(env, 128);
+    int op = rd_u8(&r);
+    switch (op) {
+    case 'c': case 'n': {
+        jclass cls; jobject obj = NULL;
+        if (op == 'c') { if (!rd_target(env, &r, &cls, &obj)) break; rd_str(&r, name, sizeof name); }
+        else { char cn[256]; rd_str(&r, cn, sizeof cn); cls = find_class(env, cn); strcpy(name, "<init>"); if (!cls) break; }
+        rd_str(&r, sig, sizeof sig);
+        if (r.bad) break;
+        jmethodID m = obj || op == 'n' ? (*env)->GetMethodID(env, cls, name, sig) : (*env)->GetStaticMethodID(env, cls, name, sig);
+        if (!m) break;
+        jvalue args[32]; int n = 0;
+        const char *t = sig + 1;
+        while (*t && *t != ')' && n < 32) { args[n++] = arg_value(env, &r, t); t = sig_next(t); }
+        if (r.bad) break;
+        char ret = t[0] == ')' ? t[1] : 'V';
+        jvalue v; memset(&v, 0, sizeof v);
+        if (op == 'n') { v.l = (*env)->NewObjectA(env, cls, m, args); ret = 'L'; }
+        else if (obj) switch (ret) {
+            case 'V': (*env)->CallVoidMethodA(env, obj, m, args); break;
+            case 'Z': v.z = (*env)->CallBooleanMethodA(env, obj, m, args); break;
+            case 'B': v.b = (*env)->CallByteMethodA(env, obj, m, args); break;
+            case 'C': v.c = (*env)->CallCharMethodA(env, obj, m, args); break;
+            case 'S': v.s = (*env)->CallShortMethodA(env, obj, m, args); break;
+            case 'I': v.i = (*env)->CallIntMethodA(env, obj, m, args); break;
+            case 'J': v.j = (*env)->CallLongMethodA(env, obj, m, args); break;
+            case 'F': v.f = (*env)->CallFloatMethodA(env, obj, m, args); break;
+            case 'D': v.d = (*env)->CallDoubleMethodA(env, obj, m, args); break;
+            default: v.l = (*env)->CallObjectMethodA(env, obj, m, args);
+        } else switch (ret) {
+            case 'V': (*env)->CallStaticVoidMethodA(env, cls, m, args); break;
+            case 'Z': v.z = (*env)->CallStaticBooleanMethodA(env, cls, m, args); break;
+            case 'B': v.b = (*env)->CallStaticByteMethodA(env, cls, m, args); break;
+            case 'C': v.c = (*env)->CallStaticCharMethodA(env, cls, m, args); break;
+            case 'S': v.s = (*env)->CallStaticShortMethodA(env, cls, m, args); break;
+            case 'I': v.i = (*env)->CallStaticIntMethodA(env, cls, m, args); break;
+            case 'J': v.j = (*env)->CallStaticLongMethodA(env, cls, m, args); break;
+            case 'F': v.f = (*env)->CallStaticFloatMethodA(env, cls, m, args); break;
+            case 'D': v.d = (*env)->CallStaticDoubleMethodA(env, cls, m, args); break;
+            default: v.l = (*env)->CallStaticObjectMethodA(env, cls, m, args);
+        }
+        if (!(*env)->ExceptionCheck(env)) put_result(env, b, ret, v);
+        break;
+    }
+    case 'g': case 's': {
+        jclass cls; jobject obj;
+        if (!rd_target(env, &r, &cls, &obj)) break;
+        rd_str(&r, name, sizeof name); rd_str(&r, sig, sizeof sig);
+        if (r.bad) break;
+        jfieldID f = obj ? (*env)->GetFieldID(env, cls, name, sig) : (*env)->GetStaticFieldID(env, cls, name, sig);
+        if (!f) break;
+        jvalue v; memset(&v, 0, sizeof v);
+        if (op == 's') {
+            v = arg_value(env, &r, sig);
+            if (r.bad) break;
+            if (obj) switch (*sig) {
+                case 'Z': (*env)->SetBooleanField(env, obj, f, v.z); break;
+                case 'B': (*env)->SetByteField(env, obj, f, v.b); break;
+                case 'C': (*env)->SetCharField(env, obj, f, v.c); break;
+                case 'S': (*env)->SetShortField(env, obj, f, v.s); break;
+                case 'I': (*env)->SetIntField(env, obj, f, v.i); break;
+                case 'J': (*env)->SetLongField(env, obj, f, v.j); break;
+                case 'F': (*env)->SetFloatField(env, obj, f, v.f); break;
+                case 'D': (*env)->SetDoubleField(env, obj, f, v.d); break;
+                default: (*env)->SetObjectField(env, obj, f, v.l);
+            } else switch (*sig) {
+                case 'Z': (*env)->SetStaticBooleanField(env, cls, f, v.z); break;
+                case 'I': (*env)->SetStaticIntField(env, cls, f, v.i); break;
+                case 'J': (*env)->SetStaticLongField(env, cls, f, v.j); break;
+                case 'F': (*env)->SetStaticFloatField(env, cls, f, v.f); break;
+                case 'D': (*env)->SetStaticDoubleField(env, cls, f, v.d); break;
+                default: (*env)->SetStaticObjectField(env, cls, f, v.l);
+            }
+            put_u8(b, 'N');
+        } else {
+            if (obj) switch (*sig) {
+                case 'Z': v.z = (*env)->GetBooleanField(env, obj, f); break;
+                case 'B': v.b = (*env)->GetByteField(env, obj, f); break;
+                case 'C': v.c = (*env)->GetCharField(env, obj, f); break;
+                case 'S': v.s = (*env)->GetShortField(env, obj, f); break;
+                case 'I': v.i = (*env)->GetIntField(env, obj, f); break;
+                case 'J': v.j = (*env)->GetLongField(env, obj, f); break;
+                case 'F': v.f = (*env)->GetFloatField(env, obj, f); break;
+                case 'D': v.d = (*env)->GetDoubleField(env, obj, f); break;
+                default: v.l = (*env)->GetObjectField(env, obj, f);
+            } else switch (*sig) {
+                case 'Z': v.z = (*env)->GetStaticBooleanField(env, cls, f); break;
+                case 'B': v.b = (*env)->GetStaticByteField(env, cls, f); break;
+                case 'C': v.c = (*env)->GetStaticCharField(env, cls, f); break;
+                case 'S': v.s = (*env)->GetStaticShortField(env, cls, f); break;
+                case 'I': v.i = (*env)->GetStaticIntField(env, cls, f); break;
+                case 'J': v.j = (*env)->GetStaticLongField(env, cls, f); break;
+                case 'F': v.f = (*env)->GetStaticFloatField(env, cls, f); break;
+                case 'D': v.d = (*env)->GetStaticDoubleField(env, cls, f); break;
+                default: v.l = (*env)->GetStaticObjectField(env, cls, f);
+            }
+            put_result(env, b, *sig, v);
+        }
+        break;
+    }
+    case 'F':
+        while (!r.bad && r.p < r.end) { if (rd_u8(&r) == 'H') free_handle(env, rd_u32(&r)); else r.bad = 1; }
+        put_u8(b, 'N');
+        break;
+    case 'p': {
+        rd_str(&r, sig, sizeof sig);
+        int id = rd_u8(&r) == 'I' ? (int)(int64_t)rd_u64(&r) : 0;
+        int ret = rd_u8(&r) == 'I' ? (int)(int64_t)rd_u64(&r) : 0;
+        if (r.bad) break;
+        jobject p = new_proxy(env, sig, id, ret);
+        if (p) put_object(env, b, p);
+        break;
+    }
+    case 'q': {
+        pthread_mutex_lock(&lk);
+        struct cb *c = cb_head;
+        if (c) { cb_head = c->next; if (!cb_head) cb_tail = &cb_head; }
+        pthread_mutex_unlock(&lk);
+        if (c) { put(b, c->data, c->n); free(c); }
+        break;
+    }
+    default: r.bad = 1;
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        jthrowable t = (*env)->ExceptionOccurred(env);
+        (*env)->ExceptionClear(env);
+        b->n = 0; put_u8(b, 'X');
+        jstring s = (*env)->CallObjectMethod(env, t, m_tostring);
+        if ((*env)->ExceptionCheck(env) || !s) { (*env)->ExceptionClear(env); s = (*env)->NewStringUTF(env, "?"); }
+        put_string(env, b, s);
+    } else if (r.bad || (b->n == 0 && op != 'q')) {
+        b->n = 0; put_u8(b, 'X');
+        char m[300]; snprintf(m, sizeof m, "bad request '%c' (%s %s)", op, name, sig);
+        put_string(env, b, (*env)->NewStringUTF(env, m));
+    }
+    (*env)->PopLocalFrame(env, NULL);
+}
+
+static int on_job(int fd, int evs, void *data) {
+    (void)evs; (void)data;
+    char c;
+    while (read(fd, &c, 1) == 1) {
+        pthread_mutex_lock(&job_lk);
+        if (job_req && !job_done) { job_rep.n = 0; run_job(the_act->env); job_done = 1; pthread_cond_broadcast(&job_cv); }
+        pthread_mutex_unlock(&job_lk);
+    }
+    return 1;
+}
+
+// On the serve thread: a 1030 request, run on the main thread; its reply to modus.
+static int jni_request(size_t n) {
+    unsigned char *req = malloc(n ? n : 1);
+    if (!req || read_full(sock, req, n)) { free(req); return -1; }
+    pthread_mutex_lock(&job_lk);
+    job_req = req; job_req_n = n; job_done = 0;
+    write(job_pipe[1], "j", 1);
+    while (!job_done) pthread_cond_wait(&job_cv, &job_lk);
+    uint64_t len = job_rep.n;
+    int ok = write(sock, &len, 8) == 8;
+    for (size_t off = 0; ok && off < len;) {
+        ssize_t k = write(sock, job_rep.p + off, len - off);
+        if (k <= 0) { if (k < 0 && errno == EINTR) continue; ok = 0; break; }
+        off += k;
+    }
+    job_req = NULL;
+    pthread_mutex_unlock(&job_lk);
+    free(req);
+    return ok ? 0 : -1;
+}
+
+static jclass global_class(JNIEnv *env, const char *n) { return find_class(env, n); }
+
+// On the main thread, in onCreate: the handle table, the handler class, the method ids.
+static void bridge_init(ANativeActivity *act) {
+    JNIEnv *env = act->env;
+    if (!handles) { n_handles = 2; cap_handles = 256; handles = calloc(cap_handles, sizeof *handles); }
+    if (handles[1]) (*env)->DeleteGlobalRef(env, handles[1]);
+    handles[1] = (*env)->NewGlobalRef(env, act->clazz);
+    if (handler_class) return;
+    jc_integer = global_class(env, "java/lang/Integer"); jc_long = global_class(env, "java/lang/Long");
+    jc_double = global_class(env, "java/lang/Double"); jc_float = global_class(env, "java/lang/Float");
+    jc_boolean = global_class(env, "java/lang/Boolean"); jc_number = global_class(env, "java/lang/Number");
+    jc_charseq = global_class(env, "java/lang/CharSequence"); jc_string = global_class(env, "java/lang/String");
+    jc_character = global_class(env, "java/lang/Character"); jc_object = global_class(env, "java/lang/Object");
+    jc_motion = global_class(env, "android/view/MotionEvent"); jc_key = global_class(env, "android/view/KeyEvent");
+    jclass mc = global_class(env, "java/lang/reflect/Method"), cc = global_class(env, "java/lang/Class");
+    m_method_name = (*env)->GetMethodID(env, mc, "getName", "()Ljava/lang/String;");
+    m_method_ret = (*env)->GetMethodID(env, mc, "getReturnType", "()Ljava/lang/Class;");
+    m_class_name = (*env)->GetMethodID(env, cc, "getName", "()Ljava/lang/String;");
+    m_forname = (*env)->GetStaticMethodID(env, cc, "forName", "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
+    m_tostring = (*env)->GetMethodID(env, jc_object, "toString", "()Ljava/lang/String;");
+    m_newproxy = (*env)->GetStaticMethodID(env, global_class(env, "java/lang/reflect/Proxy"), "newProxyInstance",
+        "(Ljava/lang/ClassLoader;[Ljava/lang/Class;Ljava/lang/reflect/InvocationHandler;)Ljava/lang/Object;");
+    m_number_long = (*env)->GetMethodID(env, jc_number, "longValue", "()J");
+    m_number_double = (*env)->GetMethodID(env, jc_number, "doubleValue", "()D");
+    m_bool_value = (*env)->GetMethodID(env, jc_boolean, "booleanValue", "()Z");
+    m_char_value = (*env)->GetMethodID(env, jc_character, "charValue", "()C");
+    m_ident_hash = (*env)->GetStaticMethodID(env, global_class(env, "java/lang/System"), "identityHashCode", "(Ljava/lang/Object;)I");
+    m_me_action = (*env)->GetMethodID(env, jc_motion, "getActionMasked", "()I");
+    m_me_x = (*env)->GetMethodID(env, jc_motion, "getX", "()F");
+    m_me_y = (*env)->GetMethodID(env, jc_motion, "getY", "()F");
+    m_me_rawx = (*env)->GetMethodID(env, jc_motion, "getRawX", "()F");
+    m_me_rawy = (*env)->GetMethodID(env, jc_motion, "getRawY", "()F");
+    m_ke_action = (*env)->GetMethodID(env, jc_key, "getAction", "()I");
+    m_ke_code = (*env)->GetMethodID(env, jc_key, "getKeyCode", "()I");
+    m_ke_meta = (*env)->GetMethodID(env, jc_key, "getMetaState", "()I");
+    m_ke_char = (*env)->GetMethodID(env, jc_key, "getUnicodeChar", "()I");
+    // the handler class, from the dex in this library, under the activity's class loader
+    jobject act_loader = (*env)->CallObjectMethod(env, act->clazz,
+        (*env)->GetMethodID(env, (*env)->GetObjectClass(env, act->clazz), "getClassLoader", "()Ljava/lang/ClassLoader;"));
+    class_loader = (*env)->NewGlobalRef(env, act_loader);
+    jobject bb = (*env)->NewDirectByteBuffer(env, (void *)handler_dex, sizeof handler_dex);
+    jclass imc = (*env)->FindClass(env, "dalvik/system/InMemoryDexClassLoader");
+    jobject dl = (*env)->NewObject(env, imc,
+        (*env)->GetMethodID(env, imc, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"), bb, act_loader);
+    jclass hc = dl ? (*env)->CallObjectMethod(env, dl,
+        (*env)->GetMethodID(env, (*env)->GetObjectClass(env, dl), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
+        (*env)->NewStringUTF(env, "org.modus_lisp.Handler")) : NULL;
+    if ((*env)->ExceptionCheck(env) || !hc) {
+        (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env);
+        LOGE("the JNI bridge has no handler class: no listeners");
+        return;
+    }
+    JNINativeMethod nm = { "invoke",
+        "(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;", (void *)handler_invoke };
+    if ((*env)->RegisterNatives(env, hc, &nm, 1) != 0) {
+        (*env)->ExceptionClear(env); LOGE("RegisterNatives failed: no listeners"); return;
+    }
+    handler_class = (*env)->NewGlobalRef(env, hc);
+    LOGI("JNI bridge ready");
+}
+
 // The child's requests, in order, until it closes its end.
 static void *serve(void *arg) {
     (void)arg;
@@ -224,6 +870,9 @@ static void *serve(void *arg) {
         case 1012:
             pthread_mutex_lock(&lk); reply = a_in - a_out; pthread_mutex_unlock(&lk);
             write(sock, &reply, 8);
+            break;
+        case 1030:
+            if (jni_request(rec[1])) goto done;
             break;
         default:
             LOGE("unknown request %u", rec[0]);
@@ -519,6 +1168,9 @@ JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *act, void *saved, size_
     the_act = act;
     if (ime_pipe[0] < 0 && pipe2(ime_pipe, O_CLOEXEC | O_NONBLOCK) == 0)
         ALooper_addFd(ALooper_forThread(), ime_pipe[0], 2, ALOOPER_EVENT_INPUT, on_ime, NULL);
+    if (job_pipe[0] < 0 && pipe2(job_pipe, O_CLOEXEC | O_NONBLOCK) == 0)
+        ALooper_addFd(ALooper_forThread(), job_pipe[0], 3, ALOOPER_EVENT_INPUT, on_job, NULL);
+    bridge_init(act);
     act->callbacks->onNativeWindowCreated = onNativeWindowCreated;
     act->callbacks->onNativeWindowRedrawNeeded = onNativeWindowRedrawNeeded;
     act->callbacks->onNativeWindowDestroyed = onNativeWindowDestroyed;

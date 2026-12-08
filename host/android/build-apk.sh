@@ -49,6 +49,8 @@ with open(sys.argv[2], 'w') as h:
         h.write(''.join('%d,' % b for b in data[i:i+16]) + '\n')
     h.write('};\nstatic const unsigned long modus_script_len = %d;\n' % len(data))
 PY
+# The JNI bridge's one Java class, as a dex (handler-dex.py says what is in it).
+python3 "$HERE/handler-dex.py" > "$W/modus-handler-dex.h"
 
 # The launcher: link by hand against the NDK sysroot (crt objects, libc,
 # libandroid, liblog), so no NDK clang or compiler-rt is needed.
