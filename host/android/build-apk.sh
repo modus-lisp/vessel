@@ -15,6 +15,12 @@
 # argument per line, "@NAME" for NAME in the data dir) replaces --script SCRIPT,
 # e.g. "--core / @kiln.core / --eval / (kiln-android-main)" (kiln android).
 #
+# MODUS_ANDROID_VR=1 makes a VR app (a Quest's, or any Android headset's): the launcher's OpenXR (modus-xr.c, GPU
+# subs 40-48 -- vessel's kiln-xr), the Khronos loader in the APK, and the manifest's VR entries (the immersive
+# category, the runtime broker, landscape).  Its headers and loader come from host/openxr/fetch.sh (run here).
+# MODUS_ANDROID_XRSIM=FILE also packs FILE (host/xrsim's libxrsim.so for this ABI) as the runtime: a headset with
+# no hardware, for tests; its settings an asset xrsim.env (XRSIM_SCRIPT=@file: the data dir's file).
+#
 # Needs, all from Google's SDK repository, x86-64 Linux only:
 #   ANDROID_BUILD_TOOLS  a build-tools dir (aapt2, zipalign, apksigner)
 #   ANDROID_JAR          platforms/android-NN/android.jar (NN >= 30)
@@ -56,8 +62,42 @@ python3 "$HERE/handler-dex.py" > "$W/modus-handler-dex.h"
 # libandroid, liblog), so no NDK clang or compiler-rt is needed.
 L=$NDK_SYSROOT/usr/lib/$TRIPLE/$API
 mkdir -p "$W/apk/lib/$ABI"
+XRFLAGS=
+MANIFEST=$HERE/AndroidManifest.xml
+if [ "${MODUS_ANDROID_VR:-0}" = 1 ]; then
+  sh "$HERE/../openxr/fetch.sh"
+  XRFLAGS="-DMODUS_XR -I$HERE/../openxr/sdk/include"
+  cp "$HERE/../openxr/sdk/android/$ABI/libopenxr_loader.so" "$W/apk/lib/$ABI/"
+  [ -n "${MODUS_ANDROID_XRSIM:-}" ] && cp "$MODUS_ANDROID_XRSIM" "$W/apk/lib/$ABI/libxrsim.so"
+  MANIFEST=$W/AndroidManifest.xml
+  python3 - "$HERE/AndroidManifest.xml" "$MANIFEST" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+def put(old, new):
+    global s
+    assert old in s, old
+    s = s.replace(old, new, 1)
+# a headset: OpenXR's permission and runtime broker (the loader asks it which runtime is active), its head tracking
+put('  <queries>', '''  <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
+  <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
+  <uses-feature android:name="android.hardware.vr.headtracking" android:required="false" android:version="1" />
+  <queries>
+    <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker" />
+    <intent><action android:name="org.khronos.openxr.OpenXRRuntimeService" /></intent>
+    <intent><action android:name="org.khronos.openxr.OpenXRApiLayerService" /></intent>''')
+put('android:screenOrientation="portrait"', 'android:screenOrientation="landscape" android:launchMode="singleTask" android:resizeableActivity="false"')
+# launched into the headset's immersive mode, not as a panel
+put('<category android:name="android.intent.category.LAUNCHER" />', '''<category android:name="android.intent.category.LAUNCHER" />
+        <category android:name="com.oculus.intent.category.VR" />
+        <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />''')
+put('<application android:label="modus"', '<application android:label="modus"')
+put('  </application>', '''    <meta-data android:name="com.oculus.supportedDevices" android:value="quest|quest2|questpro|quest3|quest3s" />
+  </application>''')
+open(sys.argv[2], 'w').write(s)
+PY
+fi
 "$CLANG" --target=$TRIPLE$API --sysroot="$NDK_SYSROOT" -fuse-ld=lld \
-  -O2 -fPIC -shared -nostdlib -Wall -I"$W" \
+  -O2 -fPIC -shared -nostdlib -Wall -I"$W" $XRFLAGS \
   -o "$W/apk/lib/$ABI/libmodusapp.so" \
   "$L/crtbegin_so.o" "$HERE/modus-launcher.c" -L"$L" -landroid -laaudio -lcamera2ndk -lmediandk -lEGL -lGLESv3 -llog -ldl -lc "$L/crtend_so.o" \
   -Wl,-soname,libmodusapp.so -Wl,-z,max-page-size=16384
@@ -75,7 +115,7 @@ if [ -n "${MODUS_ANDROID_ASSETS:-}" ]; then
 fi
 
 # Manifest -> binary XML (and the assets), then the native libraries alongside.
-"$ANDROID_BUILD_TOOLS/aapt2" link -o "$W/base.apk" --manifest "$HERE/AndroidManifest.xml" \
+"$ANDROID_BUILD_TOOLS/aapt2" link -o "$W/base.apk" --manifest "$MANIFEST" \
   -I "$ANDROID_JAR" --min-sdk-version $API --target-sdk-version 36 -A "$W/assets"
 python3 - "$W/base.apk" "$W/apk" <<'PY'
 import sys, os, zipfile

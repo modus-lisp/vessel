@@ -1,15 +1,19 @@
 /* xrsim.c -- an OpenXR runtime with no headset: a scripted head and two Touch controllers, for testing what kiln-xr
- * draws and reads without VR hardware (a Windows VM, CI).  Direct3D 11 apps only (XR_KHR_D3D11_enable).
+ * draws and reads without VR hardware (a Windows VM, an Android emulator, CI).  Direct3D 11 apps (XR_KHR_D3D11_enable)
+ * on Windows; built with XRSIM_GLES, OpenGL ES apps on Android (XR_KHR_opengl_es_enable).
  *
  *   build:   host/xrsim/build.sh                      (zig cc: xrsim.dll beside xrsim.json)
  *   use:     set XR_RUNTIME_JSON=C:\path\xrsim.json    (the Khronos loader then loads this instead of the system's)
+ *   android: host/xrsim/build.sh android               (libxrsim.so; build-apk.sh MODUS_ANDROID_XRSIM packs it, and the
+ *                                                      launcher loads it in place of the loader; settings: xrsim.env)
  *
  * What it does, as a headset would:
  *   - the session's states in order: IDLE, READY (when created), SYNCHRONIZED, VISIBLE, FOCUSED (after frames are
  *     submitted), and STOPPING, IDLE, EXITING when the script says `exit' or xrRequestExitSession is called;
  *   - two views of a stereo pair, 1440 x 1584 recommended (XRSIM_SIZE=WxH), asymmetric fields of view as a Quest 2's,
  *     the eyes 64 mm apart;
- *   - swapchains of Direct3D 11 textures (typeless where the format has one, as the extension asks), three images;
+ *   - swapchains of Direct3D 11 textures (typeless where the format has one, as the extension asks), or of GL ES
+ *     textures (glTexStorage2D), three images;
  *   - xrWaitFrame paced at 90 Hz (XRSIM_FAST=1: not paced);
  *   - actions bound through the suggested bindings of the first profile suggested of oculus/touch_controller,
  *     valve/index_controller, khr/simple_controller; inputs read from the script by their path.
@@ -32,30 +36,46 @@
  *   XRSIM_FAST=1        do not pace xrWaitFrame
  */
 
+#ifdef XRSIM_GLES
+/* the Android build: OpenGL ES apps (XR_KHR_opengl_es_enable), in the app's process and on its GL thread */
+#include <EGL/egl.h>
+#include <GLES3/gl31.h>
+#include <jni.h>
+#include <android/log.h>
+#include <time.h>
+#include <unistd.h>
+#define XR_USE_PLATFORM_ANDROID
+#define XR_USE_GRAPHICS_API_OPENGL_ES
+#define EXPORT __attribute__((visibility("default")))
+#else
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#define XR_USE_PLATFORM_WIN32
+#define XR_USE_GRAPHICS_API_D3D11
+#define EXPORT __declspec(dllexport)
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#define XR_USE_PLATFORM_WIN32
-#define XR_USE_GRAPHICS_API_D3D11
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <openxr/openxr_loader_negotiation.h>
-
-#define EXPORT __declspec(dllexport)
 
 /* ---- the log ---------------------------------------------------------------------------------------------------- */
 
 static FILE *g_log;
 
 static void say(const char *fmt, ...) {
+    va_list ap;
+#ifdef XRSIM_GLES
+    va_start(ap, fmt); __android_log_vprint(ANDROID_LOG_INFO, "xrsim", fmt, ap); va_end(ap);
+#endif
     if (!g_log) return;
-    va_list ap; va_start(ap, fmt); vfprintf(g_log, fmt, ap); va_end(ap);
+    va_start(ap, fmt); vfprintf(g_log, fmt, ap); va_end(ap);
     fputc('\n', g_log); fflush(g_log);
 }
 
@@ -73,7 +93,11 @@ typedef struct instance { int kind; int ended; } instance;
 typedef struct swapchain {
     int kind;
     struct session *s;
+#ifdef XRSIM_GLES
+    GLuint tex[3];
+#else
     ID3D11Texture2D *tex[3];
+#endif
     uint32_t w, h, array, format, count;
     int acquired[3], waited[3];       /* in the order acquired: a FIFO of indices */
     uint32_t next, fifo[3], nfifo;
@@ -99,11 +123,12 @@ typedef struct space {
 
 typedef struct session {
     int kind;
+#ifndef XRSIM_GLES
     ID3D11Device *dev; ID3D11DeviceContext *ctx;
+#endif
     XrSessionState state;
     int running, exit_asked, frames_since_begin;
     int waited, begun;                /* xrWaitFrame calls not yet begun; a frame begun and not ended */
-    LARGE_INTEGER last_wait;
     XrTime display_time;
 } session;
 
@@ -118,7 +143,7 @@ static char *g_paths[1024]; static int g_npaths;
 static XrPath path_of(const char *s) {
     for (int i = 0; i < g_npaths; i++) if (!strcmp(g_paths[i], s)) return i + 1;
     if (g_npaths == 1024) return XR_NULL_PATH;
-    g_paths[g_npaths] = _strdup(s);
+    g_paths[g_npaths] = strdup(s);
     return ++g_npaths;
 }
 
@@ -288,7 +313,15 @@ static XrFovf eye_fov(int eye) {
 
 static XrResult XRAPI_CALL sim_EnumerateInstanceExtensionProperties(const char *layer, uint32_t cap, uint32_t *n,
                                                                        XrExtensionProperties *props) {
+#ifdef XRSIM_GLES
+    static const char *exts[] = { XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME };
+#define GRAPHICS_EXT XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME
+#define OTHER_EXT XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME
+#else
     static const char *exts[] = { XR_KHR_D3D11_ENABLE_EXTENSION_NAME, XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME };
+#define GRAPHICS_EXT XR_KHR_D3D11_ENABLE_EXTENSION_NAME
+#define OTHER_EXT XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME
+#endif
     if (layer) return XR_ERROR_API_LAYER_NOT_PRESENT;
     *n = 2;
     if (cap == 0) return XR_SUCCESS;
@@ -314,11 +347,11 @@ static XrResult XRAPI_CALL sim_CreateInstance(const XrInstanceCreateInfo *ci, Xr
     int d3d = 0;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
         const char *e = ci->enabledExtensionNames[i];
-        if (!strcmp(e, XR_KHR_D3D11_ENABLE_EXTENSION_NAME)) d3d = 1;
-        else if (strcmp(e, XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME))
+        if (!strcmp(e, GRAPHICS_EXT)) d3d = 1;
+        else if (strcmp(e, OTHER_EXT))
             return fail(XR_ERROR_EXTENSION_NOT_PRESENT, "xrCreateInstance", e);
     }
-    if (!d3d) say("note: XR_KHR_D3D11_enable not enabled: no session can be made");
+    if (!d3d) say("note: %s not enabled: no session can be made", GRAPHICS_EXT);
     g_instance.kind = K_INSTANCE;
     load_script();
     play_cues(0);
@@ -453,6 +486,21 @@ static XrResult XRAPI_CALL sim_EnumerateViewConfigurationViews(XrInstance i, XrS
     return XR_SUCCESS;
 }
 
+#ifdef XRSIM_GLES
+static XrResult XRAPI_CALL sim_GetOpenGLESGraphicsRequirementsKHR(XrInstance i, XrSystemId id, XrGraphicsRequirementsOpenGLESKHR *r) {
+    INSTANCE_OK(i, "xrGetOpenGLESGraphicsRequirementsKHR");
+    CHECK_TYPE(r, XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR, "xrGetOpenGLESGraphicsRequirementsKHR");
+    r->minApiVersionSupported = XR_MAKE_VERSION(3, 0, 0);
+    r->maxApiVersionSupported = XR_MAKE_VERSION(3, 2, 0);
+    g_instance.ended = 1;                                        /* reused as: the requirements were asked */
+    return XR_SUCCESS;
+}
+
+static XrTime now_ns(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (XrTime)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+#else
 static XrResult XRAPI_CALL sim_GetD3D11GraphicsRequirementsKHR(XrInstance i, XrSystemId id, XrGraphicsRequirementsD3D11KHR *r) {
     INSTANCE_OK(i, "xrGetD3D11GraphicsRequirementsKHR");
     CHECK_TYPE(r, XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR, "xrGetD3D11GraphicsRequirementsKHR");
@@ -480,12 +528,22 @@ static XrTime now_ns(void) {
     if (!g_freq.QuadPart) QueryPerformanceFrequency(&g_freq);
     return (XrTime)((double)t.QuadPart * 1e9 / (double)g_freq.QuadPart);
 }
+#endif
 
 static XrResult XRAPI_CALL sim_CreateSession(XrInstance i, const XrSessionCreateInfo *ci, XrSession *out) {
     INSTANCE_OK(i, "xrCreateSession");
     CHECK_TYPE(ci, XR_TYPE_SESSION_CREATE_INFO, "xrCreateSession");
     if (ci->systemId != SYSTEM_ID) return XR_ERROR_SYSTEM_INVALID;
-    if (!g_instance.ended) return fail(XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING, "xrCreateSession", "xrGetD3D11GraphicsRequirementsKHR first");
+    if (!g_instance.ended) return fail(XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING, "xrCreateSession", "the graphics requirements first");
+#ifdef XRSIM_GLES
+    const XrGraphicsBindingOpenGLESAndroidKHR *b = ci->next;
+    if (!b || b->type != XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR || !b->display || !b->context)
+        return fail(XR_ERROR_GRAPHICS_DEVICE_INVALID, "xrCreateSession", "no XrGraphicsBindingOpenGLESAndroidKHR with a display and context");
+    if (g_session) return fail(XR_ERROR_LIMIT_REACHED, "xrCreateSession", "one session at a time");
+    if (eglGetCurrentContext() != b->context) say("note: the binding's context is not current on this thread");
+    session *s = calloc(1, sizeof *s);
+    s->kind = K_SESSION;
+#else
     const XrGraphicsBindingD3D11KHR *b = ci->next;
     if (!b || b->type != XR_TYPE_GRAPHICS_BINDING_D3D11_KHR || !b->device)
         return fail(XR_ERROR_GRAPHICS_DEVICE_INVALID, "xrCreateSession", "no XrGraphicsBindingD3D11KHR with a device");
@@ -508,6 +566,7 @@ static XrResult XRAPI_CALL sim_CreateSession(XrInstance i, const XrSessionCreate
     s->kind = K_SESSION;
     s->dev = b->device; ID3D11Device_AddRef(s->dev);
     ID3D11Device_GetImmediateContext(s->dev, &s->ctx);
+#endif
     s->display_time = now_ns();
     g_session = s;
     push_state(s, XR_SESSION_STATE_IDLE);
@@ -520,7 +579,9 @@ static XrResult XRAPI_CALL sim_CreateSession(XrInstance i, const XrSessionCreate
 
 static XrResult XRAPI_CALL sim_DestroySession(XrSession x) {
     SESSION_OK(x, "xrDestroySession");
+#ifndef XRSIM_GLES
     ID3D11DeviceContext_Release(s->ctx); ID3D11Device_Release(s->dev);
+#endif
     s->kind = 0; free(s); g_session = NULL;
     say("session destroyed");
     return XR_SUCCESS;
@@ -630,6 +691,14 @@ static XrResult XRAPI_CALL sim_LocateSpace(XrSpace x, XrSpace base, XrTime t, Xr
 
 /* ---- swapchains ---------------------------------------------------------------------------------------------------- */
 
+#ifdef XRSIM_GLES
+/* the formats offered, and (unused here) what each is made as */
+static const int64_t g_formats[][2] = {
+    { GL_SRGB8_ALPHA8, GL_SRGB8_ALPHA8 }, { GL_RGBA8, GL_RGBA8 }, { GL_RGBA16F, GL_RGBA16F },
+    { GL_DEPTH_COMPONENT32F, 0 }, { GL_DEPTH24_STENCIL8, 0 }, { GL_DEPTH_COMPONENT16, 0 },
+};
+#define IS_DEPTH(f) ((f) == GL_DEPTH_COMPONENT32F || (f) == GL_DEPTH24_STENCIL8 || (f) == GL_DEPTH_COMPONENT16)
+#else
 /* the formats offered, and the typeless format each is made as */
 static const int64_t g_formats[][2] = {
     { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS },
@@ -641,6 +710,8 @@ static const int64_t g_formats[][2] = {
     { DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24G8_TYPELESS },
     { DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_TYPELESS },
 };
+#define IS_DEPTH(f) ((f) == DXGI_FORMAT_D32_FLOAT || (f) == DXGI_FORMAT_D24_UNORM_S8_UINT || (f) == DXGI_FORMAT_D16_UNORM)
+#endif
 #define NFORMATS (sizeof g_formats / sizeof g_formats[0])
 
 static XrResult XRAPI_CALL sim_EnumerateSwapchainFormats(XrSession x, uint32_t cap, uint32_t *n, int64_t *f) {
@@ -657,14 +728,30 @@ static XrResult XRAPI_CALL sim_CreateSwapchain(XrSession x, const XrSwapchainCre
     CHECK_TYPE(ci, XR_TYPE_SWAPCHAIN_CREATE_INFO, "xrCreateSwapchain");
     int typeless = -1;
     for (uint32_t k = 0; k < NFORMATS; k++) if (g_formats[k][0] == ci->format) typeless = (int)g_formats[k][1];
+#ifdef XRSIM_GLES
+    if (IS_DEPTH(ci->format)) typeless = 0;
+#endif
     if (typeless < 0) return fail(XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED, "xrCreateSwapchain", "a format not enumerated");
     if (!ci->width || !ci->height || ci->width > 4096 || ci->height > 4096) return XR_ERROR_VALIDATION_FAILURE;
     if (ci->faceCount != 1 || ci->mipCount < 1 || ci->arraySize < 1 || ci->sampleCount < 1)
         return fail(XR_ERROR_VALIDATION_FAILURE, "xrCreateSwapchain", "faces 1, mips, array and samples at least 1");
-    int depth = ci->format == DXGI_FORMAT_D32_FLOAT || ci->format == DXGI_FORMAT_D24_UNORM_S8_UINT || ci->format == DXGI_FORMAT_D16_UNORM;
+    int depth = IS_DEPTH(ci->format);
     swapchain *sc = calloc(1, sizeof *sc);
     sc->kind = K_SWAPCHAIN; sc->s = s; sc->w = ci->width; sc->h = ci->height; sc->array = ci->arraySize;
     sc->format = (uint32_t)ci->format; sc->count = 3;
+#ifdef XRSIM_GLES
+    (void)depth; (void)typeless;
+    if (ci->arraySize != 1 || ci->sampleCount != 1)
+        return fail(XR_ERROR_FEATURE_UNSUPPORTED, "xrCreateSwapchain", "this build makes 2D, single-sampled images only");
+    glGenTextures(3, sc->tex);
+    for (int k = 0; k < 3; k++) {
+        glBindTexture(GL_TEXTURE_2D, sc->tex[k]);
+        glTexStorage2D(GL_TEXTURE_2D, ci->mipCount, (GLenum)ci->format, ci->width, ci->height);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    GLenum e = glGetError();
+    if (e != GL_NO_ERROR) { say("ERROR xrCreateSwapchain: GL %x", e); glDeleteTextures(3, sc->tex); free(sc); return XR_ERROR_RUNTIME_FAILURE; }
+#else
     D3D11_TEXTURE2D_DESC d; memset(&d, 0, sizeof d);
     d.Width = ci->width; d.Height = ci->height; d.MipLevels = ci->mipCount; d.ArraySize = ci->arraySize;
     d.Format = typeless; d.SampleDesc.Count = ci->sampleCount; d.Usage = D3D11_USAGE_DEFAULT;
@@ -680,6 +767,7 @@ static XrResult XRAPI_CALL sim_CreateSwapchain(XrSession x, const XrSwapchainCre
             return XR_ERROR_RUNTIME_FAILURE;
         }
     }
+#endif
     say("swapchain %ux%u format %lld array %u", sc->w, sc->h, (long long)ci->format, sc->array);
     *out = (XrSwapchain)sc;
     return XR_SUCCESS;
@@ -689,7 +777,11 @@ static XrResult XRAPI_CALL sim_CreateSwapchain(XrSession x, const XrSwapchainCre
 
 static XrResult XRAPI_CALL sim_DestroySwapchain(XrSwapchain x) {
     SWAPCHAIN_OK(x, "xrDestroySwapchain");
+#ifdef XRSIM_GLES
+    glDeleteTextures(3, sc->tex);
+#else
     for (int k = 0; k < 3; k++) ID3D11Texture2D_Release(sc->tex[k]);
+#endif
     sc->kind = 0; free(sc);
     return XR_SUCCESS;
 }
@@ -699,11 +791,19 @@ static XrResult XRAPI_CALL sim_EnumerateSwapchainImages(XrSwapchain x, uint32_t 
     *n = sc->count;
     if (!cap) return XR_SUCCESS;
     if (cap < sc->count) return XR_ERROR_SIZE_INSUFFICIENT;
+#ifdef XRSIM_GLES
+    XrSwapchainImageOpenGLESKHR *d = (XrSwapchainImageOpenGLESKHR *)im;
+    for (uint32_t k = 0; k < sc->count; k++) {
+        if (d[k].type != XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR) return fail(XR_ERROR_VALIDATION_FAILURE, "xrEnumerateSwapchainImages", "not XrSwapchainImageOpenGLESKHR");
+        d[k].image = sc->tex[k];
+    }
+#else
     XrSwapchainImageD3D11KHR *d = (XrSwapchainImageD3D11KHR *)im;
     for (uint32_t k = 0; k < sc->count; k++) {
         if (d[k].type != XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR) return fail(XR_ERROR_VALIDATION_FAILURE, "xrEnumerateSwapchainImages", "not XrSwapchainImageD3D11KHR");
         d[k].texture = sc->tex[k];
     }
+#endif
     return XR_SUCCESS;
 }
 
@@ -750,7 +850,11 @@ static XrResult XRAPI_CALL sim_WaitFrame(XrSession x, const XrFrameWaitInfo *wi,
     if (!s->running) return fail(XR_ERROR_SESSION_NOT_RUNNING, "xrWaitFrame", "not running");
     if (!getenv("XRSIM_FAST")) {
         XrTime now = now_ns(), due = s->display_time - PERIOD_NS;
+#ifdef XRSIM_GLES
+        if (due > now) usleep((useconds_t)((due - now) / 1000));
+#else
         if (due > now) Sleep((DWORD)((due - now) / 1000000));
+#endif
     }
     s->display_time += PERIOD_NS;
     if (s->display_time < now_ns()) s->display_time = now_ns() + PERIOD_NS;
@@ -793,6 +897,27 @@ static void read_subimage(session *s, const XrSwapchainSubImage *si, unsigned ch
     swapchain *sc = (swapchain *)si->swapchain;
     uint32_t k = sc->last;
     int w = si->imageRect.extent.width, h = si->imageRect.extent.height;
+#ifdef XRSIM_GLES
+    /* through a framebuffer of our own, on the app's context (current: this is its GL thread); GL's rows bottom first */
+    (void)s;
+    GLint old = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &old);
+    GLuint fb = 0; glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sc->tex[k], 0);
+    unsigned char *px = malloc((size_t)w * h * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(si->imageRect.offset.x, si->imageRect.offset.y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    GLenum e = glGetError();
+    if (e != GL_NO_ERROR) say("dump: glReadPixels %x", e);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            unsigned char *p = px + ((size_t)(h - 1 - y) * w + x) * 4, *o = out + ((size_t)y * ow + x0 + x) * 3;
+            o[0] = p[0]; o[1] = p[1]; o[2] = p[2];
+        }
+    free(px);
+    glBindFramebuffer(GL_FRAMEBUFFER, old);
+    glDeleteFramebuffers(1, &fb);
+#else
     D3D11_TEXTURE2D_DESC d; ID3D11Texture2D_GetDesc(sc->tex[k], &d);
     UINT mips = d.MipLevels;
     d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
@@ -813,6 +938,7 @@ static void read_subimage(session *s, const XrSwapchainSubImage *si, unsigned ch
         ID3D11DeviceContext_Unmap(s->ctx, (ID3D11Resource *)st, 0);
     }
     ID3D11Texture2D_Release(st);
+#endif
 }
 
 static void dump(session *s, const XrCompositionLayerProjection *p) {
@@ -1165,6 +1291,7 @@ static XrResult XRAPI_CALL sim_StopHapticFeedback(XrSession x, const XrHapticAct
     return XR_SUCCESS;
 }
 
+#ifndef XRSIM_GLES
 static XrResult XRAPI_CALL sim_ConvertWin32PerformanceCounterToTimeKHR(XrInstance i, const LARGE_INTEGER *c, XrTime *t) {
     if (!g_freq.QuadPart) QueryPerformanceFrequency(&g_freq);
     *t = (XrTime)((double)c->QuadPart * 1e9 / (double)g_freq.QuadPart);
@@ -1176,6 +1303,7 @@ static XrResult XRAPI_CALL sim_ConvertTimeToWin32PerformanceCounterKHR(XrInstanc
     c->QuadPart = (LONGLONG)((double)t * (double)g_freq.QuadPart / 1e9);
     return XR_SUCCESS;
 }
+#endif
 
 /* ---- the table, and the loader's way in --------------------------------------------------------------------------- */
 
@@ -1193,7 +1321,11 @@ static const struct { const char *name; PFN_xrVoidFunction f; } g_fns[] = {
     { "xrEnumerateViewConfigurations", (PFN_xrVoidFunction)sim_EnumerateViewConfigurations },
     { "xrGetViewConfigurationProperties", (PFN_xrVoidFunction)sim_GetViewConfigurationProperties },
     { "xrEnumerateViewConfigurationViews", (PFN_xrVoidFunction)sim_EnumerateViewConfigurationViews },
+#ifdef XRSIM_GLES
+    { "xrGetOpenGLESGraphicsRequirementsKHR", (PFN_xrVoidFunction)sim_GetOpenGLESGraphicsRequirementsKHR },
+#else
     { "xrGetD3D11GraphicsRequirementsKHR", (PFN_xrVoidFunction)sim_GetD3D11GraphicsRequirementsKHR },
+#endif
     { "xrCreateSession", (PFN_xrVoidFunction)sim_CreateSession }, { "xrDestroySession", (PFN_xrVoidFunction)sim_DestroySession },
     { "xrBeginSession", (PFN_xrVoidFunction)sim_BeginSession }, { "xrEndSession", (PFN_xrVoidFunction)sim_EndSession },
     { "xrRequestExitSession", (PFN_xrVoidFunction)sim_RequestExitSession },
@@ -1225,8 +1357,10 @@ static const struct { const char *name; PFN_xrVoidFunction f; } g_fns[] = {
     { "xrGetInputSourceLocalizedName", (PFN_xrVoidFunction)sim_GetInputSourceLocalizedName },
     { "xrApplyHapticFeedback", (PFN_xrVoidFunction)sim_ApplyHapticFeedback },
     { "xrStopHapticFeedback", (PFN_xrVoidFunction)sim_StopHapticFeedback },
+#ifndef XRSIM_GLES
     { "xrConvertWin32PerformanceCounterToTimeKHR", (PFN_xrVoidFunction)sim_ConvertWin32PerformanceCounterToTimeKHR },
     { "xrConvertTimeToWin32PerformanceCounterKHR", (PFN_xrVoidFunction)sim_ConvertTimeToWin32PerformanceCounterKHR },
+#endif
 };
 
 static XrResult XRAPI_CALL sim_GetInstanceProcAddr(XrInstance i, const char *name, PFN_xrVoidFunction *f) {

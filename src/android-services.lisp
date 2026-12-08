@@ -835,6 +835,62 @@
 (defswift "gpu_compute_buffer" (pass b index) (declare (ignore pass)) (gpu-send 14 (list b index)) 0)
 (defswift "gpu_compute_bytes" (pass a n index) (declare (ignore pass)) (gpu-send 15 (list index) (token-array a) n) 0)
 (defswift "gpu_dispatch" (pass x y z) (declare (ignore pass)) (gpu-send 22 (list x y z)) 0)
+;;; ---- a headset (xr.lisp's xr_* calls): OpenXR in the launcher (modus-xr.c), on the GPU's thread and context ------------
+;;; A Quest's own runtime (or any Android OpenXR runtime) through the Khronos loader in the APK (kiln android --vr;
+;;; build-apk.sh's MODUS_ANDROID_VR=1).  An eye is a view as a window's is: a pass on it draws into its image.  A
+;;; launcher built without it answers -38, and XR-START says there is no headset.
+
+(defvar *xr-eye-views* nil "The two eye views' handles, while a session is up.")
+
+(defun xr-send-floats (sub i a count)
+  "SUB's reply for I: COUNT single-floats after it, into the vector A names.  1, or 0."
+  (let ((v (token-array a)) (p (modus-jni::%buf 4)))
+    (setf (mem-ref p :u32) i)
+    (modus-jni:ui-send 1017 sub 4 0)
+    (modus-jni:ui-write-all p 4)
+    (let ((k (modus-jni:ui-reply)))
+      (if (/= k (* 4 count))
+          0
+          (let ((q (modus-jni::%buf k)))
+            (modus-jni::%read-all q k)
+            (when (vectorp v)
+              (dotimes (j (min count (length v)))
+                (setf (aref v j) (modus-int::%bits->single (mem-ref (+ q (* 4 j)) :u32)))))
+            1)))))
+
+(defswift "xr_start" (a n space)
+  (let* ((name (let ((v (token-array a))) (if (and (vectorp v) (plusp n)) (subseq v 0 (min n (length v))) (gpu-octets "kiln"))))
+         (views (list (gpu-new :gpu-view) (gpu-new :gpu-view)))
+         (r (gpu-send 40 (list (if (eql space 2) 2 1) (first views) (second views)) nil 0 name)))
+    (if (eql r 1)
+        (progn (setf *xr-eye-views* views) 1)
+        (progn (dolist (h views) (remhash h *ctls*)) (if (eql r -38) 0 r)))))
+(defswift "xr_frame_begin" () (if *xr-eye-views* (gpu-send 41 '()) -1))
+(defswift "xr_frame_end" () (when *xr-eye-views* (gpu-send 42 '())) 0)
+(defswift "xr_stop" ()
+  (when *xr-eye-views*
+    (gpu-send 43 '())
+    (dolist (h *xr-eye-views*) (remhash h *ctls*))
+    (setf *xr-eye-views* nil))
+  0)
+(defswift "xr_eye_view" (i) (or (nth i *xr-eye-views*) 0))
+(defswift "xr_eye" (i a) (if *xr-eye-views* (xr-send-floats 44 i a 13) 0))
+(defswift "xr_hand" (i a) (if *xr-eye-views* (xr-send-floats 45 i a 20) 0))
+(defswift "xr_haptic" (i amplitude ms hz) (if *xr-eye-views* (max 0 (gpu-send 46 (list i amplitude ms hz))) 0))
+(defswift "xr_space" () (if *xr-eye-views* (gpu-send 48 '()) 1))
+(defswift "xr_runtime" (a n)
+  (if (not *xr-eye-views*)
+      0
+      (progn
+        (modus-jni:ui-send 1017 47 0 0)
+        (let ((k (modus-jni:ui-reply)) (v (token-array a)))
+          (if (not (plusp k))
+              0
+              (let ((q (modus-jni::%buf k)))
+                (modus-jni::%read-all q k)
+                (when (vectorp v)
+                  (dotimes (j (min k n (length v))) (setf (aref v j) (mem-ref (+ q j) :u8))))
+                (min k n)))))))
 
 ;;; ---- Bluetooth LE (ble_*: ios-native.lisp's BLE-START, chirp's mesh) ---------------------------------------------------
 ;;; As darwin-ble.lisp is on Apple's: this phone a central (it finds those offering the service, connects, subscribes to

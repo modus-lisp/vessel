@@ -1679,7 +1679,7 @@ static int camera_request(uint32_t op, uint32_t b, uint32_t c) {
 // frame of more than one pass: each ended without its swap but the last, and begun with the colour kept (clear -1).
 enum { G_SHADER = 1, G_PROGRAM, G_BUFFER, G_TEXTURE, G_VIEW };
 struct gobj { uint32_t id; int kind; GLuint name; GLsizeiptr size; char *text; ANativeWindow *win; EGLSurface surf;
-              int blend; };
+              int blend; int xr; /* a headset's eye (1, 2): modus-xr.c */ };
 #define NGOBJ 1024
 static struct gobj gobjs[NGOBJ];
 static EGLDisplay g_dpy = EGL_NO_DISPLAY;
@@ -1792,6 +1792,10 @@ static void gpu_depth(int mode) {
 }
 static GLenum gpu_prim(uint32_t p) { return p == 1 ? GL_TRIANGLE_STRIP : p == 2 ? GL_LINES : p == 3 ? GL_POINTS : GL_TRIANGLES; }
 
+#ifdef MODUS_XR
+#include "modus-xr.c"
+#endif
+
 // One 1017 request: SUB, and its N bytes (arguments, then data); nonzero when the socket failed.
 static int gpu_request(uint32_t sub, uint32_t n) {
     uint8_t *in = n ? malloc(n) : NULL;
@@ -1801,6 +1805,9 @@ static int gpu_request(uint32_t sub, uint32_t n) {
     #define ARGS(k) if (n < 4 * (k)) { reply = -22; break; }
     #define DATA(k) (in + 4 * (k)), (n - 4 * (k))
     if (sub != 0 && gpu_init()) { free(in); reply = -1; return write_full(sock, &reply, 8); }
+#ifdef MODUS_XR
+    if (sub >= 40 && sub <= 48) { int bad = xr_request(sub, in, n); free(in); return bad; }   // a headset: modus-xr.c
+#endif
     switch (sub) {
     case 0: reply = 4; break;                                        // the language: GLSL ES
     case 1: {                                                        // view id, surface handle (0: none)
@@ -1814,6 +1821,9 @@ static int gpu_request(uint32_t sub, uint32_t n) {
         ARGS(1);
         struct gobj *v = gobj(a[0], G_VIEW);
         EGLint w = 0, h = 0;
+#ifdef MODUS_XR
+        if (v && v->xr) { reply = xr_view_size(v); break; }
+#endif
         if (v && v->surf != EGL_NO_SURFACE) { eglQuerySurface(g_dpy, v->surf, EGL_WIDTH, &w); eglQuerySurface(g_dpy, v->surf, EGL_HEIGHT, &h); }
         reply = (int64_t)w * 65536 + h;
         break;
@@ -1906,6 +1916,9 @@ static int gpu_request(uint32_t sub, uint32_t n) {
     case 11: {                                                       // view id, clear RGB (-1: kept): the pass begins
         ARGS(2);
         struct gobj *v = gobj(a[0], G_VIEW);
+#ifdef MODUS_XR
+        if (v && v->xr) { reply = xr_pass_begin(v, a[1]); break; }
+#endif
         if (!v || v->surf == EGL_NO_SURFACE || !eglMakeCurrent(g_dpy, v->surf, v->surf, g_ctx)) { reply = -1; break; }
         EGLint w = 0, h = 0;
         eglQuerySurface(g_dpy, v->surf, EGL_WIDTH, &w); eglQuerySurface(g_dpy, v->surf, EGL_HEIGHT, &h);
@@ -1925,6 +1938,9 @@ static int gpu_request(uint32_t sub, uint32_t n) {
     case 12: {                                                       // view id[, present]: the pass ends, shown (2: not)
         ARGS(1);
         struct gobj *v = gobj(a[0], G_VIEW);
+#ifdef MODUS_XR
+        if (v && v->xr) { xr_pass_end(); break; }
+#endif
         if (!v || v->surf == EGL_NO_SURFACE) reply = -1;
         else if (n >= 8 && a[1] == 2) glFlush();                     // the frame goes on in the next pass
         else if (!eglSwapBuffers(g_dpy, v->surf)) reply = -1;
