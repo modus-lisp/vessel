@@ -7,6 +7,9 @@
 # protocol).  SCRIPT (default android/draw.lisp) is embedded and run with
 # --script.  Debug-signed with a key kept in $MODUS_ANDROID_KEYSTORE.
 #
+# MODUS_ANDROID_ABI=x86_64 wraps an x86-64 hosted-Linux image instead (the
+# emulator's ABI; mvm/build-generic-cli.lisp), arm64-v8a by default.
+#
 # MODUS_ANDROID_ASSETS=DIR packs DIR's files as assets, which the app extracts
 # into its data dir on the first start of each build.  A modus.args there (one
 # argument per line, "@NAME" for NAME in the data dir) replaces --script SCRIPT,
@@ -16,7 +19,7 @@
 #   ANDROID_BUILD_TOOLS  a build-tools dir (aapt2, zipalign, apksigner)
 #   ANDROID_JAR          platforms/android-NN/android.jar (NN >= 30)
 #   NDK_SYSROOT          the NDK's toolchains/llvm/prebuilt/linux-x86_64/sysroot
-#   CLANG                any clang that targets aarch64 (default: clang)
+#   CLANG                any clang that targets the ABI (default: clang)
 # Only the sysroot is needed from the NDK; a system clang and lld link against
 # it.  Install with: adb install -r OUT.apk
 set -eu
@@ -26,6 +29,12 @@ SCRIPT=${3:-$HERE/draw.lisp}
 : "${ANDROID_BUILD_TOOLS:?}" "${ANDROID_JAR:?}" "${NDK_SYSROOT:?}"
 CLANG=${CLANG:-clang}
 API=30
+ABI=${MODUS_ANDROID_ABI:-arm64-v8a}
+case $ABI in
+  arm64-v8a) TRIPLE=aarch64-linux-android ;;
+  x86_64)    TRIPLE=x86_64-linux-android ;;
+  *) echo "build-apk.sh: no ABI $ABI (arm64-v8a, x86_64)" >&2; exit 1 ;;
+esac
 KS=${MODUS_ANDROID_KEYSTORE:-$HOME/.android/modus-debug.keystore}
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 
@@ -43,14 +52,14 @@ PY
 
 # The launcher: link by hand against the NDK sysroot (crt objects, libc,
 # libandroid, liblog), so no NDK clang or compiler-rt is needed.
-L=$NDK_SYSROOT/usr/lib/aarch64-linux-android/$API
-mkdir -p "$W/apk/lib/arm64-v8a"
-"$CLANG" --target=aarch64-linux-android$API --sysroot="$NDK_SYSROOT" -fuse-ld=lld \
+L=$NDK_SYSROOT/usr/lib/$TRIPLE/$API
+mkdir -p "$W/apk/lib/$ABI"
+"$CLANG" --target=$TRIPLE$API --sysroot="$NDK_SYSROOT" -fuse-ld=lld \
   -O2 -fPIC -shared -nostdlib -Wall -I"$W" \
-  -o "$W/apk/lib/arm64-v8a/libmodusapp.so" \
+  -o "$W/apk/lib/$ABI/libmodusapp.so" \
   "$L/crtbegin_so.o" "$HERE/modus-launcher.c" -L"$L" -landroid -laaudio -llog -ldl -lc "$L/crtend_so.o" \
   -Wl,-soname,libmodusapp.so -Wl,-z,max-page-size=16384
-cp "$IMAGE" "$W/apk/lib/arm64-v8a/libmodus.so"
+cp "$IMAGE" "$W/apk/lib/$ABI/libmodus.so"
 
 # Assets: the caller's files, the list of them, and a build id (the stamp the
 # launcher compares before extracting them again).

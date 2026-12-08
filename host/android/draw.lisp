@@ -8,20 +8,23 @@
 ;;;; calls travel as 16-byte records <op a b c> on fd 3, and 1001 / 1004 read an
 ;;;; 8-byte reply.  Raw syscalls go through %GC-SAFE-BLOCK-6 (a compiled image
 ;;;; function; a script's own SYSCALL6 is the interpreter's stub).  aarch64
-;;;; Linux: mmap 222, read 63, write 64.
+;;;; Linux: mmap 222, read 63, write 64; x86-64 (the emulator's ABI): 9, 0, 1.
 
 (defun %sc (n a b c d) (modus-int::%gc-safe-block-6 n a b c d))
-(defvar *ui-buf* (%sc 222 0 4096 3 #x22))           ; one anonymous RW page
+(defconstant +mmap+ #+x86-64 9 #-x86-64 222)
+(defconstant +read+ #+x86-64 0 #-x86-64 63)
+(defconstant +write+ #+x86-64 1 #-x86-64 64)
+(defvar *ui-buf* (%sc +mmap+ 0 4096 3 #x22))           ; one anonymous RW page
 (defun sys (op a b c)
   (setf (mem-ref *ui-buf* :u32) op
         (mem-ref (+ *ui-buf* 4) :u32) a
         (mem-ref (+ *ui-buf* 8) :u32) b
         (mem-ref (+ *ui-buf* 12) :u32) c)
-  (%sc 64 3 *ui-buf* 16 0)
+  (%sc +write+ 3 *ui-buf* 16 0)
   (if (or (= op 1001) (= op 1004))
       ;; Two :u32 halves: a :u64 MEM-REF reads the word as a TAGGED value
       ;; (a raw 720 comes back as 360), on every port.
-      (progn (%sc 63 3 (+ *ui-buf* 16) 8 0)
+      (progn (%sc +read+ 3 (+ *ui-buf* 16) 8 0)
              (+ (mem-ref (+ *ui-buf* 16) :u32)
                 (* 4294967296 (mem-ref (+ *ui-buf* 20) :u32))))
       0))
