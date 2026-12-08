@@ -8,6 +8,9 @@
           android:versionCode="1"
           android:versionName="0.1">
   <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+  <!-- the network: modus's own sockets (ssh, https, the web), and the system's resolver (app_resolve) -->
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <application android:label="modus"
                android:hasCode="false"
                android:extractNativeLibs="true">
