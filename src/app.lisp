@@ -1227,6 +1227,8 @@
     (let ((vsync (and (not (fboundp '%kiln-frame-wait)) (>= (%kiln-sys 1008 34 0 0) 0)))
           (held nil)
           (buttons 0)                     ; what the last Mac pointer event delivered held
+          ;; A frame before the next event: set after a pointer move (see the type 12 case)
+          (frame-next nil)
           (full nil))                     ; the desk is over the whole screen, for a unit that asked
     (format t "~&kiln: frames paced by ~:[a sleep~;the display~]~%" vsync)
     ;; which decoder Media's films go to: the platform's (native-video.lisp, where it loaded), or reel alone
@@ -1235,7 +1237,7 @@
         (format t "~&kiln: video in ~:[reel~;the platform's decoder, reel where it declines~]~%" (symbol-value s))))
     (loop
      (handler-case
-      (let ((e (or (shiftf held nil) (%kiln-sys 1004 0 0 0))))
+      (let ((e (if (shiftf frame-next nil) 0 (or (shiftf held nil) (%kiln-sys 1004 0 0 0)))))
         ;; MOVES COALESCE: of a run of finger moves waiting together only the last matters -- a
         ;; drag recomposited the window for every one, and a 120 Hz touch screen reports two or
         ;; more a frame.  The first event that is not a move is held for the next pass.
@@ -1335,6 +1337,16 @@
                 ;; A POINTER WITH ITS BUTTONS (type 12, a Mac's): X11's mask in bits 48 up -- 1 left, 2
                 ;; middle, 4 right, 8 and 16 the wheel up and down, 32 and 64 left and right
                 ((= type 12)
+                 ;; ONE MOVE, THEN A FRAME: a move (the buttons as they were, no wheel step) is
+                 ;; followed by a frame before the next event is taken.  A mouse that reports
+                 ;; every millisecond, one report a poll (the T420's USB mouse: 770 a second
+                 ;; while dragging), never left the queue empty, so no frame was drawn between
+                 ;; moves -- each recomposited the dragged window (~3 ms), and a drag ran at 3-6
+                 ;; frames a second, falling behind the hand.  The device keeps the motion it has
+                 ;; not reported, so nothing is lost: moves are applied as fast as frames allow.
+                 (let ((m (logand (ash e -48) #xFF)))
+                   (when (and (zerop (logand m #xF8)) (= (logand m 7) buttons))
+                     (setq frame-next t)))
                  (setq buttons (logand (ash e -48) 7))
                  (%kiln-stats-add :events 1)
                  (%kiln-timed (:input)
