@@ -79,10 +79,13 @@ def put(old, new):
     global s
     assert old in s, old
     s = s.replace(old, new, 1)
-# a headset: OpenXR's permission and runtime broker (the loader asks it which runtime is active), its head tracking
+# a headset: OpenXR's permission and runtime broker (the loader asks it which runtime is active), its head tracking,
+# a Quest's hand tracking (without these its runtime offers XR_EXT_hand_tracking but the hands never turn up)
 put('  <queries>', '''  <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
   <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
   <uses-feature android:name="android.hardware.vr.headtracking" android:required="false" android:version="1" />
+  <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
+  <uses-feature android:name="oculus.software.handtracking" android:required="false" />
   <queries>
     <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker" />
     <intent><action android:name="org.khronos.openxr.OpenXRRuntimeService" /></intent>

@@ -17,6 +17,7 @@
 ;;;;           (:exit (xr-stop) (return))))
 ;;;;   (xr-hand 1 hand)                the right controller: 20 floats (below); 0 is the left
 ;;;;   (xr-haptic 1 0.5 0.1)           buzz it: amplitude 0..1, seconds
+;;;;   (xr-hand-joints 1 joints)       the right hand's 26 joints, when it is tracked as a hand (below); else NIL
 ;;;;
 ;;;; AN EYE (XR-EYE): position x y z, orientation x y z w (a quaternion), its field of view's four angles from the
 ;;;; view direction -- left right up down, radians, left and down negative (an eye sees more outward than inward) --
@@ -28,11 +29,16 @@
 ;;;; from it, -Z ahead), trigger 0..1, squeeze (grip) 0..1, stick x y -1..1, buttons (bits: 0 primary -- A on the
 ;;;; right, X on the left; 1 secondary -- B, Y; 2 the stick pressed; 3 menu), tracked (bits: 0 grip, 1 aim).  The
 ;;;; same for Touch, Index, Vive and Windows controllers: the host binds each profile to these.
+;;;;
+;;;; A HAND'S JOINTS (XR-HAND-JOINTS, 208 floats): XR_EXT_hand_tracking's 26 in its order (palm, wrist, the thumb's
+;;;; four, then each finger's five from the metacarpal to the tip), each position (3), orientation x y z w (4) -- -Z
+;;;; toward the tip, +Y the back of the hand -- and radius, in the same space as the eyes.  Where the runtime tracks
+;;;; hands (a Quest's, SteamVR's with an Index's fingers) and this hand is tracked as one.
 
 (defpackage #:kiln-xr
   (:use #:cl)
   (:export #:xr-start #:xr-stop #:xr-running-p #:xr-frame #:xr-frame-end #:xr-eye-count #:xr-eye #:xr-eye-view
-           #:xr-hand #:xr-haptic #:xr-space #:xr-runtime #:xr-projection))
+           #:xr-hand #:xr-hand-joints #:xr-haptic #:xr-space #:xr-runtime #:xr-projection))
 
 (in-package #:kiln-xr)
 
@@ -83,6 +89,11 @@
 (defun xr-hand (i &optional (into (make-array 20 :element-type 'single-float :initial-element 0.0)))
   "Controller I (0 left, 1 right) this frame, into INTO (20 single-floats; see the top).  INTO, or NIL."
   (and *running* (eql 1 (%call "xr_hand" i (kiln-swift::%addr into))) into))
+
+(defun xr-hand-joints (i &optional (into (make-array 208 :element-type 'single-float :initial-element 0.0)))
+  "Hand I's (0 left, 1 right) joints this frame, into INTO (208 single-floats; see the top), when it is tracked as a
+   hand.  INTO, or NIL: a controller in it, no hand tracking, no session."
+  (and *running* (eql 1 (%call "xr_hand_joints" i (kiln-swift::%addr into))) into))
 
 (defun xr-haptic (i amplitude seconds &optional (frequency 0))
   "Buzz controller I: AMPLITUDE 0..1 for SECONDS (0: the shortest it can), at FREQUENCY Hz (0: its own)."

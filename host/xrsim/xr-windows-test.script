@@ -7,4 +7,7 @@
 50 /user/hand/left/input/thumbstick 0 0
 50 /user/hand/right/input/a/click 0
 60 /user/head 0 1.6 0 40
+62 /user/hand/left/bare 1
+68 /user/hand/left/pinch 1
+76 /user/hand/left/bare 0
 90 exit

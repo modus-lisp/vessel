@@ -1843,7 +1843,7 @@ static int gpu_request(uint32_t sub, uint32_t n) {
     #define DATA(k) (in + 4 * (k)), (n - 4 * (k))
     if (sub != 0 && gpu_init()) { free(in); reply = -1; return write_full(sock, &reply, 8); }
 #ifdef MODUS_XR
-    if (sub >= 40 && sub <= 48) { int bad = xr_request(sub, in, n); free(in); return bad; }   // a headset: modus-xr.c
+    if (sub >= 40 && sub <= 49) { int bad = xr_request(sub, in, n); free(in); return bad; }   // a headset: modus-xr.c
 #endif
     switch (sub) {
     case 0: reply = 4; break;                                        // the language: GLSL ES

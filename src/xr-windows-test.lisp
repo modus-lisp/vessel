@@ -7,7 +7,8 @@
 ;;;;
 ;;;; It starts a session, and each frame clears the left eye red and the right blue, reads both controllers and the
 ;;;; eyes, buzzes the right controller when its trigger is pulled; the script pulls the trigger, pushes the left stick
-;;;; and presses A, turns the head, then asks the app to stop.  Checks what came back, prints `xr-test: PASS' or the
+;;;; and presses A, turns the head, puts the left controller down (the hand tracked as one: XR_EXT_hand_tracking)
+;;;; and pinches, then asks the app to stop.  Checks what came back, prints `xr-test: PASS' or the
 ;;;; failures, and exits 0 or 1.
 
 (defvar *workspace*
@@ -46,7 +47,9 @@
     (return-from run))
   (format t "~&xr-test: runtime ~S, ~(~A~) space~%" (xr-runtime) (xr-space))
   (let ((eye (make-array 13 :element-type 'single-float)) (hand (make-array 20 :element-type 'single-float))
-        (drawn 0) (skipped 0) (trigger-seen nil) (stick-seen nil) (a-seen nil) (buzzed nil) (yaws '()) (first-eye nil))
+        (joints (make-array 208 :element-type 'single-float))
+        (drawn 0) (skipped 0) (trigger-seen nil) (stick-seen nil) (a-seen nil) (buzzed nil) (yaws '()) (first-eye nil)
+        (bare-seen nil) (pinch-seen nil) (bare-untracked t))
     (loop for frame from 0 below 2000
           do (ecase (xr-frame)
                (:draw
@@ -65,6 +68,12 @@
                 (when (logbitp 0 (round (aref hand 18))) (setf a-seen t))
                 (xr-hand 0 hand)
                 (when (> (aref hand 17) 0.9) (setf stick-seen t))
+                (when (xr-hand-joints 0 joints)
+                  (setf bare-seen t)
+                  (when (logbitp 0 (round (aref hand 19))) (setf bare-untracked nil))   ; the controller put down
+                  ;; the thumb's tip (joint 5) to the forefinger's (10)
+                  (let ((d (sqrt (loop for k below 3 sum (expt (- (aref joints (+ 40 k)) (aref joints (+ 80 k))) 2)))))
+                    (when (< d 0.01) (setf pinch-seen t))))
                 (xr-frame-end))
                (:skip (incf skipped) (xr-frame-end))
                (:idle (vessel-windows::wait-frame 16))
@@ -85,6 +94,9 @@
     (check stick-seen "the left stick read")
     (check a-seen "the A button read")
     (check buzzed "a haptic pulse taken")
+    (check bare-seen "the left hand's joints read (XR_EXT_hand_tracking)")
+    (check bare-untracked "its controller not tracked while it is a bare hand")
+    (check pinch-seen "a pinch: the thumb's tip at the forefinger's")
     (let ((turned (find-if (lambda (y) (> y 0.4)) yaws)))
       (check turned "the head turned (yaw past 0.4 rad)"))))
 

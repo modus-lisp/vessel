@@ -15,6 +15,9 @@
 ;;;; The poses are in the STAGE space when the runtime has one (its origin on the floor at the play area's centre),
 ;;;; else LOCAL (where the head started, the floor 1.6 m below: kiln-xr says which).
 ;;;;
+;;;; Bare hands: where the runtime offers XR_EXT_hand_tracking and the headset can track hands (SteamVR with an
+;;;; Index's finger tracking, Meta's runtime with a Quest's), a hand tracker each, its 26 joints read each frame.
+;;;;
 ;;;; Struct layouts here were taken from openxr.h 1.1 (offsetof, x64); they are the ABI, fixed since 1.0.
 
 (in-package #:vessel-windows)
@@ -31,7 +34,8 @@
   (eyes nil) (eye-handles nil)                ; per eye: an XEYE; its kiln-gpu view handle
   (frame-state nil) (display-time 0) (should-render nil) (frame-begun nil)
   (action-set 0) (actions nil) (hand-paths nil) (hand-spaces nil)
-  (hands (make-array 2 :initial-element nil)))
+  (hands (make-array 2 :initial-element nil))
+  (trackers nil) (joints (make-array 2 :initial-element nil)))   ; XR_EXT_hand_tracking's, when there; each hand's 208
 
 (defstruct xeye
   (swapchain 0) (w 0) (h 0) (images #()) (rtvs #()) (index 0) (acquired nil)
@@ -106,8 +110,19 @@
       (ignore-errors (xr-teardown))
       -1)))
 
+(defun instance-extension-p (name)
+  "Whether the runtime offers the instance extension NAME (asked before there is an instance)."
+  (let ((cell (xm 2)))
+    (poke32 cell 0)
+    (and (>= (xr "xrEnumerateInstanceExtensionProperties" 0 0 cell 0) 0)
+         (let* ((n (peek32 cell)) (props (modus-int::w32-alloc (max 1 (* 152 n)))))   ; once a session: not freed
+           (dotimes (i n) (zero (+ props (* 152 i)) 152) (poke32 (+ props (* 152 i)) 2))  ; XR_TYPE_EXTENSION_PROPERTIES
+           (and (>= (xr "xrEnumerateInstanceExtensionProperties" 0 n cell props) 0)
+                (loop for i below (min n (peek32 cell))
+                      thereis (string= name (peek-string (+ props (* 152 i) 16) 128))))))))
+
 (defun xr-start-1 (name space-pref)
-  (let ((xs (make-xrs)))
+  (let ((xs (make-xrs)) (hands (let ((*xr* nil)) (instance-extension-p "XR_EXT_hand_tracking"))))
     (setf *xr* nil)
     ;; THE INSTANCE, with Direct3D 11 the extension enabled
     (let ((ci (xm 0)) (exts (xm 1)))
@@ -120,7 +135,8 @@
       (poke64 (+ ci 288) #x0001000000000000)                       ; apiVersion 1.0: every runtime takes it
       (ascii-at (+ exts 64) "XR_KHR_D3D11_enable")
       (poke64 exts (+ exts 64))
-      (poke32 (+ ci 312) 1) (poke64 (+ ci 320) exts)
+      (when hands (ascii-at (+ exts 256) "XR_EXT_hand_tracking") (poke64 (+ exts 8) (+ exts 256)))
+      (poke32 (+ ci 312) (if hands 2 1)) (poke64 (+ ci 320) exts)
       (let ((cell (xm 2)))
         (poke64 cell 0)
         (let ((r (s32 (c (let ((*xr* nil)) (xr-fn "xrCreateInstance")) ci cell))))
@@ -142,6 +158,13 @@
           (xr-teardown)
           (return-from xr-start-1 0))
         (setf (xrs-system xs) (peek64 cell))))
+    ;; HANDS: the extension, and a headset that can track them
+    (when hands
+      (let ((sp (xm 0)) (hp (xm 1)))
+        (zero sp 304) (poke32 sp 5) (poke64 (+ sp 8) hp)             ; XR_TYPE_SYSTEM_PROPERTIES, next: hand tracking's
+        (zero hp 24) (poke32 hp 1000051000)                          ; XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT
+        (setf hands (and (>= (xr "xrGetSystemProperties" (xrs-instance xs) (xrs-system xs) sp) 0)
+                         (/= 0 (peek32 (+ hp 16)))))))
     ;; THE ADAPTER the runtime wants: Direct3D's device must be on it (a laptop with two GPUs)
     (let ((req (xm 0)))
       (zero req 32) (poke32 req 1000027002)                        ; XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR
@@ -159,9 +182,37 @@
     (make-space xs space-pref)
     (make-eyes xs)
     (make-actions xs)
-    (format t "~&vessel-windows: OpenXR: ~A, ~A space, eyes ~Dx~D~%" (xrs-runtime xs) (xrs-space-kind xs)
-            (xeye-w (first (xrs-eyes xs))) (xeye-h (first (xrs-eyes xs))))
+    (when hands (make-hand-trackers xs))
+    (format t "~&vessel-windows: OpenXR: ~A, ~A space, eyes ~Dx~D~:[~;, hand tracking~]~%" (xrs-runtime xs)
+            (xrs-space-kind xs) (xeye-w (first (xrs-eyes xs))) (xeye-h (first (xrs-eyes xs))) (xrs-trackers xs))
     1))
+
+(defun make-hand-trackers (xs)
+  "A tracker for each hand (left, right), or none when the runtime will not make them."
+  (let ((ci (xm 0)) (cell (xm 2)) (made '()))
+    (dolist (hand '(1 2))                                              ; XR_HAND_LEFT_EXT, XR_HAND_RIGHT_EXT
+      (zero ci 24) (poke32 ci 1000051001) (poke32 (+ ci 16) hand)    ; XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT, DEFAULT set
+      (poke64 cell 0)
+      (if (>= (xr "xrCreateHandTrackerEXT" (xrs-session xs) ci cell) 0)
+          (push (peek64 cell) made)
+          (progn (dolist (h made) (xr "xrDestroyHandTrackerEXT" h)) (return-from make-hand-trackers nil))))
+    (setf (xrs-trackers xs) (nreverse made))))
+
+(defun locate-joints (xs tracker)
+  "TRACKER's hand's 26 joints now, in the app's space: 208 floats (each position, orientation x y z w, radius), or
+   NIL when it is not tracked as a hand."
+  (let ((li (xm 9)) (locs (+ (xm 9) 64)) (arr (xm 10)))               ; ARR: 26 x 40 bytes, into (xm 11)
+    (zero li 32) (poke32 li 1000051002) (poke64 (+ li 16) (xrs-space xs)) (poke64 (+ li 24) (xrs-display-time xs))
+    (zero locs 32) (poke32 locs 1000051003) (poke32 (+ locs 20) 26) (poke64 (+ locs 24) arr)
+    (zero arr 1040)
+    (when (and (>= (xr "xrLocateHandJointsEXT" tracker li locs) 0)
+               (/= 0 (peek32 (+ locs 16)))                             ; isActive
+               (= 3 (logand (peek64 arr) 3)))                          ; the palm's place and turn known
+      (loop for k below 26
+            for j = (+ arr (* 40 k))                                   ; flags 8, orientation x y z w, position, radius
+            nconc (list (peekf (+ j 24)) (peekf (+ j 28)) (peekf (+ j 32))
+                        (peekf (+ j 8)) (peekf (+ j 12)) (peekf (+ j 16)) (peekf (+ j 20))
+                        (peekf (+ j 36)))))))
 
 (defun device-luid ()
   "The LUID of the adapter Direct3D's device is on (DXGI_ADAPTER_DESC's AdapterLuid, at +296), as one integer."
@@ -404,7 +455,9 @@
     (zero si 32) (poke32 si 61) (poke32 (+ si 16) 1) (poke64 (+ si 24) active)
     (xr "xrSyncActions" (xrs-session xs) si))                                 ; NOT_FOCUSED: the hands read idle
   (loop for hand in (xrs-hand-paths xs) for spaces in (xrs-hand-spaces xs) for i from 0
-        do (setf (aref (xrs-hands xs) i) (read-hand xs hand spaces))))
+        do (setf (aref (xrs-hands xs) i) (read-hand xs hand spaces)))
+  (loop for tracker in (xrs-trackers xs) for i from 0
+        do (setf (aref (xrs-joints xs) i) (locate-joints xs tracker))))
 
 (defun action-value (xs name hand type)
   "The action NAME's state for HAND: (values value active); a vector2f's value is (x . y)."
@@ -480,6 +533,7 @@
         (unless (zerop (xeye-swapchain e)) (xr "xrDestroySwapchain" (xeye-swapchain e))))
       (dolist (h (xrs-eye-handles xs)) (remhash h *ctls*))
       (dolist (pair (xrs-hand-spaces xs)) (dolist (s pair) (xr "xrDestroySpace" s)))
+      (dolist (h (xrs-trackers xs)) (xr "xrDestroyHandTrackerEXT" h))
       (unless (zerop (xrs-space xs)) (xr "xrDestroySpace" (xrs-space xs)))
       (unless (zerop (xrs-action-set xs)) (xr "xrDestroyActionSet" (xrs-action-set xs)))
       (unless (zerop (xrs-session xs)) (xr "xrDestroySession" (xrs-session xs)))
@@ -519,6 +573,10 @@
 (defswift "xr_hand" (i a)
   (let ((h (and *xr* (aref (xrs-hands *xr*) (min 1 (max 0 i))))))
     (if h (progn (put-floats a h) 1) 0)))
+(defswift "xr_hand_joints" (i a)
+  ;; 208 floats: the 26 joints' position, orientation x y z w, radius -- when the hand is tracked as one
+  (let ((j (and *xr* (aref (xrs-joints *xr*) (min 1 (max 0 i))))))
+    (if j (progn (put-floats a j) 1) 0)))
 (defswift "xr_haptic" (i amplitude ms hz)
   ;; AMPLITUDE in thousandths, MS milliseconds (0: the shortest the controller does), HZ (0: its own)
   (let ((xs *xr*))

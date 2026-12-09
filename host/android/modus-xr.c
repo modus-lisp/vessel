@@ -1,4 +1,4 @@
-// modus-xr.c -- a VR headset through OpenXR on OpenGL ES: the GPU's subs 40-48 (1017), on the GPU's thread, which
+// modus-xr.c -- a VR headset through OpenXR on OpenGL ES: the GPU's subs 40-49 (1017), on the GPU's thread, which
 // holds the one context.  Included by modus-launcher.c when built with MODUS_XR (build-apk.sh's MODUS_ANDROID_VR=1,
 // host/openxr/fetch.sh's headers and loader).  What vessel's win-xr.lisp does on Direct3D, for a Quest's own runtime
 // (or any Android OpenXR runtime): an instance made through the Khronos loader (libopenxr_loader.so, in the APK), the
@@ -14,6 +14,8 @@
 //   46 haptic  hand, amplitude (thousandths), milliseconds (0: shortest), Hz (0: its own): 1 done
 //   47 name    the runtime's name: its length, then its bytes
 //   48 space   1 STAGE, 2 LOCAL
+//   49 joints i  832 then 208 floats: hand i's 26 joints (XR_EXT_hand_tracking's order), each position, orientation
+//              x y z w, radius -- when it is tracked as a hand; 0 when not (a controller in it, or no hand tracking)
 // An eye view (gobj kind G_VIEW, xr 1 or 2) is a pass's target as a window's is: subs 2, 11 and 12 see it.
 //
 // TESTING with no headset: a libxrsim.so in the APK (vessel's host/xrsim, built for Android) is used in place of the
@@ -38,6 +40,8 @@ static struct {
              float pose[7], fov[4]; } eye[2];
     int srgb, srgb_ctl;
     int has_rate; float hz;                    // XR_FB_display_refresh_rate offered; the rate asked for (0: the default)
+    int has_hands; XrHandTrackerEXT tracker[2];  // XR_EXT_hand_tracking offered (and the headset has it); each hand's
+    float joints[2][208]; int joints_ok[2];       // this frame's joints, and whether the hand is tracked as one
     XrActionSet set; XrPath hand[2]; XrSpace hand_space[2][2];
     XrAction act[10];
     float hands[2][20];
@@ -139,6 +143,7 @@ static void xr_teardown(void) {
         if (v) v->id = 0;
     }
     for (int h = 0; h < 2; h++) for (int k = 0; k < 2; k++) if (X.hand_space[h][k]) XR(xrDestroySpace, X.hand_space[h][k]);
+    for (int h = 0; h < 2; h++) if (X.tracker[h]) XR(xrDestroyHandTrackerEXT, X.tracker[h]);
     if (X.space) XR(xrDestroySpace, X.space);
     if (X.set) XR(xrDestroyActionSet, X.set);
     if (X.sess) XR(xrDestroySession, X.sess);
@@ -281,9 +286,10 @@ static void xr_pick_refresh_rate(void) {
 static int xr_start(int space, uint32_t view0, uint32_t view1, const char *name) {
     if (X.sess) return 1;
     if (!xr_find_runtime()) return 0;
-    const char *exts[3] = { XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,
-                            XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME };
-    X.has_rate = xr_has_extension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    const char *exts[4] = { XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME };
+    uint32_t next = 2;
+    if ((X.has_rate = xr_has_extension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME))) exts[next++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
+    if ((X.has_hands = xr_has_extension(XR_EXT_HAND_TRACKING_EXTENSION_NAME))) exts[next++] = XR_EXT_HAND_TRACKING_EXTENSION_NAME;
     XrInstanceCreateInfoAndroidKHR ai = { XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, NULL, the_act->vm, the_act->clazz };
     XrInstanceCreateInfo ci = { XR_TYPE_INSTANCE_CREATE_INFO, &ai };
     snprintf(ci.applicationInfo.applicationName, sizeof ci.applicationInfo.applicationName, "%s", name);
@@ -291,7 +297,7 @@ static int xr_start(int space, uint32_t view0, uint32_t view1, const char *name)
     strcpy(ci.applicationInfo.engineName, "kiln");
     ci.applicationInfo.engineVersion = 1;
     ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-    ci.enabledExtensionCount = X.has_rate ? 3 : 2; ci.enabledExtensionNames = exts;
+    ci.enabledExtensionCount = next; ci.enabledExtensionNames = exts;
     XrResult r = XR(xrCreateInstance, &ci, &X.inst);
     if (XR_FAILED(r)) { LOGI("xr: no runtime (xrCreateInstance %d)", (int)r); X.inst = XR_NULL_HANDLE; return 0; }
     XrInstanceProperties ip = { XR_TYPE_INSTANCE_PROPERTIES };
@@ -299,6 +305,11 @@ static int xr_start(int space, uint32_t view0, uint32_t view1, const char *name)
     XrSystemGetInfo gi = { XR_TYPE_SYSTEM_GET_INFO, NULL, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY };
     r = XR(xrGetSystem, X.inst, &gi, &X.sys);
     if (XR_FAILED(r)) { LOGI("xr: %s: no headset (xrGetSystem %d)", X.runtime, (int)r); xr_teardown(); return 0; }
+    if (X.has_hands) {                                               // the extension, and this headset can track hands
+        XrSystemHandTrackingPropertiesEXT hp = { XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT };
+        XrSystemProperties sp = { XR_TYPE_SYSTEM_PROPERTIES, &hp };
+        X.has_hands = XR_SUCCEEDED(XR(xrGetSystemProperties, X.inst, X.sys, &sp)) && hp.supportsHandTracking;
+    }
     XrGraphicsRequirementsOpenGLESKHR req = { XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR };
     if (!xr_ok(XR(xrGetOpenGLESGraphicsRequirementsKHR, X.inst, X.sys, &req), "xrGetOpenGLESGraphicsRequirementsKHR")) goto bad;
     if (req.minApiVersionSupported > XR_MAKE_VERSION(3, 2, 0))
@@ -317,14 +328,19 @@ static int xr_start(int space, uint32_t view0, uint32_t view1, const char *name)
     rs.poseInReferenceSpace.orientation.w = 1;
     if (!xr_ok(XR(xrCreateReferenceSpace, X.sess, &rs, &X.space), "xrCreateReferenceSpace")) goto bad;
     if (!xr_make_eyes() || !xr_make_actions()) goto bad;
+    for (int h = 0; X.has_hands && h < 2; h++) {
+        XrHandTrackerCreateInfoEXT hc = { XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT, NULL, h ? XR_HAND_RIGHT_EXT : XR_HAND_LEFT_EXT,
+                                          XR_HAND_JOINT_SET_DEFAULT_EXT };
+        if (!xr_ok(XR(xrCreateHandTrackerEXT, X.sess, &hc, &X.tracker[h]), "xrCreateHandTrackerEXT")) X.has_hands = 0;
+    }
     uint32_t ids[2] = { view0, view1 };
     for (int i = 0; i < 2; i++) {
         struct gobj *v = gobj_new(ids[i], G_VIEW);
         if (!v) goto bad;
         v->xr = i + 1; X.eye[i].view_id = ids[i];
     }
-    LOGI("xr: %s, %s space, eyes %ux%u, %s", X.runtime, X.stage ? "STAGE" : "LOCAL", X.eye[0].w, X.eye[0].h,
-         X.srgb ? "sRGB written as it is" : "8-bit linear");
+    LOGI("xr: %s, %s space, eyes %ux%u, %s%s", X.runtime, X.stage ? "STAGE" : "LOCAL", X.eye[0].w, X.eye[0].h,
+         X.srgb ? "sRGB written as it is" : "8-bit linear", X.has_hands ? ", hand tracking" : "");
     return 1;
 bad:
     xr_teardown();
@@ -386,6 +402,23 @@ static void xr_read_hands(void) {
             if (XR_SUCCEEDED(XR(xrGetActionStateBoolean, X.sess, &gi, &s)) && s.currentState) bits |= 1 << b;
         }
         o[18] = bits; o[19] = (grip ? 1 : 0) + (aim ? 2 : 0);
+        X.joints_ok[h] = 0;
+        if (X.has_hands && X.tracker[h]) {
+            XrHandJointLocationEXT jl[XR_HAND_JOINT_COUNT_EXT];
+            XrHandJointLocationsEXT locs = { XR_TYPE_HAND_JOINT_LOCATIONS_EXT, NULL, XR_FALSE, XR_HAND_JOINT_COUNT_EXT, jl };
+            XrHandJointsLocateInfoEXT li = { XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT, NULL, X.space, X.display_time };
+            if (XR_SUCCEEDED(XR(xrLocateHandJointsEXT, X.tracker[h], &li, &locs)) && locs.isActive
+                && (jl[0].locationFlags & 3) == 3) {                   // the palm's place and turn known
+                float *j = X.joints[h];
+                for (int k = 0; k < XR_HAND_JOINT_COUNT_EXT; k++, j += 8) {
+                    XrPosef p = jl[k].pose;
+                    j[0] = p.position.x; j[1] = p.position.y; j[2] = p.position.z;
+                    j[3] = p.orientation.x; j[4] = p.orientation.y; j[5] = p.orientation.z; j[6] = p.orientation.w;
+                    j[7] = jl[k].radius;
+                }
+                X.joints_ok[h] = 1;
+            }
+        }
     }
 }
 
@@ -495,7 +528,7 @@ static int64_t xr_view_size(struct gobj *v) {
 static int xr_request(uint32_t sub, const uint8_t *in, uint32_t n) {
     const uint32_t *a = (const uint32_t *)in;
     int64_t reply = 0;
-    float out[20]; int nout = 0;
+    float out[208]; int nout = 0;
     switch (sub) {
     case 40: {
         if (n < 12) { reply = -22; break; }
@@ -531,6 +564,12 @@ static int xr_request(uint32_t sub, const uint8_t *in, uint32_t n) {
         return write_full(sock, &k, 8) || (k && write_full(sock, X.runtime, k));
     }
     case 48: reply = X.stage ? 1 : 2; break;
+    case 49: {
+        int i = n >= 4 && a[0] ? 1 : 0;
+        if (!X.sess || !X.joints_ok[i]) { reply = 0; break; }
+        memcpy(out, X.joints[i], 208 * sizeof(float)); nout = 208; reply = nout * 4;
+        break;
+    }
     default: reply = -38;
     }
     if (write_full(sock, &reply, 8)) return 1;

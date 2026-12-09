@@ -28,6 +28,10 @@
  *                         9 /user/hand/right/input/trigger/value 1
  *                         9 /user/hand/left/input/thumbstick 0 1    a vector: x y
  *                         9 /user/hand/right/input/a/click 1
+ *                         9 /user/hand/left/bare 1             the controller put down, the hand tracked as a hand
+ *                                                         (XR_EXT_hand_tracking): its palm at the hand's pose
+ *                         9 /user/hand/left/pinch 1            ... thumb to forefinger (0..1)
+ *                         9 /user/hand/left/fist 1             ... the other fingers curled in (0..1)
  *                         40 exit                          the runtime asks the app to stop (STOPPING)
  *   XRSIM_DUMP=prefix   write the frames in XRSIM_DUMP_FRAMES (`60,120'; default 60) as PREFIX-NNN.ppm: both eyes'
  *                       projection images side by side, as submitted
@@ -86,7 +90,7 @@ static XrResult fail(XrResult r, const char *fn, const char *why) {
 
 /* ---- objects ---------------------------------------------------------------------------------------------------- */
 
-enum { K_INSTANCE = 0x58494e53, K_SESSION, K_SPACE, K_SWAPCHAIN, K_ACTIONSET, K_ACTION };
+enum { K_INSTANCE = 0x58494e53, K_SESSION, K_SPACE, K_SWAPCHAIN, K_ACTIONSET, K_ACTION, K_HANDTRACKER };
 
 typedef struct instance { int kind; int ended; } instance;
 
@@ -113,6 +117,8 @@ typedef struct action {
 } action;
 
 typedef struct actionset { int kind; char name[XR_MAX_ACTION_SET_NAME_SIZE]; int attached; } actionset;
+
+typedef struct handtracker { int kind; struct session *s; int right; } handtracker;
 
 typedef struct space {
     int kind;
@@ -274,6 +280,16 @@ static XrPosef tracked(const char *who) {
     return p;
 }
 
+/* a script's value for HAND's PART ("/user/hand/left", "pinch"): its first number, or 0 */
+static float hand_value(const char *hand, const char *part) {
+    char p[160]; snprintf(p, sizeof p, "%s/%s", hand, part);
+    value *v = value_at(p, 0);
+    return v && v->n ? v->v[0] : 0.0f;
+}
+
+/* whether HAND's controller is put down and the hand tracked as one */
+static int bare(const char *hand) { return hand_value(hand, "bare") > 0.5f; }
+
 /* the LOCAL space's origin in STAGE: the head's first place, at the floor's height plus the head's */
 static XrPosef local_origin(void) { XrPosef p = identity_pose(); p.position.y = 1.6f; return p; }
 
@@ -287,7 +303,7 @@ static XrPosef space_in_stage(space *sp, int *valid) {
         /* an action's space: the hand its binding names (its subaction path, or its first) */
         const char *hand = sp->sub ? path_text(sp->sub) : (sp->act->nsub ? path_text(sp->act->sub[0]) : "/user/hand/right");
         base = tracked(hand);
-        if (!sp->act->set->attached) *valid = 0;
+        if (!sp->act->set->attached || bare(hand)) *valid = 0;      /* put down: the hand tracked as a hand */
     }
     return pose_mul(base, sp->offset);
 }
@@ -323,11 +339,12 @@ static XrResult XRAPI_CALL sim_EnumerateInstanceExtensionProperties(const char *
 #define OTHER_EXT XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME
 #endif
     if (layer) return XR_ERROR_API_LAYER_NOT_PRESENT;
-    *n = 3;
+    static const char *more[] = { XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME, XR_EXT_HAND_TRACKING_EXTENSION_NAME };
+    *n = 4;
     if (cap == 0) return XR_SUCCESS;
-    if (cap < 3) return XR_ERROR_SIZE_INSUFFICIENT;
-    for (int i = 0; i < 3; i++) {
-        strcpy(props[i].extensionName, i < 2 ? exts[i] : XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    if (cap < 4) return XR_ERROR_SIZE_INSUFFICIENT;
+    for (int i = 0; i < 4; i++) {
+        strcpy(props[i].extensionName, i < 2 ? exts[i] : more[i - 2]);
         props[i].extensionVersion = 1;
     }
     return XR_SUCCESS;
@@ -337,7 +354,7 @@ static XrResult XRAPI_CALL sim_EnumerateInstanceExtensionProperties(const char *
    for another; xrWaitFrame paces frames at it. */
 static const float g_rates[] = { 72.0f, 80.0f, 90.0f, 120.0f };
 static float g_hz = 90.0f;
-static int g_rate_ext;
+static int g_rate_ext, g_hand_ext;
 #define PERIOD_NS ((XrTime)(1e9 / g_hz))
 
 static void read_env(void) {
@@ -358,6 +375,7 @@ static XrResult XRAPI_CALL sim_CreateInstance(const XrInstanceCreateInfo *ci, Xr
         const char *e = ci->enabledExtensionNames[i];
         if (!strcmp(e, GRAPHICS_EXT)) d3d = 1;
         else if (!strcmp(e, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) g_rate_ext = 1;
+        else if (!strcmp(e, XR_EXT_HAND_TRACKING_EXTENSION_NAME)) g_hand_ext = 1;
         else if (strcmp(e, OTHER_EXT))
             return fail(XR_ERROR_EXTENSION_NOT_PRESENT, "xrCreateInstance", e);
     }
@@ -449,6 +467,9 @@ static XrResult XRAPI_CALL sim_GetSystemProperties(XrInstance i, XrSystemId id, 
     p->graphicsProperties.maxLayerCount = 16;
     p->trackingProperties.orientationTracking = XR_TRUE;
     p->trackingProperties.positionTracking = XR_TRUE;
+    for (XrBaseOutStructure *x = (XrBaseOutStructure *)p->next; x; x = x->next)
+        if (x->type == XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT)
+            ((XrSystemHandTrackingPropertiesEXT *)x)->supportsHandTracking = g_hand_ext ? XR_TRUE : XR_FALSE;
     return XR_SUCCESS;
 }
 
@@ -1314,6 +1335,89 @@ static XrResult XRAPI_CALL sim_ConvertTimeToWin32PerformanceCounterKHR(XrInstanc
 }
 #endif
 
+/* ---- XR_EXT_hand_tracking: a hand's 26 joints, from the script's pose, pinch and fist ------------------------------- */
+
+/* a right hand's joints in its own space (metres): the palm at the origin, the fingers along -Z, the back +Y, the thumb
+   toward -X; a left hand's mirror it in X.  stage's simulated headset (src/xr.lisp) has the same. */
+static const float g_skeleton[26][3] = {
+    { 0, 0, 0 }, { 0, 0, 0.07f },
+    { -0.02f, -0.01f, 0.045f }, { -0.04f, -0.015f, 0.015f }, { -0.055f, -0.02f, -0.015f }, { -0.065f, -0.022f, -0.04f },
+    { -0.018f, 0, 0.05f }, { -0.022f, 0, -0.035f }, { -0.024f, 0, -0.075f }, { -0.025f, 0, -0.1f }, { -0.026f, 0, -0.12f },
+    { 0, 0, 0.05f }, { -0.002f, 0, -0.04f }, { -0.003f, 0, -0.085f }, { -0.003f, 0, -0.112f }, { -0.003f, 0, -0.135f },
+    { 0.017f, 0, 0.05f }, { 0.018f, 0, -0.035f }, { 0.02f, 0, -0.075f }, { 0.021f, 0, -0.1f }, { 0.022f, 0, -0.12f },
+    { 0.032f, 0, 0.045f }, { 0.035f, -0.003f, -0.025f }, { 0.038f, -0.004f, -0.055f }, { 0.04f, -0.005f, -0.075f },
+    { 0.041f, -0.005f, -0.092f } };
+
+static float lerpf(float a, float b, float u) { return a + (b - a) * u; }
+
+/* joint K of a right hand, PINCH bringing the thumb's and forefinger's ends together, FIST curling the other three */
+static XrVector3f joint_offset(int k, float pinch, float fist) {
+    XrVector3f o = { g_skeleton[k][0], g_skeleton[k][1], g_skeleton[k][2] };
+    static const XrVector3f meet = { -0.05f, -0.035f, -0.07f };
+    XrVector3f to = o; float u = 0;
+    if (k == 5 || k == 10) { to = meet; u = pinch; }
+    else if (k == 4 || k == 9) { to.x = (o.x + meet.x) / 2; to.y = (o.y + meet.y) / 2; to.z = (o.z + meet.z) / 2; u = pinch; }
+    else if (k >= 13) {
+        int f = (k - 11) % 5; u = fist;
+        if (f == 2) { to.y = -0.02f; to.z = -0.05f; }
+        else if (f == 3) { to.y = -0.035f; to.z = -0.03f; }
+        else if (f == 4) { to.y = -0.04f; to.z = 0.0f; }
+        else u = 0;
+    }
+    o.x = lerpf(o.x, to.x, u); o.y = lerpf(o.y, to.y, u); o.z = lerpf(o.z, to.z, u);
+    return o;
+}
+
+#define TRACKER_OK(x, fn) handtracker *t = (handtracker *)(x); \
+    if (!t || t->kind != K_HANDTRACKER || t->s != g_session) return fail(XR_ERROR_HANDLE_INVALID, fn, "not a hand tracker")
+
+static XrResult XRAPI_CALL sim_CreateHandTrackerEXT(XrSession x, const XrHandTrackerCreateInfoEXT *ci, XrHandTrackerEXT *out) {
+    SESSION_OK(x, "xrCreateHandTrackerEXT");
+    if (!g_hand_ext) return fail(XR_ERROR_FUNCTION_UNSUPPORTED, "xrCreateHandTrackerEXT", "extension not enabled");
+    CHECK_TYPE(ci, XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT, "xrCreateHandTrackerEXT");
+    if (ci->hand != XR_HAND_LEFT_EXT && ci->hand != XR_HAND_RIGHT_EXT) return fail(XR_ERROR_VALIDATION_FAILURE, "xrCreateHandTrackerEXT", "no such hand");
+    if (ci->handJointSet != XR_HAND_JOINT_SET_DEFAULT_EXT) return fail(XR_ERROR_VALIDATION_FAILURE, "xrCreateHandTrackerEXT", "not the default joint set");
+    handtracker *t = calloc(1, sizeof *t);
+    t->kind = K_HANDTRACKER; t->s = s; t->right = ci->hand == XR_HAND_RIGHT_EXT;
+    *out = (XrHandTrackerEXT)t;
+    say("hand tracker: %s", t->right ? "right" : "left");
+    return XR_SUCCESS;
+}
+
+static XrResult XRAPI_CALL sim_DestroyHandTrackerEXT(XrHandTrackerEXT x) {
+    handtracker *t = (handtracker *)x;
+    if (!t || t->kind != K_HANDTRACKER) return fail(XR_ERROR_HANDLE_INVALID, "xrDestroyHandTrackerEXT", "not a hand tracker");
+    t->kind = 0; free(t);
+    return XR_SUCCESS;
+}
+
+static XrResult XRAPI_CALL sim_LocateHandJointsEXT(XrHandTrackerEXT x, const XrHandJointsLocateInfoEXT *li,
+                                                    XrHandJointLocationsEXT *out) {
+    TRACKER_OK(x, "xrLocateHandJointsEXT");
+    CHECK_TYPE(li, XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT, "xrLocateHandJointsEXT");
+    CHECK_TYPE(out, XR_TYPE_HAND_JOINT_LOCATIONS_EXT, "xrLocateHandJointsEXT");
+    space *base = (space *)li->baseSpace;
+    if (!base || base->kind != K_SPACE) return fail(XR_ERROR_HANDLE_INVALID, "xrLocateHandJointsEXT", "not a space");
+    if (out->jointCount != XR_HAND_JOINT_COUNT_EXT) return fail(XR_ERROR_VALIDATION_FAILURE, "xrLocateHandJointsEXT", "not 26 joints");
+    const char *hand = t->right ? "/user/hand/right" : "/user/hand/left";
+    out->isActive = bare(hand) ? XR_TRUE : XR_FALSE;
+    int valid;
+    XrPosef to_base = pose_inverse(space_in_stage(base, &valid)), palm = tracked(hand);
+    float pinch = hand_value(hand, "pinch"), fist = hand_value(hand, "fist");
+    for (int k = 0; k < XR_HAND_JOINT_COUNT_EXT; k++) {
+        XrHandJointLocationEXT *j = &out->jointLocations[k];
+        if (!out->isActive) { memset(j, 0, sizeof *j); j->pose.orientation.w = 1; continue; }
+        XrPosef local = identity_pose();
+        local.position = joint_offset(k, pinch, fist);
+        if (!t->right) local.position.x = -local.position.x;
+        j->pose = pose_mul(to_base, pose_mul(palm, local));
+        j->radius = (k == 5 || k == 10 || k == 15 || k == 20 || k == 25) ? 0.008f : 0.01f;
+        j->locationFlags = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT
+                         | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+    }
+    return XR_SUCCESS;
+}
+
 /* ---- XR_FB_display_refresh_rate --------------------------------------------------------------------------------- */
 
 static XrResult XRAPI_CALL sim_EnumerateDisplayRefreshRatesFB(XrSession x, uint32_t cap, uint32_t *n, float *rates) {
@@ -1396,6 +1500,9 @@ static const struct { const char *name; PFN_xrVoidFunction f; } g_fns[] = {
     { "xrApplyHapticFeedback", (PFN_xrVoidFunction)sim_ApplyHapticFeedback },
     { "xrStopHapticFeedback", (PFN_xrVoidFunction)sim_StopHapticFeedback },
     { "xrEnumerateDisplayRefreshRatesFB", (PFN_xrVoidFunction)sim_EnumerateDisplayRefreshRatesFB },
+    { "xrCreateHandTrackerEXT", (PFN_xrVoidFunction)sim_CreateHandTrackerEXT },
+    { "xrDestroyHandTrackerEXT", (PFN_xrVoidFunction)sim_DestroyHandTrackerEXT },
+    { "xrLocateHandJointsEXT", (PFN_xrVoidFunction)sim_LocateHandJointsEXT },
     { "xrGetDisplayRefreshRateFB", (PFN_xrVoidFunction)sim_GetDisplayRefreshRateFB },
     { "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction)sim_RequestDisplayRefreshRateFB },
 #ifndef XRSIM_GLES

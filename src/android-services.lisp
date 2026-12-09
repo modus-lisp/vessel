@@ -876,6 +876,7 @@
 (defswift "xr_eye_view" (i) (or (nth i *xr-eye-views*) 0))
 (defswift "xr_eye" (i a) (if *xr-eye-views* (xr-send-floats 44 i a 13) 0))
 (defswift "xr_hand" (i a) (if *xr-eye-views* (xr-send-floats 45 i a 20) 0))
+(defswift "xr_hand_joints" (i a) (if *xr-eye-views* (xr-send-floats 49 i a 208) 0))
 (defswift "xr_haptic" (i amplitude ms hz) (if *xr-eye-views* (max 0 (gpu-send 46 (list i amplitude ms hz))) 0))
 (defswift "xr_space" () (if *xr-eye-views* (gpu-send 48 '()) 1))
 (defswift "xr_runtime" (a n)
