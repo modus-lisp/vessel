@@ -21,10 +21,20 @@
 ;;;; nothing changed, the sender looks again in 10 ms (a look with nothing drawn is one compare).
 ;;;;
 ;;;;   (kiln-zero-rfbs:rfbs-start :loop L)    ; 127.0.0.1:5900; :address "0.0.0.0" to open it up
+;;;;
+;;;; IN THE SAME PROCESS, NO SOCKET.  A gateway that runs beside the desk need not reach it over
+;;;; loopback at all: RFBS-ATTACH makes a client whose output is a function's argument (the
+;;;; gateway's SCTP send) and RFBS-INPUT hands it what the viewer sent.  Without an event loop,
+;;;; whoever drives the desk calls RFBS-TICK -- the T420 desk, from its frame loop.
+;;;;
+;;;; OTHER SCREENS.  *SCREEN* replaces the HDMI scanout: the T420 reads its desk's framebuffer
+;;;; (vessel src/t420-desk.lisp); *ENCODINGS* is the order the server prefers -- TRLE first on a
+;;;; machine where deflate costs more than the link (264 ms a frame on the T420).
 
 (defpackage #:kiln-zero-rfbs
   (:use #:cl)
-  (:export #:rfbs-start #:rfbs-stop #:rfbs-status #:*rfbs-port*))
+  (:export #:rfbs-start #:rfbs-stop #:rfbs-status #:*rfbs-port*
+           #:rfbs-attach #:rfbs-input #:rfbs-detach #:rfbs-tick #:*screen* #:*encodings*))
 (in-package #:kiln-zero-rfbs)
 
 (defvar *rfbs-port* 5900)
@@ -33,9 +43,19 @@
 (defvar *clients* nil)
 (defvar *lock* nil "Guards *CLIENTS* and *EVENTS*.")
 (defvar *events* nil "Desk events from clients, newest first (the desk's encoding, kiln-zero).")
+(defvar *screen* nil
+  "NIL for the Zero's HDMI scanout, else a plist of the screen's two functions:
+   :GEOMETRY (no arguments; values address pitch width height -- address and pitch may be NIL)
+   :COPY-ROW (Y ADDRESS BYTES; screen row Y to raw memory at ADDRESS, BYTES long, as 32-bit
+   B,G,R,X pixels -- ADDRESS is a row buffer's, and nothing may allocate before the copy).")
+(defvar *encodings* '(16 15 0)
+  "The encodings this server sends, best first; a client gets the first it offered (Raw, 0, when
+   it offered none of them).  16 ZRLE, 15 TRLE, 0 Raw.")
 
 (defclass client ()
-  ((sock :initarg :sock :reader cl-sock)              ; cl-transport TCP-SOCKET
+  ((sock :initarg :sock :initform nil :reader cl-sock) ; cl-transport TCP-SOCKET, or NIL ...
+   (sink :initarg :sink :initform nil :reader cl-sink) ; ... and a function of the bytes to send
+   (ready :initarg :ready :initform nil :reader cl-ready) ; NIL, or a function: may it send now?
    (in :initform (make-array 0 :element-type '(unsigned-byte 8)) :accessor cl-in) ; unparsed bytes
    (out :initform (make-array 4096 :element-type '(unsigned-byte 8) :fill-pointer 0 :adjustable t)
         :accessor cl-out)                               ; what the next %FLUSH sends
@@ -67,9 +87,12 @@
 ;;; ---- the screen ---------------------------------------------------------------------------
 
 (defun %geometry ()
-  "(values scanout-address pitch width height) of the HDMI console's framebuffer."
-  (values (modus-int::hcon-get #x04) (modus-int::hcon-get #x08)
-          (modus-int::hcon-get #x0C) (modus-int::hcon-get #x10)))
+  "(values scanout-address pitch width height) of the HDMI console's framebuffer, or of *SCREEN*."
+  (let ((g (getf *screen* :geometry)))
+    (if g
+        (funcall g)
+        (values (modus-int::hcon-get #x04) (modus-int::hcon-get #x08)
+                (modus-int::hcon-get #x0C) (modus-int::hcon-get #x10)))))
 
 (defun %data-address (v)
   "Where byte vector V's elements start (V must not move before the address is used)."
@@ -97,6 +120,12 @@
   "Scanout rows Y0..Y1-1 into the byte vectors of ROWS, with the console's native copy -- in ONE
    call on the screen thread when there is one (it uses the same scratch block for its presents).
    A call per row was 480 cross-core round trips a frame."
+  (let ((copy (getf *screen* :copy-row)))
+    (when copy
+      (loop for y from y0 below y1
+            do (let ((row (aref rows y)))
+                 (funcall copy y (%data-address row) (length row))))
+      (return-from %copy-rows rows)))
   (multiple-value-bind (fb pitch w) (%geometry)
     (let* ((rb (* 4 w))
            (fn (lambda ()
@@ -146,7 +175,9 @@
 (defun %flush (c)
   (let ((out (cl-out c)))
     (when (plusp (fill-pointer out))
-      (let ((r (%sk "TCP-WRITE" (cl-sock c) (subseq out 0 (fill-pointer out)))))
+      (let ((r (if (cl-sink c)
+                   (progn (funcall (cl-sink c) (subseq out 0 (fill-pointer out))) :ok)
+                   (%sk "TCP-WRITE" (cl-sock c) (subseq out 0 (fill-pointer out))))))
         ;; a raw frame grows the buffer to a megabyte; don't keep it between frames
         (if (> (array-dimension out 0) 65536)
             (setf (cl-out c) (make-array 4096 :element-type '(unsigned-byte 8)
@@ -199,13 +230,26 @@
                (let ((v (1- len)))
                  (loop while (>= v 255) do (setf (aref buf i) 255) (incf i) (decf v 255))
                  (setf (aref buf i) v) (incf i))))
+     ;; A TILE'S STATE LIVES OUT HERE, reset per tile: bound inside the tile loop, the two local
+     ;; functions below closed over fresh cells every tile -- 212 bytes a tile, 877 KB a 16-pixel
+     ;; TRLE frame of the T420's desk.
+     (let ((n 0) (over nil) (runs 0) (plen 0) (rlb 0) (prev -1) (len 0) (pl nil))
+      (labels ((close-run ()
+                 (let ((lb (1+ (floor (1- len) 255))))
+                   (incf runs) (incf plen lb) (incf rlb (if (= len 1) 1 (1+ lb)))))
+               (emit-run ()
+                 (if pl
+                     (let ((k (%slot prev n)))
+                       (if (= len 1)
+                           (progn (setf (aref buf i) k) (incf i))
+                           (progn (setf (aref buf i) (+ 128 k)) (incf i) (run-length len))))
+                     (progn (cpix prev) (run-length len)))))
       (loop for ty from 0 below h by tile for th = (min tile (- h ty)) do
         (loop for tx from 0 below w by tile for tw = (min tile (- w tx)) do
           ;; Pass 1: the palette (up to 127), the runs, and what each RLE form would cost.
-          (let ((n 0) (over nil) (runs 0) (plen 0) (rlb 0) (prev -1) (len 0))
-            (flet ((close-run ()
-                     (let ((lb (1+ (floor (1- len) 255))))
-                       (incf runs) (incf plen lb) (incf rlb (if (= len 1) 1 (1+ lb))))))
+          (setf n 0 over nil runs 0 plen 0 rlb 0 prev -1 len 0)
+          (progn
+            (progn
               (dotimes (ly th)
                 (let ((row (%data-address (aref rows (+ y0 ty ly)))))
                   (dotimes (lx tw)
@@ -252,26 +296,19 @@
                 (t
                  ;; Pass 2: the runs again, as plain RLE (CPIXEL + length) or palette RLE (index,
                  ;; with bit 7 set and a length after it when the run is longer than one pixel).
-                 (let ((pl (= best palrle)) (prev -1) (len 0))
-                   (setf (aref buf i) (if pl (+ 128 n) 128)) (incf i)
-                   (when pl (dotimes (k n) (cpix (svref pal k))))
-                   (flet ((emit-run ()
-                            (if pl
-                                (let ((k (%slot prev n)))
-                                  (if (= len 1)
-                                      (progn (setf (aref buf i) k) (incf i))
-                                      (progn (setf (aref buf i) (+ 128 k)) (incf i) (run-length len))))
-                                (progn (cpix prev) (run-length len)))))
-                     (dotimes (ly th)
-                       (let ((row (%data-address (aref rows (+ y0 ty ly)))))
-                         (dotimes (lx tw)
-                           (let ((p (px row (+ x0 tx lx))))
-                             (if (= p prev)
-                                 (incf len)
-                                 (progn (when (plusp len) (emit-run))
-                                        (setf prev p len 1)))))))
-                     (emit-run)))))))))
-      (values buf i))))
+                 (setf pl (= best palrle) prev -1 len 0)
+                 (setf (aref buf i) (if pl (+ 128 n) 128)) (incf i)
+                 (when pl (dotimes (k n) (cpix (svref pal k))))
+                 (dotimes (ly th)
+                   (let ((row (%data-address (aref rows (+ y0 ty ly)))))
+                     (dotimes (lx tw)
+                       (let ((p (px row (+ x0 tx lx))))
+                         (if (= p prev)
+                             (incf len)
+                             (progn (when (plusp len) (emit-run))
+                                    (setf prev p len 1)))))))
+                 (emit-run)))))))
+      (values buf i))))))
 
 (defun %cpixel-format (c)
   "The CPIXEL a tile carries for client C.  At 32 bpp glass's B,G,R -- what glass's own server
@@ -281,7 +318,7 @@
 
 (defun %encoding (c)
   (let ((e (cl-encodings c)))
-    (cond ((member 16 e) 16) ((member 15 e) 15) (t 0))))
+    (or (find-if (lambda (k) (member k e)) *encodings*) 0)))
 
 (defun %send-rows (c rows y0 y1 &optional (x0 0) x1)
   "Rows Y0..Y1-1, columns X0..X1-1 (all by default), as one FramebufferUpdate of one rectangle, in
@@ -345,7 +382,10 @@
   (and (boundp 'cl-user::*kz-row-gen*) (symbol-value 'cl-user::*kz-row-gen*)))
 
 (defun %sender-tick (c)
-  (if (%row-gen) (%send-stamped c) (%sender-tick-compare c)))
+  ;; a sink that cannot take more (the gateway's SCTP queue at its bound): nothing is looked at,
+  ;; and the next tick after it drains sends everything drawn meanwhile as one update
+  (unless (and (cl-ready c) (not (funcall (cl-ready c))))
+    (if (%row-gen) (%send-stamped c) (%sender-tick-compare c))))
 
 (defun %send-stamped (c)
   "Send the rows the desk has drawn since they were last sent: no screen copy, no compare, to
@@ -495,9 +535,9 @@
             (setf (cl-mask c) nb)))
        (6 nil)))))                                                    ; ClientCutText: ignored
 
-(defun %readable (c)
-  "The client's socket has input: take it, act on every whole message."
-  (multiple-value-bind (bytes eof) (%sk "TCP-READ-AVAILABLE" (cl-sock c))
+(defun %readable (c &optional given)
+  "The client's socket has input (or GIVEN is what it sent): take it, act on every whole message."
+  (multiple-value-bind (bytes eof) (if given (values given nil) (%sk "TCP-READ-AVAILABLE" (cl-sock c)))
     (let ((in (if (plusp (length (cl-in c))) (concatenate '(vector (unsigned-byte 8)) (cl-in c) bytes) bytes)))
       (loop
         (let ((n (%need c in)))
@@ -532,7 +572,7 @@
     (setf (cl-open c) nil)
     (ignore-errors (%lp "CANCEL" *loop* (cl-timer c)))
     (ignore-errors (%lp "UNWATCH" *loop* (cl-sock c)))
-    (ignore-errors (%sk "TCP-CLOSE" (cl-sock c)))
+    (when (cl-sock c) (ignore-errors (%sk "TCP-CLOSE" (cl-sock c))))
     (sb-thread:with-mutex (*lock*) (setf *clients* (remove c *clients*)))
     (unless (find :normal *clients* :key #'cl-phase)
       (ignore-errors (%desk-pointer t)))))
@@ -579,6 +619,43 @@
           (progn (arm)
                  (sb-thread:make-thread (lambda () (%lp "RUN" lp)) :name "rfbs-loop"))))
     l))
+
+;;; ---- in the same process ---------------------------------------------------------------------
+
+(defun rfbs-attach (sink &key ready)
+  "A client whose bytes go to SINK (a function of one byte vector, which it may keep) instead of a
+   socket -- a gateway beside the desk, sending them down its data channel.  READY, if given, says
+   whether SINK can take more now; while it cannot, no update is made.  Ticks on the loop
+   RFBS-START was given, if any; else RFBS-TICK sends.  The client, for RFBS-INPUT and RFBS-DETACH."
+  (unless *lock* (setf *lock* (sb-thread:make-mutex :name "rfbs")))
+  (unless (and (boundp 'cl-user::*kz-event-source*) (symbol-value 'cl-user::*kz-event-source*))
+    (setf (symbol-value 'cl-user::*kz-event-source*) #'%take-events))
+  (let ((c (make-instance 'client :sink sink :ready ready)))
+    (sb-thread:with-mutex (*lock*) (push c *clients*))
+    (%put c (map '(vector (unsigned-byte 8)) #'char-code (format nil "RFB 003.008~c" #\Newline)))
+    (%guarded c #'%flush)
+    (when (and (cl-open c) *loop*)
+      (setf (cl-timer c)
+            (%lp "EVERY-SECONDS" *loop* 0.01
+                 (lambda () (when (eq (cl-phase c) :normal) (%guarded c #'%sender-tick)))
+                 :what "rfbs sender")))
+    c))
+
+(defun rfbs-input (c bytes)
+  "What client C's viewer sent: BYTES, any part of the RFB stream."
+  (when (cl-open c)
+    (%guarded c (lambda (c) (%readable c (coerce bytes '(vector (unsigned-byte 8))))))))
+
+(defun rfbs-detach (c)
+  "End client C (the viewer went away)."
+  (%drop c))
+
+(defun rfbs-tick ()
+  "Send each attached client what was drawn since its last update -- for a desk with no event
+   loop, from its frame loop."
+  (dolist (c *clients*)
+    (when (and (cl-open c) (null (cl-timer c)) (eq (cl-phase c) :normal))
+      (%guarded c #'%sender-tick))))
 
 (defun rfbs-stop ()
   (let ((l *listener*) (lp *loop*))

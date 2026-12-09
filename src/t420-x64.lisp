@@ -170,6 +170,23 @@
           (funcall f)))
     nil))
 
+(defun %t4-row-to (px pw y cols dst)
+  "t420.lisp's, natively: desk row Y to raw memory at DST, one row of the blit above (its
+   source address and strides are this layout's)."
+  (let ((f (%t4-blit-fn)))
+    (if (eq f :lisp)
+        (let ((src (* y pw)))
+          (dotimes (c cols) (setf (mem-ref (+ dst (* 4 c)) :u32) (aref px (+ src c)))))
+        (progn
+          (setf (mem-ref #x58000 :u32) (+ (modus-int::%val->word px) 7 (* 8 y pw))
+                (mem-ref #x58004 :u32) dst
+                (mem-ref #x58008 :u32) cols
+                (mem-ref #x5800C :u32) 1
+                (mem-ref #x58010 :u32) (* 8 pw)
+                (mem-ref #x58014 :u32) (* 4 cols))
+          (funcall f)))
+    nil))
+
 ;;; --- write-combining for the framebuffer, x64 ---------------------------------------------------
 ;;; t420.lisp's is i386's: PAT via i386 code, PTEs in i386's window tables at #x20000.  On x64 the
 ;;; framebuffer is mapped by the UEFI stub's identity map (PML4 at #x10000, 2 MB pages, flags #x83):

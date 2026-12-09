@@ -399,10 +399,33 @@
 
 (defvar *t4-events* nil)
 
+;;; A REMOTE VIEWER (vessel src/zero-rfbs.lisp, in this process): the Zero desk's contract, so the
+;;; same server serves this desk.  Every blit stamps the rows it showed with a fresh number from
+;;; *KZ-DAMAGE* (t420-desk.lisp %KILN-BLIT-REGION); the server sends rows whose stamp moved.  What
+;;; the viewer types and points comes back through *KZ-EVENT-SOURCE*, read with the 8042 below.
+(defvar *kz-damage* 0)
+(defvar *kz-row-gen* (make-array 2048 :initial-element 0))
+(defvar *kz-event-source* nil)   ; a function returning events (the desk's encoding), or NIL
+(defun %kz-touch (y0 y1)
+  (let ((g (setq *kz-damage* (+ *kz-damage* 1))) (v *kz-row-gen*))
+    (loop for y from (max 0 y0) below (min y1 (length v)) do (setf (svref v y) g))
+    nil))
+
+(defun %t4-row-to (px pw y cols dst)
+  "Desk row Y (COLS pixels of pixel vector PX, row length PW) to raw memory at DST as 32-bit
+   B,G,R,X -- a viewer's copy of the desk.  t420-x64.lisp's is native."
+  (let ((src (* y pw)))
+    (dotimes (c cols)
+      (setf (mem-ref (+ dst (* 4 c)) :u32) (aref px (+ src c))))))
+
 (defun %t4-poll ()
   "Everything the 8042 holds, and what the USB keyboard and mouse reported (t420-usb.lisp), as
-   queued events.  Bounded per call."
+   queued events -- and what a remote viewer sent.  Bounded per call."
   (when (fboundp 't4-usb-poll) (funcall 't4-usb-poll))
+  (let ((src *kz-event-source*))
+    (when src
+      (let ((es (funcall src)))
+        (when es (setf *t4-events* (append *t4-events* es))))))
   (dotimes (i 64)
     (let ((s (%t4-status)))
       (unless (logbitp 0 s) (return))
@@ -413,9 +436,15 @@
   (unless *t4-events* (%t4-poll))
   (if *t4-events* (pop *t4-events*) 0))
 
+(defvar *t4-remote-tick* nil
+  "A function the desk calls once a frame, or NIL: a remote viewer's sender (zero-rfbs.lisp
+   RFBS-TICK, set by whoever attached one), so it sends what the frame drew.")
+
 (defun %kiln-frame-wait (ms)
   "Sleep out the rest of a frame, polling the keyboard and mouse meanwhile; the log goes to
    the disk from here when it has news."
+  (let ((tick *t4-remote-tick*))
+    (when tick (handler-case (funcall tick) (error () nil))))
   (%t4-log-idle)
   (let ((end (+ (get-internal-real-time) (* ms (floor internal-time-units-per-second 1000)))))
     (loop (%t4-poll)

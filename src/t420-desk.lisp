@@ -37,6 +37,7 @@
     (when (and (> cols 0) (> rows 0))
       (%t4-beam-clear sy0 rows)
       (%t4-copy px bw (* x k) (* y k) cols rows sx0 sy0)
+      (%kz-touch sy0 (+ sy0 rows))                 ; for a remote viewer (t420.lisp)
       ;; the pointer, if the copy went over it
       (when (and *t4-under*
                  (< (- sx0 11) *t4-under-x* (+ sx0 cols)) (< (- sy0 16) *t4-under-y* (+ sy0 rows)))
@@ -212,3 +213,27 @@
          (kiln-app-main :top 0 :bottom 0 :media nil))
     (%t4-console-to-log nil)
     (%t4-screen-down)))
+
+;;; --- the desk to a remote viewer ---------------------------------------------------------------
+;;; zero-rfbs.lisp's *SCREEN* for this desk: its framebuffer, not the screen -- the screen is
+;;; uncached memory (a read is slow) and carries the drawn pointer, which a viewer draws itself.
+
+(defvar *t4-rfb-fb* nil
+  "The desk's framebuffer as of the server's last look at the geometry, which it takes before
+   every update: %T4-DESK-FB is 20 us a call (the desk's slot, generically), and a call per row
+   was 15 of the 18 ms a full frame took to copy.")
+
+(defun %t4-rfb-geometry ()
+  (let ((fb (setf *t4-rfb-fb* (%t4-desk-fb))))
+    (values nil nil (glass:fb-width fb) (glass:fb-height fb))))
+
+(defun %t4-rfb-copy-row (y address bytes)
+  "Desk row Y to raw memory at ADDRESS (BYTES long), as 32-bit B,G,R,X."
+  (let* ((fb (or *t4-rfb-fb* (setf *t4-rfb-fb* (%t4-desk-fb)))) (w (glass:fb-width fb)))
+    (when (< y (glass:fb-height fb))
+      (%t4-row-to (glass:fb-pixels fb) w y (min w (floor bytes 4)) address))))
+
+(defun t4-rfb-screen ()
+  "This desk, as zero-rfbs.lisp's *SCREEN*."
+  (list :geometry '%t4-rfb-geometry :copy-row '%t4-rfb-copy-row))
+
