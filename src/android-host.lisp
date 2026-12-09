@@ -27,7 +27,7 @@
 
 (defpackage #:vessel-android
   (:use #:cl #:modus-jni)
-  (:export #:open-host #:install-bridge #:*density* #:*root* #:host-call #:frames #:screenshot-events))
+  (:export #:open-host #:close-panel #:install-bridge #:*density* #:*root* #:host-call #:frames #:screenshot-events))
 
 (in-package #:vessel-android)
 
@@ -135,6 +135,18 @@
     (jcall *root* "requestFocus" "()Z")
     (when *debug* (format t "~&vessel-android: panel up, ~Dx~D px at ~A~%" *screen-w* *screen-h* *density*)))
   t)
+
+;; A headset app draws nothing in Android views, and the panel window costs it its input: on a Quest 2 the window
+;; focus goes to the panel when the app is returned to from the menu, the runtime finds no OpenXR client for that
+;; window, and the session stays VISIBLE -- no controllers.  Such an app opens the host (the density, the context) and
+;; then takes the panel away.
+(defun close-panel ()
+  "Take the panel window away, keeping what OPEN-HOST learned (density, context).  For a headset app."
+  (when *root*
+    (let ((wm (jcall +activity+ "getWindowManager" "()Landroid/view/WindowManager;")))
+      (jcall wm "removeView" "(Landroid/view/View;)V" *root*)
+      (jfree wm))
+    t))
 
 ;;; ---- listeners -------------------------------------------------------------------------------------------------------
 
