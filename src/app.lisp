@@ -109,11 +109,12 @@
     (when (and v mk (fboundp mk)) (setf (symbol-value v) (funcall mk)))))
 (defun %kiln-stats-init ()
   (when (%kiln-stats-on-p) (%kiln-radio-stats-reset))
+  (setf *kiln-gen-last* nil)
   (setf *kiln-stats* (and (%kiln-stats-on-p)
                           (list :t0 (get-internal-real-time) :passes 0 :sum 0 :max 0 :paint 0 :dry 0
                                 :gc (modus-int::%gc-epoch) :frame (%kiln-stats-frame-no) :gap 0
                                 :last-change (get-internal-real-time) :last-frame (%kiln-stats-frame-no)
-                                :tick 0 :scale 0 :blit 0 :hooks 0 :px 0 :blits 0 :input 0 :events 0 :wait 0
+                                :tick 0 :scale 0 :blit 0 :hooks 0 :px 0 :blits 0 :self 0 :input 0 :events 0 :wait 0
                                 :qmin most-positive-fixnum
                                 :underruns (max 0 (%kiln-sys 1013 0 0 0))))))
 (defun %kiln-stats-add (key us)
@@ -127,6 +128,26 @@
          (%kiln-stats-add ,key (- (get-internal-real-time) ,t0))))))
 (defun %kiln-stats-frame-no ()
   (if *kiln-stats-player* (funcall (find-symbol "PLAYER-FRAME-NO" "WARP-MEDIA") *kiln-stats-player*) 0))
+;;; THE GENERATIONAL COLLECTOR's figures, where the image has one (modus MODUS_X64_GEN=1, after
+;;; GC-TENURE): the old space's use and room, the majors run and the bytes promoted so far
+(defun %kiln-gc-fn (name)
+  (let ((f (or (find-symbol name "MODUS-INT") (find-symbol name))))
+    (and f (fboundp f) f)))
+(defun %kiln-gen-figures ()
+  "(values OLD-MB OLD-CAPACITY-MB MAJORS PROMOTED-KB), or NIL without an old space."
+  (ignore-errors
+   (let* ((rep (%kiln-gc-fn "GC-GEN-REPORT")) (room (%kiln-gc-fn "%GC-OLD-ROOM"))
+          (g (and rep (funcall rep))))
+     (when (and g (getf g :old))
+       (let ((old (round (getf g :old))))
+         (values old (+ old (if room (floor (funcall room) 1048576) 0))
+                 (getf g :majors) (round (* 1024 (getf g :promoted)))))))))
+(defvar *kiln-gen-last* nil "(MAJORS PROMOTED-KB) at the last sample, for the second's deltas.")
+;;; ACTIVITY'S OWN FRAMES: it redraws once a second, so a desk otherwise still shows 1 fps that is
+;;; only the watching.  Its DIRTY-P leaves its area here when it draws; a frame whose changed box
+;;; is no bigger than that (a frame with only Activity in it) is counted :SELF, not shown as fps.
+(defvar *kiln-activity-drew* nil)
+
 (defun %kiln-stats-pass (pass-ms paint-ms queued)
   (let ((s *kiln-stats*))
     (incf (getf s :passes)) (incf (getf s :sum) pass-ms)
@@ -140,13 +161,25 @@
               (getf s :last-change) now (getf s :last-frame) f)))
     (when (>= (- (get-internal-real-time) (getf s :t0)) 1000000)
       (let ((us (max 1 (- (get-internal-real-time) (getf s :t0)))))
-        (setf (aref *kiln-activity* (mod *kiln-activity-n* +kiln-activity-len+))
-              (list :busy (max 0 (min 100 (round (* 100 (- us (getf s :wait))) us)))
-                    :passes (getf s :passes) :mean (floor (getf s :sum) (max 1 (getf s :passes)))
-                    :max (getf s :max) :events (getf s :events) :input (floor (getf s :input) 1000)
-                    :tick (floor (getf s :tick) 1000) :blit (floor (+ (getf s :blit) (getf s :scale)) 1000)
-                    :hooks (floor (getf s :hooks) 1000) :gc (- (modus-int::%gc-epoch) (getf s :gc))
-                    :used (or (%kiln-r0-used-mb) 0) :size (or (%kiln-r0-size-mb) 0)))
+        (let ((sm (list :busy (max 0 (min 100 (round (* 100 (- us (getf s :wait))) us)))
+                        :passes (getf s :passes) :mean (floor (getf s :sum) (max 1 (getf s :passes)))
+                        :max (getf s :max) :events (getf s :events) :input (floor (getf s :input) 1000)
+                        :tick (floor (getf s :tick) 1000) :blit (floor (+ (getf s :blit) (getf s :scale)) 1000)
+                        :hooks (floor (getf s :hooks) 1000) :gc (- (modus-int::%gc-epoch) (getf s :gc))
+                        :used (or (%kiln-r0-used-mb) 0) :size (or (%kiln-r0-size-mb) 0)
+                        ;; frames shown in the second, Activity's own redraw left out
+                        :fps (max 0 (round (* (- (getf s :blits) (getf s :self)) 1000000) us)))))
+          ;; the generational collector: the old space, and the second's majors (the rest of
+          ;; the collections were minors) and promotion
+          (multiple-value-bind (old cap majors promoted) (%kiln-gen-figures)
+            (when old
+              (let* ((last *kiln-gen-last*)
+                     (dmaj (if last (max 0 (- majors (first last))) 0))
+                     (dpro (if last (max 0 (- promoted (second last))) 0)))
+                (setf *kiln-gen-last* (list majors promoted)
+                      sm (list* :old old :old-cap cap :majors dmaj :all-majors majors
+                                :minors (max 0 (- (getf sm :gc) dmaj)) :promoted dpro sm)))))
+          (setf (aref *kiln-activity* (mod *kiln-activity-n* +kiln-activity-len+)) sm))
         (incf *kiln-activity-n*))
       (when (%kiln-stats-print-p)
       (when *kiln-stats-player*
@@ -302,7 +335,9 @@
     (values nil nil
             (lambda ()
               (when (/= seen *kiln-activity-n*)
-                (setf seen *kiln-activity-n*)
+                (setf seen *kiln-activity-n*
+                      ;; this frame's change is (at least) all of Activity: see :SELF
+                      *kiln-activity-drew* (floor (* 5 (glass:fb-width fb) (glass:fb-height fb)) 4))
                 (let* ((w (glass:fb-width fb)) (h (glass:fb-height fb)) (gw (- w 24))
                        (sm (%kiln-activity-sample 0))
                        (fg #xe6ebf2) (dim #x8a94a3))
@@ -318,30 +353,49 @@
                         (right 12 (format nil "~D passes/s, mean ~D ms, max ~D ms"
                                           (getf sm :passes) (getf sm :mean) (getf sm :max)))
                         (%kiln-activity-graph fb 12 54 gw 64 :busy 100 #x5fd38a)
+                        ;; MEMORY: the young pair (region 0) and, generational, the old space
                         (glass:fb-text fb 12 128 "Memory" :size 13 :color dim)
-                        (glass:fb-text fb 12 144 (format nil "~D of ~D MB" (getf sm :used) (getf sm :size))
+                        (glass:fb-text fb 12 144 (format nil "~D of ~D MB~:[~; young~]"
+                                                         (getf sm :used) (getf sm :size) (getf sm :old))
                                        :size 22 :color fg)
-                        (right 148 (format nil "~D collection~:P in the last second" (getf sm :gc)))
+                        (if (getf sm :old)
+                            (progn
+                              (right 128 (format nil "old ~D of ~D MB, ~D major~:P in all"
+                                                 (getf sm :old) (getf sm :old-cap) (getf sm :all-majors)))
+                              (right 148 (format nil "last second: ~D minor, ~D major, ~D KB promoted"
+                                                 (getf sm :minors) (getf sm :majors) (getf sm :promoted))))
+                            (right 148 (format nil "~D collection~:P in the last second" (getf sm :gc))))
                         (%kiln-activity-graph fb 12 174 gw 48 :used :size #x6ab0ff)
-                        ;; the generational collector's old space, where there is one
-                        (let ((g (ignore-errors (and (fboundp 'gc-gen-report) (funcall 'gc-gen-report)))))
-                          (when g
-                            (right 128 (format nil "old ~D MB, ~D major~:P"
-                                               (round (getf g :old)) (getf g :majors)))))
-                        (glass:fb-text fb 12 232
-                                       (format nil "Last second: input ~D ms (~D events), windows ~D ms, show ~D ms, hooks ~D ms"
-                                               (getf sm :input) (getf sm :events) (getf sm :tick) (getf sm :blit) (getf sm :hooks))
-                                       :size 12 :color fg)
-                        (glass:fb-text fb 12 250
-                                       (format nil "Up ~D:~2,'0D:~2,'0D" (floor up 3600) (mod (floor up 60) 60) (mod up 60))
-                                       :size 12 :color fg)
-                        (let ((ws (%kiln-activity-windows)) (y 274))
-                          (when ws
-                            (glass:fb-text fb 12 y "Windows" :size 13 :color dim)
-                            (dolist (title ws)
-                              (incf y 17)
-                              (when (> (+ y 14) h) (return))
-                              (glass:fb-text fb 24 y (or title "(untitled)") :size 12 :color fg))))))))
+                        (let ((y 230))
+                          (when (getf sm :old)    ; the old space, filling toward its room
+                            (%kiln-activity-graph fb 12 y gw 20 :old :old-cap #xc78bff)
+                            (incf y 28))
+                          ;; DISPLAY: frames shown a second -- the desk draws only what changed, so
+                          ;; a still desk is 0 fps and the figure is what moved; Activity's own
+                          ;; once-a-second redraw is left out
+                          (glass:fb-text fb 12 y "Display" :size 13 :color dim)
+                          (glass:fb-text fb 12 (+ y 16) (format nil "~D fps" (getf sm :fps)) :size 22 :color fg)
+                          (let ((peak 0))
+                            (dotimes (k (min *kiln-activity-n* +kiln-activity-len+))
+                              (setf peak (max peak (or (getf (%kiln-activity-sample k) :fps) 0))))
+                            (let ((top (* 30 (max 1 (ceiling peak 30)))))   ; 30, 60, 90 ...
+                              (right y (format nil "scale ~D fps; slowest pass ~D ms" top (getf sm :max)))
+                              (%kiln-activity-graph fb 12 (+ y 46) gw 40 :fps top #xffb454)))
+                          (incf y 96)
+                          (glass:fb-text fb 12 y
+                                         (format nil "Last second: input ~D ms (~D events), windows ~D ms, show ~D ms, hooks ~D ms"
+                                                 (getf sm :input) (getf sm :events) (getf sm :tick) (getf sm :blit) (getf sm :hooks))
+                                         :size 12 :color fg)
+                          (glass:fb-text fb 12 (+ y 18)
+                                         (format nil "Up ~D:~2,'0D:~2,'0D" (floor up 3600) (mod (floor up 60) 60) (mod up 60))
+                                         :size 12 :color fg)
+                          (let ((ws (%kiln-activity-windows)) (y (+ y 42)))
+                            (when ws
+                              (glass:fb-text fb 12 y "Windows" :size 13 :color dim)
+                              (dolist (title ws)
+                                (incf y 17)
+                                (when (> (+ y 14) h) (return))
+                                (glass:fb-text fb 24 y (or title "(untitled)") :size 12 :color fg)))))))))
                 t))
             nil
             (lambda ()
@@ -1206,7 +1260,7 @@
                                                      (when (and resync consumer) (funcall resync consumer)))))))
                                      :width dw :height 440))))
     (%kiln-desk-register-app desk "Clock" #'%kiln-clock-app :width 260 :height 110)
-    (%kiln-desk-register-app desk "Activity" #'%kiln-activity-app :width (min dw 460) :height (min dh 380))
+    (%kiln-desk-register-app desk "Activity" #'%kiln-activity-app :width (min dw 460) :height (min dh 500))
     ;; THE STATION CLOCK (glass desk-apps): its second hand sweeps every frame -- a stutter in this
     ;; loop shows in it
     (let ((app (find-symbol "STATION-CLOCK-APP" "GLASS.DESK")))
@@ -1378,6 +1432,8 @@
               (multiple-value-bind (changed x y w h) (%kiln-timed (:tick) (%kiln-desk-tick desk))
                 (when changed
                   (%kiln-stats-add :blits 1) (%kiln-stats-add :px (* w h))
+                  (when (and *kiln-activity-drew* (<= (* w h) *kiln-activity-drew*))
+                    (%kiln-stats-add :self 1))
                   (if (eq (glass:fb-format (%kiln-desk-fb desk)) :xrgb)
                       (progn
                         ;; at 1x the magnified copy IS the desk: show it straight from there
@@ -1391,6 +1447,7 @@
                       ;; A Y'CbCr desk (glass :I420) is shown as it is: the platform scans
                       ;; the planes out (pseudo-syscall 1007, the Zero's HVS)
                       (%kiln-sys 1007 (%kiln-desk-fb desk) 0 0))))
+              (setq *kiln-activity-drew* nil)
               (when *kiln-stats*
                 (%kiln-stats-pass (floor (- (get-internal-real-time) t0) 1000)
                                   (floor (- (get-internal-real-time) tp) 1000) queued))
