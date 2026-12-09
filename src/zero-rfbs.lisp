@@ -59,8 +59,9 @@
    (sink :initarg :sink :initform nil :reader cl-sink) ; ... and a function of the bytes to send
    (ready :initarg :ready :initform nil :reader cl-ready) ; NIL, or a function: may it send now?
    (in :initform (make-array 0 :element-type '(unsigned-byte 8)) :accessor cl-in) ; unparsed bytes
-   (out :initform (make-array 4096 :element-type '(unsigned-byte 8) :fill-pointer 0 :adjustable t)
-        :accessor cl-out)                               ; what the next %FLUSH sends
+   (out :initform (make-array 4096 :element-type '(unsigned-byte 8))
+        :accessor cl-out)                               ; what the next %FLUSH sends...
+   (outn :initform 0 :accessor cl-outn)                 ; ...its first OUTN bytes
    (phase :initform :version :accessor cl-phase)      ; :version :security :init :normal
    (timer :initform nil :accessor cl-timer)           ; the sender's tick
    (seen :initform nil :accessor cl-seen)             ; *KZ-DAMAGE* at the last look
@@ -165,32 +166,35 @@
 ;;; Into the client's OUT buffer; %FLUSH sends it in one write.
 
 (defun %room (c n)
-  "C's OUT buffer, with room for N more bytes (ADJUST-ARRAY's result kept, not assumed EQ)."
-  (let* ((out (cl-out c)) (need (+ (fill-pointer out) n)))
-    (if (<= need (array-dimension out 0))
+  "C's OUT buffer, with room for N more bytes.  A simple vector and a count, not an adjustable
+   vector: its every AREF and fill-pointer step was a generic call, and consed 32 bytes a byte
+   on the T420."
+  (let* ((out (cl-out c)) (need (+ (cl-outn c) n)))
+    (if (<= need (length out))
         out
-        (setf (cl-out c) (adjust-array out (max need (* 2 (array-dimension out 0))))))))
+        (let ((new (make-array (max need (* 2 (length out))) :element-type '(unsigned-byte 8))))
+          (replace new out :end2 (cl-outn c))
+          (setf (cl-out c) new)))))
 (defun %u8 (c n)
-  (let* ((out (%room c 1)) (fp (fill-pointer out)))
-    (setf (fill-pointer out) (1+ fp) (aref out fp) (logand n 255))))
+  (let ((out (%room c 1)) (k (cl-outn c)))
+    (setf (aref out k) (logand n 255) (cl-outn c) (1+ k))))
 (defun %u16 (c n) (%u8 c (ash n -8)) (%u8 c n))
 (defun %u32 (c n) (%u16 c (ash n -16)) (%u16 c (logand n #xFFFF)))
 (defun %put (c v &key (end (length v)))
-  (let* ((out (%room c end)) (fp (fill-pointer out)))
-    (setf (fill-pointer out) (+ fp end))
-    (replace out v :start1 fp :end2 end)))
+  (let ((out (%room c end)) (k (cl-outn c)))
+    (setf (cl-outn c) (+ k end))
+    (replace out v :start1 k :end2 end)))
 
 (defun %flush (c)
-  (let ((out (cl-out c)))
-    (when (plusp (fill-pointer out))
+  (let ((out (cl-out c)) (n (cl-outn c)))
+    (when (plusp n)
       (let ((r (if (cl-sink c)
-                   (progn (funcall (cl-sink c) (subseq out 0 (fill-pointer out))) :ok)
-                   (%sk "TCP-WRITE" (cl-sock c) (subseq out 0 (fill-pointer out))))))
+                   (progn (funcall (cl-sink c) (subseq out 0 n)) :ok)
+                   (%sk "TCP-WRITE" (cl-sock c) (subseq out 0 n)))))
+        (setf (cl-outn c) 0)
         ;; a raw frame grows the buffer to a megabyte; don't keep it between frames
-        (if (> (array-dimension out 0) 65536)
-            (setf (cl-out c) (make-array 4096 :element-type '(unsigned-byte 8)
-                                              :fill-pointer 0 :adjustable t))
-            (setf (fill-pointer out) 0))
+        (when (> (length out) 65536)
+          (setf (cl-out c) (make-array 4096 :element-type '(unsigned-byte 8))))
         (unless (eq r :ok) (error "rfbs: client went away"))))))
 
 ;;; ---- ZRLE / TRLE tiles (RFC 6143 7.7.5-6) ---------------------------------------------------
@@ -340,9 +344,10 @@
       (16 (multiple-value-bind (buf len) (%pack-tiles rows y0 y1 64 (%cpixel-format c) x0 x1)
             (let ((zs (or (cl-zs c) (setf (cl-zs c) (cram:make-zstream :max-chain 16)))))
               (cram:compress zs buf :end len)
-              (let ((z (cram:sync-flush zs)))
-                (%u32 c (length z)) (%put c z)
-                (incf (cl-bytes c) (+ 4 (length z)))))))
+              ;; the stream's own buffer, copied straight into OUT: nothing allocated
+              (multiple-value-bind (z zn) (cram:sync-flush zs :shared t)
+                (%u32 c zn) (%put c z :end zn)
+                (incf (cl-bytes c) (+ 4 zn))))))
       (15 (multiple-value-bind (buf len) (%pack-tiles rows y0 y1 16 (%cpixel-format c) x0 x1)
             (%put c buf :end len)
             (incf (cl-bytes c) len)))
