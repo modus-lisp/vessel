@@ -6,7 +6,7 @@ ATAGs saying --mb MB (16), the RTC where Palm OS keeps it -- then driven:
     tap:X,Y            the pen down and up at screen pixel X Y
     drag:X,Y,X2,Y2     down at X Y, moved in steps to X2 Y2, up
     path:X,Y;X,Y;...   down at the first point, through the rest (a handwritten stroke), up
-    key:NAME           a button: left right up down center contacts calendar tasks notes hotsync
+    key:NAME           a button: left right up down center contacts calendar tasks notes hotsync power
     wait:S             S seconds
     shot:NAME          a screendump, OUT/NAME.png
     send:TEXT          TEXT and a return on the serial console (the REPL)
@@ -112,7 +112,7 @@ def pen(x, y, down=None):
     if down is not None: ev.append({'type': 'btn', 'data': {'button': 'left', 'down': down}})
     qmp('input-send-event', {'events': ev})
 keys = {'left': 'left', 'right': 'right', 'up': 'up', 'down': 'down', 'center': 'ret',
-        'contacts': 'f1', 'calendar': 'f2', 'tasks': 'f3', 'notes': 'f4', 'hotsync': 'h'}
+        'contacts': 'f1', 'calendar': 'f2', 'tasks': 'f3', 'notes': 'f4', 'hotsync': 'h', 'power': 'p'}
 t0 = time.time()
 until('Modus CL REPL', a.wait)
 print(f'desk-run: desk up in {time.time() - t0:.0f} s')

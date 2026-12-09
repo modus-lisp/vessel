@@ -30,11 +30,11 @@
 (defconstant +pm-key-mask+ #x0078E8B0 "The GPLR0 bits of all ten.")
 
 (defvar *pm-touch-ok* nil "True once the WM9712 answered with its ID.")
-(defvar *pm-cal* (list #x0F0 #xF10 #x0F0 #xB07)
-  "Raw X at the screen's left and right edges, raw Y at its top and bottom, until a calibration
-   measures the device's.  Raw Y grows down the panel, which goes on below the screen over the
-   silk-screen (Graffiti and the soft buttons): the panel is taken as 448 rows of #x0F0 .. #xF10, the
-   screen the first 320 -- as QEMU's model has it -- so the silk-screen maps to rows 320 .. 447.")
+(defvar *pm-cal* (list #x159 #xE6E #x0E7 #xB41)
+  "Raw X at the screen's left and right edges, raw Y at its top and bottom: a Tungsten|E2's, as its
+   Digitizer measured them (2026-12-09), until a calibration measures this one's.  Raw Y grows down
+   the panel, which goes on below the screen over the silk-screen (Graffiti and the soft buttons), to
+   about row 448 -- QEMU's model has the same panel.")
 
 (defun pm-keys ()
   "The buttons held now: their GPIO bits (+PM-KEY-...+ are the bit numbers)."

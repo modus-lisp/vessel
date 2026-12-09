@@ -15,7 +15,7 @@ new file mode 100644
 index 00000000..4785d486
 --- /dev/null
 +++ b/hw/arm/palmte2.c
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,317 @@
 +/*
 + * Palm Tungsten|E2 (2005): Intel PXA255, 320x320 16 bpp LCD on the PXA's own controller, SD on the
 + * PXA MMC controller, GPIO keys, and a Wolfson WM9712 touch digitiser on the AC97 link.
@@ -82,10 +82,12 @@ index 00000000..4785d486
 +    bool pen;
 +};
 +
-+static uint16_t wm_raw_x(PalmAC97State *s) { return 0x0f0 + (s->ax * (0xf10 - 0x0f0)) / 0x7fff; }
++/* raw values as a Tungsten|E2's Digitizer measured them: X #x159 .. #xE6E across the screen, Y #x0E7
++ * at its top and #xB41 at its foot (row 320), going on to #xF65 at row 448 */
++static uint16_t wm_raw_x(PalmAC97State *s) { return 0x159 + (s->ax * (0xe6e - 0x159)) / 0x7fff; }
 +/* Y as on the device: growing down the panel, whose 0..0x7fff is 448 rows -- the screen's 320, then
 + * the silk-screen (Graffiti and the soft buttons) below it; tools/palm/desk-run.py maps rows so */
-+static uint16_t wm_raw_y(PalmAC97State *s) { return 0x0f0 + (s->ay * (0xf10 - 0x0f0)) / 0x7fff; }
++static uint16_t wm_raw_y(PalmAC97State *s) { return 0x0e7 + (s->ay * (0xf65 - 0x0e7)) / 0x7fff; }
 +
 +static uint16_t wm_sample(PalmAC97State *s, uint16_t adcsel)
 +{
@@ -260,6 +262,7 @@ index 00000000..4785d486
 +    case Q_KEY_CODE_F3:    return 7;                /* tasks */
 +    case Q_KEY_CODE_F4:    return 5;                /* notes */
 +    case Q_KEY_CODE_H:     return 4;                /* HotSync */
++    case Q_KEY_CODE_P:     return 0;                /* power: GPIO 0, the wake-up pin, as the desk takes it */
 +    default:               return -1;
 +    }
 +}
@@ -291,7 +294,7 @@ index 00000000..4785d486
 +    MemoryRegion *address_space_mem = get_system_memory();
 +    MemoryRegion *rom = g_new(MemoryRegion, 1);
 +    PXA2xxState *mpu;
-+    static const int keys[] = { 4, 5, 7, 11, 13, 14, 19, 20, 21, 22 };
++    static const int keys[] = { 0, 4, 5, 7, 11, 13, 14, 19, 20, 21, 22 };
 +    int i;
 +
 +    mpu = pxa255_init(address_space_mem, machine->ram_size);

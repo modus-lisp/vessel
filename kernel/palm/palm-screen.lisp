@@ -49,6 +49,10 @@
   "The controller off, the descriptor written (itself next, the frame, its bytes), the mode as
    Linux sets it, the descriptor's address, the controller on; the frame cleared to BG (#xRRGGBB)."
   (iphone-lcd-fill 0 0 +ip-w+ +ip-h+ bg)
+  (%pm-lcd-start))
+
+(defun %pm-lcd-start ()
+  "The controller from off to showing the frame: its descriptor, Linux's mode, on."
   (%ip-out32 +ip-lcd+ 0)                                       ; LCCR0: off
   (%ip-out32 +pm-desc+ (+ (%pm-fb-pa) #x32000))                ; FDADR: this descriptor again
   (%ip-out32 (+ +pm-desc+ 4) (%pm-fb-pa))                      ; FSADR: the frame
@@ -59,3 +63,37 @@
   (%ip-out32 (+ +ip-lcd+ 12) #x04700007)                       ; LCCR3: 16 bits a pixel
   (%ip-out32 (+ +ip-lcd+ #x200) (+ (%pm-fb-pa) #x32000))       ; FDADR0
   (%ip-out32 +ip-lcd+ #x003008F9))                             ; LCCR0: active, on
+
+;;; ---- the display's power, and the power button ------------------------------------------------
+;;; As Linux's palmte2.c: GPIO 37 powers the panel, GPIO 56 the backlight.  Off: the controller
+;;; stopped at a frame's end (DIS, then LCSR's LDD), then the backlight and the panel; on: the
+;;; reverse, the frame as it was.  The power button is taken to be GPIO 0, the PXA255's wake-up pin
+;;; (Linux does not name it); PM-POWER-LEVEL is its level, a press being a change from the level at
+;;; start.
+
+(defun %pm-gpio-out (n on)
+  "GPIO N an output, driven high if ON, else low."
+  (let ((bank (floor n 32)) (bit (ash 1 (mod n 32))))
+    (%ip-out32 (+ +pm-gpio+ #x0C (* 4 bank)) (logior (%ip-in32 (+ +pm-gpio+ #x0C (* 4 bank))) bit))
+    (%ip-out32 (+ +pm-gpio+ (if on #x18 #x24) (* 4 bank)) bit)))
+
+(defun pm-display-off ()
+  (%ip-out32 +ip-lcd+ (logior (%ip-in32 +ip-lcd+) #x400))     ; DIS: stop at the frame's end
+  (dotimes (i 200000) (when (logtest (%ip-in32 (+ +ip-lcd+ #x38)) 1) (return)))
+  (%ip-out32 +ip-lcd+ 0)
+  (%ip-out32 (+ +ip-lcd+ #x38) #xFFF)                          ; LCSR cleared
+  (%pm-gpio-out 56 nil)                                        ; the backlight
+  (%pm-gpio-out 37 nil))                                       ; the panel
+
+(defun pm-display-on ()
+  (%pm-gpio-out 37 t)
+  (dotimes (i 20000) (%ip-in32 +pm-gpio+))                     ; the panel's power settles
+  (%pm-lcd-start)
+  (%pm-gpio-out 56 t))
+
+(defun pm-power-level () (logand (%ip-in32 +pm-gpio+) 1))
+
+(defun pm-gpio-levels ()
+  "GPLR0 and GPLR1 (two values): every GPIO's level, for finding a button."
+  (values (%ip-in32 +pm-gpio+) (%ip-in32 (+ +pm-gpio+ 4))))
+

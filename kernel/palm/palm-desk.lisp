@@ -912,16 +912,19 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
           (line (format nil "Saved at ~A:~A" (%pd-2 h) (%pd-2 m)))))
       (incf y 8)
       (setq *pd-info-y* y)
-      (line "Desk ticks:") (line "Up:"))))
+      (line "Up:") (line "GPIO:"))))
 
 (defun pd-info-tick ()
+  "Up (and the desk's ticks) each second; every GPIO's level each tick, so a button held shows."
   (let ((ut (get-universal-time)))
     (unless (eql ut *pd-last-ut*)
       (setq *pd-last-ut* ut)
       (let ((up (- ut *pd-boot-ut*)))
-        (pd-text 120 *pd-info-y* (format nil "~D     " *pd-ticks*))
-        (pd-text 120 (+ *pd-info-y* 22)
-                 (format nil "~D:~A:~A   " (floor up 3600) (%pd-2 (mod (floor up 60) 60)) (%pd-2 (mod up 60))))))))
+        (pd-text 56 *pd-info-y*
+                 (format nil "~D:~A:~A, ~D ticks   " (floor up 3600) (%pd-2 (mod (floor up 60) 60))
+                         (%pd-2 (mod up 60)) *pd-ticks*)))))
+  (multiple-value-bind (g0 g1) (pm-gpio-levels)
+    (pd-text 64 (+ *pd-info-y* 22) (format nil "#x~8,'0X #x~8,'0X" g0 g1))))
 
 ;;; ---- Digitizer -------------------------------------------------------------------------------
 
@@ -1066,8 +1069,37 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
                (b (unless (eq (nth 6 b) :invisible) (pd-draw-button b))
                   (when (pd-in b x y) (funcall (nth 5 b))))))))))
 
+(defvar *pd-asleep* nil) (defvar *pd-pwr-idle* 0) (defvar *pd-pwr-last* 0) (defvar *pd-pwr-at* 0)
+
+(defun pd-power-pressed-p ()
+  "True once a press of the power button: its level left the idle one, and a quarter second has gone
+by since the last press (the button bounces)."
+  (let ((l (pm-power-level)))
+    (prog1 (and (/= l *pd-pwr-idle*) (= *pd-pwr-last* *pd-pwr-idle*)
+                (> (- (get-internal-real-time) *pd-pwr-at*) (floor internal-time-units-per-second 4))
+                (setq *pd-pwr-at* (get-internal-real-time)))
+      (setq *pd-pwr-last* l))))
+
+(defun pd-sleep ()
+  (setq *pd-asleep* t *pd-pen* nil *pd-pressed* nil *pd-silk* nil)
+  (pm-display-off))
+
+(defun pd-wake ()
+  (setq *pd-asleep* nil *pd-keys* (pm-keys))
+  (pm-display-on))
+
 (defun pd-poll ()
-  "The buttons pressed since the last look, then the pen: each an event, dispatched."
+  "The power button, then the buttons pressed since the last look, then the pen: each an event,
+dispatched.  Asleep (the display off), only the power button or an application button wakes it."
+  (let ((power (pd-power-pressed-p)))
+    (when *pd-asleep*
+      (let ((k (pm-keys)))
+        (when (or power (logtest (logand k (lognot *pd-keys*))
+                                 (reduce #'logior (mapcar (lambda (e) (ash 1 (car e))) +pd-app-keys+))))
+          (pd-wake))
+        (setq *pd-keys* k))
+      (return-from pd-poll))
+    (when power (pd-sleep) (return-from pd-poll)))
   (let* ((k (pm-keys)) (new (logand k (lognot *pd-keys*))))
     (setq *pd-keys* k)
     (unless (zerop new)
@@ -1086,6 +1118,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   "One step of the desk while the REPL waits."
   (incf *pd-ticks*)
   (pd-poll)
+  (when *pd-asleep* (return-from pd-tick))
   (when (and *pd-app* (pd-app-tick *pd-app*)) (funcall (pd-app-tick *pd-app*)))
   (let ((m (floor (get-universal-time) 60)))
     (unless (eql m *pd-minute*) (setq *pd-minute* m) (pd-title-time))))
@@ -1103,6 +1136,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   (ink-init)
   (setq *pd-pad* nil *pd-pad-shown* nil *pd-pad-box* nil *pd-pad-pts* '() *pd-pad-shift* nil *pd-silk* nil
         *pd-pad-help* nil *pd-text-redraw* nil)
+  (setq *pd-asleep* nil *pd-pwr-idle* (pm-power-level) *pd-pwr-last* (pm-power-level) *pd-pwr-at* 0)
   (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1
         *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0
         ;; Home is reached by name (PD-FIND-APP), not in its own grid
