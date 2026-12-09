@@ -1,7 +1,7 @@
 ":" ; exec "${LISP:-sbcl}" --script "$0" "$@"
 ;;;; bin/test — vessel's tests, offline: the event log (src/klog.lisp): the gift-wrap chain
 ;;;; to the baked npub, and a queue that never blocks with no relay answering; and the Palm desk's
-;;;; handwriting (test/palm-ink-test.lisp, its own process).
+;;;; handwriting and pen readings (test/palm-ink-test.lisp, palm-pen-test.lisp, each its own process).
 ;;;; Exits 0 only if every check passed.  `bin/test --help'.
 
 (require :asdf)
@@ -19,10 +19,10 @@
 
 (uiop:quit (handler-case (progn (handler-bind ((warning #'muffle-warning))
                                   (asdf:test-system "vessel"))
-                                (let ((ink (merge-pathnames "test/palm-ink-test.lisp"
-                                                            (uiop:pathname-parent-directory-pathname
-                                                             (uiop:pathname-directory-pathname *load-truename*)))))
-                                  (uiop:run-program (list (or (uiop:getenv "LISP") "sbcl") "--script" (namestring ink))
-                                                    :output t :error-output t))
+                                (dolist (test '("test/palm-ink-test.lisp" "test/palm-pen-test.lisp"))
+                                  (let ((file (merge-pathnames test (uiop:pathname-parent-directory-pathname
+                                                                     (uiop:pathname-directory-pathname *load-truename*)))))
+                                    (uiop:run-program (list (or (uiop:getenv "LISP") "sbcl") "--script" (namestring file))
+                                                      :output t :error-output t)))
                                 (format t "~&vessel: every test passed~%") 0)
              (error (e) (format t "~&vessel: FAILED: ~a~%" e) 1)))

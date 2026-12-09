@@ -1069,6 +1069,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
                (b (unless (eq (nth 6 b) :invisible) (pd-draw-button b))
                   (when (pd-in b x y) (funcall (nth 5 b))))))))))
 
+(defvar *pd-pen-ups* 0)
 (defvar *pd-asleep* nil) (defvar *pd-pwr-idle* 0) (defvar *pd-pwr-last* 0) (defvar *pd-pwr-at* 0)
 
 (defun pd-power-pressed-p ()
@@ -1104,15 +1105,20 @@ dispatched.  Asleep (the display off), only the power button or an application b
     (setq *pd-keys* k)
     (unless (zerop new)
       (dotimes (bit 23) (when (logbitp bit new) (pd-dispatch (list :key bit))))))
+  ;; the pen: a point, or :UNSURE (down, no point -- nothing happens), or up; up only at its second
+  ;; look in a row, so one light reading does not cut a stroke in two
   (multiple-value-bind (rx ry) (pm-pen-raw)
-    (if rx
-        (destructuring-bind (x0 x1 y0 y1) *pm-cal*
-          (let ((x (pm-cal-map rx x0 x1 +ip-w+)) (y (pm-cal-map ry y0 y1 +ip-h+)))
-            (cond ((null *pd-pen*) (setq *pd-pen* (list x y rx ry)) (pd-dispatch (list :down x y rx ry)))
-                  ((or (/= x (first *pd-pen*)) (/= y (second *pd-pen*)))
-                   (setq *pd-pen* (list x y rx ry)) (pd-dispatch (list :move x y rx ry))))))
-        (when *pd-pen*
-          (let ((p *pd-pen*)) (setq *pd-pen* nil) (pd-dispatch (list* :up p)))))))
+    (cond ((eq rx :unsure) (setq *pd-pen-ups* 0))
+          (rx
+           (setq *pd-pen-ups* 0)
+           (destructuring-bind (x0 x1 y0 y1) *pm-cal*
+             (let ((x (pm-cal-map rx x0 x1 +ip-w+)) (y (pm-cal-map ry y0 y1 +ip-h+)))
+               (cond ((null *pd-pen*) (setq *pd-pen* (list x y rx ry)) (pd-dispatch (list :down x y rx ry)))
+                     ((or (/= x (first *pd-pen*)) (/= y (second *pd-pen*)))
+                      (setq *pd-pen* (list x y rx ry)) (pd-dispatch (list :move x y rx ry)))))))
+          (*pd-pen*
+           (when (>= (incf *pd-pen-ups*) 2)
+             (let ((p *pd-pen*)) (setq *pd-pen* nil *pd-pen-ups* 0) (pd-dispatch (list* :up p))))))))
 
 (defun pd-tick ()
   "One step of the desk while the REPL waits."
@@ -1136,7 +1142,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (ink-init)
   (setq *pd-pad* nil *pd-pad-shown* nil *pd-pad-box* nil *pd-pad-pts* '() *pd-pad-shift* nil *pd-silk* nil
         *pd-pad-help* nil *pd-text-redraw* nil)
-  (setq *pd-asleep* nil *pd-pwr-idle* (pm-power-level) *pd-pwr-last* (pm-power-level) *pd-pwr-at* 0)
+  (setq *pd-pen-ups* 0 *pd-asleep* nil *pd-pwr-idle* (pm-power-level) *pd-pwr-last* (pm-power-level) *pd-pwr-at* 0)
   (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1
         *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0
         ;; Home is reached by name (PD-FIND-APP), not in its own grid

@@ -109,13 +109,38 @@
   (let ((d (pm-codec-read #x7A)))
     (and d (logtest d #x8000) (= (logand d #x7000) adcsel) (logand d #xFFF))))
 
+(defconstant +pm-pen-jitter+ 32 "Raw counts two readings of one place may differ by.")
+(defconstant +pm-pen-margin+ 64 "Raw counts past the screen's calibrated sides and top a reading may be.")
+
+(defun pm-pen-accept (x1 y1 x2 y2 cal)
+  "Two readings of the pen, X1 Y1 then X2 Y2, as one point (two values, their means) if they agree
+   and are on the panel by CAL (*PM-CAL*'s shape); else NIL.  A resistive panel touched lightly -- the
+   pen landing or lifting -- reads garbage that still says pen down: drawn, it is a stroke to a far
+   point (a line to the screen's edge).  Linux's wm97xx takes the same care."
+  (when (and x1 y1 x2 y2
+             (<= (abs (- x1 x2)) +pm-pen-jitter+) (<= (abs (- y1 y2)) +pm-pen-jitter+))
+    (destructuring-bind (cx0 cx1 cy0 cy1) cal
+      (let* ((x (floor (+ x1 x2) 2)) (y (floor (+ y1 y2) 2))
+             (span (abs (- cy1 cy0)))
+             (below (floor (* span 9) 20)))          ; the silk-screen: the panel is ~1.4 screens tall
+        (when (and (<= (- (min cx0 cx1) +pm-pen-margin+) x (+ (max cx0 cx1) +pm-pen-margin+))
+                   (if (< cy0 cy1)
+                       (<= (- cy0 +pm-pen-margin+) y (+ cy1 below))
+                       (<= (- cy1 below) y (+ cy0 +pm-pen-margin+))))
+          (values x y))))))
+
 (defun pm-pen-raw ()
-  "The pen's raw X and Y (two values) while it is down, NIL when it is up.  The WM9712's PEN_DOWN
-   is the pen at the last conversion, not now, so each look starts with one: X, then Y if the pen
-   was down for it."
+  "The pen's raw X and Y (two values) while it is down and reads true; :UNSURE while it is down but
+   the readings do not agree or are off the panel (no point -- not the pen up, which would end a
+   stroke); NIL when it is up.  The WM9712's PEN_DOWN is the pen at the last conversion, not now, so
+   each look converts: X, Y, X, Y -- the two readings to agree (PM-PEN-ACCEPT)."
   (when *pm-touch-ok*
-    (let* ((x (%pm-convert #x1000)) (y (and x (%pm-convert #x2000))))
-      (when y (values x y)))))
+    (let* ((x1 (%pm-convert #x1000)) (y1 (and x1 (%pm-convert #x2000)))
+           (x2 (and y1 (%pm-convert #x1000))) (y2 (and x2 (%pm-convert #x2000))))
+      (cond ((null x1) nil)                         ; the pen up at the first conversion
+            ((multiple-value-bind (x y) (pm-pen-accept x1 y1 x2 y2 *pm-cal*)
+               (when x (return-from pm-pen-raw (values x y)))))
+            (t :unsure)))))
 
 (defun pm-cal-map (raw lo hi n)
   "RAW on an axis whose edges read LO and HI, as a pixel 0 .. N-1 (outside: the silk-screen area
@@ -125,6 +150,6 @@
 (defun pm-pen ()
   "The pen's screen X and Y (two values) while it is down, NIL when it is up."
   (multiple-value-bind (rx ry) (pm-pen-raw)
-    (when rx
+    (when (integerp rx)
       (destructuring-bind (x0 x1 y0 y1) *pm-cal*
         (values (pm-cal-map rx x0 x1 +ip-w+) (pm-cal-map ry y0 y1 +ip-h+))))))
