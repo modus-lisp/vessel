@@ -38,7 +38,7 @@
 (defpackage #:kiln-xr
   (:use #:cl)
   (:export #:xr-start #:xr-stop #:xr-running-p #:xr-frame #:xr-frame-end #:xr-eye-count #:xr-eye #:xr-eye-view
-           #:xr-hand #:xr-hand-joints #:xr-haptic #:xr-space #:xr-runtime #:xr-projection))
+           #:xr-hand #:xr-hand-joints #:xr-haptic #:xr-space #:xr-runtime #:xr-projection #:xr-session))
 
 (in-package #:kiln-xr)
 
@@ -99,6 +99,20 @@
   "Buzz controller I: AMPLITUDE 0..1 for SECONDS (0: the shortest it can), at FREQUENCY Hz (0: its own)."
   (and *running*
        (eql 1 (%call "xr_haptic" i (round (* 1000 (max 0 (min 1 amplitude)))) (round (* 1000 seconds)) (round frequency)))))
+
+(defparameter *session-states*
+  #(nil :idle :ready :synchronized :visible :focused :stopping :loss-pending :exiting)
+  "OpenXR's XrSessionState values, from 1.")
+
+(defun xr-session ()
+  "The session now: (values STATE RECENTERS PERFORMANCE FOVEATION).  STATE is :FOCUSED (the app has the controllers),
+   :VISIBLE (shown, but the system's menu or the Guardian has them), :SYNCHRONIZED, :IDLE ...; RECENTERS counts the
+   times the space moved under the app (the user recentred); PERFORMANCE and FOVEATION whether the headset took the
+   asks for sustained clocks and foveated rendering.  NIL with no session, or a host that cannot say."
+  (let ((r (and *running* (%call "xr_session"))))
+    (when (and (integerp r) (plusp r))
+      (values (or (and (< (logand r 255) (length *session-states*)) (aref *session-states* (logand r 255))) :unknown)
+              (ldb (byte 16 8) r) (logbitp 24 r) (logbitp 25 r)))))
 
 (defun xr-space () (if (and *running* (eql 2 (%call "xr_space"))) :local :stage))
 

@@ -29,7 +29,7 @@
 
 (defstruct xrs
   (instance 0) (system 0) (session 0) (space 0) (space-kind :stage) (runtime "")
-  (state 0) (running nil) (exit nil)
+  (state 0) (running nil) (exit nil) (recenters 0)
   (fns (make-hash-table :test 'equal))
   (eyes nil) (eye-handles nil)                ; per eye: an XEYE; its kiln-gpu view handle
   (frame-state nil) (display-time 0) (should-render nil) (frame-begun nil)
@@ -399,6 +399,8 @@
                 (6 (xr "xrEndSession" (xrs-session xs))                     ; STOPPING
                    (setf (xrs-running xs) nil *xr-pacing* nil))
                 ((7 8) (setf (xrs-exit xs) t)))))                           ; LOSS_PENDING, EXITING
+        (40 (when (= (peek32 (+ buf 24)) (if (eq (xrs-space-kind xs) :stage) 3 2)) ; REFERENCE_SPACE_CHANGE_PENDING:
+              (incf (xrs-recenters xs))))                                    ;   ours moved (a recentre)
         (17 (setf (xrs-exit xs) t))))))                                     ; INSTANCE_LOSS_PENDING
 
 ;;; ---- a frame -------------------------------------------------------------------------------------------------------
@@ -563,6 +565,8 @@
 (defswift "xr_frame_end" () (xr-frame-end))
 (defswift "xr_eye_view" (i) (or (and *xr* (nth i (xrs-eye-handles *xr*))) 0))
 (defswift "xr_space" () (if (and *xr* (eq (xrs-space-kind *xr*) :local)) 2 1))
+(defswift "xr_session" ()                                  ; as modus-xr.c's: state, recentres; no perf or foveation
+  (if *xr* (logior (logand (xrs-state *xr*) 255) (ash (logand (xrs-recenters *xr*) #xFFFF) 8)) 0))
 (defswift "xr_eye" (i a)
   ;; 13 floats: position (3), orientation x y z w (4), field of view: left right up down (4, radians), width height
   (let ((e (and *xr* (nth i (xrs-eyes *xr*)))))

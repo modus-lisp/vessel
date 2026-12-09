@@ -32,6 +32,8 @@
  *                                                         (XR_EXT_hand_tracking): its palm at the hand's pose
  *                         9 /user/hand/left/pinch 1            ... thumb to forefinger (0..1)
  *                         9 /user/hand/left/fist 1             ... the other fingers curled in (0..1)
+ *                         20 /session/focus 0              the system's menu is up: FOCUSED -> VISIBLE (1: back)
+ *                         30 /session/recenter             the user recentred: LOCAL and STAGE change (an event each)
  *                         40 exit                          the runtime asks the app to stop (STOPPING)
  *   XRSIM_DUMP=prefix   write the frames in XRSIM_DUMP_FRAMES (`60,120'; default 60) as PREFIX-NNN.ppm: both eyes'
  *                       projection images side by side, as submitted
@@ -90,7 +92,7 @@ static XrResult fail(XrResult r, const char *fn, const char *why) {
 
 /* ---- objects ---------------------------------------------------------------------------------------------------- */
 
-enum { K_INSTANCE = 0x58494e53, K_SESSION, K_SPACE, K_SWAPCHAIN, K_ACTIONSET, K_ACTION, K_HANDTRACKER };
+enum { K_INSTANCE = 0x58494e53, K_SESSION, K_SPACE, K_SWAPCHAIN, K_ACTIONSET, K_ACTION, K_HANDTRACKER, K_FOVEATION };
 
 typedef struct instance { int kind; int ended; } instance;
 
@@ -212,12 +214,14 @@ static void load_script(void) {
 }
 
 static void request_exit(session *s);
+static void push_recenter(session *s);
 
 /* the cues for frame F, in force from now */
 static void play_cues(int f) {
     for (int i = 0; i < g_ncues; i++)
         if (g_cues[i].frame == f) {
             if (!strcmp(g_cues[i].path, "exit")) { if (g_session) request_exit(g_session); }
+            else if (!strcmp(g_cues[i].path, "/session/recenter")) { if (g_session) push_recenter(g_session); }
             else set_value(g_cues[i].path, g_cues[i].v, g_cues[i].n);
         }
 }
@@ -339,11 +343,13 @@ static XrResult XRAPI_CALL sim_EnumerateInstanceExtensionProperties(const char *
 #define OTHER_EXT XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME
 #endif
     if (layer) return XR_ERROR_API_LAYER_NOT_PRESENT;
-    static const char *more[] = { XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME, XR_EXT_HAND_TRACKING_EXTENSION_NAME };
-    *n = 4;
+    static const char *more[] = { XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME, XR_EXT_HAND_TRACKING_EXTENSION_NAME,
+                                  XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME, XR_FB_FOVEATION_EXTENSION_NAME,
+                                  XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME, XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME };
+    *n = 8;
     if (cap == 0) return XR_SUCCESS;
-    if (cap < 4) return XR_ERROR_SIZE_INSUFFICIENT;
-    for (int i = 0; i < 4; i++) {
+    if (cap < 8) return XR_ERROR_SIZE_INSUFFICIENT;
+    for (int i = 0; i < 8; i++) {
         strcpy(props[i].extensionName, i < 2 ? exts[i] : more[i - 2]);
         props[i].extensionVersion = 1;
     }
@@ -354,7 +360,7 @@ static XrResult XRAPI_CALL sim_EnumerateInstanceExtensionProperties(const char *
    for another; xrWaitFrame paces frames at it. */
 static const float g_rates[] = { 72.0f, 80.0f, 90.0f, 120.0f };
 static float g_hz = 90.0f;
-static int g_rate_ext, g_hand_ext;
+static int g_rate_ext, g_hand_ext, g_perf_ext, g_fov_ext;
 #define PERIOD_NS ((XrTime)(1e9 / g_hz))
 
 static void read_env(void) {
@@ -376,6 +382,9 @@ static XrResult XRAPI_CALL sim_CreateInstance(const XrInstanceCreateInfo *ci, Xr
         if (!strcmp(e, GRAPHICS_EXT)) d3d = 1;
         else if (!strcmp(e, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) g_rate_ext = 1;
         else if (!strcmp(e, XR_EXT_HAND_TRACKING_EXTENSION_NAME)) g_hand_ext = 1;
+        else if (!strcmp(e, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME)) g_perf_ext = 1;
+        else if (!strcmp(e, XR_FB_FOVEATION_EXTENSION_NAME) || !strcmp(e, XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME)
+                 || !strcmp(e, XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME)) g_fov_ext++;
         else if (strcmp(e, OTHER_EXT))
             return fail(XR_ERROR_EXTENSION_NOT_PRESENT, "xrCreateInstance", e);
     }
@@ -419,6 +428,18 @@ static void push_state(session *s, XrSessionState st) {
     e->session = (XrSession)s; e->state = st; e->time = s->display_time;
     static const char *names[] = { "UNKNOWN", "IDLE", "READY", "SYNCHRONIZED", "VISIBLE", "FOCUSED", "STOPPING", "LOSS_PENDING", "EXITING" };
     say("frame %d: state %s", g_frame, st <= 8 ? names[st] : "?");
+}
+
+/* the user held the Oculus button: LOCAL and STAGE both move (XrEventDataReferenceSpaceChangePending, one each) */
+static void push_recenter(session *s) {
+    for (int k = 0; k < 2 && g_nevents < 16; k++) {
+        XrEventDataReferenceSpaceChangePending *e = (XrEventDataReferenceSpaceChangePending *)&g_events[g_nevents++];
+        memset(e, 0, sizeof(XrEventDataBuffer));
+        e->type = XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING; e->session = (XrSession)s;
+        e->referenceSpaceType = k ? XR_REFERENCE_SPACE_TYPE_STAGE : XR_REFERENCE_SPACE_TYPE_LOCAL;
+        e->changeTime = s->display_time; e->poseValid = XR_TRUE; e->poseInPreviousSpace.orientation.w = 1;
+    }
+    say("frame %d: recentred", g_frame);
 }
 
 static void request_exit(session *s) {
@@ -1037,7 +1058,10 @@ static XrResult XRAPI_CALL sim_EndFrame(XrSession x, const XrFrameEndInfo *ei) {
     if (!s->exit_asked) {
         if (s->state == XR_SESSION_STATE_READY && s->frames_since_begin >= 1) push_state(s, XR_SESSION_STATE_SYNCHRONIZED);
         if (s->state == XR_SESSION_STATE_SYNCHRONIZED && s->frames_since_begin >= 2) push_state(s, XR_SESSION_STATE_VISIBLE);
-        if (s->state == XR_SESSION_STATE_VISIBLE && s->frames_since_begin >= 3) push_state(s, XR_SESSION_STATE_FOCUSED);
+        value *fv = value_at("/session/focus", 0);
+        int focus = !fv || fv->n == 0 || fv->v[0] > 0.5f;      /* /session/focus 0: the system's menu is up */
+        if (s->state == XR_SESSION_STATE_VISIBLE && s->frames_since_begin >= 3 && focus) push_state(s, XR_SESSION_STATE_FOCUSED);
+        else if (s->state == XR_SESSION_STATE_FOCUSED && !focus) push_state(s, XR_SESSION_STATE_VISIBLE);
     }
     play_cues(g_frame);
     return XR_SUCCESS;
@@ -1449,6 +1473,51 @@ static XrResult XRAPI_CALL sim_RequestDisplayRefreshRateFB(XrSession x, float hz
 
 /* ---- the table, and the loader's way in --------------------------------------------------------------------------- */
 
+/* XR_EXT_performance_settings: noted, granted */
+static XrResult XRAPI_CALL sim_PerfSettingsSetPerformanceLevelEXT(XrSession x, XrPerfSettingsDomainEXT d, XrPerfSettingsLevelEXT l) {
+    SESSION_OK(x, "xrPerfSettingsSetPerformanceLevelEXT");
+    if (!g_perf_ext) return fail(XR_ERROR_FUNCTION_UNSUPPORTED, "xrPerfSettingsSetPerformanceLevelEXT", "extension not enabled");
+    if (d != XR_PERF_SETTINGS_DOMAIN_CPU_EXT && d != XR_PERF_SETTINGS_DOMAIN_GPU_EXT)
+        return fail(XR_ERROR_VALIDATION_FAILURE, "xrPerfSettingsSetPerformanceLevelEXT", "no such domain");
+    say("performance: %s level %d", d == XR_PERF_SETTINGS_DOMAIN_CPU_EXT ? "cpu" : "gpu", (int)l);
+    return XR_SUCCESS;
+}
+
+/* XR_FB_foveation (+ configuration, + swapchain update state): profiles checked and applied to nothing */
+typedef struct foveation { int kind; int level, dynamic; } foveation;
+
+static XrResult XRAPI_CALL sim_CreateFoveationProfileFB(XrSession x, const XrFoveationProfileCreateInfoFB *ci, XrFoveationProfileFB *out) {
+    SESSION_OK(x, "xrCreateFoveationProfileFB");
+    if (g_fov_ext < 3) return fail(XR_ERROR_FUNCTION_UNSUPPORTED, "xrCreateFoveationProfileFB", "the three FB foveation extensions not all enabled");
+    CHECK_TYPE(ci, XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB, "xrCreateFoveationProfileFB");
+    foveation *f = calloc(1, sizeof *f);
+    f->kind = K_FOVEATION;
+    const XrFoveationLevelProfileCreateInfoFB *lp = ci->next;
+    if (lp && lp->type == XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB) {
+        if ((int)lp->level < 0 || lp->level > XR_FOVEATION_LEVEL_HIGH_FB) { free(f); return fail(XR_ERROR_VALIDATION_FAILURE, "xrCreateFoveationProfileFB", "no such level"); }
+        f->level = lp->level; f->dynamic = lp->dynamic == XR_FOVEATION_DYNAMIC_LEVEL_ENABLED_FB;
+    }
+    say("foveation profile: level %d%s", f->level, f->dynamic ? ", dynamic" : "");
+    *out = (XrFoveationProfileFB)f;
+    return XR_SUCCESS;
+}
+
+static XrResult XRAPI_CALL sim_DestroyFoveationProfileFB(XrFoveationProfileFB p) {
+    foveation *f = (foveation *)p;
+    if (!f || f->kind != K_FOVEATION) return fail(XR_ERROR_HANDLE_INVALID, "xrDestroyFoveationProfileFB", "not a profile");
+    f->kind = 0; free(f);
+    return XR_SUCCESS;
+}
+
+static XrResult XRAPI_CALL sim_UpdateSwapchainFB(XrSwapchain x, const XrSwapchainStateBaseHeaderFB *st) {
+    SWAPCHAIN_OK(x, "xrUpdateSwapchainFB");
+    if (!st || st->type != XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB) return fail(XR_ERROR_VALIDATION_FAILURE, "xrUpdateSwapchainFB", "not a foveation state");
+    foveation *f = (foveation *)((const XrSwapchainStateFoveationFB *)st)->profile;
+    if (!f || f->kind != K_FOVEATION) return fail(XR_ERROR_HANDLE_INVALID, "xrUpdateSwapchainFB", "not a profile");
+    say("swapchain %ux%u: foveation level %d", sc->w, sc->h, f->level);
+    return XR_SUCCESS;
+}
+
 static XrResult XRAPI_CALL sim_GetInstanceProcAddr(XrInstance i, const char *name, PFN_xrVoidFunction *f);
 
 #define FN(n) { #n, (PFN_xrVoidFunction)sim_##n }
@@ -1505,6 +1574,10 @@ static const struct { const char *name; PFN_xrVoidFunction f; } g_fns[] = {
     { "xrLocateHandJointsEXT", (PFN_xrVoidFunction)sim_LocateHandJointsEXT },
     { "xrGetDisplayRefreshRateFB", (PFN_xrVoidFunction)sim_GetDisplayRefreshRateFB },
     { "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction)sim_RequestDisplayRefreshRateFB },
+    { "xrPerfSettingsSetPerformanceLevelEXT", (PFN_xrVoidFunction)sim_PerfSettingsSetPerformanceLevelEXT },
+    { "xrCreateFoveationProfileFB", (PFN_xrVoidFunction)sim_CreateFoveationProfileFB },
+    { "xrDestroyFoveationProfileFB", (PFN_xrVoidFunction)sim_DestroyFoveationProfileFB },
+    { "xrUpdateSwapchainFB", (PFN_xrVoidFunction)sim_UpdateSwapchainFB },
 #ifndef XRSIM_GLES
     { "xrConvertWin32PerformanceCounterToTimeKHR", (PFN_xrVoidFunction)sim_ConvertWin32PerformanceCounterToTimeKHR },
     { "xrConvertTimeToWin32PerformanceCounterKHR", (PFN_xrVoidFunction)sim_ConvertTimeToWin32PerformanceCounterKHR },

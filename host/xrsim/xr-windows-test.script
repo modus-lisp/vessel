@@ -10,4 +10,7 @@
 62 /user/hand/left/bare 1
 68 /user/hand/left/pinch 1
 76 /user/hand/left/bare 0
+80 /session/focus 0
+84 /session/focus 1
+86 /session/recenter
 90 exit

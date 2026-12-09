@@ -40,6 +40,9 @@ static struct {
              float pose[7], fov[4]; } eye[2];
     int srgb, srgb_ctl;
     int has_rate; float hz;                    // XR_FB_display_refresh_rate offered; the rate asked for (0: the default)
+    int has_perf, has_fov;                     // XR_EXT_performance_settings; XR_FB_foveation (with its configuration and
+    XrFoveationProfileFB fov_profile;          //   swapchain update state) and the profile both eyes use
+    XrSessionState state; uint32_t recenters;  // the session's state; reference space changes seen (a recenter)
     int has_hands; XrHandTrackerEXT tracker[2];  // XR_EXT_hand_tracking offered (and the headset has it); each hand's
     float joints[2][208]; int joints_ok[2];       // this frame's joints, and whether the hand is tracked as one
     XrActionSet set; XrPath hand[2]; XrSpace hand_space[2][2];
@@ -135,6 +138,7 @@ static int xr_find_runtime(void) {
 }
 
 static void xr_teardown(void) {
+    if (X.fov_profile) { XR(xrDestroyFoveationProfileFB, X.fov_profile); X.fov_profile = XR_NULL_HANDLE; }
     for (int i = 0; i < 2; i++) {
         if (X.eye[i].n) glDeleteFramebuffers(X.eye[i].n, X.eye[i].fbo);
         if (X.eye[i].depth) glDeleteRenderbuffers(1, &X.eye[i].depth);
@@ -283,11 +287,52 @@ static void xr_pick_refresh_rate(void) {
     LOGI("xr: refresh rates %s Hz, asked for %.0f", list, best);
 }
 
+// Ask the headset to keep its CPU and GPU clocks up (XR_EXT_performance_settings): MODUS_XR_PERF low, high (the
+// default), boost, or none.  A Quest otherwise picks its own levels, often lower than a game wants.
+static void xr_set_performance(void) {
+    if (!X.has_perf) return;
+    const char *e = getenv("MODUS_XR_PERF");
+    XrPerfSettingsLevelEXT level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
+    if (e && !strcmp(e, "none")) return;
+    if (e && !strcmp(e, "low")) level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+    if (e && !strcmp(e, "boost")) level = XR_PERF_SETTINGS_LEVEL_BOOST_EXT;
+    int cpu = xr_ok(XR(xrPerfSettingsSetPerformanceLevelEXT, X.sess, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, level), "perf cpu");
+    int gpu = xr_ok(XR(xrPerfSettingsSetPerformanceLevelEXT, X.sess, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, level), "perf gpu");
+    LOGI("xr: performance level %d asked for (cpu %s, gpu %s)", (int)level, cpu ? "ok" : "refused", gpu ? "ok" : "refused");
+}
+
+// Fixed foveated rendering (XR_FB_foveation): the edges of each eye's image drawn at a lower resolution, which the
+// lenses blur anyway.  MODUS_XR_FOVEATION 0 (off) to 3 (high), 2 by default; dynamic -- the runtime lowers it when the
+// GPU has time to spare.
+static void xr_set_foveation(void) {
+    if (!X.has_fov) return;
+    const char *e = getenv("MODUS_XR_FOVEATION");
+    int level = e && *e ? atoi(e) : 2;
+    if (level < 0) level = 0;
+    if (level > 3) level = 3;
+    XrFoveationLevelProfileCreateInfoFB lp = { XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB, NULL,
+                                              (XrFoveationLevelFB)level, 0.0f, XR_FOVEATION_DYNAMIC_LEVEL_ENABLED_FB };
+    XrFoveationProfileCreateInfoFB pc = { XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB, &lp };
+    if (!xr_ok(XR(xrCreateFoveationProfileFB, X.sess, &pc, &X.fov_profile), "xrCreateFoveationProfileFB")) return;
+    int ok = 1;
+    for (int i = 0; i < 2; i++) {
+        XrSwapchainStateFoveationFB st = { XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB, NULL, 0, X.fov_profile };
+        ok &= xr_ok(XR(xrUpdateSwapchainFB, X.eye[i].sc, (XrSwapchainStateBaseHeaderFB *)&st), "xrUpdateSwapchainFB");
+    }
+    LOGI("xr: foveation level %d, dynamic%s", level, ok ? "" : " (refused)");
+}
+
 static int xr_start(int space, uint32_t view0, uint32_t view1, const char *name) {
     if (X.sess) return 1;
     if (!xr_find_runtime()) return 0;
-    const char *exts[4] = { XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME };
+    const char *exts[10] = { XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME };
     uint32_t next = 2;
+    if ((X.has_perf = xr_has_extension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME))) exts[next++] = XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME;
+    if ((X.has_fov = xr_has_extension(XR_FB_FOVEATION_EXTENSION_NAME) && xr_has_extension(XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME)
+                     && xr_has_extension(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME))) {
+        exts[next++] = XR_FB_FOVEATION_EXTENSION_NAME; exts[next++] = XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME;
+        exts[next++] = XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME;
+    }
     if ((X.has_rate = xr_has_extension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME))) exts[next++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
     if ((X.has_hands = xr_has_extension(XR_EXT_HAND_TRACKING_EXTENSION_NAME))) exts[next++] = XR_EXT_HAND_TRACKING_EXTENSION_NAME;
     XrInstanceCreateInfoAndroidKHR ai = { XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, NULL, the_act->vm, the_act->clazz };
@@ -319,6 +364,8 @@ static int xr_start(int space, uint32_t view0, uint32_t view1, const char *name)
     XrSessionCreateInfo sci = { XR_TYPE_SESSION_CREATE_INFO, &gb, 0, X.sys };
     if (!xr_ok(XR(xrCreateSession, X.inst, &sci, &X.sess), "xrCreateSession")) goto bad;
     xr_pick_refresh_rate();
+    xr_set_performance();
+    X.state = XR_SESSION_STATE_IDLE; X.recenters = 0;
     XrReferenceSpaceType kinds[8]; uint32_t nk = 0;
     if (!xr_ok(XR(xrEnumerateReferenceSpaces, X.sess, 8, &nk, kinds), "xrEnumerateReferenceSpaces")) goto bad;
     X.stage = 0;
@@ -328,6 +375,7 @@ static int xr_start(int space, uint32_t view0, uint32_t view1, const char *name)
     rs.poseInReferenceSpace.orientation.w = 1;
     if (!xr_ok(XR(xrCreateReferenceSpace, X.sess, &rs, &X.space), "xrCreateReferenceSpace")) goto bad;
     if (!xr_make_eyes() || !xr_make_actions()) goto bad;
+    xr_set_foveation();
     for (int h = 0; X.has_hands && h < 2; h++) {
         XrHandTrackerCreateInfoEXT hc = { XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT, NULL, h ? XR_HAND_RIGHT_EXT : XR_HAND_LEFT_EXT,
                                           XR_HAND_JOINT_SET_DEFAULT_EXT };
@@ -355,12 +403,20 @@ static void xr_poll(void) {
         if (e.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             XrSessionState st = ((XrEventDataSessionStateChanged *)&e)->state;
             LOGI("xr: session state %d", (int)st);
+            X.state = st;
             if (st == XR_SESSION_STATE_READY) {
                 XrSessionBeginInfo bi = { XR_TYPE_SESSION_BEGIN_INFO, NULL, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO };
                 if (xr_ok(XR(xrBeginSession, X.sess, &bi), "xrBeginSession")) X.running = 1;
             } else if (st == XR_SESSION_STATE_STOPPING) {
                 XR(xrEndSession, X.sess); X.running = 0;
             } else if (st == XR_SESSION_STATE_LOSS_PENDING || st == XR_SESSION_STATE_EXITING) X.exit = 1;
+        } else if (e.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+            // the user recentred (held the Oculus button) or the play area changed: the space moves under us
+            XrEventDataReferenceSpaceChangePending *c = (XrEventDataReferenceSpaceChangePending *)&e;
+            if (c->referenceSpaceType == (X.stage ? XR_REFERENCE_SPACE_TYPE_STAGE : XR_REFERENCE_SPACE_TYPE_LOCAL)) {
+                X.recenters++;
+                LOGI("xr: the reference space moved (%u)", X.recenters);
+            }
         } else if (e.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) X.exit = 1;
     }
 }
@@ -524,7 +580,7 @@ static int64_t xr_view_size(struct gobj *v) {
     return X.sess ? (int64_t)X.eye[i].w * 65536 + X.eye[i].h : 0;
 }
 
-// subs 40-48; nonzero when the socket failed.  IN: the arguments then data, N bytes of them
+// subs 40-49; nonzero when the socket failed.  IN: the arguments then data, N bytes of them
 static int xr_request(uint32_t sub, const uint8_t *in, uint32_t n) {
     const uint32_t *a = (const uint32_t *)in;
     int64_t reply = 0;
@@ -563,7 +619,12 @@ static int xr_request(uint32_t sub, const uint8_t *in, uint32_t n) {
         int64_t k = strlen(X.runtime);
         return write_full(sock, &k, 8) || (k && write_full(sock, X.runtime, k));
     }
-    case 48: reply = X.stage ? 1 : 2; break;
+    case 48:                                    // the space; with an argument 1, the session: its state (bits 0-7),
+        if (n >= 4 && a[0] == 1)                //   reference space changes (8-23), performance and foveation (24, 25)
+            reply = X.sess ? (int64_t)(X.state & 255) | (int64_t)(X.recenters & 0xFFFF) << 8
+                             | (int64_t)(X.has_perf ? 1 : 0) << 24 | (int64_t)(X.fov_profile ? 1 : 0) << 25 : 0;
+        else reply = X.stage ? 1 : 2;
+        break;
     case 49: {
         int i = n >= 4 && a[0] ? 1 : 0;
         if (!X.sess || !X.joints_ok[i]) { reply = 0; break; }
