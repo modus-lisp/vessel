@@ -354,15 +354,14 @@
                                           (getf sm :passes) (getf sm :mean) (getf sm :max)))
                         (%kiln-activity-graph fb 12 54 gw 64 :busy 100 #x5fd38a)
                         ;; MEMORY: the young pair (region 0) and, generational, the old space
-                        (glass:fb-text fb 12 128 "Memory" :size 13 :color dim)
-                        (glass:fb-text fb 12 144 (format nil "~D of ~D MB~:[~; young~]"
-                                                         (getf sm :used) (getf sm :size) (getf sm :old))
+                        (glass:fb-text fb 12 128 (if (getf sm :old) "Memory: young" "Memory") :size 13 :color dim)
+                        (glass:fb-text fb 12 144 (format nil "~D of ~D MB" (getf sm :used) (getf sm :size))
                                        :size 22 :color fg)
                         (if (getf sm :old)
                             (progn
                               (right 128 (format nil "old ~D of ~D MB, ~D major~:P in all"
                                                  (getf sm :old) (getf sm :old-cap) (getf sm :all-majors)))
-                              (right 148 (format nil "last second: ~D minor, ~D major, ~D KB promoted"
+                              (right 148 (format nil "~D minor, ~D major, ~D KB promoted"
                                                  (getf sm :minors) (getf sm :majors) (getf sm :promoted))))
                             (right 148 (format nil "~D collection~:P in the last second" (getf sm :gc))))
                         (%kiln-activity-graph fb 12 174 gw 48 :used :size #x6ab0ff)
