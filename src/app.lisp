@@ -323,6 +323,11 @@
                                        :size 22 :color fg)
                         (right 148 (format nil "~D collection~:P in the last second" (getf sm :gc)))
                         (%kiln-activity-graph fb 12 174 gw 48 :used :size #x6ab0ff)
+                        ;; the generational collector's old space, where there is one
+                        (let ((g (ignore-errors (and (fboundp 'gc-gen-report) (funcall 'gc-gen-report)))))
+                          (when g
+                            (right 128 (format nil "old ~D MB, ~D major~:P"
+                                               (round (getf g :old)) (getf g :majors)))))
                         (glass:fb-text fb 12 232
                                        (format nil "Last second: input ~D ms (~D events), windows ~D ms, show ~D ms, hooks ~D ms"
                                                (getf sm :input) (getf sm :events) (getf sm :tick) (getf sm :blit) (getf sm :hooks))

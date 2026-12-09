@@ -112,6 +112,16 @@
     (t4-log "phase ~A at ~D ms (+~D)" name (floor now ms) (if *t4-phase-at* (floor (- now *t4-phase-at*) ms) 0))
     (setq *t4-phase-at* now)))
 
+(defun %t4-gen-gc-start ()
+  "Tenure the restored core (GC-TENURE) and say how it went, as a string."
+  (cond ((not (fboundp 'gc-tenure)) "plain (this modus has no GC-TENURE)")
+        ((modus-int::%gc-old-space-p) "generational (already)")
+        (t (handler-case
+               (let ((r (gc-tenure)))
+                 (format nil "generational: old ~D MB, young 2 x ~D MB"
+                         (floor (- (second r) (first r)) 1048576) (floor (third r) 1048576)))
+             (error (e) (format nil "plain (tenure refused: ~A)" e))))))
+
 (defun kiln-t420-main (&key max-w max-h)
   "The desk on this PC's screen, until Ctrl-Alt-Del.  MAX-W / MAX-H bound the VBE mode.
    Answers :NO-VBE where there is no VBE (QEMU's -kernel boot has no BIOS shim)."
@@ -183,6 +193,12 @@
                (t4-log "kiln t420: blitter ring running; window moves on the GPU"))
         (t4-log "kiln t420: no blitter")))
   (%t4-phase "cursor and blitter")
+  ;; GENERATIONAL GC (modus docs/generational-gc.md), where the image was built with it
+  ;; (MODUS_X64_GEN=1): the restored core -- fonts, glyph caches, the desk's code and tables,
+  ;; most of the heap -- becomes the OLD space, so a collection copies only what is young
+  ;; instead of every live byte.  Once, here, as the Pi board does (zero.lisp KZ-GEN-GC-START).
+  (t4-log "kiln t420: gc ~A" (%t4-gen-gc-start))
+  (%t4-phase "gc")
   (t4-log "kiln t420: desk ~Dx~D, mouse ~:[off~;on~]" *t4-w* *t4-h* *t4-mouse-ok*)
   (t4-log-flush)
   (unwind-protect
