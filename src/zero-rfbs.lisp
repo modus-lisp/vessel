@@ -47,7 +47,9 @@
   "NIL for the Zero's HDMI scanout, else a plist of the screen's two functions:
    :GEOMETRY (no arguments; values address pitch width height -- address and pitch may be NIL)
    :COPY-ROW (Y ADDRESS BYTES; screen row Y to raw memory at ADDRESS, BYTES long, as 32-bit
-   B,G,R,X pixels -- ADDRESS is a row buffer's, and nothing may allocate before the copy).")
+   B,G,R,X pixels -- ADDRESS is a row buffer's, and nothing may allocate before the copy)
+   and optionally :ROW-DIFF (A B FROM TO; the pixels FROM..TO-1 of the 32-bit rows at raw
+   addresses A and B: (values FIRST LAST+1) where they differ, or NIL -- a native compare).")
 (defvar *encodings* '(16 15 0)
   "The encodings this server sends, best first; a client gets the first it offered (Raw, 0, when
    it offered none of them).  16 ZRLE, 15 TRLE, 0 Raw.")
@@ -64,6 +66,7 @@
    (seen :initform nil :accessor cl-seen)             ; *KZ-DAMAGE* at the last look
    (looked :initform 0 :accessor cl-looked)           ; when that was
    (sent :initform nil :accessor cl-sent)             ; per row, the desk's stamp last sent
+   (rects :initform nil :accessor cl-rects)           ; the desk's column-ring count at the last look
    (want :initform nil :accessor cl-want)            ; NIL, :incremental or :full
    (ahead :initform 1 :accessor cl-ahead)            ; updates we may send before one is asked for
    (swap :initform nil :accessor cl-swap)            ; client wants red at shift 0
@@ -98,12 +101,17 @@
   "Where byte vector V's elements start (V must not move before the address is used)."
   (+ (modus-int::%gc-word-of v (modus-int::%conv-addr #x100050A0)) 7))
 
-(defun %row-diff (a b)
+(defun %row-diff (a b &optional (from 0) to)
   "(values FIRST LAST+1), the byte range where row buffers A and B differ, or NIL -- four bytes
    per load.  CL:MISMATCH did this a byte at a time through the generic sequence path and was
-   99% of the sender's time on the board."
-  (let* ((n (floor (length a) 4)) (pa (%data-address a)) (pb (%data-address b)) (lo nil))
-    (dotimes (k n)
+   99% of the sender's time on the board.  FROM and TO (pixels) bound where to look."
+  (let* ((n (min (floor (length a) 4) (or to most-positive-fixnum)))
+         (native (getf *screen* :row-diff))
+         (pa (%data-address a)) (pb (%data-address b)) (lo nil))
+    (when native
+      (multiple-value-bind (m e) (funcall native pa pb (max 0 from) n)
+        (return-from %row-diff (and m (values (* 4 m) (* 4 e))))))
+    (loop for k from (max 0 from) below n do
       (unless (eql (cl-user::mem-ref (+ pa (* 4 k)) :u32) (cl-user::mem-ref (+ pb (* 4 k)) :u32))
         (setf lo k)
         (return)))
@@ -381,6 +389,22 @@
   "The desk's per-row draw stamps (kiln-zero *KZ-ROW-GEN*), or NIL without a desk."
   (and (boundp 'cl-user::*kz-row-gen*) (symbol-value 'cl-user::*kz-row-gen*)))
 
+(defun %drawn-columns (c)
+  "(values X0 X1), the columns the desk drew since C's last look (its ring of blit columns,
+   *KZ-RECTS*: the T420's), or NIL for all of them -- no ring, a first look, or more drawn than
+   the ring holds.  The look is recorded: call it where the row stamps are taken."
+  (let ((next (and (boundp 'cl-user::*kz-rect-next*) (symbol-value 'cl-user::*kz-rect-next*))))
+    (when next
+      (let ((from (cl-rects c)) (ring (symbol-value 'cl-user::*kz-rects*)))
+        (setf (cl-rects c) next)
+        (when (and from (<= (- next from) (floor (length ring) 2)))
+          (let ((x0 nil) (x1 nil) (slots (floor (length ring) 2)))
+            (loop for i from from below next
+                  do (let ((k (* 2 (mod i slots))))
+                       (setf x0 (if x0 (min x0 (svref ring k)) (svref ring k))
+                             x1 (if x1 (max x1 (svref ring (+ k 1))) (svref ring (+ k 1))))))
+            (if x0 (values x0 x1) (values 0 0))))))))
+
 (defun %sender-tick (c)
   ;; a sink that cannot take more (the gateway's SCTP queue at its bound): nothing is looked at,
   ;; and the next tick after it drains sends everything drawn meanwhile as one update
@@ -423,6 +447,7 @@
                         (cond ((>= newest dmg) dmg)
                               ((and (consp seen) (eql (car seen) dmg)) dmg)
                               (t (list dmg)))))))
+          (multiple-value-bind (dx0 dx1) (%drawn-columns c)
           (when y0
             ;; the stamps are recorded BEFORE the copy: a draw landing after this is resent
             (loop for y from y0 below y1 do (setf (svref sent y) (svref gens y)))
@@ -441,7 +466,7 @@
                   (%copy-rows scr y0 y1)
                   (loop for y from y0 below y1
                         do (let ((a (aref scr y)) (b (aref prev y)))
-                             (multiple-value-bind (m e) (%row-diff a b)
+                             (multiple-value-bind (m e) (%row-diff a b (or dx0 0) dx1)
                                (when m
                                  (unless cy0 (setf cy0 y))
                                  (setf cy1 (1+ y)
@@ -450,7 +475,7 @@
                                  (replace b a)))))
                   (when cy0
                     (if asked (setf (cl-want c) nil) (decf (cl-ahead c)))
-                    (%send-rows c prev cy0 cy1 (floor bx0 4) (ceiling bx1 4)))))))))))
+                    (%send-rows c prev cy0 cy1 (floor bx0 4) (ceiling bx1 4))))))))))))
 
 (defun %sender-tick-compare (c)
   ;; WITHOUT A DESK (the text console): the screen is copied and compared

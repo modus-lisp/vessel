@@ -187,6 +187,45 @@
           (funcall f)))
     nil))
 
+;;; --- the native compare, x64 --------------------------------------------------------------------
+;;; A viewer's compare of the rows it copied with those it last sent (zero-rfbs.lisp), which was
+;;; 105 ns a pixel through MEM-REF -- the clock's face, redrawn whole every frame, 6 ms of every
+;;; frame a viewer watched.  Arguments and results in the block at #x58040:
+;;;   +0 row A  +4 row B  +8 from  +12 to  ->  +16 first differing pixel  +20 last one + 1
+;;; (both TO when the rows agree), saving every register it touches (RBX RSI RDI RCX RDX):
+;;;   push rbx,rsi,rdi,rcx,rdx; mov ebx,0x58040; mov esi,[rbx]; mov edi,[rbx+4]; mov ecx,[rbx+8]
+;;;   mov edx,[rbx+12]
+;;;   fwd: cmp ecx,edx; jae same; mov eax,[rsi+rcx*4]; cmp eax,[rdi+rcx*4]; jne found; inc ecx
+;;;        jmp fwd
+;;;   found: mov [rbx+16],ecx
+;;;   back: dec edx; mov eax,[rsi+rdx*4]; cmp eax,[rdi+rdx*4]; je back
+;;;        inc edx; mov [rbx+20],edx; jmp done
+;;;   same: mov [rbx+16],edx; mov [rbx+20],edx
+;;;   done: pop rdx,rcx,rdi,rsi,rbx; xor eax,eax; ret
+(defparameter *t4x-diff-code*
+  '(#x53 #x56 #x57 #x51 #x52 #xBB #x40 #x80 #x05 #x00 #x8B #x33 #x8B #x7B #x04 #x8B #x4B #x08
+    #x8B #x53 #x0C #x39 #xD1 #x73 #x20 #x8B #x04 #x8E #x3B #x04 #x8F #x75 #x04 #xFF #xC1 #xEB
+    #xF0 #x89 #x4B #x10 #xFF #xCA #x8B #x04 #x96 #x3B #x04 #x97 #x74 #xF6 #xFF #xC2 #x89 #x53
+    #x14 #xEB #x06 #x89 #x53 #x10 #x89 #x53 #x14 #x5A #x59 #x5F #x5E #x5B #x31 #xC0 #xC3))
+(defvar *t4x-diff* nil)
+(defun %t4-row-diff (a b from to)
+  "t420.lisp's, natively: (values FIRST LAST+1), the pixels FROM..TO-1 where the 32-bit rows at
+   raw addresses A and B differ, or NIL."
+  (let ((f (or *t4x-diff* (setf *t4x-diff* (or (%t4x-install-code *t4x-diff-code*) :lisp)))))
+    (if (eq f :lisp)
+        (loop for k from from below to
+              unless (eql (mem-ref (+ a (* 4 k)) :u32) (mem-ref (+ b (* 4 k)) :u32))
+                return (values k (1+ (loop for j from (1- to) downto k
+                                           unless (eql (mem-ref (+ a (* 4 j)) :u32)
+                                                       (mem-ref (+ b (* 4 j)) :u32))
+                                             return j))))
+        (progn
+          (setf (mem-ref #x58040 :u32) a (mem-ref #x58044 :u32) b
+                (mem-ref #x58048 :u32) from (mem-ref #x5804C :u32) to)
+          (funcall f)
+          (let ((lo (mem-ref #x58050 :u32)))
+            (when (< lo to) (values lo (mem-ref #x58054 :u32))))))))
+
 ;;; --- write-combining for the framebuffer, x64 ---------------------------------------------------
 ;;; t420.lisp's is i386's: PAT via i386 code, PTEs in i386's window tables at #x20000.  On x64 the
 ;;; framebuffer is mapped by the UEFI stub's identity map (PML4 at #x10000, 2 MB pages, flags #x83):

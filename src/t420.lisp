@@ -406,8 +406,18 @@
 (defvar *kz-damage* 0)
 (defvar *kz-row-gen* (make-array 2048 :initial-element 0))
 (defvar *kz-event-source* nil)   ; a function returning events (the desk's encoding), or NIL
-(defun %kz-touch (y0 y1)
-  (let ((g (setq *kz-damage* (+ *kz-damage* 1))) (v *kz-row-gen*))
+;;; ...and WHICH COLUMNS: a row stamp says a row was drawn, so the server compares the whole row
+;;; with what it last sent -- 24 us a row at 1366 pixels, 39% of the desk's time while a viewer
+;;; watched the Station Clock.  The columns each blit drew go in a ring of 512 (X0 X1) pairs,
+;;; *KZ-RECT-NEXT* counting them all; the server compares only the columns drawn since its last
+;;; look, or every column when more than the ring holds were drawn since.
+(defvar *kz-rects* (make-array 1024 :initial-element 0))
+(defvar *kz-rect-next* 0)
+(defun %kz-touch (y0 y1 &optional (x0 0) (x1 65535))
+  (let ((g (setq *kz-damage* (+ *kz-damage* 1))) (v *kz-row-gen*)
+        (k (* 2 (mod *kz-rect-next* 512))))
+    (setf (svref *kz-rects* k) x0 (svref *kz-rects* (+ k 1)) x1)
+    (setq *kz-rect-next* (+ *kz-rect-next* 1))
     (loop for y from (max 0 y0) below (min y1 (length v)) do (setf (svref v y) g))
     nil))
 
@@ -417,6 +427,17 @@
   (let ((src (* y pw)))
     (dotimes (c cols)
       (setf (mem-ref (+ dst (* 4 c)) :u32) (aref px (+ src c))))))
+
+(defun %t4-row-diff (a b from to)
+  "(values FIRST LAST+1), the pixels FROM..TO-1 where the 32-bit rows at raw addresses A and B
+   differ, or NIL -- a viewer's compare of the desk with what it last sent.  t420-x64.lisp's is
+   native."
+  (let ((lo (loop for k from from below to
+                  unless (eql (mem-ref (+ a (* 4 k)) :u32) (mem-ref (+ b (* 4 k)) :u32)) return k)))
+    (when lo
+      (values lo (1+ (loop for k from (1- to) downto lo
+                           unless (eql (mem-ref (+ a (* 4 k)) :u32) (mem-ref (+ b (* 4 k)) :u32))
+                             return k))))))
 
 (defun %t4-poll ()
   "Everything the 8042 holds, and what the USB keyboard and mouse reported (t420-usb.lisp), as

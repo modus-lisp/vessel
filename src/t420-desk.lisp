@@ -37,7 +37,7 @@
     (when (and (> cols 0) (> rows 0))
       (%t4-beam-clear sy0 rows)
       (%t4-copy px bw (* x k) (* y k) cols rows sx0 sy0)
-      (%kz-touch sy0 (+ sy0 rows))                 ; for a remote viewer (t420.lisp)
+      (%kz-touch sy0 (+ sy0 rows) sx0 (+ sx0 cols)) ; for a remote viewer (t420.lisp)
       ;; the pointer, if the copy went over it
       (when (and *t4-under*
                  (< (- sx0 11) *t4-under-x* (+ sx0 cols)) (< (- sy0 16) *t4-under-y* (+ sy0 rows)))
@@ -235,5 +235,5 @@
 
 (defun t4-rfb-screen ()
   "This desk, as zero-rfbs.lisp's *SCREEN*."
-  (list :geometry '%t4-rfb-geometry :copy-row '%t4-rfb-copy-row))
+  (list :geometry '%t4-rfb-geometry :copy-row '%t4-rfb-copy-row :row-diff '%t4-row-diff))
 
