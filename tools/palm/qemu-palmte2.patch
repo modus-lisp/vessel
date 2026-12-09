@@ -109,8 +109,8 @@ index 00000000..4785d486
 +            d = wm_sample(s, s->coo_y ? WM_ADCSEL_Y : WM_ADCSEL_X);
 +            s->coo_y = !s->coo_y;
 +        }
-+        /* the pen bit is live even between polls */
-+        return (d & ~WM_PEN_DOWN) | (s->pen ? WM_PEN_DOWN : 0);
++        /* PEN_DOWN is the pen at the sample's conversion, as on the chip: not live */
++        return d;
 +    }
 +    default:
 +        return s->codec[(reg >> 1) & 63];

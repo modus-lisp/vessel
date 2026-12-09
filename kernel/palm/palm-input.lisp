@@ -14,8 +14,9 @@
 ;;;; load has it (and starts another read, whose SDONE is waited for too); a write waits for CDONE.
 ;;;; The digitiser is polled: DIGITISER1 (#x76) POLL with ADCSEL X or Y starts one conversion, POLL
 ;;;; clears when it is done, DIGITISER_RD (#x7A) has PEN_DOWN (bit 15), ADCSEL (14..12) and 12 bits.
+;;;; PEN_DOWN is the pen at the last conversion, not now: a look at the pen starts one.
 ;;;; Palm OS leaves the controller's clock (CKEN bit 2) as Cocoboot left it -- off (its mask keeps
-;;;; #x580200) -- so it is turned on here, and the link cold-reset if the codec is not ready.
+;;;; #x580200) -- so it is turned on here, the link's GPIOs set, and the link cold-reset.
 ;;;; Raw readings are the panel's, not the screen's: PM-CAL maps them, linearly, from two raw values
 ;;;; an axis at the screen's two edges; a calibration (the desk's Digitizer) measures them.
 
@@ -60,21 +61,40 @@
   (%ip-out32 (+ +pm-ac97+ #x200 (* 2 reg)) value)
   (%pm-gsr-wait #x80000))
 
-(defun pm-touch-init ()
-  "The AC97 clock on, the link out of reset if the codec is not ready, the WM9712 found and its
-   digitiser set for polling: detect and digitise on, wake on pen down, the pen pull-up Linux uses.
-   True if the codec answered."
-  (%ip-out32 (+ +pm-clk+ 4) (logior (%ip-in32 (+ +pm-clk+ 4)) 4))
+(defvar *pm-touch-why* "not looked for" "What the pen's codec said at PM-TOUCH-INIT, for Info.")
+
+(defun %pm-cold-reset ()
+  "The AC97 link's cold reset (nACRESET low, then high), then up to ~10^5 looks for the primary
+   codec ready (GSR PCR).  True if it came ready."
   (let ((gcr (+ +pm-ac97+ #x0C)) (gsr (+ +pm-ac97+ #x1C)))
-    (unless (logtest (%ip-in32 gsr) #x100)       ; PCR: the primary codec ready
-      (%ip-out32 gcr 0)                          ; nCRST low: cold reset
-      (dotimes (i 2000) (%ip-in32 gsr))
-      (%ip-out32 gcr 2)                          ; and released
-      (dotimes (i 50) (when (%pm-gsr-wait #x100) (return)))))
-  (setq *pm-touch-ok* (eql (pm-codec-read #x7C) #x574D))
+    (%ip-out32 gcr 0)
+    (dotimes (i 2000) (%ip-in32 gsr))
+    (%ip-out32 gcr 2)
+    (dotimes (i 25 nil) (when (%pm-gsr-wait #x100) (return t)))))
+
+(defun pm-touch-init ()
+  "The AC97 link up and the WM9712 found, its digitiser set for polling: detect and digitise on,
+   wake on pen down, the pen pull-up Linux uses.  True if the codec answered; *PM-TOUCH-WHY* says.
+   The controller's clock on (Cocoboot leaves it off), GPIOs 28-31 the link's (BITCLK and SDATA_IN
+   in, AF1; SDATA_OUT and SYNC out, AF2, as Linux's palmte2.c has them), and the link always
+   cold-reset: GSR's codec-ready can be Palm OS's stale one, with the codec powered down since."
+  (%ip-out32 (+ +pm-clk+ 4) (logior (%ip-in32 (+ +pm-clk+ 4)) 4))
+  (let ((gafr (+ +pm-gpio+ #x58)) (gpdr (+ +pm-gpio+ #x0C)))
+    (%ip-out32 gafr (logior (logand (%ip-in32 gafr) #x00FFFFFF) #xA5000000))
+    (%ip-out32 gpdr (logior (logand (%ip-in32 gpdr) (lognot #x30000000)) #xC0000000)))
+  (let ((id nil) (ready nil))
+    (dotimes (try 2)
+      (setq ready (%pm-cold-reset) id (pm-codec-read #x7C))
+      (when (eql id #x574D) (return)))
+    (setq *pm-touch-ok* (eql id #x574D)
+          *pm-touch-why* (cond (*pm-touch-ok* "WM9712 on AC97")
+                               ((not ready) "AC97 codec not ready")
+                               ((null id) "AC97 codec silent")
+                               (t (format nil "codec #x~4,'0X, no WM9712" id)))))
   (when *pm-touch-ok*
     (pm-codec-write #x76 0)
-    (pm-codec-write #x78 (logior #xC000 #x2000 8)))
+    (pm-codec-write #x78 (logior #xC000 #x2000 8))
+    (pm-codec-read #x7A))                         ; the stale sample cleared, as Linux does
   *pm-touch-ok*)
 
 (defun %pm-convert (adcsel)
@@ -88,12 +108,12 @@
     (and d (logtest d #x8000) (= (logand d #x7000) adcsel) (logand d #xFFF))))
 
 (defun pm-pen-raw ()
-  "The pen's raw X and Y (two values) while it is down, NIL when it is up."
+  "The pen's raw X and Y (two values) while it is down, NIL when it is up.  The WM9712's PEN_DOWN
+   is the pen at the last conversion, not now, so each look starts with one: X, then Y if the pen
+   was down for it."
   (when *pm-touch-ok*
-    (let ((d (pm-codec-read #x7A)))
-      (when (and d (logtest d #x8000))
-        (let* ((x (%pm-convert #x1000)) (y (and x (%pm-convert #x2000))))
-          (when y (values x y)))))))
+    (let* ((x (%pm-convert #x1000)) (y (and x (%pm-convert #x2000))))
+      (when y (values x y)))))
 
 (defun pm-cal-map (raw lo hi n)
   "RAW on an axis whose edges read LO and HI, as a pixel 0 .. N-1 (outside: the silk-screen area

@@ -803,7 +803,7 @@ given to the keyboard's sink."
       (incf y 34)))
   (pd-button 8 230 100 30 "Set" #'pd-prefs-set :solid)
   (pd-button 160 230 152 30 "Calibrate pen" (lambda () (pd-go "Digitizer")) nil)
-  (pd-text 8 280 (if *pm-touch-ok* "Pen: WM9712 on the AC97 link" "Pen: no digitiser answered")
+  (pd-text 8 280 (format nil "Pen: ~A" *pm-touch-why*)
            :fg *pd-grey*))
 
 (defun pd-prefs-field (f y)
@@ -845,7 +845,7 @@ given to the keyboard's sink."
       (line (format nil "RAM: ~D MB, 1 MB of it the screen"
                     (floor (+ (* 65536 (mem-ref #x101E :u16)) (mem-ref #x101C :u16) #x100000) #x100000)))
       (line (format nil "Garbage collections: ~D" (mem-ref #x10000060 :u16)))
-      (line (if *pm-touch-ok* "Pen: WM9712 digitiser" "Pen: none found"))
+      (line (format nil "Pen: ~A" *pm-touch-why*))
       (let ((mv (pd-battery-mv))) (line (if mv (format nil "Battery: ~D mV" mv) "Battery: unknown")))
       (line (format nil "Card: ~A" *sd-why*))
       (when *pd-saved*
@@ -1036,7 +1036,8 @@ given to the keyboard's sink."
         *pd-red* (%pm-565 #xC8102E) *pd-grey* (%pm-565 #xA8A49A) *pd-light* (%pm-565 #xDDE6F2)
         *pd-white* (%pm-565 #xFFFFFF) *pd-pals* '())
   (setq *pd-font* (pd-make-font (pd-font-hex)) *pd-big* (pd-make-font (pd-big-font-hex)))
-  (handler-case (pm-touch-init) (t () (setq *pm-touch-ok* nil)))
+  (handler-case (pm-touch-init)
+    (t (e) (setq *pm-touch-ok* nil *pm-touch-why* (format nil "error: ~A" e))))
   (pd-store-load)
   (ink-init)
   (setq *pd-pad* nil *pd-pad-shown* nil *pd-pad-box* nil *pd-pad-pts* '() *pd-pad-shift* nil
