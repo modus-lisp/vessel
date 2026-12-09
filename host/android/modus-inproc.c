@@ -371,6 +371,23 @@ static lw modus_syscall_1(lw a0, lw a1, lw a2, lw a3, lw a4, lw a5, lw nr, struc
         pid_t t = (pid_t)syscall(SYS_gettid);
         return t == leader_tid ? getpid() : t;
     }
+    case 107: {                                              // timer_create: gettid's answer, back to the kernel's tid
+        // A SIGEV_THREAD_ID sigevent names a thread by the tid gettid gave the image -- the PID, for its first
+        // thread, which in this process is the host's main thread.  modus's tools/prof (PROF-START :THREAD T)
+        // then sampled the wrong thread.  The kernel's struct sigevent: value 8, signo 4, notify 4, tid 4; 64 bytes.
+        const unsigned char *ev = (const unsigned char *)(uintptr_t)a1;
+        int32_t notify = 0, tid = 0;
+        if (ev) { memcpy(&notify, ev + 12, 4); memcpy(&tid, ev + 16, 4); }
+        if (ev && notify == 4 /* SIGEV_THREAD_ID */ && tid == getpid() && leader_tid) {
+            unsigned char cp[64];
+            memcpy(cp, ev, sizeof cp);
+            memcpy(cp + 16, &leader_tid, 4);
+            long r = syscall(SYS_timer_create, a0, cp, a2);
+            return r == -1 ? -errno : r;
+        }
+        long r = syscall(SYS_timer_create, a0, a1, a2);
+        return r == -1 ? -errno : r;
+    }
     case LX_SYS_SET_THREAD_DELTA: set_delta(a0); return 0;
     case 1041: return c_call((uint64_t *)(uintptr_t)a0);
     case 1042: return c_symbol((const char *)(uintptr_t)a0);
