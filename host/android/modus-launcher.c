@@ -2224,6 +2224,7 @@ static int inproc_io(int64_t nr, int64_t fd, int64_t buf, int64_t n, int64_t *re
 #endif
 
 // Child stdout/stderr -> logcat, a line at a time.
+static volatile int pump_done;
 static void *pump(void *arg) {
     int fd = (int)(intptr_t)arg;
     char buf[1024]; size_t n = 0;
@@ -2237,8 +2238,19 @@ static void *pump(void *arg) {
         if (n == sizeof buf - 1) { buf[n] = 0; LOGI("%s", buf); n = 0; }
     }
     if (n) { buf[n] = 0; LOGI("%s", buf); }
+    pump_done = 1;
     return NULL;
 }
+
+#ifdef MODUS_INPROC
+// The image is ending the process: close its stdout and stderr, so the pump reads to the end and logs it, and give
+// it a second.  Without this an uncaught fault's report (one line on fd 2, then exit_group(70)) died in the pipe.
+static void inproc_exiting(int status) {
+    LOGI("modus exiting (%d)", status);
+    close(1); close(2);
+    for (int i = 0; i < 100 && !pump_done; i++) usleep(10000);
+}
+#endif
 
 static char *asset_text(AAssetManager *am, const char *name) {
     AAsset *a = AAssetManager_open(am, name, AASSET_MODE_BUFFER);
@@ -2343,6 +2355,7 @@ static void start_modus(ANativeActivity *act) {
         chdir(act->internalDataPath);
         sock = INPROC_SOCK;
         modus_inproc_io = inproc_io;
+        modus_inproc_exiting = inproc_exiting;
         pthread_t t;
         pthread_create(&t, NULL, pump, (void *)(intptr_t)out[0]); pthread_detach(t);
         extern char **environ;

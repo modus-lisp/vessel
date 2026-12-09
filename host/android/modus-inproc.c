@@ -233,6 +233,12 @@ void modus_c_call(void *record) { c_call((uint64_t *)record); }
 // The embedding program's view of the image's reads and writes (the Android launcher's fd 3): nonzero when it
 // answered the call, in *RES.
 int (*modus_inproc_io)(lw nr, lw fd, lw buf, lw n, lw *res);
+void (*modus_inproc_exiting)(int status);
+
+static void process_exit(int status) {
+    if (modus_inproc_exiting) modus_inproc_exiting(status);
+    _exit(status);
+}
 
 // Handlers the embedding program adds (the Android launcher's screen, input, GPU ...): pseudo-syscalls
 // 1001 and up that the shim itself does not know.  NULL: ENOSYS.
@@ -360,9 +366,9 @@ static lw modus_syscall_1(lw a0, lw a1, lw a2, lw a3, lw a4, lw a5, lw nr, struc
     case 93: {
         struct thread_state *st = my_state();
         if (st && st->is_clone) thread_exit(st);
-        _exit((int)a0);
+        process_exit((int)a0);
     }
-    case 94: _exit((int)a0);
+    case 94: process_exit((int)a0);
     case 134: return dx_rt_sigaction(a0, (const struct lx_sigaction *)(uintptr_t)a1,
                                      (struct lx_sigaction *)(uintptr_t)a2);
     case 214: return -12;                                    // brk: ENOMEM
