@@ -22,6 +22,7 @@
 #define XR_USE_PLATFORM_ANDROID
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 #include <jni.h>
+#include <stdlib.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <openxr/openxr_loader_negotiation.h>
@@ -151,14 +152,19 @@ static int xr_make_eyes(void) {
     uint32_t n = 0;
     if (!xr_ok(XR(xrEnumerateViewConfigurationViews, X.inst, X.sys, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &n, cv),
                "xrEnumerateViewConfigurationViews")) return 0;
-    int64_t fmts[64]; uint32_t nf = 0;
-    if (!xr_ok(XR(xrEnumerateSwapchainFormats, X.sess, 64, &nf, fmts), "xrEnumerateSwapchainFormats")) return 0;
+    // asked for the count first: a Quest 2's runtime lists more than 64 (XR_ERROR_SIZE_INSUFFICIENT with a fixed array)
+    uint32_t nf = 0;
+    if (!xr_ok(XR(xrEnumerateSwapchainFormats, X.sess, 0, &nf, NULL), "xrEnumerateSwapchainFormats")) return 0;
+    int64_t *fmts = calloc(nf ? nf : 1, sizeof *fmts);
+    if (!fmts) return 0;
+    if (!xr_ok(XR(xrEnumerateSwapchainFormats, X.sess, nf, &nf, fmts), "xrEnumerateSwapchainFormats")) { free(fmts); return 0; }
     // sRGB, written as it is (the shaders' colours are sRGB-encoded already) where the GPU lets us turn its encoding
     // off; else 8-bit linear, which a runtime shows as it is
     const char *ext = (const char *)glGetString(GL_EXTENSIONS);
     X.srgb_ctl = ext && strstr(ext, "GL_EXT_sRGB_write_control");
     int64_t want[2] = { X.srgb_ctl ? GL_SRGB8_ALPHA8 : GL_RGBA8, GL_SRGB8_ALPHA8 }, fmt = 0;
     for (int w = 0; w < 2 && !fmt; w++) for (uint32_t k = 0; k < nf; k++) if (fmts[k] == want[w]) { fmt = want[w]; break; }
+    free(fmts);
     if (!fmt) { LOGE("xr: no 8-bit colour format among %u", nf); return 0; }
     X.srgb = fmt == GL_SRGB8_ALPHA8;
     for (int i = 0; i < 2; i++) {

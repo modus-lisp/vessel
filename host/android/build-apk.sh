@@ -37,8 +37,10 @@ CLANG=${CLANG:-clang}
 API=30
 ABI=${MODUS_ANDROID_ABI:-arm64-v8a}
 case $ABI in
-  arm64-v8a) TRIPLE=aarch64-linux-android ;;
-  x86_64)    TRIPLE=x86_64-linux-android ;;
+  # -mno-outline-atomics: clang otherwise calls __aarch64_ldadd8_relax and the like, compiler-rt helpers this
+  # -nostdlib link does not have -- dlopen then fails on the device (a Quest 2 did); inline LL/SC needs nothing
+  arm64-v8a) TRIPLE=aarch64-linux-android; ARCHFLAGS=-mno-outline-atomics ;;
+  x86_64)    TRIPLE=x86_64-linux-android; ARCHFLAGS= ;;
   *) echo "build-apk.sh: no ABI $ABI (arm64-v8a, x86_64)" >&2; exit 1 ;;
 esac
 KS=${MODUS_ANDROID_KEYSTORE:-$HOME/.android/modus-debug.keystore}
@@ -104,7 +106,7 @@ if [ "${MODUS_ANDROID_INPROC:-0}" = 1 ]; then
   INPROC_SRC="$HERE/modus-inproc.c $HERE/inproc-stub.S"
 fi
 "$CLANG" --target=$TRIPLE$API --sysroot="$NDK_SYSROOT" -fuse-ld=lld \
-  -O2 -fPIC -shared -nostdlib -Wall -I"$W" -I"$HERE" $XRFLAGS \
+  -O2 -fPIC -shared -nostdlib -Wall $ARCHFLAGS -I"$W" -I"$HERE" $XRFLAGS \
   -o "$W/apk/lib/$ABI/libmodusapp.so" \
   "$L/crtbegin_so.o" "$HERE/modus-launcher.c" $INPROC_SRC -L"$L" -landroid -laaudio -lcamera2ndk -lmediandk -lEGL -lGLESv3 -llog -ldl -lc "$L/crtend_so.o" \
   -Wl,-soname,libmodusapp.so -Wl,-z,max-page-size=16384
