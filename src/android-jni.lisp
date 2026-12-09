@@ -78,7 +78,10 @@
   "The launcher's 8-byte reply, signed."
   (let ((p (+ (%rec) 16)))
     (%read-all p 8)
-    (let ((v (%u64-at p))) (if (>= v (expt 2 63)) (- v (expt 2 64)) v))))
+    ;; the high half sign-extended, then shifted: a small reply (nearly every one) stays a fixnum all the way.  The
+    ;; unsigned u64 compared with (EXPT 2 63) built two bignums per reply -- 3.6% of an in-app stage frame.
+    (let ((hi (mem-ref (+ p 4) :u32)))
+      (+ (mem-ref p :u32) (ash (if (>= hi #x80000000) (- hi #x100000000) hi) 32)))))
 
 ;;; ---- values ----------------------------------------------------------------------------------------------------------
 
