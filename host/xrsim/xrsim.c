@@ -323,17 +323,26 @@ static XrResult XRAPI_CALL sim_EnumerateInstanceExtensionProperties(const char *
 #define OTHER_EXT XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME
 #endif
     if (layer) return XR_ERROR_API_LAYER_NOT_PRESENT;
-    *n = 2;
+    *n = 3;
     if (cap == 0) return XR_SUCCESS;
-    if (cap < 2) return XR_ERROR_SIZE_INSUFFICIENT;
-    for (int i = 0; i < 2; i++) {
-        strcpy(props[i].extensionName, exts[i]);
+    if (cap < 3) return XR_ERROR_SIZE_INSUFFICIENT;
+    for (int i = 0; i < 3; i++) {
+        strcpy(props[i].extensionName, i < 2 ? exts[i] : XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
         props[i].extensionVersion = 1;
     }
     return XR_SUCCESS;
 }
 
+/* XR_FB_display_refresh_rate: a Quest 2's rates.  The display runs at g_hz (XRSIM_HZ, else 90) until the app asks
+   for another; xrWaitFrame paces frames at it. */
+static const float g_rates[] = { 72.0f, 80.0f, 90.0f, 120.0f };
+static float g_hz = 90.0f;
+static int g_rate_ext;
+#define PERIOD_NS ((XrTime)(1e9 / g_hz))
+
 static void read_env(void) {
+    const char *hz = getenv("XRSIM_HZ");
+    if (hz && atof(hz) > 0) g_hz = (float)atof(hz);
     const char *l = getenv("XRSIM_LOG");
     if (l && !g_log) g_log = fopen(l, "w");
     const char *sz = getenv("XRSIM_SIZE");
@@ -348,6 +357,7 @@ static XrResult XRAPI_CALL sim_CreateInstance(const XrInstanceCreateInfo *ci, Xr
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
         const char *e = ci->enabledExtensionNames[i];
         if (!strcmp(e, GRAPHICS_EXT)) d3d = 1;
+        else if (!strcmp(e, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) g_rate_ext = 1;
         else if (strcmp(e, OTHER_EXT))
             return fail(XR_ERROR_EXTENSION_NOT_PRESENT, "xrCreateInstance", e);
     }
@@ -841,7 +851,6 @@ static XrResult XRAPI_CALL sim_ReleaseSwapchainImage(XrSwapchain x, const XrSwap
 
 /* ---- frames -------------------------------------------------------------------------------------------------------- */
 
-#define PERIOD_NS 11111111LL
 
 static XrResult XRAPI_CALL sim_WaitFrame(XrSession x, const XrFrameWaitInfo *wi, XrFrameState *fs) {
     SESSION_OK(x, "xrWaitFrame");
@@ -1305,6 +1314,35 @@ static XrResult XRAPI_CALL sim_ConvertTimeToWin32PerformanceCounterKHR(XrInstanc
 }
 #endif
 
+/* ---- XR_FB_display_refresh_rate --------------------------------------------------------------------------------- */
+
+static XrResult XRAPI_CALL sim_EnumerateDisplayRefreshRatesFB(XrSession x, uint32_t cap, uint32_t *n, float *rates) {
+    SESSION_OK(x, "xrEnumerateDisplayRefreshRatesFB");
+    if (!g_rate_ext) return fail(XR_ERROR_FUNCTION_UNSUPPORTED, "xrEnumerateDisplayRefreshRatesFB", "extension not enabled");
+    uint32_t k = sizeof g_rates / sizeof g_rates[0];
+    *n = k;
+    if (cap == 0) return XR_SUCCESS;
+    if (cap < k) return XR_ERROR_SIZE_INSUFFICIENT;
+    memcpy(rates, g_rates, sizeof g_rates);
+    return XR_SUCCESS;
+}
+
+static XrResult XRAPI_CALL sim_GetDisplayRefreshRateFB(XrSession x, float *hz) {
+    SESSION_OK(x, "xrGetDisplayRefreshRateFB");
+    if (!g_rate_ext) return fail(XR_ERROR_FUNCTION_UNSUPPORTED, "xrGetDisplayRefreshRateFB", "extension not enabled");
+    *hz = g_hz;
+    return XR_SUCCESS;
+}
+
+static XrResult XRAPI_CALL sim_RequestDisplayRefreshRateFB(XrSession x, float hz) {
+    SESSION_OK(x, "xrRequestDisplayRefreshRateFB");
+    if (!g_rate_ext) return fail(XR_ERROR_FUNCTION_UNSUPPORTED, "xrRequestDisplayRefreshRateFB", "extension not enabled");
+    if (hz == 0.0f) hz = 90.0f;                                     /* 0: the runtime's choice */
+    for (size_t k = 0; k < sizeof g_rates / sizeof g_rates[0]; k++)
+        if (g_rates[k] == hz) { g_hz = hz; say("refresh rate %.0f Hz", hz); return XR_SUCCESS; }
+    return fail(XR_ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB, "xrRequestDisplayRefreshRateFB", "not one of the rates");
+}
+
 /* ---- the table, and the loader's way in --------------------------------------------------------------------------- */
 
 static XrResult XRAPI_CALL sim_GetInstanceProcAddr(XrInstance i, const char *name, PFN_xrVoidFunction *f);
@@ -1357,6 +1395,9 @@ static const struct { const char *name; PFN_xrVoidFunction f; } g_fns[] = {
     { "xrGetInputSourceLocalizedName", (PFN_xrVoidFunction)sim_GetInputSourceLocalizedName },
     { "xrApplyHapticFeedback", (PFN_xrVoidFunction)sim_ApplyHapticFeedback },
     { "xrStopHapticFeedback", (PFN_xrVoidFunction)sim_StopHapticFeedback },
+    { "xrEnumerateDisplayRefreshRatesFB", (PFN_xrVoidFunction)sim_EnumerateDisplayRefreshRatesFB },
+    { "xrGetDisplayRefreshRateFB", (PFN_xrVoidFunction)sim_GetDisplayRefreshRateFB },
+    { "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction)sim_RequestDisplayRefreshRateFB },
 #ifndef XRSIM_GLES
     { "xrConvertWin32PerformanceCounterToTimeKHR", (PFN_xrVoidFunction)sim_ConvertWin32PerformanceCounterToTimeKHR },
     { "xrConvertTimeToWin32PerformanceCounterKHR", (PFN_xrVoidFunction)sim_ConvertTimeToWin32PerformanceCounterKHR },

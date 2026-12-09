@@ -37,6 +37,7 @@ static struct {
     struct { XrSwapchain sc; uint32_t n, index, w, h, view_id; GLuint fbo[8], depth; int acquired;
              float pose[7], fov[4]; } eye[2];
     int srgb, srgb_ctl;
+    int has_rate; float hz;                    // XR_FB_display_refresh_rate offered; the rate asked for (0: the default)
     XrActionSet set; XrPath hand[2]; XrSpace hand_space[2][2];
     XrAction act[10];
     float hands[2][20];
@@ -238,10 +239,51 @@ static int xr_make_actions(void) {
     return 1;
 }
 
+// whether the runtime offers instance extension NAME (asked before there is an instance)
+static int xr_has_extension(const char *name) {
+    PFN_xrEnumerateInstanceExtensionProperties en = NULL;
+    if (!X.gipa || XR_FAILED(X.gipa(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties", (PFN_xrVoidFunction *)&en)) || !en)
+        return 0;                                                   // a runtime that cannot say offers nothing
+    uint32_t n = 0;
+    if (XR_FAILED(en(NULL, 0, &n, NULL)) || n == 0) return 0;
+    XrExtensionProperties *p = calloc(n, sizeof *p);
+    if (!p) return 0;
+    for (uint32_t i = 0; i < n; i++) p[i].type = XR_TYPE_EXTENSION_PROPERTIES;
+    int found = 0;
+    if (XR_SUCCEEDED(en(NULL, n, &n, p)))
+        for (uint32_t i = 0; i < n; i++) if (!strcmp(p[i].extensionName, name)) found = 1;
+    free(p);
+    return found;
+}
+
+// A Quest runs an app at 72 Hz until it asks for more (XR_FB_display_refresh_rate): ask for the highest rate the
+// headset offers at or under MODUS_XR_HZ (90 by default -- a Quest 2 offers 72 80 90 120, 120 only when its
+// experimental setting is on).
+static void xr_pick_refresh_rate(void) {
+    if (!X.has_rate) return;
+    float want = 90.0f;
+    const char *e = getenv("MODUS_XR_HZ");
+    if (e && atof(e) > 0) want = (float)atof(e);
+    uint32_t n = 0;
+    if (XR_FAILED(XR(xrEnumerateDisplayRefreshRatesFB, X.sess, 0, &n, NULL)) || n == 0) return;
+    float rates[16]; if (n > 16) n = 16;
+    if (XR_FAILED(XR(xrEnumerateDisplayRefreshRatesFB, X.sess, n, &n, rates))) return;
+    float best = 0; char list[128] = ""; size_t at = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        at += snprintf(list + at, at < sizeof list ? sizeof list - at : 0, "%s%.0f", i ? " " : "", rates[i]);
+        if (rates[i] <= want + 0.5f && rates[i] > best) best = rates[i];
+    }
+    if (best <= 0) { LOGI("xr: refresh rates %s, none at or under %.0f Hz: the default kept", list, want); return; }
+    if (xr_ok(XR(xrRequestDisplayRefreshRateFB, X.sess, best), "xrRequestDisplayRefreshRateFB")) X.hz = best;
+    LOGI("xr: refresh rates %s Hz, asked for %.0f", list, best);
+}
+
 static int xr_start(int space, uint32_t view0, uint32_t view1, const char *name) {
     if (X.sess) return 1;
     if (!xr_find_runtime()) return 0;
-    const char *exts[2] = { XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME };
+    const char *exts[3] = { XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,
+                            XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME };
+    X.has_rate = xr_has_extension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     XrInstanceCreateInfoAndroidKHR ai = { XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, NULL, the_act->vm, the_act->clazz };
     XrInstanceCreateInfo ci = { XR_TYPE_INSTANCE_CREATE_INFO, &ai };
     snprintf(ci.applicationInfo.applicationName, sizeof ci.applicationInfo.applicationName, "%s", name);
@@ -249,7 +291,7 @@ static int xr_start(int space, uint32_t view0, uint32_t view1, const char *name)
     strcpy(ci.applicationInfo.engineName, "kiln");
     ci.applicationInfo.engineVersion = 1;
     ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-    ci.enabledExtensionCount = 2; ci.enabledExtensionNames = exts;
+    ci.enabledExtensionCount = X.has_rate ? 3 : 2; ci.enabledExtensionNames = exts;
     XrResult r = XR(xrCreateInstance, &ci, &X.inst);
     if (XR_FAILED(r)) { LOGI("xr: no runtime (xrCreateInstance %d)", (int)r); X.inst = XR_NULL_HANDLE; return 0; }
     XrInstanceProperties ip = { XR_TYPE_INSTANCE_PROPERTIES };
@@ -265,6 +307,7 @@ static int xr_start(int space, uint32_t view0, uint32_t view1, const char *name)
     XrGraphicsBindingOpenGLESAndroidKHR gb = { XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, NULL, g_dpy, g_cfg, g_ctx };
     XrSessionCreateInfo sci = { XR_TYPE_SESSION_CREATE_INFO, &gb, 0, X.sys };
     if (!xr_ok(XR(xrCreateSession, X.inst, &sci, &X.sess), "xrCreateSession")) goto bad;
+    xr_pick_refresh_rate();
     XrReferenceSpaceType kinds[8]; uint32_t nk = 0;
     if (!xr_ok(XR(xrEnumerateReferenceSpaces, X.sess, 8, &nk, kinds), "xrEnumerateReferenceSpaces")) goto bad;
     X.stage = 0;
