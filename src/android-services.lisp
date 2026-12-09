@@ -718,8 +718,14 @@
 
 (defun gpu-send (sub args &optional data (nbytes 0) tail)
   "Ask the launcher's GPU SUB with the u32 ARGS, then DATA (a vector, NBYTES of it), then TAIL (octets): its reply."
-  (let* ((floats (and (vectorp data) (subtypep (array-element-type data) 'single-float)))
-         (nd (if (vectorp data) (min nbytes (if floats (* 4 (length data)) (length data))) 0))
+  ;; A plain packed single-float vector (#x12) already holds IEEE singles in the CPU's byte order (little-endian on
+  ;; every Android ABI), where an octet vector's bytes are: it is written from its own memory too.  Converting lane by
+  ;; lane through %SINGLE->BITS was a fifth of an in-app frame (stage's vertex and uniform data), mostly bignum shifts.
+  (let* ((floats (and (vectorp data) (not (modus-int::%f32-bare-p data))
+                      (subtypep (array-element-type data) 'single-float)))
+         (nd (if (vectorp data)
+                 (min nbytes (if (or floats (modus-int::%f32-bare-p data)) (* 4 (length data)) (length data)))
+                 0))
          (nt (if tail (length tail) 0))
          (na (* 4 (length args)))
          (p (modus-jni::%buf (+ na (if floats nd 0) nt))))
@@ -732,7 +738,8 @@
                    (logand (modus-int::%single->bits (aref data i)) #xFFFFFFFF)))
            (modus-jni:ui-write-all p (+ na nd)))
           (t (modus-jni:ui-write-all p na)
-             (modus-jni:ui-write-all (vector-address data) nd)))     ; nothing allocates while it is written
+             (modus-jni:ui-write-all (vector-address data) nd)))     ; nothing allocates while it is written (octets or
+                                                                     ; packed singles)
     (when tail
       (let ((q (modus-jni::%buf nt)))
         (dotimes (i nt) (setf (mem-ref (+ q i) :u8) (aref tail i)))
