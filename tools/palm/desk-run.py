@@ -46,7 +46,7 @@ cmd = [a.qemu, '-M', 'palmte2', '-m', str(max(64, a.mb)), '-drive', f'if=sd,form
        '-qmp', f'unix:{out}/qmp.sock,server,nowait', '-no-reboot']
 if a.record: cmd += ['-qmp', f'unix:{out}/rec.sock,server,nowait']     # QMP takes one client a socket
 p = subprocess.Popen(cmd, stderr=open(f'{out}/qemu.err', 'w'))
-for _ in range(100):
+for _ in range(600):                                                   # up to a minute: a busy host
     if (os.path.exists(f'{out}/qmp.sock') and os.path.exists(f'{out}/serial.sock')
             and (not a.record or os.path.exists(f'{out}/rec.sock'))): break
     time.sleep(0.1)
@@ -108,7 +108,7 @@ def pen(x, y, down=None):
     state['pen'] = (x, y)
     if down is not None: state['down'] = down
     ev = [{'type': 'abs', 'data': {'axis': 'x', 'value': ab(x, 320)}},
-          {'type': 'abs', 'data': {'axis': 'y', 'value': ab(y, 320)}}]
+          {"type": "abs", "data": {"axis": "y", "value": ab(y, 448)}}]
     if down is not None: ev.append({'type': 'btn', 'data': {'button': 'left', 'down': down}})
     qmp('input-send-event', {'events': ev})
 keys = {'left': 'left', 'right': 'right', 'up': 'up', 'down': 'down', 'center': 'ret',

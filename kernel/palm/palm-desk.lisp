@@ -534,22 +534,79 @@ given to the keyboard's sink."
                (let* ((box *pd-pad-box*)
                       (got (ink-recognize (reverse *pd-pad-pts*) :digits (eq box :digits))))
                  (setq *pd-pad-box* nil *pd-pad-pts* '())
-                 (let ((out (case got
-                              (:tap #\.) (:space #\Space) (:delete :delete) (:enter :enter)
-                              (:shift (setq *pd-pad-shift* (not *pd-pad-shift*)) nil)
-                              (t (when (characterp got)
-                                   (if *pd-pad-shift*
-                                       (progn (setq *pd-pad-shift* nil) (char-upcase got))
-                                       got))))))
-                   (pd-pad-clear-box :letters) (pd-pad-clear-box box)
-                   (pd-pad-said (cond ((characterp out) (if (char= out #\Space) "space" (string out)))
-                                      ((eq out :delete) "Del") ((eq out :enter) "Enter")
-                                      ((eq got :shift) (if *pd-pad-shift* "Shift" ""))
-                                      (t "?")))
-                   (when out (funcall *pd-kbd-sink* out))))
+                 (pd-pad-clear-box :letters) (pd-pad-clear-box box)
+                 (pd-ink-deliver got))
                t))))))
 
-;;; ---- a text area -----------------------------------------------------------------------------
+(defun pd-ink-deliver (got)
+  "GOT, what INK-RECOGNIZE made of a stroke (the pad's or the silk-screen's), to the keyboard's sink:
+the shift kept, and what it was said in the pad's foot if the pad is up."
+  (let ((out (case got
+               (:tap #\.) (:space #\Space) (:delete :delete) (:enter :enter)
+               (:shift (setq *pd-pad-shift* (not *pd-pad-shift*)) nil)
+               (t (when (characterp got)
+                    (if *pd-pad-shift*
+                        (progn (setq *pd-pad-shift* nil) (char-upcase got))
+                        got))))))
+    (when *pd-pad-shown*
+      (pd-pad-said (cond ((characterp out) (if (char= out #\Space) "space" (string out)))
+                         ((eq out :delete) "Del") ((eq out :enter) "Enter")
+                         ((eq got :shift) (if *pd-pad-shift* "Shift" ""))
+                         (t "?"))))
+    (when out (funcall *pd-kbd-sink* out))))
+
+;;; ---- the silk-screen ---------------------------------------------------------------------------
+;;; The panel goes on below the screen (palm-input.lisp's *PM-CAL*): rows 320 .. 447 are the printed
+;;; silk-screen.  Home and Menu on the left, Favourites and Find on the right, and between them the
+;;; Graffiti area -- letters left of its divider, digits right, the clock icon at its top left, ABC
+;;; and 123 at its foot.  A stroke that starts there is the silk-screen's to its end: a tap on a
+;;; button does what the button says (Menu, Favourites and Find go to the application as (:SILK
+;;; :MENU) and so on); a stroke in the Graffiti area is a character, as on the writing pad, while
+;;; there is text to type into.
+
+(defconstant +pd-silk-y+ 320)
+(defvar *pd-silk* nil "The silk-screen stroke's points, newest first, while one is under way.")
+
+(defun pd-typing-p ()
+  "True while the keyboard or the writing pad is up."
+  (and *pd-kbd-sink* (some (lambda (b) (eq (nth 7 b) :key)) *pd-buttons*)))
+
+(defun pd-silk-region (x y)
+  (cond ((< x 48) (if (< y 384) :home :menu))
+        ((>= x 272) (if (< y 384) :favorites :find))
+        ((and (< x 84) (< y 352)) :clock)
+        ((and (< x 84) (>= y 420)) :abc)
+        ((and (>= x 236) (>= y 420)) :123)
+        ((< x 176) :letters)
+        (t :digits)))
+
+(defun pd-silk-event (ev)
+  "A pen event for the silk-screen, if it is one (a stroke that started below the screen)."
+  (case (first ev)
+    (:down (when (>= (third ev) +pd-silk-y+)
+             (setq *pd-silk* (list (cons (second ev) (third ev))))
+             t))
+    (:move (when *pd-silk* (push (cons (second ev) (third ev)) *pd-silk*) t))
+    (:up (when *pd-silk*
+           (let* ((pts (reverse *pd-silk*)) (x0 (car (first pts))) (y0 (cdr (first pts)))
+                  (tap (every (lambda (p) (and (< (abs (- (car p) x0)) 8) (< (abs (- (cdr p) y0)) 8))) pts))
+                  (region (pd-silk-region x0 y0)))
+             (setq *pd-silk* nil)
+             (cond ((and tap (eq region :home)) (pd-go "Home"))
+                   ((and tap (eq region :clock)) (pd-go "Clock"))
+                   ((and tap (member region '(:abc :123)))
+                    (when (pd-typing-p)
+                      (setq *pd-pad* nil *pd-pad-shown* nil *pd-kbd-layer* (if (eq region :abc) 0 2))
+                      (pd-kbd-draw)))
+                   ((member region '(:menu :favorites :find))
+                    (when tap
+                      (let ((app *pd-app*))
+                        (when (and app (pd-app-event app)) (funcall (pd-app-event app) (list :silk region))))))
+                   ((pd-typing-p)
+                    (pd-ink-deliver (ink-recognize pts :digits (eq region :digits))))))
+           t))))
+
+;;; ---- a text area;;; ---- a text area -----------------------------------------------------------------------------
 
 (defun pd-wrap (string cols)
   "STRING as lines of at most COLS characters: its newlines, and long lines broken."
@@ -846,6 +903,7 @@ given to the keyboard's sink."
                     (floor (+ (* 65536 (mem-ref #x101E :u16)) (mem-ref #x101C :u16) #x100000) #x100000)))
       (line (format nil "Garbage collections: ~D" (mem-ref #x10000060 :u16)))
       (line (format nil "Pen: ~A" *pm-touch-why*))
+      (line (format nil "Pen cal: ~{#x~3,'0X~^ ~}" *pm-cal*))
       (let ((mv (pd-battery-mv))) (line (if mv (format nil "Battery: ~D mV" mv) "Battery: unknown")))
       (line (format nil "Card: ~A" *sd-why*))
       (when *pd-saved*
@@ -896,6 +954,7 @@ given to the keyboard's sink."
               (pd-store-save)
               (pd-clear)
               (pd-text-c 0 +ip-w+ 120 "Done.")
+              (pd-text-c 0 +ip-w+ 200 (format nil "~{#x~3,'0X~^ ~}" *pm-cal*) :fg *pd-grey*)
               (pd-button 110 160 100 30 "Home" (lambda () (pd-go "Home")) :solid)))))
     t))
 
@@ -987,6 +1046,8 @@ given to the keyboard's sink."
       ;; the application buttons, everywhere
       ((and (eq (first ev) :key) (assoc (second ev) +pd-app-keys+))
        (pd-go (cdr (assoc (second ev) +pd-app-keys+))))
+      ;; the silk-screen below the screen
+      ((pd-silk-event ev))
       ;; the writing pad, where it is shown
       ((pd-pad-event ev))
       ;; the application's own handling first
@@ -1040,7 +1101,7 @@ given to the keyboard's sink."
     (t (e) (setq *pm-touch-ok* nil *pm-touch-why* (format nil "error: ~A" e))))
   (pd-store-load)
   (ink-init)
-  (setq *pd-pad* nil *pd-pad-shown* nil *pd-pad-box* nil *pd-pad-pts* '() *pd-pad-shift* nil
+  (setq *pd-pad* nil *pd-pad-shown* nil *pd-pad-box* nil *pd-pad-pts* '() *pd-pad-shift* nil *pd-silk* nil
         *pd-pad-help* nil *pd-text-redraw* nil)
   (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1
         *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0

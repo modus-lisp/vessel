@@ -15,7 +15,7 @@ new file mode 100644
 index 00000000..4785d486
 --- /dev/null
 +++ b/hw/arm/palmte2.c
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,314 @@
 +/*
 + * Palm Tungsten|E2 (2005): Intel PXA255, 320x320 16 bpp LCD on the PXA's own controller, SD on the
 + * PXA MMC controller, GPIO keys, and a Wolfson WM9712 touch digitiser on the AC97 link.
@@ -83,7 +83,9 @@ index 00000000..4785d486
 +};
 +
 +static uint16_t wm_raw_x(PalmAC97State *s) { return 0x0f0 + (s->ax * (0xf10 - 0x0f0)) / 0x7fff; }
-+static uint16_t wm_raw_y(PalmAC97State *s) { return 0xf10 - (s->ay * (0xf10 - 0x0f0)) / 0x7fff; }
++/* Y as on the device: growing down the panel, whose 0..0x7fff is 448 rows -- the screen's 320, then
++ * the silk-screen (Graffiti and the soft buttons) below it; tools/palm/desk-run.py maps rows so */
++static uint16_t wm_raw_y(PalmAC97State *s) { return 0x0f0 + (s->ay * (0xf10 - 0x0f0)) / 0x7fff; }
 +
 +static uint16_t wm_sample(PalmAC97State *s, uint16_t adcsel)
 +{
