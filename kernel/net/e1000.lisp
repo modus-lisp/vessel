@@ -274,17 +274,20 @@
   (e1000-write-reg reg (logior (e1000-read-reg reg) set)))
 
 ;; The PHY, over MDIO (MDIC 0x20): [data 16][reg 5][phy 5][op 2: 1 write, 2
-;; read][ready bit 28][error bit 30].  The 82579's PHY is at address 1.
-(defun e1000-phy-read (reg)
+;; read][ready bit 28][error bit 30].  The 82579 answers its page-0 registers
+;; (ID, BMCR, BMSR, autoneg) at PHY address 2; address 1 is its pages 768 and
+;; up (the OEM bits).  Linux e1000e: e1000_get_phy_addr_for_hv_page.  At
+;; address 1 the page-0 reads complete with data 0 and writes go nowhere.
+(defun e1000-phy-read (reg &optional (addr 2))
   "PHY register REG, or NIL (no answer)."
-  (e1000-write-reg #x20 (logior (ash reg 16) (ash 1 21) (ash 2 26)))
+  (e1000-write-reg #x20 (logior (ash reg 16) (ash addr 21) (ash 2 26)))
   (dotimes (i 20000)
     (let ((m (e1000-read-reg #x20)))
       (when (logtest m #x10000000)
         (return (if (logtest m #x40000000) nil (logand m #xFFFF)))))))
 
-(defun e1000-phy-write (reg val)
-  (e1000-write-reg #x20 (logior (logand val #xFFFF) (ash reg 16) (ash 1 21) (ash 1 26)))
+(defun e1000-phy-write (reg val &optional (addr 2))
+  (e1000-write-reg #x20 (logior (logand val #xFFFF) (ash reg 16) (ash addr 21) (ash 1 26)))
   (dotimes (i 20000)
     (when (logtest (e1000-read-reg #x20) #x10000000) (return t))))
 
@@ -313,6 +316,15 @@
         (e1000-write-reg 0 (logand ctrl (lognot #x30000))))
       (dotimes (i 500) (io-delay))
       (setq id (e1000-phy-read 2)))
+    ;; The OEM bits (HV_OEM_BITS, page 768 register 25 = address 1 after page
+    ;; select 0): firmware leaves LPLU (4) and GbE-disable (40h) set, so the
+    ;; PHY offers 10/100 only and LPLU takes the LOWEST common speed -- the
+    ;; T420 linked at 10 Mbit/s, and a 1242-byte frame took 695 us to leave.
+    ;; Clear both and restart autonegotiation (400h), as e1000e does in D0.
+    (e1000-phy-write 31 0 1)
+    (let ((oem (e1000-phy-read 25 1)))
+      (when (and oem (logtest oem #x44))
+        (e1000-phy-write 25 (logior (logand oem (lognot #x44)) #x400) 1)))
     (let ((bmcr (e1000-phy-read 0)))
       (when bmcr
         ;; BMCR: power-down 0800h, isolate 0400h off; autoneg 1000h, restart 0200h on
@@ -322,13 +334,16 @@
 
 (defun e1000-phy-status ()
   "For a person at the REPL, in hex: PHY ID1 ID2 BMCR BMSR, then CTRL STATUS
-   EXTCNF_CTRL FWSM PHY_CTRL.  BMSR bit 2 and STATUS bit 1 are link."
+   EXTCNF_CTRL FWSM PHY_CTRL, then the OEM bits.  BMSR bit 2 and STATUS bit 1
+   are link; STATUS bits 7:6 are speed (0 10, 1 100, 2 1000 Mbit/s)."
   (e1000-swflag t)
-  (let ((phy (mapcar (function e1000-phy-read) (list 2 3 0 1 1))))
+  (let ((phy (butlast (mapcar (function e1000-phy-read) (list 2 3 0 1 1))))
+        (oem (progn (e1000-phy-write 31 0 1) (e1000-phy-read 25 1))))
     (e1000-swflag nil)
     (mapcar (lambda (v) (if v (format nil "~x" v) "-"))
-            (append (butlast phy)
-                    (mapcar (function e1000-read-reg) (list 0 8 #xF00 #x5B54 #xF10))))))
+            (append phy
+                    (mapcar (function e1000-read-reg) (list 0 8 #xF00 #x5B54 #xF10))
+                    (list oem)))))
 
 (defun e1000-init-pch ()
   (let ((state (e1000-state-base)))
