@@ -12,7 +12,7 @@
 ;;;;   Calc       a four-function calculator in exact rationals
 ;;;;   Sketch     ink under the pen
 ;;;;   Lisp       a REPL: the transcript, the line, the keyboard with a symbol layer
-;;;;   Prefs      the date and the time, set by hand; the pen's calibration
+;;;;   Prefs      the date and the time, set by hand; the pen's calibration; back to Palm OS
 ;;;;   Info       the machine: RAM, the pen's chip, the battery, the uptime
 ;;;;   Digitizer  two targets to tap: the pen's calibration (kernel/palm/palm-input.lisp PM-CAL)
 ;;;;
@@ -860,8 +860,31 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
       (incf y 34)))
   (pd-button 8 230 100 30 "Set" #'pd-prefs-set :solid)
   (pd-button 160 230 152 30 "Calibrate pen" (lambda () (pd-go "Digitizer")) nil)
-  (pd-text 8 280 (format nil "Pen: ~A" *pm-touch-why*)
+  (pd-button 8 266 304 30 "Back to Palm OS" #'pd-palm-os-ask nil)
+  (pd-text 8 300 (format nil "Pen: ~A" *pm-touch-why*)
            :fg *pd-grey*))
+
+;;; BACK TO PALM OS: the boot stub's routine (modus boot-arm32-cl.lisp, :PALM-RETURN) zeroes the
+;;; RAM Modus was given and lets the watchdog reset the Palm, which then starts as after a flat
+;;; battery -- its data is in flash.  Asked twice; MODUS.DAT written first.
+
+(defun pd-palm-os-ask ()
+  (setq *pd-buttons* (remove-if (lambda (b) (eq (sixth b) #'pd-palm-os-ask)) *pd-buttons*))
+  (pd-button 8 266 304 30 "Tap again: restart into Palm OS" #'pd-palm-os :solid))
+
+(defun pd-palm-os ()
+  (pd-fill 0 20 320 300 *pd-paper*)
+  (pd-text-c 0 320 140 "Back to Palm OS ...")
+  (handler-case (pd-store-save) (t () nil))
+  (palm-os))
+
+(defun palm-os ()
+  "Leave Modus for Palm OS: the RAM zeroed and the Palm reset (the boot stub's :PALM-RETURN
+   routine, its VA at the stub's variables + 228).  Does not return."
+  (let ((at (+ (* 65536 (mem-ref #x10E6 :u16)) (mem-ref #x10E4 :u16))))
+    (if (< 0 at #x100000)
+        (jump-to-address at)
+        (pd-text 8 300 "No way back: an older boot stub" :fg *pd-accent*))))
 
 (defun pd-prefs-field (f y)
   (pd-fill 194 y 72 28 *pd-paper*)
