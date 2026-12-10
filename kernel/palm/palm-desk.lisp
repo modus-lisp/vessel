@@ -301,6 +301,13 @@
   (pd-disc (+ x 24) (+ y 24) 9 *pd-red*) (pd-disc (+ x 24) (+ y 24) 6 *pd-white*)
   (pd-fill (+ x 4) (+ y 23) 40 2 *pd-ink*) (pd-fill (+ x 23) (+ y 4) 2 40 *pd-ink*))
 
+(defun pd-icon-usb (x y)
+  (pd-fill (+ x 22) (+ y 8) 4 34 *pd-ink*)
+  (pd-disc (+ x 24) (+ y 40) 5 *pd-ink*)
+  (pd-line (+ x 24) (+ y 30) (+ x 12) (+ y 20) *pd-ink* 3) (pd-fill (+ x 9) (+ y 15) 7 7 *pd-accent*)
+  (pd-line (+ x 24) (+ y 24) (+ x 36) (+ y 16) *pd-ink* 3) (pd-disc (+ x 36) (+ y 15) 4 *pd-accent*)
+  (pd-fill (+ x 19) (+ y 3) 10 6 *pd-ink*))
+
 ;;; ---- Clock -----------------------------------------------------------------------------------
 
 (defvar *pd-clock* nil) (defvar *pd-clock-fb* nil) (defvar *pd-clock-boxes* '())
@@ -1049,6 +1056,50 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
           t)
       (t () (setq *sd-why* "card error while writing") nil))))
 
+;;; ---- USB: the card as a USB disk (palm-usb.lisp) --------------------------------------------
+;;; MODUS.DAT is written first; while the host has the card the desk waits, and after it the card's
+;;; volume is read again -- the host may have moved MODUS.DAT.
+
+(defun pd-usb-open ()
+  (pd-text 8 28 "USB disk")
+  (pd-fill 8 48 304 1 *pd-grey*)
+  (pd-text 8 58 "The SD card to a computer over the")
+  (pd-text 8 80 "HotSync cable, as a USB disk.")
+  (pd-text 8 102 "Eject it there, then press any")
+  (pd-text 8 124 "button here.")
+  (pd-text 8 158 (format nil "Card: ~A" *sd-why*) :fg *pd-grey*)
+  (pd-button 8 200 304 34 "Start" #'pd-usb-start :solid))
+
+(defvar *pd-usb-shown* nil)
+
+(defun pd-usb-status ()
+  "The serving screen's lines, drawn again only when one of them changed."
+  (let ((now (list *usb-state* (usb-cable-p) *usb-reads* *usb-writes*)))
+    (unless (equal now *pd-usb-shown*)
+      (setq *pd-usb-shown* now)
+      (pd-usb-draw-status))))
+
+(defun pd-usb-draw-status ()
+  (pd-fill 0 150 320 140 *pd-paper*)
+  (pd-text 8 158 (format nil "USB: ~A" *usb-state*))
+  (pd-text 8 180 (format nil "Cable: ~A" (if (usb-cable-p) "in" "out")) :fg *pd-grey*)
+  (pd-text 8 202 (format nil "Read ~D, written ~D sectors" *usb-reads* *usb-writes*) :fg *pd-grey*)
+  (pd-text 8 246 "Any button: stop" :fg *pd-accent*))
+
+(defun pd-usb-start ()
+  (setq *pd-buttons* '())
+  (pd-fill 0 150 320 170 *pd-paper*)
+  (handler-case (pd-store-save) (t () nil))
+  (setq *pd-usb-shown* nil)
+  (let ((ok (handler-case (palm-usb-serve #'pd-usb-status) (t () nil))))
+    (handler-case (sd-open-file) (t () (setq *sd-file* nil)))
+    (pd-fill 0 150 320 170 *pd-paper*)
+    (pd-text 8 158 (if ok (format nil "Done: read ~D, wrote ~D" *usb-reads* *usb-writes*)
+                       (format nil "No USB disk: ~A" *sd-why*)))
+    (pd-text 8 180 (format nil "Card: ~A" *sd-why*) :fg *pd-grey*)
+    (pd-button 8 200 304 34 "Start again" #'pd-usb-start :solid)
+    (pd-text 8 246 (format nil "USB: ~A" *usb-state*) :fg *pd-grey*)))
+
 ;;; ---- the loop --------------------------------------------------------------------------------
 
 (defun pd-apps ()
@@ -1060,7 +1111,8 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
         (make-pd-app "Lisp" #'pd-icon-lisp #'pd-lisp-open :tick #'pd-lisp-tick)
         (make-pd-app "Prefs" #'pd-icon-prefs #'pd-prefs-open)
         (make-pd-app "Info" #'pd-icon-info #'pd-info-open :tick #'pd-info-tick)
-        (make-pd-app "Digitizer" #'pd-icon-digitizer #'pd-cal-open :event #'pd-cal-event)))
+        (make-pd-app "Digitizer" #'pd-icon-digitizer #'pd-cal-open :event #'pd-cal-event)
+        (make-pd-app "USB" #'pd-icon-usb #'pd-usb-open)))
 
 (defparameter +pd-app-keys+
   '((11 . "Date") (5 . "Memo") (7 . "Calc") (13 . "Lisp") (4 . "Home"))
