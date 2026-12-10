@@ -813,18 +813,31 @@
 
 (defvar *missing* (make-hash-table :test 'equal))
 
+(defvar *swift-by-name-object* (make-hash-table :test 'eq)
+  "*SWIFT*'s functions by the name string's own object.  A caller names its function with a literal, the same string
+   every time, so an EQ lookup finds it without hashing the name's characters (the EQUAL lookup, the argument list
+   copied to turn NILs into 0 and a HANDLER-CASE were most of a GPU call's cost on a Quest).")
+
+(defun %host-fn (name)
+  (or (gethash name *swift-by-name-object*)
+      (let ((fn (gethash name *swift*)))
+        (when fn (setf (gethash name *swift-by-name-object*) fn))
+        fn)))
+
+(defun %host-call-failed (name args e)
+  (error "~A: ~A (~A)" name e (let ((*print-length* 4) (*print-level* 2)) (format nil "~{~S~^ ~}" args))))
+
 (defun host-call (name &rest args)
   "SWIFT-CALL on Android: the host's NAME with ARGS, directly (INSTALL-BRIDGE)."
-  (let ((fn (gethash name *swift*)))
+  (let ((fn (%host-fn name)))
     (unwind-protect
          (if (null fn)
              (progn (unless (gethash name *missing*)
                       (setf (gethash name *missing*) t)
                       (format t "~&vessel-android: no ~A here~%" name))
                     (error "swift-call: no Swift function named ~A" name))
-             (let ((r (handler-case (apply fn (mapcar (lambda (a) (or a 0)) args))
-                        (error (e) (error "~A: ~A (~A)" name e
-                                          (let ((*print-length* 4) (*print-level* 2)) (format nil "~{~S~^ ~}" args)))))))
+             (let ((r (handler-bind ((error (lambda (e) (%host-call-failed name args e))))
+                        (apply fn (if (member nil args) (substitute 0 nil args) args)))))
                (if (integerp r) r 0)))
       (setf (fill-pointer *tokens*) 0))))
 
