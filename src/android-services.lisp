@@ -428,8 +428,20 @@
 ;;; launcher's (1015: its events, from the activity's queue or the panel's root).  A buzz is the controller's own
 ;;; vibrator; a light bar has no call here.
 
+(defvar *pad-ids* nil "PAD-DEVICES' last answer.")
+(defvar *pad-ids-at* nil "When it was asked (GET-INTERNAL-REAL-TIME), or NIL.")
+
 (defun pad-devices ()
-  "The game controllers' input device ids."
+  "The game controllers' input device ids, asked again at most once a second: a game polls PAD-COUNT and each pad's
+   state every frame, and asking meant 2 + 3 JNI calls per input device (a Quest has a dozen) for each of those calls --
+   16% of a frame in a headset.  A controller plugged in shows up within the second."
+  (let ((now (get-internal-real-time)))
+    (when (or (null *pad-ids-at*) (>= (- now *pad-ids-at*) internal-time-units-per-second) (< now *pad-ids-at*))
+      (setf *pad-ids* (%pad-devices) *pad-ids-at* now))
+    *pad-ids*))
+
+(defun %pad-devices ()
+  "The game controllers' input device ids, asked of InputDevice."
   (let* ((ids (jcall "android.view.InputDevice" "getDeviceIds" "()[I"))
          (n (jcall "java.lang.reflect.Array" "getLength" "(Ljava/lang/Object;)I" ids)))
     (prog1 (loop for i below n
