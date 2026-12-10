@@ -63,19 +63,25 @@
 
 (defun %bare-sync-arena () (values #x10300000 #x10380000))  ; cacheable RAM: LDAXR/STLXR
 
+(declaim (overridable %bt-page))
 (defun %bt-page () #x10200000)
 (defun %bt-table () (+ (%bt-page) #x13000))
 (defun %bt-rec (i) (+ (%bt-table) #x100 (* i #x80)))
+(declaim (overridable %bt-window))
 (defun %bt-window (i) (+ #x10400000 (* i #x20000)))
+(declaim (overridable %bt-percpu))
 (defun %bt-percpu (i) (if (< i 4) (+ #x10080000 (* i #x4000)) (+ #x10600000 (* i #x4000))))
+(declaim (overridable %bt-stack-top))
 (defun %bt-stack-top (i)
   (if (< i 4)
       (+ #x05400000 (* (- i 1) #x200000))
       (+ #x05800000 (* (- i 3) #x80000))))
 (defun %bt-rcb (c) (+ #x10090000 (* c 64)))
 (defun %bt-mailbox (c) (+ #x10640000 (* c 32)))
+(declaim (overridable %bt-result-buf))
 (defun %bt-result-buf (i) (+ #x10680000 (* (- i 4) #x10000)))
 (defun %bt-result-cap () #xFFF0)
+(declaim (overridable %bt-ncores))
 (defun %bt-ncores () 4)
 (defun %bt-first-slot () 4)
 (defun %bt-nrecs () 16)
@@ -97,7 +103,9 @@
 ;; collection between the start and the slot's first instruction updates it.
 (defvar *bt-funs* nil)
 
+(declaim (overridable %bt-stub))
 (defun %bt-stub () (mem-ref #x10213000 :u64))              ; table+0x00
+(declaim (overridable %bt-up-p))
 (defun %bt-up-p () (not (zerop (mem-ref #x10213008 :u32))))
 
 ;;; Per-computation state, as hosted threads have it (net/hosted-sync.lisp): every
@@ -235,6 +243,7 @@
 (declaim (overridable %bt-va->pa))
 (defun %bt-va->pa (a) a)              ; the Pi's DRAM is identity-mapped
 
+(declaim (overridable %bt-stub-install))
 (defun %bt-stub-install ()
   "Write the core entry stub (S), its parameter block (S+0x800), the release routine
    (S+0x1000), core 0's register snapshot (S+0x1100) and the slot switch (S+0x1200);
@@ -277,6 +286,7 @@
 
 (defun %bt-entry (sym) (- (%val->word (symbol-function sym)) 3))
 
+(declaim (overridable %bt-core-id))
 (defun %bt-core-id ()
   "The core this code runs on: the home core of the running record."
   (let ((i (percpu-ref 16)))
@@ -285,6 +295,7 @@
 ;; The message log's writer index (lib/bare-log.lisp): one ring per core.
 (defun %kmsg-core () (%bt-core-id))
 
+(declaim (overridable %bt-switch))
 (defun %bt-switch (from to)
   "Leave record FROM (published SAFE) for record TO, on this core.  Returns when
    something switches back to FROM."
@@ -298,6 +309,7 @@
 
 ;;; ------------------------------------------------------------------ records
 
+(declaim (overridable %bt-prepare-record))
 (defun %bt-prepare-record (i core sp-entry)
   "A fresh window, per-CPU block and record for record I on CORE.  SP-ENTRY: NIL for
    a scheduler (started by the entry stub); for a slot, the raw entry address the
@@ -368,6 +380,7 @@
         (when (> st 0) (return nil)))
       (if (= st 1) 1 0))))
 
+(declaim (overridable %bt-init))
 (defun %bt-init ()
   "Turn the layer on and start cores 1..3.  1, or 0 if a core did not start."
   (if (%bt-up-p)
@@ -401,6 +414,7 @@
 ;;; ------------------------------------------------------------------ the scheduler
 
 (defun %bt-ticks () (rdtsc))
+(declaim (overridable %bt-ms-ticks))
 (defun %bt-ms-ticks (ms) (floor (* ms (cntfrq)) 1000))
 
 (defun %bt-ready-p (rec)
@@ -504,9 +518,11 @@
       (%gc-safe-leave)))
   0)
 
+(declaim (overridable %bt-quantum))
 (defun %bt-quantum () (floor (cntfrq) 100))   ; 10 ms
 (defun %bt-no-preempt-addr () (+ (%bt-table) #x20))  ; non-zero: slices never end (tests)
 
+(declaim (overridable %bt-slot-p))
 (defun %bt-slot-p () (>= (percpu-ref 16) (%bt-first-slot)))
 
 (defun %bt-block (addr val deadline)
@@ -534,6 +550,7 @@
 
 (defun %bt-encoder (name) (symbol-function (intern name "COMMON-LISP-USER")))
 
+(declaim (overridable %bt-publish-result))
 (defun %bt-publish-result (i v)
   "V into slot I's result: an immediate as its raw word in +0x18 (kind 1), anything
    else as modus-channel bytes in the slot's result buffer, length at +0x18 (kind 2),
@@ -608,6 +625,7 @@
 
 (defun %bt-pin-next-addr () (+ (%bt-table) #x24))   ; u32: core for the next start, 0 = any
 
+(declaim (overridable bt-pin-next))
 (defun bt-pin-next (core)
   "Place the next thread started (by BT-SPAWN or SB-THREAD:MAKE-THREAD) on CORE (1..3),
    with a heap of its own and nothing shared; NIL = core 0, sharing the main thread's
@@ -670,6 +688,7 @@
     (when (zerop r) (setf (mem-ref (+ (%bt-rec i) #x10) :u32) 1))
     r))
 
+(declaim (overridable %bt-result))
 (defun %bt-result (i)
   "Thread I's value, decoded in the caller's heap; signals when it was not encodable."
   (let* ((rec (%bt-rec i)) (kind (%gc-read64 (+ rec #x28))))
@@ -686,6 +705,7 @@
 
 ;;; ------------------------------------------------------------------ public
 
+(declaim (overridable bt-spawn))
 (defun bt-spawn (fn &optional core)
   "Start FN (a function of no arguments) as a thread with a heap of its own -- on CORE
    (1..3) when given, else the least-loaded of them; its handle.  (SB-THREAD:MAKE-THREAD
@@ -809,6 +829,7 @@
         #x10000
         (let ((n (%gc-read64 (+ self #x100050A8)))) (if (> n #x10000) n #x10000)))))
 
+(declaim (overridable %rt-enter-sized))
 (defun %rt-enter-sized (bytes)
   (let ((self (%tls-self-base)))
     (unless (zerop self) (%gc-write64 (+ self #x100050A8) (+ bytes 64))))
@@ -863,6 +884,7 @@
 (defun %rt-own-alloc-end (token)
   (if (zerop token) 0 (progn (%gc-region-enter token) 0)))
 
+(declaim (overridable %gc-collect-region-0))
 (defun %gc-collect-region-0 ()
   "Collect region 0 now from any thread (stop-the-world, evacuating the arena)."
   (let ((k 2) (r0 (%gc-region-0)) (own (%gc-region)))
@@ -878,6 +900,7 @@
           (set-alloc-limit l)
           0))))
 
+(declaim (overridable %rt-arena-refill-check))
 (defun %rt-arena-refill-check ()
   (let ((ae (%rt-arena-end)))
     (when (> ae 0)
@@ -971,6 +994,7 @@ modus: a thread needed the runtime lock but the lock arena is exhausted; stoppin
 (defun %publish-fence ()
   (if (= (mem-ref #x10000DB8 :u32) 0) 0 (progn (mfence) 0)))
 
+(declaim (overridable %rt-threads-on))
 (defun %rt-threads-on ()
   "Carve the lock arena and open the threads gate.  1, or 0 with no arena."
   (if (= (mem-ref (%rt-gate-addr) :u32) 1)
@@ -998,11 +1022,16 @@ modus: a thread needed the runtime lock but the lock arena is exhausted; stoppin
 ;;; net/sb-thread-shim.lisp brings a process up with hosted's actor-band calls; here the
 ;;; band is fixed and %BT-INIT does all of it.
 
+(declaim (overridable %ha-carve))
 (defun %ha-carve () (if (= (%bt-init) 1) (%ha-base) 0))
+(declaim (overridable %ha-percpu-base))
 (defun %ha-percpu-base () #x10080000)
 (defun %ha-percpu-init-cpu (base cpu) (declare (ignore base cpu)) 0)
+(declaim (overridable %ha-set-percpu-mode))
 (defun %ha-set-percpu-mode (v) (declare (ignore v)) 0)
+(declaim (overridable %ha-percpu-mode))
 (defun %ha-percpu-mode () (mem-ref #x10000FF8 :u32))
+(declaim (overridable %ha-nregions))
 (defun %ha-nregions () (%bt-ncores))
 
 (defun %cond-signal (cv) (%cond-bump cv) 0)
@@ -1045,6 +1074,7 @@ modus: a thread needed the runtime lock but the lock arena is exhausted; stoppin
   (or (and (>= a #x05200000) (< a #x05800000) (zerop (mod (- a #x05200000) #x200000)))
       (and (>= a #x05800000) (< a #x05E00000) (zerop (mod (- a #x05800000) #x80000)))))
 
+(declaim (overridable %bt-stack-guards))
 (defun %bt-stack-guards ()
   "Map the 2 MB blocks holding thread stacks (L2 41..46, 0x05200000..0x05E00000) with
    4 KB pages -- Normal-WB, as the blocks were -- leaving every stack's lowest page
