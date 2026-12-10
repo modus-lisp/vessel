@@ -219,6 +219,24 @@
 
 ;;; ------------------------------------------------------------------ starting
 
+;; THE SPAWN'S JIT-EAGER only when something may be new: it walks every registered module
+;; even with nothing to translate -- 45 ms a spawn on the T420 desk (11,137 runtime
+;; DEFUNs).  Here it only warms the slot's callees (they still go native when hot), so a
+;; cheap test will do: the registry's size and the native count as the last call left them.
+(defvar *bt-jit-seen* nil)
+(defun %bt-jit-state ()
+  (list (if (and (boundp '*jit-module-registry*) (hash-table-p *jit-module-registry*))
+            (hash-table-count *jit-module-registry*)
+            0)
+        (if (and (boundp '*jit-native-defun-count*) (integerp *jit-native-defun-count*))
+            *jit-native-defun-count*
+            0)))
+(defun %bt-jit-warm ()
+  "JIT-EAGER unless the state is as the last one here left it (then nothing is new)."
+  (unless (equal (%bt-jit-state) *bt-jit-seen*)
+    (handler-case (jit-eager) (error () nil))
+    (setq *bt-jit-seen* (%bt-jit-state))))
+
 (defun %make-native-thread (fn &rest args)
   "Start FN (no arguments) as a thread on this core, sharing the main thread's heap.
    Its record number (4..15), -1 when every slot is in use, -2 when the layer could
@@ -228,7 +246,7 @@
       -2
       (progn
         (when (and (zerop (%thr-cpu)) (fboundp 'jit-eager))
-          (handler-case (jit-eager) (error () nil)))
+          (%bt-jit-warm))
         (let ((lk (%bt-spawn-lock)))
           ;; a slot holding the lock may be switched out: both sides let it run
           (loop (when (zerop (xchg-mem lk 1)) (return nil)) (bt-yield))
