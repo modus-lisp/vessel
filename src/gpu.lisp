@@ -596,6 +596,24 @@
 
 (defun %call (name &rest args) (apply #'kiln-swift:swift-call name args))
 
+(defvar *direct* nil
+  "Where this Lisp drives the host's GPU itself (Android's launcher, vessel's android-services.lisp): a function of
+   (OP ARGS &optional DATA NBYTES) taking the per-draw calls that answer nothing, by a keyword (:PIPELINE :BUFFER
+   :CONSTANTS :DRAW :DRAW-INDEXED :DEPTH :CULL :TEXTURE :VIEWPORT :SCISSOR :WRITE :PASS-END) and their integer
+   arguments, so they skip the bridge.  NIL elsewhere: they go by %CALL.")
+
+;; android-services.lisp is loaded before this file, where it is
+(let ((s (and (find-package "VESSEL-ANDROID") (find-symbol "GPU-DIRECT" "VESSEL-ANDROID"))))
+  (when (and s (fboundp s)) (setf *direct* (symbol-function s))))
+
+(defmacro %direct-or (op args slow &optional (data nil data-p))
+  "ARGS (a list form) to *DIRECT*'s OP, with DATA (a vector, not an (:ADDRESS A N)) when given; else SLOW."
+  (let ((d (gensym "D")))
+    (if data-p
+        `(let ((,d *direct*))
+           (if (and ,d (not (consp ,data))) (funcall ,d ,op ,args ,data (%bytes ,data)) ,slow))
+        `(let ((,d *direct*)) (if ,d (funcall ,d ,op ,args) ,slow)))))
+
 (defun %data (data)
   "DATA as (values address bytes): a single-float vector's lanes are 4 bytes, a byte vector's 1; (:address A N) is
    N bytes of native memory at A."
@@ -677,8 +695,9 @@
 (defun gpu-write (buffer data &optional (offset 0))
   (if (%darwin-p)
       (%d-write buffer data offset)
-      (multiple-value-bind (a n) (%data data)
-        (%call "gpu_buffer_write" buffer offset a n))))
+      (%direct-or :write (list buffer offset)
+                  (multiple-value-bind (a n) (%data data) (%call "gpu_buffer_write" buffer offset a n))
+                  data)))
 
 (defun gpu-pass-begin (view &key (clear 0))
   "A render pass on VIEW, cleared to the colour CLEAR (#xRRGGBB), or keeping what this frame's passes before it drew
@@ -690,7 +709,9 @@
 
 (defun gpu-pass-end (pass &key (present t))
   "Submit PASS: the GPU draws it, and with PRESENT (the frame's last pass) the view shows the frame."
-  (if (%darwin-p) (%d-pass-end pass present) (%call "gpu_pass_end" pass (if present 1 2))))
+  (if (%darwin-p)
+      (%d-pass-end pass present)
+      (let ((p (if present 1 2))) (%direct-or :pass-end (list pass p) (%call "gpu_pass_end" pass p)))))
 
 (defmacro with-gpu-pass ((pass view &key (clear 0) (present t)) &body body)
   "Record BODY into a render pass on VIEW and submit it (showing the frame, unless PRESENT is NIL).  NIL, doing
@@ -703,11 +724,15 @@
 (defun gpu-viewport (pass x y width height)
   "The draws that follow land in the rectangle X Y WIDTH HEIGHT of the view (pixels, from its top left): mapped to it
    and clipped to it (the scissor rectangle too)."
-  (if (%darwin-p) (%d-viewport pass x y width height) (%call "gpu_set_viewport" pass x y width height)))
+  (if (%darwin-p)
+      (%d-viewport pass x y width height)
+      (%direct-or :viewport (list x y width height) (%call "gpu_set_viewport" pass x y width height))))
 
 (defun gpu-scissor (pass x y width height)
   "The draws that follow are clipped to the rectangle X Y WIDTH HEIGHT (pixels, from the view's top left)."
-  (if (%darwin-p) (%d-scissor pass x y width height) (%call "gpu_set_scissor" pass x y width height)))
+  (if (%darwin-p)
+      (%d-scissor pass x y width height)
+      (%direct-or :scissor (list x y width height) (%call "gpu_set_scissor" pass x y width height))))
 
 (defstruct (%cpass (:constructor %cpass (host))) host)
 
@@ -716,14 +741,16 @@
 (defun gpu-use (pass pipeline)
   (cond ((%cpass-p pass) (%call "gpu_compute_pipeline" (%cpass-host pass) pipeline))
         ((%darwin-p) (%d-use pass pipeline))
-        (t (%call "gpu_set_pipeline" pass pipeline))))
+        (t (%direct-or :pipeline (list pipeline) (%call "gpu_set_pipeline" pass pipeline)))))
 
 (defun gpu-bind (pass buffer index &key (stage :vertex))
   "BUFFER at INDEX for the vertex function, the fragment function, or :BOTH; in a compute pass, for the kernel."
   (if (%cpass-p pass)
       (%call "gpu_compute_buffer" (%cpass-host pass) buffer index)
       (let ((st (ecase stage (:vertex 0) (:fragment 1) (:both 2))))
-        (if (%darwin-p) (%d-bind pass buffer index st) (%call "gpu_set_buffer" pass buffer index st)))))
+        (if (%darwin-p)
+            (%d-bind pass buffer index st)
+            (%direct-or :buffer (list buffer index) (%call "gpu_set_buffer" pass buffer index st))))))
 
 ;;; ---- compute -------------------------------------------------------------------------------------------------
 
@@ -769,7 +796,9 @@
 
 (defun gpu-draw (pass count &key (start 0) (primitive :triangles))
   (let ((p (ecase primitive (:triangles 0) (:triangle-strip 1) (:lines 2) (:points 3))))
-    (if (%darwin-p) (%d-draw pass p start count) (%call "gpu_draw" pass p start count))))
+    (if (%darwin-p)
+        (%d-draw pass p start count)
+        (%direct-or :draw (list p start count) (%call "gpu_draw" pass p start count)))))
 
 ;;; ---- 3D ------------------------------------------------------------------------------------------------------
 
@@ -784,11 +813,11 @@
 
 (defun gpu-depth (pass mode)
   (let ((m (ecase mode (:none 0) (:test-and-write 1) (:test 2))))
-    (if (%darwin-p) (%d-depth pass m) (%call "gpu_set_depth" pass m))))
+    (if (%darwin-p) (%d-depth pass m) (%direct-or :depth (list m) (%call "gpu_set_depth" pass m)))))
 
 (defun gpu-cull (pass mode)
   (let ((m (ecase mode (:none 0) (:back 1) (:front 2))))
-    (if (%darwin-p) (%d-cull pass m) (%call "gpu_set_cull" pass m))))
+    (if (%darwin-p) (%d-cull pass m) (%direct-or :cull (list m) (%call "gpu_set_cull" pass m)))))
 
 (defun gpu-constants (pass data index &key (stage :both))
   "DATA (a single-float vector, at most 4 KB) as constants at INDEX for the draws that follow: copied now, so the
@@ -797,8 +826,9 @@
          (multiple-value-bind (a n) (%data data)
            (%call "gpu_compute_bytes" (%cpass-host pass) a n index)))
         ((%darwin-p) (%d-constants pass data index (%stage stage)))
-        (t (multiple-value-bind (a n) (%data data)
-             (%call "gpu_set_bytes" pass a n index (%stage stage))))))
+        (t (%direct-or :constants (list index)
+                       (multiple-value-bind (a n) (%data data) (%call "gpu_set_bytes" pass a n index (%stage stage)))
+                       data))))
 
 (defun gpu-texture (rgba width height)
   "An RGBA8 texture of WIDTH x HEIGHT pixels from RGBA (an (unsigned-byte 8) vector, 4 bytes a pixel), with its
@@ -818,7 +848,8 @@
   (let ((s (%sampler filter wrap)))
     (if (%darwin-p)
         (%d-bind-texture pass texture index (%stage stage) s)
-        (%call "gpu_set_texture" pass texture index (%stage stage) s))))
+        (%direct-or :texture (list texture index s)
+                    (%call "gpu_set_texture" pass texture index (%stage stage) s)))))
 
 
 (defun gpu-index-bits (indices) "16 or 32: how wide INDICES' (GPU-INDICES's) entries are." (if (%indices32-p indices) 32 16))
@@ -842,7 +873,8 @@
         (buffer (if (%indices32-p indices) (%indices32-buffer indices) indices)))
     (if (%darwin-p)
         (%d-draw-indexed pass p buffer count first (floor bits 8))
-        (%call "gpu_draw_indexed" pass p buffer count first 0 bits))))
+        (%direct-or :draw-indexed (list p buffer count first bits)
+                    (%call "gpu_draw_indexed" pass p buffer count first 0 bits)))))
 
 (defun gpu-print (view)
   "VIEW's next frame, copied out of the GPU, to the system's print panel."

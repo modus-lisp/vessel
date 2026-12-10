@@ -790,7 +790,9 @@
   ;; every Android ABI), where an octet vector's bytes are: it is written from its own memory too.  Converting lane by
   ;; lane through %SINGLE->BITS was a fifth of an in-app frame (stage's vertex and uniform data), mostly bignum shifts.
   (let* ((floats (and (vectorp data) (not (modus-int::%f32-bare-p data))
-                      (subtypep (array-element-type data) 'single-float)))
+                      (let ((et (array-element-type data)))      ; SUBTYPEP each time was a tenth of GPU-SEND
+                        (case et (single-float t) ((t) nil)
+                          (t (and (not (equal et '(unsigned-byte 8))) (subtypep et 'single-float)))))))
          (nd (if (vectorp data)
                  (min nbytes (if (or floats (modus-int::%f32-bare-p data)) (* 4 (length data)) (length data)))
                  0))
@@ -798,6 +800,15 @@
     (if (and *gpu-batching* (logbitp sub +gpu-batched+) (<= (+ nd nt) *gpu-batch-inline*))
         (%gpu-queue sub args data nd floats tail nt)
         (progn (gpu-flush) (%gpu-send-now sub args data nd floats tail nt)))))
+
+(defun gpu-direct (op args &optional data (nbytes 0))
+  "kiln-gpu's *DIRECT*: its per-draw call OP with ARGS (and DATA, NBYTES of it) as the GPU request it is, without
+   the bridge's call by name (gpu.lisp)."
+  (gpu-send (ecase op
+              (:write 7) (:pass-end 12) (:pipeline 13) (:buffer 14) (:constants 15) (:draw 16) (:draw-indexed 17)
+              (:depth 18) (:cull 19) (:texture 20) (:viewport 24) (:scissor 25))
+            args data nbytes)
+  0)
 
 (defun %gpu-send-now (sub args data nd floats tail nt)
   (let* ((na (* 4 (length args)))
