@@ -93,22 +93,26 @@
 ;;; ---- endpoint 0 -------------------------------------------------------------------------------
 
 (defun %ep0-send (data wlength)
-  "DATA (at most WLENGTH bytes of it) as the IN data stage, 16 bytes a packet.  A full packet goes
-   by itself; the next is written once USIR0 IR0 says it went.  A short one (or a zero-length one
-   after a full last packet, when the host asked for more) is let go with IPR."
-  (let* ((n (min (length data) wlength)) (at 0) (first t))
+  "DATA (at most WLENGTH bytes of it) as the IN data stage, 16 bytes a packet.  SA and OPR are
+   cleared first, with the FIFO still empty (the host is NAKed meanwhile, as in Linux's deferred
+   replies): on the device that clearing itself latches IR0, which, cleared after it, then means a
+   packet went.  IR0 is cleared before each packet is loaded -- nothing can go out before that, so no
+   event is lost; a full packet arms itself with its 16th byte, a short one (or a zero-length one
+   after a full last packet, when the host asked for more) with IPR.  The device's first descriptor
+   came back with its 17th byte over its 1st when IR0 was cleared before SA and OPR."
+  (let ((n (min (length data) wlength)) (at 0))
+    (%ud-w #x10 #x81)                            ; SA OPR cleared, nothing loaded
+    (dotimes (i 100) (%ud-r #x10))               ; the IR0 that latches settles
     (loop
       (let ((k (min 16 (- n at))))
-        (%ud-w #x58 1)                           ; USIR0 IR0, to see this packet go
+        (%ud-w #x58 1)                           ; USIR0 IR0
         (dotimes (i k) (%ud-w #x80 (aref data (+ at i))))
         (incf at k)
-        (%ud-w #x10 (logior (if (< k 16) 2 0) (if first #x81 0)))   ; IPR if short; SA OPR the first time
-        (setq first nil)
-        (when (< k 16) (return t))
-        (unless (dotimes (i 200000 nil)
-                  (when (logtest (%ud-r #x10) 1) (return-from %ep0-send nil))   ; the host's status OUT
-                  (when (logtest (%ud-r #x58) 1) (return t)))
-          (return-from %ep0-send nil))
+        (when (< k 16) (%ud-w #x10 2) (return t)) ; IPR: a short packet ends it
+        ;; a full packet went (IR0), or the host's status OUT came; else, after a while, on anyway
+        (dotimes (i 50000)
+          (when (logtest (%ud-r #x10) 1) (return-from %ep0-send nil))
+          (when (logtest (%ud-r #x58) 1) (return)))
         (when (and (>= at n) (>= n wlength)) (return t))))))
 
 (defun %ep0-ack () (%ud-w #x10 #x83))            ; no data stage: SA OPR cleared, IPR (a zero-length status IN)
@@ -252,13 +256,24 @@
                  (setq residue left))))))
     (%usb-csw tag residue status)))
 
+(defun %usb-card-sectors ()
+  "The disk's size: the end of the volume, or of the partition table's last partition if that is
+   further (a FAT volume may end short of its partition; Linux truncates a partition past the disk)."
+  (let ((end (nth 6 *sd-vol*)) (b (sd-read 0)))
+    (when (and b (= (aref b 510) #x55) (= (aref b 511) #xAA) (not (member (aref b 0) '(#xEB #xE9))))
+      (dotimes (e 4)
+        (let ((at (+ #x1BE (* 16 e))))
+          (when (plusp (aref b (+ at 4)))
+            (setq end (max end (+ (%le b (+ at 8) 4) (%le b (+ at 12) 4))))))))
+    end))
+
 (defun palm-usb-serve (&optional (status-fn (lambda () nil)))
   "The SD card as a USB disk until a button is pressed: STATUS-FN called now and then to show
    *USB-STATE*.  The card's volume must be forgotten afterwards (see the file's head)."
   (unless (or *sd-ok* (sd-init)) (return-from palm-usb-serve nil))
   (unless *sd-vol* (sd-volume))
   (unless *sd-vol* (return-from palm-usb-serve nil))
-  (setq *usb-sectors* (nth 6 *sd-vol*) *usb-sense* 0 *usb-reads* 0 *usb-writes* 0
+  (setq *usb-sectors* (%usb-card-sectors) *usb-sense* 0 *usb-reads* 0 *usb-writes* 0
         *usb-buf* (make-array 512 :element-type '(unsigned-byte 8))
         *usb-cbw* (make-array 64 :element-type '(unsigned-byte 8)) *usb-keys0* (pm-keys))
   (usb-on)
