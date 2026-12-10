@@ -1,21 +1,21 @@
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index f1817734..31d9ac40 100644
+index f1817734..e7088851 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -20,6 +20,7 @@ arm_ss.add(when: 'CONFIG_CHEETAH', if_true: files('palm.c'))
  arm_ss.add(when: 'CONFIG_GUMSTIX', if_true: files('gumstix.c'))
  arm_ss.add(when: 'CONFIG_SPITZ', if_true: files('spitz.c'))
  arm_ss.add(when: 'CONFIG_TOSA', if_true: files('tosa.c'))
-+arm_ss.add(when: 'CONFIG_TOSA', if_true: files('palmte2.c'))
++arm_ss.add(when: 'CONFIG_TOSA', if_true: files('palmte2.c', 'pxa25x_udc.c'))
  arm_ss.add(when: 'CONFIG_Z2', if_true: files('z2.c'))
  arm_ss.add(when: 'CONFIG_REALVIEW', if_true: files('realview.c'))
  arm_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
 diff --git a/hw/arm/palmte2.c b/hw/arm/palmte2.c
 new file mode 100644
-index 00000000..4785d486
+index 00000000..41dd1fd4
 --- /dev/null
 +++ b/hw/arm/palmte2.c
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,329 @@
 +/*
 + * Palm Tungsten|E2 (2005): Intel PXA255, 320x320 16 bpp LCD on the PXA's own controller, SD on the
 + * PXA MMC controller, GPIO keys, and a Wolfson WM9712 touch digitiser on the AC97 link.
@@ -30,7 +30,11 @@ index 00000000..4785d486
 + *     WM9712 behind it: its digitiser in polling mode (DIGITISER1 POLL with ADCSEL X, Y or
 + *     pressure, or COO; the sample in DIGITISER_RD: PEN_DOWN, ADCSEL, 12 bits), fed by an
 + *     absolute pointer (QMP input-send-event abs/btn, or a display's tablet);
-+ *   - 8 MB of ROM at 0, as tosa's (a payload is loaded there).
++ *   - 8 MB of ROM at 0, as tosa's (a payload is loaded there);
++ *   - the PXA25x USB device controller at #x40600000 (pxa25x_udc.c), IRQ 11, its D+ pull-up on
++ *     GPIO 53 and VBUS detect on GPIO 35 (active low), with a scriptable USB host behind a chardev:
++ *     -chardev socket,id=udc,path=udc.sock,server=on,wait=off -global pxa25x-udc.chardev=udc
++ *     (tools/palm/udc-host.py drives it).  Without a chardev GPIO 35 is left alone.
 + * The digitiser's raw range: X #x0F0 (left) .. #xF10 (right), Y #xF10 (top) .. #x0F0 (bottom) --
 + * like a real panel, not the screen's pixels; software calibrates.  RAM: -m, 16 MB by default (the
 + * device's).
@@ -294,6 +298,7 @@ index 00000000..4785d486
 +    MemoryRegion *address_space_mem = get_system_memory();
 +    MemoryRegion *rom = g_new(MemoryRegion, 1);
 +    PXA2xxState *mpu;
++    DeviceState *udc;
 +    static const int keys[] = { 0, 4, 5, 7, 11, 13, 14, 19, 20, 21, 22 };
 +    int i;
 +
@@ -303,6 +308,13 @@ index 00000000..4785d486
 +    memory_region_add_subregion(address_space_mem, 0, rom);
 +
 +    sysbus_create_simple(TYPE_PALMTE2_AC97, 0x40500000, NULL);
++
++    udc = qdev_new("pxa25x-udc");
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(udc), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(udc), 0, 0x40600000);
++    sysbus_connect_irq(SYS_BUS_DEVICE(udc), 0, qdev_get_gpio_in(mpu->pic, 11));   /* USB service */
++    qdev_connect_gpio_out(mpu->gpio, 53, qdev_get_gpio_in_named(udc, "pullup", 0));
++    qdev_connect_gpio_out_named(udc, "vbus-n", 0, qdev_get_gpio_in(mpu->gpio, 35));
 +
 +    palm_keys.mpu = mpu;
 +    for (i = 0; i < ARRAY_SIZE(keys); i++) {
@@ -333,3 +345,1221 @@ index 00000000..4785d486
 +}
 +
 +type_init(palmte2_register_types)
+diff --git a/hw/arm/pxa25x_udc.c b/hw/arm/pxa25x_udc.c
+new file mode 100644
+index 00000000..19fded9f
+--- /dev/null
++++ b/hw/arm/pxa25x_udc.c
+@@ -0,0 +1,1212 @@
++/*
++ * Intel PXA25x USB Device Controller (UDC), as the PXA255 Developer's Manual (278693-002, chapter
++ * 12) describes it, at PA #x40600000, plus a scriptable USB *host* on the other end of the cable: a
++ * chardev speaking the small framed protocol below (tools/palm/udc-host.py in vessel is its client).
++ *
++ * The model works at the level of USB transactions: the host sends a SETUP, an IN token or an OUT
++ * data packet to an address and endpoint and gets back ACK (with data, for IN), NAK, STALL or "no
++ * device" (nobody answered: UDC disabled, no D+ pull-up, no VBUS, wrong address, or an endpoint
++ * other than 0 in configuration 0).  Data toggles, CRCs and bus timing are not modelled, except as
++ * below.  Only PIO matters: DME is stored, no DMA requests.
++ *
++ * Timing.  A real host is slow next to the device's interrupt latency; an emulated one, in another
++ * process, may well be quicker than a busy guest.  So that drivers written for the real thing work:
++ *   - a SETUP is taken no sooner than 1 ms after the previous EP0 stage, and waits (up to 100 ms)
++ *     while that stage's OPR or IR0 is still pending;
++ *   - EP0 IN/OUT tokens are NAKed while IR0 is pending (up to 20 ms after it was latched).
++ * Both are invisible to a driver that services EP0 interrupts.  Polling drivers that leave IM0 set
++ * never latch IR0 and are not slowed.
++ *
++ * What is modelled:
++ *   UDCCR    UDE (enable; clearing it resets the bus state and FIFOs), UDA (0 while the bus is in
++ *            reset), RSM (trigger, reads 0), RESIR/SUSIR/RSTIR (write 1 to clear), SRM/REM masks.
++ *            A host bus reset raises RSTIR twice: at reset assertion with UDA = 0, then ~10 ms
++ *            (virtual) later at reset negation with UDA = 1, as section 12.5.10 says.
++ *   UDCCFR   (+8) ACM / AREN as in 12.6.2: with ACM = 1 the status IN of SET_CONFIGURATION and
++ *            SET_INTERFACE is NAKed until software sets AREN; AREN (write 1 to set) is cleared by
++ *            the next SETUP; the other bits read back as written.
++ *            The manual's reset row reads #xFF, which would mean ACM = 1 (and a UDC that NAKs the
++ *            status of every SET_CONFIGURATION until AREN), but its ACM text calls ACM = 0 the
++ *            default: the model resets to #x7B (MB1 bits, ACM = AREN = 0).  Drivers should write
++ *            UDCCFR (MB1 bits set) and not rely on either.
++ *   UDCCS0   OPR (w1c), IPR (w1s, reads 0 as the manual says), FTF (w1 flushes the Tx FIFO),
++ *            DRWF (ro, set/cleared by the host's SET/CLEAR_FEATURE remote wakeup), SST (w1c),
++ *            FST (w1s; cleared by the UDC when the stall is sent or the next SETUP arrives),
++ *            RNE (ro), SA (w1c).  The 16-byte EP0 FIFO: a SETUP or OUT packet fills the receive
++ *            side (read from UDDR0); writes to UDDR0 fill the transmit side, which is armed by
++ *            setting IPR or automatically by the 16th byte (a max-packet needs no IPR: 12.6.3.2).
++ *            The UDC NAKs data-stage tokens while OPR or SA is still set.
++ *   UDCCSn   bulk IN (1/6/11), interrupt IN (5/10/15, 8-byte FIFO), iso IN (3/8/13, 256 bytes):
++ *            two packet buffers; TFS = at most one armed packet; a packet is armed by its
++ *            max-packet-th byte or by TSP (w1s; TSP with no bytes arms a zero-length packet); TPC
++ *            set when a packet went out (w1c); FTF flushes; FST (w1s) makes the next IN token
++ *            STALL, which sets SST, clears FST and leaves the endpoint halted until the host's
++ *            CLEAR_FEATURE(ENDPOINT_HALT).
++ *            bulk OUT (2/7/12), iso OUT (4/9/14): two packet buffers; RFS = a packet is held;
++ *            RPC = the active buffer holds a packet (w1c: releases it, the next becomes active);
++ *            RNE = unread bytes in the active buffer; RSP = it is short; UBCRn = bytes left - 1;
++ *            the UDC NAKs OUT when both buffers are held.  Iso endpoints are approximated with
++ *            the bulk mechanics (no ROF/TUR, they never stall).
++ *   UICR0/1  masks (reset #xFF).  USIR0/1: w1c.  IR0 is latched by EP0 events (OPR set, IPR
++ *            cleared by a sent packet or a received OUT, SST set) if IM0 is clear at the time
++ *            (12.6.11: "The mask bits, when set, prevent a status bit in the USIRx from being
++ *            set").  IR1-15 are level-sensitive ("USIRx is level sensitive"): set whenever the
++ *            source (TPC for IN, RPC for OUT) is set and the endpoint unmasked, so clearing IRn
++ *            before its source, or unmasking with the source set, latches it again.
++ *   UFNRH/L  the frame number, from virtual time (1 ms frames); SIM stored; SIR never set.
++ *   IRQ      level: USIR0|USIR1, RSTIR & !REM, (SUSIR|RESIR) & !SRM -> PXA IRQ 11.
++ *
++ * Standard requests, as 12.3.6 says: SET_ADDRESS, SET_FEATURE, CLEAR_FEATURE, GET_CONFIGURATION,
++ * GET_STATUS, GET_INTERFACE and SYNCH_FRAME are answered by the UDC itself and never reach
++ * software.  SET_CONFIGURATION and SET_INTERFACE (alternate setting 0; non-zero is STALLed by the
++ * UDC) are acted on by the UDC (it stores the configuration, flushes the IN FIFOs, clears halts)
++ * *and* passed to software as an ordinary SETUP (SA|OPR, the 8 bytes in UDDR0), but their status
++ * stage belongs to the UDC: it ACKs the status IN by itself (ACM = 0) or once AREN is set (ACM =
++ * 1); software must not set IPR for them.  Every other request (GET_DESCRIPTOR, SET_DESCRIPTOR,
++ * class, vendor) is software's: data stage via UDDR0 and IPR, status stage IN via IPR with an empty
++ * FIFO, status stage OUT shows as OPR without SA and RNE clear.
++ *
++ * Wiring (palmte2.c): IRQ to PXA IRQ 11; the "pullup" GPIO input follows the D+ pull-up (PXA GPIO
++ * 53 on the Tungsten|E2) and the "vbus-n" GPIO output drives the VBUS detect line (GPIO 35, active
++ * low) -- only when a chardev is attached: VBUS is present while the host is connected.
++ * Properties: chardev (the host link), debug (1: bus events, 2: + host transactions, 3: + every
++ * register access, on stderr).
++ *
++ * Linux (pxa25x_udc) note: QEMU's pxa255 CPU reports MIDR #x69052D00, which the driver takes for a
++ * PXA250 A0 -- no UDCCFR, ACM = 0, SET_CONFIGURATION ACKed before the gadget is ready (a host must
++ * then wait before its first bulk transfer).  -global pxa255-arm-cpu.midr=0x69052d06 (PXA255 A0,
++ * the Tungsten|E2's) makes it use ACM/AREN as on the device.
++ *
++ * The host protocol (all little-endian).  Request: 6-byte header + payload:
++ *   u8 op, u8 addr, u8 ep, u8 flags, u16 len, then len bytes
++ * Reply: 4-byte header + payload:
++ *   u8 status, u8 0, u16 len, then len bytes
++ * status: 0 OK (ACK / data), 1 NAK, 2 STALL, 3 NODEV (no answer), 4 BAD (malformed request).
++ * ops:
++ *   1 RESET      bus reset; replies after reset negation (OK), or NODEV if no device is attached
++ *   2 SETUP      addr, 8-byte payload: the setup packet; OK or NODEV
++ *   3 IN         addr, ep, len = the most bytes the host takes; OK + the packet, NAK, STALL, NODEV
++ *   4 OUT        addr, ep, payload = the packet (EP0: up to 16 bytes); OK, NAK, STALL, NODEV
++ *   5 VBUS       flags bit 0: VBUS on / off (it is on while connected unless turned off); OK
++ *   6 STATUS     OK + 16 bytes: present, vbus, pullup, UDE, UDA, address, configuration, 0,
++ *                then u32 UDCCR, u32 UDCCFR
++ *   7 SUSPEND    sets SUSIR (if enabled); OK
++ *   8 RESUME     sets RESIR (if enabled); OK
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "hw/irq.h"
++#include "hw/sysbus.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "chardev/char-fe.h"
++#include "qemu/timer.h"
++#include "qemu/log.h"
++#include "qom/object.h"
++
++#define TYPE_PXA25X_UDC "pxa25x-udc"
++OBJECT_DECLARE_SIMPLE_TYPE(PXA25xUDCState, PXA25X_UDC)
++
++/* registers */
++#define UDCCR   0x00
++#define UDC_RES1 0x04
++#define UDCCFR  0x08
++#define UDC_RES3 0x0c
++#define UDCCS0  0x10
++#define UICR0   0x50
++#define UICR1   0x54
++#define USIR0   0x58
++#define USIR1   0x5c
++#define UFNRH   0x60
++#define UFNRL   0x64
++#define UBCR2   0x68
++
++#define UDCCR_UDE   (1 << 0)
++#define UDCCR_UDA   (1 << 1)
++#define UDCCR_RSM   (1 << 2)
++#define UDCCR_RESIR (1 << 3)
++#define UDCCR_SUSIR (1 << 4)
++#define UDCCR_SRM   (1 << 5)
++#define UDCCR_RSTIR (1 << 6)
++#define UDCCR_REM   (1 << 7)
++
++#define UDCCFR_AREN (1 << 7)
++#define UDCCFR_ACM  (1 << 2)
++
++#define CS0_OPR  (1 << 0)
++#define CS0_IPR  (1 << 1)
++#define CS0_FTF  (1 << 2)
++#define CS0_DRWF (1 << 3)
++#define CS0_SST  (1 << 4)
++#define CS0_FST  (1 << 5)
++#define CS0_RNE  (1 << 6)
++#define CS0_SA   (1 << 7)
++
++/* IN endpoints (bulk, iso, interrupt) */
++#define CSI_TFS (1 << 0)
++#define CSI_TPC (1 << 1)
++#define CSI_FTF (1 << 2)
++#define CSI_TUR (1 << 3)
++#define CSI_SST (1 << 4)
++#define CSI_FST (1 << 5)
++#define CSI_TSP (1 << 7)
++/* OUT endpoints (bulk, iso) */
++#define CSO_RFS (1 << 0)
++#define CSO_RPC (1 << 1)
++#define CSO_DME (1 << 3)
++#define CSO_SST (1 << 4)
++#define CSO_FST (1 << 5)
++#define CSO_RNE (1 << 6)
++#define CSO_RSP (1 << 7)
++
++#define UFNRH_SIR (1 << 7)
++#define UFNRH_SIM (1 << 6)
++
++enum { EP_CTRL, EP_BULK_IN, EP_BULK_OUT, EP_ISO_IN, EP_ISO_OUT, EP_INT_IN };
++
++static const uint8_t ep_kind[16] = {
++    EP_CTRL, EP_BULK_IN, EP_BULK_OUT, EP_ISO_IN, EP_ISO_OUT, EP_INT_IN,
++    EP_BULK_IN, EP_BULK_OUT, EP_ISO_IN, EP_ISO_OUT, EP_INT_IN,
++    EP_BULK_IN, EP_BULK_OUT, EP_ISO_IN, EP_ISO_OUT, EP_INT_IN,
++};
++
++static bool ep_is_in(int n)
++{
++    return ep_kind[n] == EP_BULK_IN || ep_kind[n] == EP_ISO_IN || ep_kind[n] == EP_INT_IN;
++}
++
++static bool ep_is_out(int n)
++{
++    return ep_kind[n] == EP_BULK_OUT || ep_kind[n] == EP_ISO_OUT;
++}
++
++static unsigned ep_fifo(int n)
++{
++    switch (ep_kind[n]) {
++    case EP_CTRL:   return 16;
++    case EP_ISO_IN:
++    case EP_ISO_OUT: return 256;
++    case EP_INT_IN: return 8;
++    default:        return 64;
++    }
++}
++
++/* the data register windows: UDDRn and the FIFO-sized range after it */
++static int uddr_ep(hwaddr a)
++{
++    if (a >= 0x80 && a < 0x100) {
++        return (a - 0x80) / 0x20 * 5;              /* 0x80 ep0, 0xA0 ep5, 0xC0 ep10, 0xE0 ep15 */
++    }
++    if (a >= 0x100 && a < 0x180) return 1;
++    if (a >= 0x180 && a < 0x200) return 2;
++    if (a >= 0x200 && a < 0x400) return 3;
++    if (a >= 0x400 && a < 0x600) return 4;
++    if (a >= 0x600 && a < 0x680) return 6;
++    if (a >= 0x680 && a < 0x700) return 7;
++    if (a >= 0x700 && a < 0x900) return 8;
++    if (a >= 0x900 && a < 0xb00) return 9;
++    if (a >= 0xb00 && a < 0xb80) return 11;
++    if (a >= 0xb80 && a < 0xc00) return 12;
++    if (a >= 0xc00 && a < 0xe00) return 13;
++    if (a >= 0xe00 && a < 0x1000) return 14;
++    return -1;
++}
++
++static const int ubcr_ep[6] = { 2, 4, 7, 9, 12, 14 };
++
++typedef struct {
++    uint8_t data[256];
++    uint16_t len, pos;
++} UDCBuf;
++
++typedef struct {
++    UDCBuf buf[2];
++    uint8_t head;      /* the oldest buffer: IN, next to send; OUT, the active one */
++    uint8_t count;     /* IN: armed packets; OUT: held packets */
++    uint8_t cs;        /* stored bits: TPC TUR SST FST (IN), SST FST DME (OUT) */
++    bool halted;
++} UDCEp;
++
++/* how the UDC itself answers EP0 tokens after the last SETUP */
++enum {
++    HW_SOFT,           /* software's transfer */
++    HW_DATA_IN,        /* a hidden GET_*: hw_data, then the status OUT */
++    HW_STATUS_IN,      /* a hidden no-data request: ZLP on the status IN */
++    HW_CONFIG_STATUS,  /* SET_CONFIGURATION / SET_INTERFACE: status IN per ACM/AREN */
++    HW_STALL,          /* protocol stall until the next SETUP */
++};
++
++struct PXA25xUDCState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++    qemu_irq vbus_n;
++    CharBackend chr;
++    QEMUTimer *reset_timer;
++    QEMUTimer *frame_timer;
++    int64_t last_ep0_ns;   /* when the last EP0 stage completed */
++    int64_t setup_wait_ns; /* since when a SETUP waits for software to finish with EP0 */
++    int64_t ir0_ns;        /* when IR0 was last latched */
++    uint32_t debug;
++
++    /* registers */
++    uint32_t udccr;        /* UDE SRM REM RESIR SUSIR RSTIR; UDA is computed */
++    uint32_t udccfr, res1, res3;
++    uint32_t uicr[2], usir[2];
++    uint32_t ufnrh;
++
++    /* EP0 */
++    uint8_t cs0;           /* OPR SST FST SA DRWF */
++    bool ipr;
++    uint8_t rx[16], tx[16];
++    uint8_t rx_len, rx_pos, tx_len;
++    int hw;                /* HW_* */
++    uint8_t hw_data[8];
++    uint8_t hw_len;
++    int pending_addr;
++
++    UDCEp ep[16];
++
++    /* the bus */
++    bool pullup, vbus_on, connected, in_reset;
++    uint8_t address, config;
++
++    /* the host link */
++    uint8_t in[6 + 1024];
++    unsigned in_len;
++    bool busy;             /* a RESET is waiting for its reset negation, or a SETUP for its frame */
++};
++
++#define DPRINTF(s, lvl, ...) do { if ((s)->debug >= (lvl)) fprintf(stderr, "pxa25x-udc: " __VA_ARGS__); } while (0)
++
++static void udc_update_irq(PXA25xUDCState *s)
++{
++    bool level;
++    int n;
++
++    /* "USIRx is level sensitive": for endpoints 1-15 the request follows its source (TPC for IN,
++     * RPC for OUT) -- writing 1 to IRn while the source is still set, or unmasking it, latches it
++     * again (12.5: clear the source, then USIR).  EP0's sources include "IPR was cleared", which
++     * is an event, not a level: IR0 is latched by events only. */
++    for (n = 1; n < 16; n++) {
++        bool src = ep_is_in(n) ? (s->ep[n].cs & CSI_TPC) : s->ep[n].count > 0;
++        if (src && !(s->uicr[n >> 3] & (1 << (n & 7)))) {
++            s->usir[n >> 3] |= 1 << (n & 7);
++        }
++    }
++    level = (s->usir[0] | s->usir[1]) != 0;
++    if ((s->udccr & UDCCR_RSTIR) && !(s->udccr & UDCCR_REM)) {
++        level = true;
++    }
++    if ((s->udccr & (UDCCR_SUSIR | UDCCR_RESIR)) && !(s->udccr & UDCCR_SRM)) {
++        level = true;
++    }
++    qemu_set_irq(s->irq, level);
++}
++
++/* an endpoint event: latch IRn unless masked */
++static void udc_ep_event(PXA25xUDCState *s, int n)
++{
++    int r = n >> 3, b = 1 << (n & 7);
++    if (!(s->uicr[r] & b)) {
++        if (n == 0 && !(s->usir[0] & 1)) {
++            s->ir0_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        }
++        s->usir[r] |= b;
++    }
++    udc_update_irq(s);
++}
++
++static bool udc_vbus(PXA25xUDCState *s)
++{
++    return s->connected && s->vbus_on;
++}
++
++/* someone answers on the bus */
++static bool udc_present(PXA25xUDCState *s)
++{
++    return (s->udccr & UDCCR_UDE) && s->pullup && udc_vbus(s);
++}
++
++static void udc_drive_vbus(PXA25xUDCState *s)
++{
++    if (qemu_chr_fe_backend_connected(&s->chr)) {
++        qemu_set_irq(s->vbus_n, !udc_vbus(s));
++    }
++}
++
++static void udc_ep_reset(UDCEp *e)
++{
++    memset(e, 0, sizeof(*e));
++}
++
++/* the bus state: what a USB reset or UDE = 0 resets */
++static void udc_bus_reset(PXA25xUDCState *s)
++{
++    int i;
++    s->cs0 = 0;
++    s->ipr = false;
++    s->rx_len = s->rx_pos = s->tx_len = 0;
++    s->hw = HW_SOFT;
++    s->pending_addr = -1;
++    for (i = 1; i < 16; i++) {
++        udc_ep_reset(&s->ep[i]);
++    }
++    s->address = 0;
++    s->config = 0;
++}
++
++/* ---- the IN and OUT endpoints ---------------------------------------------------------------- */
++
++static uint32_t udc_in_cs(PXA25xUDCState *s, int n)
++{
++    UDCEp *e = &s->ep[n];
++    uint32_t v = e->cs & (CSI_TPC | CSI_TUR | CSI_SST | CSI_FST);
++    int i;
++    if (e->count <= 1) {
++        v |= CSI_TFS;
++    }
++    for (i = 0; i < e->count; i++) {
++        if (e->buf[(e->head + i) & 1].len < ep_fifo(n)) {
++            v |= CSI_TSP;
++        }
++    }
++    return v;
++}
++
++static void udc_in_arm(PXA25xUDCState *s, int n)
++{
++    UDCEp *e = &s->ep[n];
++    if (e->count < 2) {
++        e->count++;
++        if (e->count < 2) {
++            e->buf[(e->head + 1) & 1].len = 0;  /* the next loading buffer starts empty */
++        }
++    }
++}
++
++static void udc_in_flush(UDCEp *e)
++{
++    e->head = 0;
++    e->count = 0;
++    e->buf[0].len = e->buf[1].len = 0;
++}
++
++static void udc_in_write_data(PXA25xUDCState *s, int n, uint8_t v)
++{
++    UDCEp *e = &s->ep[n];
++    UDCBuf *b;
++    if (e->count >= 2) {
++        DPRINTF(s, 1, "ep%d: write with both buffers armed, dropped\n", n);
++        return;
++    }
++    b = &e->buf[(e->head + e->count) & 1];
++    b->data[b->len++] = v;
++    if (b->len == ep_fifo(n)) {
++        udc_in_arm(s, n);
++    }
++}
++
++static void udc_in_write_cs(PXA25xUDCState *s, int n, uint32_t v)
++{
++    UDCEp *e = &s->ep[n];
++    e->cs &= ~(v & (CSI_TPC | CSI_TUR | CSI_SST));
++    if (v & CSI_FTF) {
++        udc_in_flush(e);
++    }
++    if ((v & CSI_FST) && ep_kind[n] != EP_ISO_IN) {
++        e->cs |= CSI_FST;
++    }
++    if (v & CSI_TSP) {
++        udc_in_arm(s, n);
++    }
++}
++
++static uint32_t udc_out_cs(PXA25xUDCState *s, int n)
++{
++    UDCEp *e = &s->ep[n];
++    uint32_t v = e->cs & (CSO_SST | CSO_FST | CSO_DME);
++    if (e->count) {
++        UDCBuf *b = &e->buf[e->head];
++        v |= CSO_RFS | CSO_RPC;
++        if (b->pos < b->len) {
++            v |= CSO_RNE;
++        }
++        if (b->len < ep_fifo(n)) {
++            v |= CSO_RSP;
++        }
++    }
++    return v;
++}
++
++static void udc_out_write_cs(PXA25xUDCState *s, int n, uint32_t v)
++{
++    UDCEp *e = &s->ep[n];
++    e->cs &= ~(v & CSO_SST);
++    e->cs = (e->cs & ~CSO_DME) | (v & CSO_DME);
++    if ((v & CSO_FST) && ep_kind[n] != EP_ISO_OUT) {
++        e->cs |= CSO_FST;
++    }
++    if ((v & CSO_RPC) && e->count) {
++        /* release the active buffer; the next one (if any) becomes active: a new RPC */
++        e->head ^= 1;
++        e->count--;
++        if (e->count) {
++            udc_ep_event(s, n);
++        }
++    }
++}
++
++static uint8_t udc_out_read_data(PXA25xUDCState *s, int n)
++{
++    UDCEp *e = &s->ep[n];
++    if (e->count) {
++        UDCBuf *b = &e->buf[e->head];
++        if (b->pos < b->len) {
++            return b->data[b->pos++];
++        }
++    }
++    return 0;
++}
++
++static uint32_t udc_ubcr(PXA25xUDCState *s, int n)
++{
++    UDCEp *e = &s->ep[n];
++    if (e->count) {
++        UDCBuf *b = &e->buf[e->head];
++        if (b->pos < b->len) {
++            return (b->len - b->pos - 1) & 0xff;
++        }
++    }
++    return 0;
++}
++
++/* ---- EP0 --------------------------------------------------------------------------------------- */
++
++static uint32_t udc_cs0(PXA25xUDCState *s)
++{
++    uint32_t v = s->cs0 & (CS0_OPR | CS0_DRWF | CS0_SST | CS0_FST | CS0_SA);
++    if (s->rx_pos < s->rx_len) {
++        v |= CS0_RNE;
++    }
++    return v;                                   /* IPR and FTF read as 0 */
++}
++
++static void udc_write_cs0(PXA25xUDCState *s, uint32_t v)
++{
++    if (v & CS0_OPR) {
++        s->cs0 &= ~CS0_OPR;
++    }
++    if (v & CS0_SA) {
++        s->cs0 &= ~CS0_SA;
++    }
++    if (!(s->cs0 & CS0_OPR)) {
++        s->rx_len = s->rx_pos = 0;             /* the FIFO turns round */
++    }
++    if (v & CS0_SST) {
++        s->cs0 &= ~CS0_SST;
++    }
++    if (v & CS0_FTF) {
++        s->tx_len = 0;
++        s->ipr = false;
++    }
++    if (v & CS0_FST) {
++        s->cs0 |= CS0_FST;
++    }
++    if (v & CS0_IPR) {
++        s->ipr = true;
++    }
++}
++
++static void udc_write_uddr0(PXA25xUDCState *s, uint8_t v)
++{
++    if (s->tx_len < 16) {
++        s->tx[s->tx_len++] = v;
++        if (s->tx_len == 16) {
++            s->ipr = true;                      /* a max packet arms itself */
++        }
++    }
++}
++
++static uint8_t udc_read_uddr0(PXA25xUDCState *s)
++{
++    return s->rx_pos < s->rx_len ? s->rx[s->rx_pos++] : 0;
++}
++
++/* the UDC's own answers to SET/CLEAR_FEATURE */
++static void udc_feature(PXA25xUDCState *s, const uint8_t *p, bool set)
++{
++    unsigned value = p[2] | p[3] << 8, index = p[4] | p[5] << 8;
++    if (p[0] == 0x00 && value == 1) {           /* device remote wakeup */
++        s->cs0 = set ? (s->cs0 | CS0_DRWF) : (s->cs0 & ~CS0_DRWF);
++    } else if (p[0] == 0x02 && value == 0) {    /* endpoint halt */
++        int n = index & 15;
++        if (n) {
++            UDCEp *e = &s->ep[n];
++            e->halted = set;
++            if (!set) {
++                e->cs &= ~CSI_FST;              /* same bit for IN and OUT */
++            }
++        }
++    }
++}
++
++static void udc_setup(PXA25xUDCState *s, const uint8_t *p)
++{
++    uint8_t type = p[0], req = p[1];
++    unsigned value = p[2] | p[3] << 8, index = p[4] | p[5] << 8;
++    bool pass = true;
++    int i;
++
++    DPRINTF(s, 1, "SETUP %02x %02x v%04x i%04x l%04x\n", type, req, value, index, p[6] | p[7] << 8);
++
++    /* a SETUP ends whatever EP0 was doing */
++    s->tx_len = 0;
++    s->ipr = false;
++    s->cs0 &= ~(CS0_FST | CS0_OPR | CS0_SA);
++    s->udccfr &= ~UDCCFR_AREN;
++    s->hw = HW_SOFT;
++    s->hw_len = 0;
++    s->pending_addr = -1;
++
++    if ((type & 0x60) == 0) {                   /* standard */
++        switch (req) {
++        case 5:                                 /* SET_ADDRESS */
++            if (type == 0x00) {
++                s->pending_addr = value & 0x7f;
++                s->hw = HW_STATUS_IN;
++                pass = false;
++            }
++            break;
++        case 1:                                 /* CLEAR_FEATURE */
++        case 3:                                 /* SET_FEATURE */
++            if ((type & 0x80) == 0) {
++                udc_feature(s, p, req == 3);
++                s->hw = HW_STATUS_IN;
++                pass = false;
++            }
++            break;
++        case 0:                                 /* GET_STATUS */
++            if (type & 0x80) {
++                s->hw_data[0] = s->hw_data[1] = 0;
++                if ((type & 0x1f) == 0) {
++                    s->hw_data[0] = (s->cs0 & CS0_DRWF) ? 2 : 0;
++                } else if ((type & 0x1f) == 2) {
++                    s->hw_data[0] = s->ep[index & 15].halted ? 1 : 0;
++                }
++                s->hw_len = 2;
++                s->hw = HW_DATA_IN;
++                pass = false;
++            }
++            break;
++        case 8:                                 /* GET_CONFIGURATION */
++            if (type == 0x80) {
++                s->hw_data[0] = s->config;
++                s->hw_len = 1;
++                s->hw = HW_DATA_IN;
++                pass = false;
++            }
++            break;
++        case 10:                                /* GET_INTERFACE */
++            if (type == 0x81) {
++                s->hw_data[0] = 0;
++                s->hw_len = 1;
++                s->hw = HW_DATA_IN;
++                pass = false;
++            }
++            break;
++        case 12:                                /* SYNCH_FRAME */
++            if (type == 0x82) {
++                s->hw_data[0] = s->hw_data[1] = 0;
++                s->hw_len = 2;
++                s->hw = HW_DATA_IN;
++                pass = false;
++            }
++            break;
++        case 9:                                 /* SET_CONFIGURATION */
++        case 11:                                /* SET_INTERFACE */
++            if ((req == 9 && type == 0x00) || (req == 11 && type == 0x01)) {
++                if (req == 11 && value != 0) {
++                    s->hw = HW_STALL;           /* no alternate settings */
++                    pass = false;
++                    break;
++                }
++                if (req == 9) {
++                    s->config = value & 0xff;
++                }
++                for (i = 1; i < 16; i++) {
++                    UDCEp *e = &s->ep[i];
++                    if (ep_is_in(i)) {
++                        udc_in_flush(e);        /* FTF "set when the host performs a SET_CONFIG" */
++                    }
++                    e->halted = false;
++                    e->cs &= ~CSI_FST;
++                }
++                s->hw = HW_CONFIG_STATUS;
++            }
++            break;
++        }
++    }
++
++    if (pass) {
++        memcpy(s->rx, p, 8);
++        s->rx_len = 8;
++        s->rx_pos = 0;
++        s->cs0 |= CS0_SA | CS0_OPR;
++        udc_ep_event(s, 0);
++    }
++}
++
++/* answers: OK, NAK, STALL */
++enum { HR_OK, HR_NAK, HR_STALL, HR_NODEV, HR_BAD };
++
++static int udc_ep0_in(PXA25xUDCState *s, uint8_t *out, unsigned max, unsigned *len)
++{
++    *len = 0;
++    switch (s->hw) {
++    case HW_STALL:
++        return HR_STALL;
++    case HW_DATA_IN:
++        *len = MIN(max, s->hw_len);
++        memcpy(out, s->hw_data, *len);
++        s->hw_len = 0;                          /* further INs: zero-length */
++        return HR_OK;
++    case HW_STATUS_IN:
++        s->hw = HW_SOFT;
++        if (s->pending_addr >= 0) {
++            s->address = s->pending_addr;
++            s->pending_addr = -1;
++        }
++        return HR_OK;
++    case HW_CONFIG_STATUS:
++        if (s->cs0 & CS0_FST) {
++            break;                              /* software stalls it: below */
++        }
++        if ((s->udccfr & UDCCFR_ACM) && !(s->udccfr & UDCCFR_AREN)) {
++            return HR_NAK;
++        }
++        s->hw = HW_SOFT;
++        return HR_OK;
++    }
++    if (s->cs0 & CS0_FST) {
++        s->cs0 = (s->cs0 & ~CS0_FST) | CS0_SST;
++        s->tx_len = 0;
++        s->ipr = false;
++        s->hw = HW_SOFT;
++        udc_ep_event(s, 0);
++        return HR_STALL;
++    }
++    if (s->cs0 & (CS0_OPR | CS0_SA)) {
++        return HR_NAK;                           /* no data phase until OPR is cleared */
++    }
++    if (!s->ipr) {
++        return HR_NAK;
++    }
++    *len = MIN(max, s->tx_len);
++    memcpy(out, s->tx, *len);
++    s->tx_len = 0;
++    s->ipr = false;
++    udc_ep_event(s, 0);                         /* IPR cleared by a sent packet */
++    return HR_OK;
++}
++
++static int udc_ep0_out(PXA25xUDCState *s, const uint8_t *data, unsigned len)
++{
++    if (len > 16) {
++        return HR_BAD;
++    }
++    switch (s->hw) {
++    case HW_STALL:
++    case HW_STATUS_IN:
++        return HR_STALL;
++    case HW_DATA_IN:
++        s->hw = HW_SOFT;                        /* the status stage of a hidden GET_* */
++        return HR_OK;
++    case HW_CONFIG_STATUS:
++        if (!(s->cs0 & CS0_FST)) {
++            return HR_STALL;
++        }
++        break;
++    }
++    if (s->cs0 & CS0_FST) {
++        s->cs0 = (s->cs0 & ~CS0_FST) | CS0_SST;
++        s->tx_len = 0;
++        s->ipr = false;
++        s->hw = HW_SOFT;
++        udc_ep_event(s, 0);
++        return HR_STALL;
++    }
++    if (s->cs0 & CS0_OPR) {
++        return HR_NAK;
++    }
++    memcpy(s->rx, data, len);
++    s->rx_len = len;
++    s->rx_pos = 0;
++    s->cs0 |= CS0_OPR;
++    s->tx_len = 0;                              /* FTF: an OUT on EP0 flushes the Tx FIFO */
++    s->ipr = false;
++    udc_ep_event(s, 0);
++    return HR_OK;
++}
++
++static int udc_epn_in(PXA25xUDCState *s, int n, uint8_t *out, unsigned max, unsigned *len)
++{
++    UDCEp *e = &s->ep[n];
++    UDCBuf *b;
++    *len = 0;
++    if (e->halted || (e->cs & CSI_FST)) {
++        if (e->cs & CSI_FST) {
++            e->cs = (e->cs & ~CSI_FST) | CSI_SST;
++            e->halted = true;
++        }
++        return HR_STALL;
++    }
++    if (!e->count) {
++        return HR_NAK;
++    }
++    b = &e->buf[e->head];
++    *len = MIN(max, b->len);
++    memcpy(out, b->data, *len);
++    b->len = 0;
++    e->head ^= 1;
++    e->count--;
++    e->cs |= CSI_TPC;
++    udc_ep_event(s, n);
++    return HR_OK;
++}
++
++static int udc_epn_out(PXA25xUDCState *s, int n, const uint8_t *data, unsigned len)
++{
++    UDCEp *e = &s->ep[n];
++    UDCBuf *b;
++    if (len > ep_fifo(n)) {
++        return HR_BAD;
++    }
++    if (e->halted || (e->cs & CSO_FST)) {
++        if (e->cs & CSO_FST) {
++            e->cs = (e->cs & ~CSO_FST) | CSO_SST;
++            e->halted = true;
++        }
++        return HR_STALL;
++    }
++    if (e->count >= 2) {
++        return HR_NAK;
++    }
++    b = &e->buf[(e->head + e->count) & 1];
++    memcpy(b->data, data, len);
++    b->len = len;
++    b->pos = 0;
++    e->count++;
++    if (e->count == 1) {
++        udc_ep_event(s, n);                     /* RPC for the active buffer */
++    }
++    return HR_OK;
++}
++
++/* ---- registers ------------------------------------------------------------------------------- */
++
++static uint32_t udc_frame(PXA25xUDCState *s)
++{
++    return (qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL)) & 0x7ff;
++}
++
++static uint64_t udc_read(void *opaque, hwaddr addr, unsigned size)
++{
++    PXA25xUDCState *s = opaque;
++    uint32_t v = 0;
++    int n;
++
++    addr &= ~3;
++    if (addr >= UDCCS0 && addr < UICR0) {
++        n = (addr - UDCCS0) >> 2;
++        v = n == 0 ? udc_cs0(s) : ep_is_in(n) ? udc_in_cs(s, n) : udc_out_cs(s, n);
++    } else if (addr >= UBCR2 && addr < 0x80) {
++        v = udc_ubcr(s, ubcr_ep[(addr - UBCR2) >> 2]);
++    } else if ((n = uddr_ep(addr)) >= 0) {
++        if (n == 0) {
++            v = udc_read_uddr0(s);
++        } else if (ep_is_out(n)) {
++            v = udc_out_read_data(s, n);
++        }                                       /* IN data registers are write-only */
++    } else {
++        switch (addr) {
++        case UDCCR:
++            v = s->udccr & ~(UDCCR_UDA | UDCCR_RSM);
++            if ((s->udccr & UDCCR_UDE) && !s->in_reset) {
++                v |= UDCCR_UDA;
++            }
++            break;
++        case UDC_RES1: v = s->res1; break;
++        case UDCCFR:   v = s->udccfr; break;
++        case UDC_RES3: v = s->res3; break;
++        case UICR0:    v = s->uicr[0]; break;
++        case UICR1:    v = s->uicr[1]; break;
++        case USIR0:    v = s->usir[0]; break;
++        case USIR1:    v = s->usir[1]; break;
++        case UFNRH:    v = (s->ufnrh & (UFNRH_SIR | UFNRH_SIM)) | ((udc_frame(s) >> 8) & 7); break;
++        case UFNRL:    v = udc_frame(s) & 0xff; break;
++        default:
++            qemu_log_mask(LOG_GUEST_ERROR, "pxa25x-udc: read of #x%03x\n", (unsigned)addr);
++        }
++    }
++    DPRINTF(s, 3, "read  %03x = %02x\n", (unsigned)addr, v);
++    return v;
++}
++
++static void udc_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    PXA25xUDCState *s = opaque;
++    uint32_t v = value;
++    int n;
++
++    addr &= ~3;
++    DPRINTF(s, 3, "write %03x = %02x\n", (unsigned)addr, v);
++    if (addr >= UDCCS0 && addr < UICR0) {
++        n = (addr - UDCCS0) >> 2;
++        if (n == 0) {
++            udc_write_cs0(s, v);
++        } else if (ep_is_in(n)) {
++            udc_in_write_cs(s, n, v);
++        } else {
++            udc_out_write_cs(s, n, v);
++        }
++    } else if (addr >= UBCR2 && addr < 0x80) {
++        /* read-only */
++    } else if ((n = uddr_ep(addr)) >= 0) {
++        if (n == 0) {
++            udc_write_uddr0(s, v);
++        } else if (ep_is_in(n)) {
++            udc_in_write_data(s, n, v);
++        }
++    } else {
++        switch (addr) {
++        case UDCCR: {
++            bool was = s->udccr & UDCCR_UDE;
++            s->udccr = (s->udccr & ~(UDCCR_UDE | UDCCR_SRM | UDCCR_REM))
++                     | (v & (UDCCR_UDE | UDCCR_SRM | UDCCR_REM));
++            s->udccr &= ~(v & (UDCCR_RESIR | UDCCR_SUSIR | UDCCR_RSTIR));
++            if (was && !(v & UDCCR_UDE)) {
++                udc_bus_reset(s);               /* "the entire UDC design is reset" */
++                DPRINTF(s, 1, "disabled\n");
++            } else if (!was && (v & UDCCR_UDE)) {
++                DPRINTF(s, 1, "enabled\n");
++            }
++            break;
++        }
++        case UDC_RES1: s->res1 = v & 0xff; break;
++        case UDCCFR:
++            /* AREN is "write 1 to set" and goes on the next SETUP; the rest is read/write (the
++             * manual says ACM is "read/write 1 to set" too, but Linux taking the chip for a
++             * PXA250 writes 0 here and expects the B-step behaviour, automatic ACKs) */
++            s->udccfr = (s->udccfr & UDCCFR_AREN) | (v & 0xff);
++            break;
++        case UDC_RES3: s->res3 = v & 0xff; break;
++        case UICR0:    s->uicr[0] = v & 0xff; break;
++        case UICR1:    s->uicr[1] = v & 0xff; break;
++        case USIR0:    s->usir[0] &= ~v; break;
++        case USIR1:    s->usir[1] &= ~v; break;
++        case UFNRH:
++            s->ufnrh = (s->ufnrh & ~UFNRH_SIM) | (v & UFNRH_SIM);
++            s->ufnrh &= ~(v & UFNRH_SIR);
++            break;
++        case UFNRL:
++            break;
++        default:
++            qemu_log_mask(LOG_GUEST_ERROR, "pxa25x-udc: write of #x%03x\n", (unsigned)addr);
++        }
++    }
++    udc_update_irq(s);
++}
++
++static const MemoryRegionOps udc_ops = {
++    .read = udc_read,
++    .write = udc_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* ---- the host link --------------------------------------------------------------------------- */
++
++static void udc_reply(PXA25xUDCState *s, int status, const uint8_t *data, unsigned len)
++{
++    uint8_t h[4] = { status, 0, len & 0xff, len >> 8 };
++    qemu_chr_fe_write_all(&s->chr, h, 4);
++    if (len) {
++        qemu_chr_fe_write_all(&s->chr, data, len);
++    }
++}
++
++static void udc_receive(void *opaque, const uint8_t *buf, int size);
++
++static void udc_reset_end(void *opaque)
++{
++    PXA25xUDCState *s = opaque;
++    s->in_reset = false;
++    if (s->udccr & UDCCR_UDE) {
++        s->udccr |= UDCCR_RSTIR;                /* reset negation: UDA = 1 */
++    }
++    udc_update_irq(s);
++    DPRINTF(s, 1, "bus reset end\n");
++    if (s->busy) {
++        s->busy = false;
++        udc_reply(s, udc_present(s) ? HR_OK : HR_NODEV, NULL, 0);
++        udc_receive(s, s->in, 0);               /* anything that queued behind the RESET */
++        qemu_chr_fe_accept_input(&s->chr);
++    }
++}
++
++static void udc_host_op(PXA25xUDCState *s, const uint8_t *h, const uint8_t *p, unsigned len)
++{
++    uint8_t op = h[0], addr = h[1], ep = h[2], flags = h[3];
++    uint8_t buf[256];
++    unsigned n = 0;
++    int r;
++
++    switch (op) {
++    case 1:                                     /* RESET */
++        if (!udc_present(s)) {
++            udc_reply(s, HR_NODEV, NULL, 0);
++            return;
++        }
++        DPRINTF(s, 1, "bus reset\n");
++        udc_bus_reset(s);
++        s->in_reset = true;
++        s->udccr |= UDCCR_RSTIR;                /* reset assertion: UDA = 0 */
++        udc_update_irq(s);
++        s->busy = true;
++        timer_mod(s->reset_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
++        return;
++    case 2:                                     /* SETUP */
++        if (len != 8) {
++            udc_reply(s, HR_BAD, NULL, 0);
++            return;
++        }
++        if (!udc_present(s) || s->in_reset || addr != s->address) {
++            udc_reply(s, HR_NODEV, NULL, 0);
++            return;
++        }
++        udc_setup(s, p);
++        udc_reply(s, HR_OK, NULL, 0);
++        return;
++    case 3:                                     /* IN */
++    case 4:                                     /* OUT */
++        if (ep > 15 || (op == 3 && ep && !ep_is_in(ep)) || (op == 4 && ep && !ep_is_out(ep))) {
++            udc_reply(s, HR_BAD, NULL, 0);
++            return;
++        }
++        if (!udc_present(s) || s->in_reset || addr != s->address) {
++            udc_reply(s, HR_NODEV, NULL, 0);
++            return;
++        }
++        if (ep && s->config == 0) {
++            udc_reply(s, HR_NODEV, NULL, 0);     /* configuration 0: endpoint 0 only */
++            return;
++        }
++        if (ep == 0 && (s->usir[0] & 1) &&
++            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->ir0_ns + 20 * SCALE_MS) {
++            /* EP0 tokens wait (NAK) while software has not yet serviced the last EP0 event, up
++             * to 20 ms.  On the wire a packet takes tens of microseconds and a host far longer
++             * to schedule the next one, so software always finishes its ISR first; an emulated
++             * host could otherwise slip a token in between, say, Linux's loading the 16th byte
++             * (which arms the packet) and its clearing IR0 at the end of the ISR -- and the
++             * "packet sent" interrupt would be cleared unseen. */
++            udc_reply(s, HR_NAK, NULL, 0);
++            return;
++        }
++        if (op == 3) {
++            unsigned max = MIN(len, sizeof(buf));
++            r = ep ? udc_epn_in(s, ep, buf, max, &n) : udc_ep0_in(s, buf, max, &n);
++        } else {
++            r = ep ? udc_epn_out(s, ep, p, len) : udc_ep0_out(s, p, len);
++        }
++        DPRINTF(s, 2, "%s ep%d %u -> %d (%u)\n", op == 3 ? "IN" : "OUT", ep, len, r, n);
++        if (ep == 0 && r != HR_NAK) {
++            s->last_ep0_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        }
++        udc_update_irq(s);
++        udc_reply(s, r, buf, r == HR_OK ? n : 0);
++        return;
++    case 5:                                     /* VBUS */
++        s->vbus_on = flags & 1;
++        udc_drive_vbus(s);
++        udc_reply(s, HR_OK, NULL, 0);
++        return;
++    case 6: {                                   /* STATUS */
++        uint32_t udccr = udc_read(s, UDCCR, 4);
++        buf[0] = udc_present(s);
++        buf[1] = udc_vbus(s);
++        buf[2] = s->pullup;
++        buf[3] = !!(s->udccr & UDCCR_UDE);
++        buf[4] = !!(udccr & UDCCR_UDA);
++        buf[5] = s->address;
++        buf[6] = s->config;
++        buf[7] = 0;
++        stl_le_p(buf + 8, udccr);
++        stl_le_p(buf + 12, s->udccfr);
++        udc_reply(s, HR_OK, buf, 16);
++        return;
++    }
++    case 7:                                     /* SUSPEND */
++    case 8:                                     /* RESUME */
++        if (s->udccr & UDCCR_UDE) {
++            s->udccr |= op == 7 ? UDCCR_SUSIR : UDCCR_RESIR;
++            udc_update_irq(s);
++        }
++        udc_reply(s, HR_OK, NULL, 0);
++        return;
++    }
++    udc_reply(s, HR_BAD, NULL, 0);
++}
++
++static int udc_can_receive(void *opaque)
++{
++    PXA25xUDCState *s = opaque;
++    return s->busy ? 0 : sizeof(s->in) - s->in_len;
++}
++
++static void udc_receive(void *opaque, const uint8_t *buf, int size)
++{
++    PXA25xUDCState *s = opaque;
++    unsigned need;
++
++    memcpy(s->in + s->in_len, buf, size);
++    s->in_len += size;
++    while (!s->busy && s->in_len >= 6) {
++        unsigned len = s->in[4] | s->in[5] << 8;
++        unsigned plen = (s->in[0] == 3) ? 0 : len;   /* IN carries no payload: len is the max */
++        need = 6 + plen;
++        if (plen > sizeof(s->in) - 6) {
++            udc_reply(s, HR_BAD, NULL, 0);
++            s->in_len = 0;
++            return;
++        }
++        if (s->in_len < need) {
++            return;
++        }
++        if (s->in[0] == 2) {
++            /* A new control transfer starts in a later frame than the last stage of the previous
++             * one, and -- on real hardware -- long after software has dealt with that stage: a
++             * real host never gets the next SETUP onto the bus within microseconds of a status
++             * stage, and drivers rely on it (Linux's write_ep0_fifo spins 100 us for the status
++             * OUT and clears OPR -- of whatever SETUP came in meanwhile; its idle path clears the
++             * OPR it read, which may by then be a new SETUP's).  Under emulation the guest can
++             * lag the host by milliseconds, so a SETUP also waits (up to 100 ms) while the
++             * previous stage's OPR or IR0 is still pending. */
++            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++            int64_t due = s->last_ep0_ns + SCALE_MS;
++            bool pending = (s->cs0 & CS0_OPR) || (s->usir[0] & 1);
++            if (pending && !s->setup_wait_ns) {
++                s->setup_wait_ns = now;
++            }
++            if (pending && now < s->setup_wait_ns + 100 * SCALE_MS) {
++                due = MAX(due, now + 50 * SCALE_US);
++            }
++            if (now < due) {
++                s->busy = true;
++                timer_mod_ns(s->frame_timer, due);
++                return;
++            }
++            s->setup_wait_ns = 0;
++        }
++        udc_host_op(s, s->in, s->in + 6, len);
++        memmove(s->in, s->in + need, s->in_len - need);
++        s->in_len -= need;
++    }
++}
++
++static void udc_frame_due(void *opaque)
++{
++    PXA25xUDCState *s = opaque;
++    if (s->busy) {
++        s->busy = false;
++        udc_receive(s, s->in, 0);
++        qemu_chr_fe_accept_input(&s->chr);
++    }
++}
++
++static void udc_event(void *opaque, QEMUChrEvent event)
++{
++    PXA25xUDCState *s = opaque;
++    if (event == CHR_EVENT_OPENED) {
++        s->connected = true;
++        s->vbus_on = true;
++        s->in_len = 0;
++        DPRINTF(s, 1, "host connected\n");
++    } else if (event == CHR_EVENT_CLOSED) {
++        s->connected = false;
++        s->busy = false;
++        s->in_len = 0;
++        s->setup_wait_ns = 0;
++        DPRINTF(s, 1, "host gone\n");
++    } else {
++        return;
++    }
++    udc_drive_vbus(s);
++}
++
++static void udc_pullup(void *opaque, int n, int level)
++{
++    PXA25xUDCState *s = opaque;
++    if (s->pullup != !!level) {
++        DPRINTF(s, 1, "D+ pull-up %s\n", level ? "on" : "off");
++    }
++    s->pullup = level;
++}
++
++static void udc_reset(DeviceState *dev)
++{
++    PXA25xUDCState *s = PXA25X_UDC(dev);
++    s->udccr = UDCCR_REM | UDCCR_SRM;
++    s->udccfr = 0x7b;                           /* MB1 bits; ACM = 0, AREN = 0: see the header */
++    s->res1 = s->res3 = 0;
++    s->uicr[0] = s->uicr[1] = 0xff;
++    s->usir[0] = s->usir[1] = 0;
++    s->ufnrh = UFNRH_SIM;
++    s->in_reset = false;
++    udc_bus_reset(s);
++    udc_update_irq(s);
++    udc_drive_vbus(s);                          /* with a chardev: no cable until the host connects */
++}
++
++static void udc_realize(DeviceState *dev, Error **errp)
++{
++    PXA25xUDCState *s = PXA25X_UDC(dev);
++    memory_region_init_io(&s->iomem, OBJECT(s), &udc_ops, s, "pxa25x-udc", 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    qdev_init_gpio_in_named(dev, udc_pullup, "pullup", 1);
++    qdev_init_gpio_out_named(dev, &s->vbus_n, "vbus-n", 1);
++    s->reset_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, udc_reset_end, s);
++    s->frame_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, udc_frame_due, s);
++    s->vbus_on = true;
++    qemu_chr_fe_set_handlers(&s->chr, udc_can_receive, udc_receive, udc_event, NULL, s, NULL, true);
++}
++
++static Property udc_properties[] = {
++    DEFINE_PROP_CHR("chardev", PXA25xUDCState, chr),
++    DEFINE_PROP_UINT32("debug", PXA25xUDCState, debug, 0),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void udc_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->realize = udc_realize;
++    dc->reset = udc_reset;
++    device_class_set_props(dc, udc_properties);
++}
++
++static const TypeInfo udc_info = {
++    .name          = TYPE_PXA25X_UDC,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(PXA25xUDCState),
++    .class_init    = udc_class_init,
++};
++
++static void udc_register_types(void)
++{
++    type_register_static(&udc_info);
++}
++
++type_init(udc_register_types)
