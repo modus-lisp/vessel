@@ -8,8 +8,9 @@ Connecting the socket plugs the cable in: VBUS appears on GPIO 35 (active low); 
 once the guest has set UDCCR.UDE and raised the D+ pull-up on GPIO 53.
 
 Command line: enumerate, then if the device is a USB mass-storage (Bulk-Only Transport) device,
-INQUIRY, TEST UNIT READY, READ CAPACITY(10), READ(10), WRITE(10) + read back:
-    udc-host.py /tmp/udc.sock [--lba 100] [--no-write] [-v]
+INQUIRY, TEST UNIT READY, READ CAPACITY(10), READ(10), WRITE(10) + read back; if it is a CDC ACM
+serial port, line coding and DTR, then --eval TEXT sent and --expect TEXT awaited:
+    udc-host.py /tmp/udc.sock [--lba 100] [--no-write] [--eval '(* 6 7)' --expect 42] [-v]
 
 As a library (the file name has a hyphen, so load it by path):
     import importlib.util
@@ -266,6 +267,45 @@ class UDCHost:
         return data
 
 
+class Console:
+    """A CDC ACM serial port (communication + data interfaces): line coding, DTR, bytes both ways."""
+
+    def __init__(self, host, dev):
+        self.h = host
+        itf = next(i for i in dev['interfaces'] if i['bInterfaceClass'] == 0x0A)
+        self.comm = next(i for i in dev['interfaces'] if i['bInterfaceClass'] == 0x02)['bInterfaceNumber']
+        self.ep_in = next(e['bEndpointAddress'] & 15 for e in itf['endpoints'] if e['bEndpointAddress'] & 0x80)
+        self.ep_out = next(e['bEndpointAddress'] for e in itf['endpoints'] if not e['bEndpointAddress'] & 0x80)
+
+    def open(self, baud=115200):
+        """SET_LINE_CODING (8N1), GET_LINE_CODING, then DTR|RTS as a terminal opening the port does."""
+        self.h.control_out(0x21, 0x20, 0, self.comm, struct.pack('<IBBB', baud, 0, 0, 8))
+        lc = self.h.control_in(0xA1, 0x21, 0, self.comm, 7)
+        self.h.control_out(0x21, 0x22, 3, self.comm, b'')
+        return struct.unpack('<IBBB', bytes(lc))
+
+    def close(self):
+        self.h.control_out(0x21, 0x22, 0, self.comm, b'')
+
+    def write(self, data):
+        for i in range(0, len(data), 64):
+            self.h.bulk_out(self.ep_out, data[i:i + 64])
+
+    def read_until(self, token, timeout=30.0):
+        """Bytes from the device until TOKEN is among them (or TIMEOUT): all of them."""
+        got, end, t0 = b'', time.time() + timeout, self.h.timeout
+        self.h.timeout = 0.2
+        try:
+            while token not in got and time.time() < end:
+                try:
+                    got += self.h.in_packet(self.ep_in, 64)
+                except Timeout:
+                    pass
+        finally:
+            self.h.timeout = t0
+        return got
+
+
 def parse_config(cfg):
     itfs, i = [], 0
     while i + 2 <= len(cfg) and cfg[i]:
@@ -388,6 +428,8 @@ def main():
     ap.add_argument('--lba', type=int, default=100, help='sector for the write test')
     ap.add_argument('--count', type=int, default=4, help='sectors to read from 0')
     ap.add_argument('--no-write', action='store_true')
+    ap.add_argument('--eval', default='(* 6 7)', help='a serial port: this sent, with a return')
+    ap.add_argument('--expect', default='42', help='... and this awaited in what comes back')
     ap.add_argument('--timeout', type=float, default=60.0)
     ap.add_argument('-v', '--verbose', action='store_true')
     a = ap.parse_args()
@@ -411,8 +453,16 @@ def main():
     print('GET_STATUS(device) = %04x, GET_CONFIGURATION = %d' % (
         h.get_status(), h.control_in(0x80, 8, 0, 0, 1)[0]))
 
+    if any(i['bInterfaceClass'] == 0x0A for i in dev['interfaces']):
+        con = Console(h, dev)
+        print('line coding:', con.open())
+        con.write(a.eval.encode() + b'\r')
+        out = con.read_until(a.expect.encode(), timeout=a.timeout)
+        print('console: %r' % out.decode('latin-1'))
+        print('eval:', 'MATCH' if a.expect.encode() in out else 'NO ANSWER')
+        sys.exit(0 if a.expect.encode() in out else 1)
     if not any(i['bInterfaceClass'] == 8 for i in dev['interfaces']):
-        print('not a mass-storage device')
+        print('neither mass storage nor a serial port')
         return
     ms = MassStorage(h, dev)
     print('max LUN:', ms.get_max_lun())

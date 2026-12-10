@@ -1056,49 +1056,62 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
           t)
       (t () (setq *sd-why* "card error while writing") nil))))
 
-;;; ---- USB: the card as a USB disk (palm-usb.lisp) --------------------------------------------
-;;; MODUS.DAT is written first; while the host has the card the desk waits, and after it the card's
-;;; volume is read again -- the host may have moved MODUS.DAT.
-
-(defun pd-usb-open ()
-  (pd-text 8 28 "USB disk")
-  (pd-fill 8 48 304 1 *pd-grey*)
-  (pd-text 8 58 "The SD card to a computer over the")
-  (pd-text 8 80 "HotSync cable, as a USB disk.")
-  (pd-text 8 102 "Eject it there, then press any")
-  (pd-text 8 124 "button here.")
-  (pd-text 8 158 (format nil "Card: ~A" *sd-why*) :fg *pd-grey*)
-  (pd-button 8 200 304 34 "Start" #'pd-usb-start :solid))
+;;; ---- USB: the card as a USB disk, or the REPL as a USB serial port (palm-usb.lisp) -------------
+;;; Disk: MODUS.DAT is written first; while the host has the card the desk waits, and after it the
+;;; card's volume is read again -- the host may have moved MODUS.DAT.  Console: on until turned off;
+;;; the desk runs on meanwhile, and the REPL reads and writes over USB as over FFUART.
 
 (defvar *pd-usb-shown* nil)
+(defvar *pd-usb-result* nil "What the last disk session did, for the USB screen.")
+
+(defun pd-usb-open ()
+  (pd-text 8 28 "USB")
+  (pd-fill 8 48 304 1 *pd-grey*)
+  (pd-text 8 56 "Disk: the SD card to a computer")
+  (pd-text 8 76 "on the HotSync cable. Eject it")
+  (pd-text 8 96 "there, then press any button.")
+  (pd-text 8 122 "Console: the Lisp REPL as a")
+  (pd-text 8 142 "serial port (Linux: ttyACM0).")
+  (pd-text 8 168 (or *pd-usb-result* (format nil "Card: ~A" *sd-why*)) :fg *pd-grey*)
+  (pd-button 8 196 304 34 "Start disk" #'pd-usb-start :solid)
+  (pd-button 8 238 304 34 (if *usb-console* "Lisp console: on" "Lisp console: off") #'pd-usb-console
+             (if *usb-console* :solid nil))
+  (setq *pd-usb-shown* nil)
+  (pd-usb-tick))
+
+(defun pd-usb-tick ()
+  "The console's state line, when it changed."
+  (let ((now (list *usb-console* *usb-state*)))
+    (unless (equal now *pd-usb-shown*)
+      (setq *pd-usb-shown* now)
+      (pd-fill 0 280 320 22 *pd-paper*)
+      (when *usb-console* (pd-text 8 280 (format nil "USB: ~A" *usb-state*) :fg *pd-grey*)))))
+
+(defun pd-usb-console ()
+  (if *usb-console* (usb-console-off) (usb-console-on))
+  (pd-go "USB"))
 
 (defun pd-usb-status ()
-  "The serving screen's lines, drawn again only when one of them changed."
+  "The disk screen's lines, drawn again only when one of them changed."
   (let ((now (list *usb-state* (usb-cable-p) *usb-reads* *usb-writes*)))
     (unless (equal now *pd-usb-shown*)
       (setq *pd-usb-shown* now)
-      (pd-usb-draw-status))))
-
-(defun pd-usb-draw-status ()
-  (pd-fill 0 150 320 140 *pd-paper*)
-  (pd-text 8 158 (format nil "USB: ~A" *usb-state*))
-  (pd-text 8 180 (format nil "Cable: ~A" (if (usb-cable-p) "in" "out")) :fg *pd-grey*)
-  (pd-text 8 202 (format nil "Read ~D, written ~D sectors" *usb-reads* *usb-writes*) :fg *pd-grey*)
-  (pd-text 8 246 "Any button: stop" :fg *pd-accent*))
+      (pd-fill 0 150 320 140 *pd-paper*)
+      (pd-text 8 158 (format nil "USB disk: ~A" *usb-state*))
+      (pd-text 8 180 (format nil "Cable: ~A" (if (usb-cable-p) "in" "out")) :fg *pd-grey*)
+      (pd-text 8 202 (format nil "Read ~D, written ~D sectors" *usb-reads* *usb-writes*) :fg *pd-grey*)
+      (pd-text 8 246 "Any button: stop" :fg *pd-accent*))))
 
 (defun pd-usb-start ()
   (setq *pd-buttons* '())
-  (pd-fill 0 150 320 170 *pd-paper*)
+  (pd-fill 0 116 320 204 *pd-paper*)
   (handler-case (pd-store-save) (t () nil))
   (setq *pd-usb-shown* nil)
   (let ((ok (handler-case (palm-usb-serve #'pd-usb-status) (t () nil))))
     (handler-case (sd-open-file) (t () (setq *sd-file* nil)))
-    (pd-fill 0 150 320 170 *pd-paper*)
-    (pd-text 8 158 (if ok (format nil "Done: read ~D, wrote ~D" *usb-reads* *usb-writes*)
-                       (format nil "No USB disk: ~A" *sd-why*)))
-    (pd-text 8 180 (format nil "Card: ~A" *sd-why*) :fg *pd-grey*)
-    (pd-button 8 200 304 34 "Start again" #'pd-usb-start :solid)
-    (pd-text 8 246 (format nil "USB: ~A" *usb-state*) :fg *pd-grey*)))
+    (setq *pd-usb-result* (if ok (format nil "Disk: read ~D, wrote ~D sectors" *usb-reads* *usb-writes*)
+                              (format nil "No USB disk: ~A" *sd-why*)))
+    (pd-go "USB")))
 
 ;;; ---- the loop --------------------------------------------------------------------------------
 
@@ -1112,7 +1125,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
         (make-pd-app "Prefs" #'pd-icon-prefs #'pd-prefs-open)
         (make-pd-app "Info" #'pd-icon-info #'pd-info-open :tick #'pd-info-tick)
         (make-pd-app "Digitizer" #'pd-icon-digitizer #'pd-cal-open :event #'pd-cal-event)
-        (make-pd-app "USB" #'pd-icon-usb #'pd-usb-open)))
+        (make-pd-app "USB" #'pd-icon-usb #'pd-usb-open :tick #'pd-usb-tick)))
 
 (defparameter +pd-app-keys+
   '((11 . "Date") (5 . "Memo") (7 . "Calc") (13 . "Lisp") (4 . "Home"))
@@ -1239,14 +1252,18 @@ dispatched.  Asleep (the display off), only the power button or an application b
 (defun %console-write-char (code)
   "The write-char-serial hook: the serial port always, the Lisp application's transcript too."
   (write-char-serial code)
+  (when *usb-console* (usb-console-write code))
   (when (and *pd-on* *pd-app* (string= (pd-app-name *pd-app*) "Lisp"))
     (pd-lisp-add (string (code-char code)))))
 
 (defun %console-read-char ()
-  "A byte from FFUART (LSR +#x14, DR bit 0), the desk running while none waits.  Return arrives as
-   13, which the REPL's line reader wants as 10."
+  "A byte from FFUART (LSR +#x14, DR bit 0) or, with the console on USB, from the host there; the
+   desk running while none waits.  Return arrives as 13, which the REPL's line reader wants as 10."
   (loop
     (when (logtest (%ip-in32 (+ +ip-uart+ #x14)) 1)
       (let ((c (logand (%ip-in32 +ip-uart+) #xFF)))
         (return (if (= c 13) 10 c))))
+    (when *usb-console*
+      (let ((c (handler-case (usb-console-read) (t () nil))))
+        (when c (return (if (= c 13) 10 c)))))
     (when *pd-on* (handler-case (pd-tick) (t () nil)))))

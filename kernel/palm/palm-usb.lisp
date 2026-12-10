@@ -29,6 +29,9 @@
 (defvar *usb-buf* nil)
 (defvar *usb-cbw* nil)
 (defvar *usb-reads* 0)  (defvar *usb-writes* 0)
+(defvar *usb-line* (make-array 7 :element-type '(unsigned-byte 8) :initial-contents '(0 #xC2 1 0 0 0 8))
+  "The console's line coding, as the host set it (115200 8N1 until then; it means nothing here).")
+(defvar *usb-dtr* nil "The host's DTR: a terminal has the console open.")
 (defvar *usb-keys0* 0 "The buttons already held when serving began: only another one stops it.")
 
 (defun %usb-stop-p ()
@@ -47,18 +50,40 @@
     (loop for c across s do (setq l (append l (list (char-code c) 0))))
     (%usb-bytes l)))
 
+(defvar *usb-mode* :disk
+  "What the Palm is to the host: :DISK (the SD card, mass storage) or :CONSOLE (a CDC ACM serial
+   port, the REPL's console).")
+
 (defun %usb-descriptor (type index)
-  (case type
-    (1 (%usb-bytes '(18 1 #x10 1 0 0 0 16  #x25 #x05 #xA5 #xA4  0 1  1 2 3 1)))
-    (2 (%usb-bytes '(9 2 32 0 1 1 0 #xC0 50                     ; one configuration, self-powered
-                     9 4 0 0 2 8 6 #x50 0                       ; mass storage, SCSI, bulk-only
-                     7 5 #x81 2 64 0 0                          ; EP1 bulk IN
-                     7 5 #x02 2 64 0 0)))                       ; EP2 bulk OUT
-    (3 (case index
-         (0 (%usb-bytes '(4 3 9 4)))
-         (1 (%usb-string "Modus"))
-         (2 (%usb-string "Tungsten E2 SD card"))
-         (3 (%usb-string "MODUS0000001"))))))
+  (if (eq *usb-mode* :console)
+      (case type
+        (1 (%usb-bytes '(18 1 #x10 1 2 0 0 16  #x25 #x05 #xA7 #xA4  0 1  1 2 3 1)))   ; CDC, 0525:a4a7
+        (2 (%usb-bytes '(9 2 67 0 2 1 0 #xC0 50                 ; two interfaces, self-powered
+                         9 4 0 0 1 2 2 1 0                      ; communication: ACM, AT commands
+                         5 #x24 0 #x10 1                        ;  header, CDC 1.10
+                         5 #x24 1 0 1                           ;  call management: none, data on 1
+                         4 #x24 2 2                             ;  ACM: line coding and state
+                         5 #x24 6 0 1                           ;  union: 0 controls 1
+                         7 5 #x85 3 8 0 #xFF                    ;  EP5 interrupt IN (never sent on)
+                         9 4 1 0 2 #x0A 0 0 0                   ; data
+                         7 5 #x81 2 64 0 0                      ;  EP1 bulk IN
+                         7 5 #x02 2 64 0 0)))                   ;  EP2 bulk OUT
+        (3 (case index
+             (0 (%usb-bytes '(4 3 9 4)))
+             (1 (%usb-string "Modus"))
+             (2 (%usb-string "Tungsten E2 Lisp console"))
+             (3 (%usb-string "MODUS0000002")))))
+      (case type
+        (1 (%usb-bytes '(18 1 #x10 1 0 0 0 16  #x25 #x05 #xA5 #xA4  0 1  1 2 3 1)))
+        (2 (%usb-bytes '(9 2 32 0 1 1 0 #xC0 50                 ; one configuration, self-powered
+                         9 4 0 0 2 8 6 #x50 0                   ; mass storage, SCSI, bulk-only
+                         7 5 #x81 2 64 0 0                      ; EP1 bulk IN
+                         7 5 #x02 2 64 0 0)))                   ; EP2 bulk OUT
+        (3 (case index
+             (0 (%usb-bytes '(4 3 9 4)))
+             (1 (%usb-string "Modus"))
+             (2 (%usb-string "Tungsten E2 SD card"))
+             (3 (%usb-string "MODUS0000001")))))))
 
 ;;; ---- the controller ---------------------------------------------------------------------------
 
@@ -78,7 +103,7 @@
     (%ip-out32 gafr1u (logand (%ip-in32 gafr1u) (lognot (ash 3 10))))
     (%ip-out32 (+ +pm-gpio+ #x1C) bit)                                 ; GPSR1
     (%ip-out32 (+ +pm-gpio+ #x10) (logior (%ip-in32 (+ +pm-gpio+ #x10)) bit)))  ; GPDR1
-  (setq *usb-config* 0 *usb-state* "waiting for the host"))
+  (setq *usb-config* 0 *usb-dtr* nil *usb-state* "waiting for the host"))
 
 (defun usb-off ()
   "D+ let go and the UDC disabled: the host sees the Palm leave."
@@ -115,6 +140,21 @@
           (when (logtest (%ud-r #x58) 1) (return)))
         (when (and (>= at n) (>= n wlength)) (return t))))))
 
+(defun %ep0-recv (wlength)
+  "The OUT data stage of a control write (WLENGTH bytes, at most 16 here), then its status IN: the
+   bytes, or NIL if the host sent none in time.  SA OPR are cleared first; the data shows as OPR
+   without SA, read while RNE, OPR cleared; IPR with an empty FIFO is the status."
+  (%ud-w #x10 #x81)
+  (let ((d (make-array (min wlength 16) :element-type '(unsigned-byte 8) :initial-element 0)) (n 0))
+    (unless (dotimes (i 200000 nil) (when (logtest (%ud-r #x10) 1) (return t)))
+      (return-from %ep0-recv nil))
+    (loop while (and (logtest (%ud-r #x10) #x40) (< n (length d)))
+          do (setf (aref d n) (logand (%ud-r #x80) #xFF)) (incf n))
+    (%ud-w #x10 1)                               ; OPR
+    (%ud-w #x58 1)
+    (%ud-w #x10 2)                               ; IPR: the zero-length status IN
+    d))
+
 (defun %ep0-ack () (%ud-w #x10 #x83))            ; no data stage: SA OPR cleared, IPR (a zero-length status IN)
 (defun %ep0-stall () (%ud-w #x10 (logior #x20 #x04 #x81)))
 
@@ -139,6 +179,13 @@
         ((and (logtest rt #x80) (= rq 0)) (%ep0-send (%usb-bytes '(0 0)) wlength))  ; GET_STATUS
         ((and (= rt #xA1) (= rq #xFE)) (%ep0-send (%usb-bytes '(0)) wlength))     ; GET_MAX_LUN: one
         ((and (= rt #x21) (= rq #xFF)) (%ep0-ack))                                ; mass-storage reset
+        ((and (= rt #x21) (= rq #x20))                                            ; SET_LINE_CODING
+         (let ((d (%ep0-recv wlength))) (when (and d (= (length d) 7)) (setq *usb-line* d))))
+        ((and (= rt #xA1) (= rq #x21)) (%ep0-send *usb-line* wlength))           ; GET_LINE_CODING
+        ((and (= rt #x21) (= rq #x22))                                            ; SET_CONTROL_LINE_STATE
+         (setq *usb-dtr* (logbitp 0 value)) (%ep0-ack)
+         (setq *usb-state* (if *usb-dtr* "a terminal is open" "connected")))
+        ((and (= rt #x21) (= rq #x23)) (%ep0-ack))                                ; SEND_BREAK
         ((and (= rt 2) (= rq 1)) (%ep0-ack))                                      ; CLEAR_FEATURE (halt)
         ((and (= rt 0) (member rq '(1 3))) (%ep0-ack))                            ; device features
         (t (%ep0-stall))))))
@@ -148,7 +195,7 @@
   (let ((cr (%ud-r 0)))
     (when (logtest cr #x40)                      ; RSTIR: a bus reset
       (%ud-w 0 (logior #xA1 #x40))
-      (setq *usb-config* 0 *usb-state* "reset by the host"))
+      (setq *usb-config* 0 *usb-dtr* nil *usb-state* "reset by the host"))
     (when (logtest cr #x18) (%ud-w 0 (logior #xA1 (logand cr #x18)))))
   (let ((cs (%ud-r #x10)))
     (cond ((logtest cs #x10) (%ud-w #x10 #x10))  ; SST: the stall was sent
@@ -270,6 +317,7 @@
 (defun palm-usb-serve (&optional (status-fn (lambda () nil)))
   "The SD card as a USB disk until a button is pressed: STATUS-FN called now and then to show
    *USB-STATE*.  The card's volume must be forgotten afterwards (see the file's head)."
+  (usb-console-off)                              ; the controller is the disk's now
   (unless (or *sd-ok* (sd-init)) (return-from palm-usb-serve nil))
   (unless *sd-vol* (sd-volume))
   (unless *sd-vol* (return-from palm-usb-serve nil))
@@ -295,3 +343,60 @@
     (usb-off)
     (setq *sd-file* nil *sd-vol* nil *sd-ok* nil))
   t)
+
+;;; ---- the console: the REPL over USB (CDC ACM) ------------------------------------------------
+;;; The desk's %CONSOLE-READ-CHAR polls USB-CONSOLE-READ while it waits (EP0 served there too), and
+;;; %CONSOLE-WRITE-CHAR passes every byte to USB-CONSOLE-WRITE.  Nothing blocks: bytes go out only
+;;; while a terminal has the port open (DTR), 63 at most a packet so that each is short and ends a
+;;; host read, and are dropped when the host takes none for a while.
+
+(defvar *usb-console* nil "True while the REPL's console is on USB too.")
+(defvar *usb-rx* nil)   (defvar *usb-rx-at* 0)   (defvar *usb-rx-n* 0)
+(defvar *usb-tx* nil)   (defvar *usb-tx-n* 0)
+
+(defun usb-console-on ()
+  "The Palm as a USB serial port carrying the REPL."
+  (when (and *usb-console* (eq *usb-mode* :console)) (return-from usb-console-on t))
+  (setq *usb-mode* :console *usb-rx* (make-array 64 :element-type '(unsigned-byte 8))
+        *usb-tx* (make-array 63 :element-type '(unsigned-byte 8)) *usb-rx-at* 0 *usb-rx-n* 0
+        *usb-tx-n* 0)
+  (usb-on)
+  (setq *usb-console* t))
+
+(defun usb-console-off ()
+  (when *usb-console* (setq *usb-console* nil) (usb-off))
+  (setq *usb-mode* :disk)
+  nil)
+
+(defun usb-console-flush ()
+  "The bytes waiting to go, as one short packet if the host takes it soon; else dropped."
+  (when (plusp *usb-tx-n*)
+    (when (and (plusp *usb-config*) *usb-dtr*
+               (dotimes (i 2000 nil)
+                 (when (logtest (%ud-r #x14) 1) (return t))
+                 (when (zerop (mod i 64)) (%usb-ep0-poll))))
+      (dotimes (i *usb-tx-n*) (%ud-w #x100 (aref *usb-tx* i)))
+      (%ud-w #x14 2) (%ud-w #x14 #x80))          ; TPC, TSP: a short packet
+    (setq *usb-tx-n* 0)))
+
+(defun usb-console-write (code)
+  "CODE to go to the host; a newline as CR LF, as a terminal wants it."
+  (when (and *usb-console* (= code 10)) (usb-console-write 13))
+  (when *usb-console*
+    (when (>= *usb-tx-n* 63) (usb-console-flush))
+    (setf (aref *usb-tx* *usb-tx-n*) (logand code #xFF))
+    (incf *usb-tx-n*)
+    (when (or (= *usb-tx-n* 63) (= code 10)) (usb-console-flush))))
+
+(defun usb-console-read ()
+  "A byte from the host, or NIL: EP0 served, output waiting flushed, a packet taken when there is one."
+  (when *usb-console*
+    (%usb-ep0-poll)
+    (when (plusp *usb-tx-n*) (usb-console-flush))
+    (when (and (>= *usb-rx-at* *usb-rx-n*) (plusp *usb-config*) (logtest (%ud-r #x18) 2))
+      (let* ((cs (%ud-r #x18)) (k (if (logtest cs #x40) (1+ (logand (%ud-r #x68) #xFF)) 0)))
+        (dotimes (i k) (setf (aref *usb-rx* (min i 63)) (logand (%ud-r #x180) #xFF)))
+        (%ud-w #x18 2)
+        (setq *usb-rx-at* 0 *usb-rx-n* (min k 64))))
+    (when (< *usb-rx-at* *usb-rx-n*)
+      (prog1 (aref *usb-rx* *usb-rx-at*) (incf *usb-rx-at*)))))
