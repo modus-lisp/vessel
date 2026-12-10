@@ -12,6 +12,10 @@
 	.equ D_MPC,  32             # main's per-CPU block
 	.equ D_OLD,  40             # the PIT ISR this one chains to
 	.equ D_IDTR, 48             # SIDT scratch (10 bytes)
+	.equ D_O13,  64             # the fault ISR's #GP entry (boot-x64, IDT+0x820)
+	.equ D_O14,  72             # its #PF entry
+	.equ D_O6,   80             # its #UD entry (+4: no error code)
+	.equ D_HB,   88             # x64-bare-hstack-base, read from its bytes 93..96
 	.equ R0,     0x10000040     # region 0's GC block
 	.equ PRE,    0x10000D40     # the preempt word (translate-x64 +X64-PREEMPT-ADDR+)
 
@@ -139,6 +143,7 @@ init:
 	mov [rcx+6], ax
 	shr rax, 16
 	mov [rcx+8], eax
+	call fault_init
 	sti
 	xor eax, eax
 	ret
@@ -151,5 +156,118 @@ dead:
 4:	hlt
 	jmp 4b
 
+# S+0x600 FAULT: #GP/#PF/#UD once threads are up.  The boot ISR's recovery, but
+# reading and popping THIS thread's handler state (FS-relative: the fault keeps the
+# interrupted thread's FS base; main's is 0, so on main it is the same words) and
+# never storing the faulting RIP: the boot ISR keeps it at #x10000C30, which with
+# the binding gate open is main's self slot.  It records the pending fault the boot
+# ISR leaves out, so the handler gets a MEMORY-FAULT-ERROR / ILLEGAL-INSTRUCTION-ERROR
+# and not whatever *CURRENT-CONDITION* last held.  With no handler armed: the boot ISR
+# (its rescue, or its halt).
+	.org 0x600
+fault_gp:
+	push rax
+	mov rax, fs:[0x10000180]
+	test rax, rax
+	pop rax
+	jnz recover_ec
+	jmp [rip+S+D_O13]
+fault_pf:
+	push rax
+	mov rax, fs:[0x10000180]
+	test rax, rax
+	pop rax
+	jnz recover_ec
+	jmp [rip+S+D_O14]
+fault_ud:
+	push rax
+	mov rax, fs:[0x10000180]
+	test rax, rax
+	pop rax
+	jnz recover_ud
+	jmp [rip+S+D_O6]
+recover_ec:                            # %TAKE-PENDING-FAULT's word (absolute: one
+	add rsp, 8                         # core, no switch before the handler reads it)
+	mov dword ptr [0x10000CB0], 11     # SIGSEGV: MEMORY-FAULT-ERROR
+	jmp recover
+recover_ud:
+	mov dword ptr [0x10000CB0], 4      # SIGILL: ILLEGAL-INSTRUCTION-ERROR
+recover:
+	mov rax, fs:[0x10000180]
+	mov rbp, fs:[0x10000188]
+	mov rdx, fs:[0x10000190]
+	mov rbx, fs:[0x10000198]
+	mov qword ptr [0x10000D20], 0
+	mov r10, fs:[0x10000400]
+	test r10, r10
+	jz 6f
+	dec r10
+	mov fs:[0x10000400], r10
+	shl r10, 5
+	add r10, [rip+S+D_HB]
+	mov r11, fs:[r10]
+	mov fs:[0x10000180], r11
+	mov r11, fs:[r10+8]
+	mov fs:[0x10000188], r11
+	mov r11, fs:[r10+16]
+	mov fs:[0x10000190], r11
+	mov r11, fs:[r10+24]
+	mov fs:[0x10000198], r11
+	jmp 7f
+6:	xor r11, r11
+	mov fs:[0x10000180], r11
+	mov fs:[0x10000188], r11
+	mov fs:[0x10000190], r11
+	mov fs:[0x10000198], r11
+7:	mov rsp, rax
+	mov eax, 0xDEAD1009
+	sti
+	jmp rdx
+
+fault_init:
+	# the fault vectors: only when vector 13 is the boot ISR we know (its
+	# `add r11, imm32` at +90, the frame base the imm32), else left alone.
+	mov rcx, [rip+S+D_IDTR+2]
+	add rcx, 13*16
+	call vecget
+	mov edx, dword ptr [rax+90]
+	and edx, 0xFFFFFF
+	cmp edx, 0xC38149
+	jne 5f
+	mov edx, dword ptr [rax+93]
+	mov [rip+S+D_HB], rdx
+	mov [rip+S+D_O13], rax
+	lea rax, [rip+fault_gp]
+	call vecset
+	mov rcx, [rip+S+D_IDTR+2]
+	add rcx, 14*16
+	call vecget
+	mov [rip+S+D_O14], rax
+	lea rax, [rip+fault_pf]
+	call vecset
+	mov rcx, [rip+S+D_IDTR+2]
+	add rcx, 6*16
+	call vecget
+	mov [rip+S+D_O6], rax
+	lea rax, [rip+fault_ud]
+	call vecset
+5:	ret
+vecget:                                # RAX = the handler of the gate at RCX
+	movzx eax, word ptr [rcx]
+	movzx edx, word ptr [rcx+6]
+	shl rdx, 16
+	or rax, rdx
+	mov edx, dword ptr [rcx+8]
+	shl rdx, 32
+	or rax, rdx
+	ret
+vecset:                                # the gate at RCX's handler = RAX (IST kept)
+	mov [rcx], ax
+	shr rax, 16
+	mov [rcx+6], ax
+	shr rax, 16
+	mov [rcx+8], eax
+	ret
+
 	.org 0x800
-S:	.zero 64
+S:	.zero 96

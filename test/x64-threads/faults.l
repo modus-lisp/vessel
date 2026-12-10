@@ -1,0 +1,20 @@
+;;; Hardware faults with threads up (MODUS_X64_THREADS=1 image), one form per line:
+;;;   MEM=1024 scripts/run-uefi-cl.sh X.efi "$(cat faults.l)"   (from modus)
+;;; Every :CAUGHT is a MEMORY-FAULT-ERROR, :UD an ILLEGAL-INSTRUCTION-ERROR, the
+;;; specials :OUTER/:THR as bound.
+(in-package "MODUS-INT")
+(print (list :init (%bt-init)))
+(print (list :main-gp (handler-case (mem-ref #x800000000000 :u64) (error (e) (list :caught (type-of e))))))
+(print (list :main-pf (handler-case (mem-ref #x7F0000000000 :u64) (error (e) (list :caught (type-of e))))))
+(print (list :thr-gp (bt-join (bt-spawn (lambda () (handler-case (mem-ref #x800000000000 :u64) (error (e) (list :caught (type-of e)))))))))
+(print (list :main-ok (handler-case (+ 1 2) (error () :x))))
+(print (list :thr-pf (bt-join (bt-spawn (lambda () (handler-case (mem-ref #x7F0000000000 :u64) (error (e) (list :caught (type-of e)))))))))
+(print (list :main-gp2 (handler-case (mem-ref #x800000000000 :u64) (error (e) (list :caught (type-of e))))))
+(print :done)
+(defvar *sp* :outer)
+(print (list :thr-special-nofault (bt-join (bt-spawn (lambda () (let ((*sp* :thr)) (handler-case (+ 1 2) (error () *sp*))))))))
+(print (list :thr-special-read (bt-join (bt-spawn (lambda () (let ((*sp* :thr)) *sp*))))))
+(print (list :thr-fault-then-special (bt-join (bt-spawn (lambda () (handler-case (mem-ref #x800000000000 :u64) (error () *sp*)))))))
+(print (list :thr-special (bt-join (bt-spawn (lambda () (let ((*sp* :thr)) (handler-case (mem-ref #x800000000000 :u64) (error () *sp*))))))))
+(print :done3)
+(print (list :ud (handler-case (%jit-call 0) (error (e) (type-of e)))))
