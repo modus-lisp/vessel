@@ -1199,7 +1199,8 @@ dispatched.  Asleep (the display off), only the power button or an application b
   "One step of the desk while the REPL waits."
   (incf *pd-ticks*)
   (pd-poll)
-  (when *pd-asleep* (return-from pd-tick))
+  ;; asleep, the core stops between looks at the buttons: a twentieth of a second at a time
+  (when *pd-asleep* (pm-idle 184320) (return-from pd-tick))
   (when (and *pd-app* (pd-app-tick *pd-app*)) (funcall (pd-app-tick *pd-app*)))
   (let ((m (floor (get-universal-time) 60)))
     (unless (eql m *pd-minute*) (setq *pd-minute* m) (pd-title-time))))

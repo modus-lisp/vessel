@@ -23,6 +23,25 @@
 (defconstant +pm-ac97+ #x0E400000 "VA of the AC97 controller, PA #x40500000.")
 (defconstant +pm-clk+  #x0E500000 "VA of the clock manager, PA #x41300000 (CKEN +4).")
 
+(defconstant +pm-ost+   #x0E800000 "VA of the OS timer, PA #x40A00000.")
+(defconstant +pm-intc+  #x0E900000 "VA of the interrupt controller, PA #x40D00000.")
+
+(defun pm-idle (ticks)
+  "The core stopped -- the PXA's idle mode, (WFI) on this board -- until OSMR1 matches TICKS of the
+   3.6864 MHz OS timer from now (or another interrupt source asserts first).  No interrupt is taken:
+   ICCR DIM 0 lets any source end idle whatever ICMR masks, and execution goes on after the MCR.
+   OIER is left at OSMR1 alone meanwhile, its stale matches cleared, so that Palm OS's old tick
+   cannot keep ending idle at once; it is 0 again after (Modus takes no timer interrupt)."
+  (%ip-out32 (+ +pm-intc+ #x14) 0)                                   ; ICCR: DIM 0
+  (%ip-out32 (+ +pm-ost+ #x1C) 0)                                    ; OIER: none
+  (%ip-out32 (+ +pm-ost+ #x14) #xF)                                  ; OSSR: M0-M3 cleared
+  (%ip-out32 (+ +pm-ost+ #x04) (logand (+ (%ip-in32 (+ +pm-ost+ #x10)) ticks) #xFFFFFFFF))   ; OSMR1
+  (%ip-out32 (+ +pm-ost+ #x1C) 2)                                    ; OIER: E1
+  (wfi)
+  (%ip-out32 (+ +pm-ost+ #x1C) 0)
+  (%ip-out32 (+ +pm-ost+ #x14) 2)
+  nil)
+
 (defconstant +pm-key-notes+ 5)    (defconstant +pm-key-tasks+ 7)
 (defconstant +pm-key-calendar+ 11) (defconstant +pm-key-contacts+ 13)
 (defconstant +pm-key-center+ 14)  (defconstant +pm-key-left+ 19)  (defconstant +pm-key-right+ 20)
