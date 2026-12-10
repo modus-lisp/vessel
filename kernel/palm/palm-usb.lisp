@@ -203,6 +203,32 @@
           ((logtest cs 1) (%ud-w #x10 1))))      ; OPR alone: a status OUT
   (%ud-w #x58 1))                                ; USIR0 IR0
 
+;;; ---- the FIFOs, a byte at a time ---------------------------------------------------------------
+;;; A data register takes one byte a 32-bit access.  %MMIO-WRITE32's way (the address and the value
+;;; through the arm32 MMIO words, one STR between) with the address set once for a whole packet:
+;;; the same bus access, without three calls a byte.
+
+(defun %usb-fill (buf start k)
+  "K bytes of BUF from START into UDDR1 (EP1's FIFO)."
+  (setf (mem-ref #x1300 :u32) (+ +pm-udc+ #x100))
+  (dotimes (i k) (setf (mem-ref #x1308 :u32) (aref buf (+ start i))) (mmio-do-write32)))
+
+(defun %usb-drain (buf start k room)
+  "K bytes from UDDR2 (EP2's FIFO), the first ROOM of them into BUF from START."
+  (setf (mem-ref #x1300 :u32) (+ +pm-udc+ #x180))
+  (dotimes (i k)
+    (mmio-do-read32)
+    (when (< i room) (setf (aref buf (+ start i)) (logand (mem-ref #x1308 :u32) #xFF)))))
+
+(defun usb-bench ()
+  "Microseconds for 64 x 512 bytes into UDDR1 the old way and the new (two values)."
+  (let ((b (make-array 512 :element-type '(unsigned-byte 8))) (t0 (get-internal-real-time)))
+    (dotimes (n 64) (dotimes (k 512) (%ud-w #x100 (aref b k))))
+    (let ((t1 (get-internal-real-time)))
+      (dotimes (n 64) (%usb-fill b 0 512))
+      (values (- t1 t0) (- (get-internal-real-time) t1)))))
+(defvar *usb-bench* 'usb-bench "Named at top level: kept through MODUS_SHAKE for the REPL.")
+
 ;;; ---- the bulk endpoints -----------------------------------------------------------------------
 
 (defun %bulk-recv (buf n &optional (start 0))
@@ -213,10 +239,10 @@
       (loop until (logtest (%ud-r #x18) 2)
             do (%usb-ep0-poll)
                (when (or (zerop *usb-config*) (%usb-stop-p)) (return-from %bulk-recv nil)))
-      (let* ((cs (%ud-r #x18)) (k (if (logtest cs #x40) (1+ (logand (%ud-r #x68) #xFF)) 0)))
-        (dotimes (i k)
-          (let ((b (logand (%ud-r #x180) #xFF)))
-            (when (< got n) (setf (aref buf (+ start got)) b) (incf got))))
+      (let* ((cs (%ud-r #x18)) (k (if (logtest cs #x40) (1+ (logand (%ud-r #x68) #xFF)) 0))
+             (room (min k (- n got))))
+        (%usb-drain buf (+ start got) k room)
+        (incf got room)
         (%ud-w #x18 2)
         (when (or (< k 64) (>= got n)) (return got))))))
 
@@ -228,7 +254,7 @@
             do (%usb-ep0-poll)
                (when (or (zerop *usb-config*) (%usb-stop-p)) (return-from %bulk-send nil)))
       (let ((k (min 64 (- n at))))
-        (dotimes (i k) (%ud-w #x100 (aref buf (+ start at i))))
+        (%usb-fill buf (+ start at) k)
         (incf at k)
         (%ud-w #x14 2)                           ; TPC
         (when (< k 64) (%ud-w #x14 #x80))        ; TSP: a short packet
@@ -375,7 +401,7 @@
                (dotimes (i 2000 nil)
                  (when (logtest (%ud-r #x14) 1) (return t))
                  (when (zerop (mod i 64)) (%usb-ep0-poll))))
-      (dotimes (i *usb-tx-n*) (%ud-w #x100 (aref *usb-tx* i)))
+      (%usb-fill *usb-tx* 0 *usb-tx-n*)
       (%ud-w #x14 2) (%ud-w #x14 #x80))          ; TPC, TSP: a short packet
     (setq *usb-tx-n* 0)))
 
@@ -395,7 +421,7 @@
     (when (plusp *usb-tx-n*) (usb-console-flush))
     (when (and (>= *usb-rx-at* *usb-rx-n*) (plusp *usb-config*) (logtest (%ud-r #x18) 2))
       (let* ((cs (%ud-r #x18)) (k (if (logtest cs #x40) (1+ (logand (%ud-r #x68) #xFF)) 0)))
-        (dotimes (i k) (setf (aref *usb-rx* (min i 63)) (logand (%ud-r #x180) #xFF)))
+        (%usb-drain *usb-rx* 0 k (min k 64))
         (%ud-w #x18 2)
         (setq *usb-rx-at* 0 *usb-rx-n* (min k 64))))
     (when (< *usb-rx-at* *usb-rx-n*)
