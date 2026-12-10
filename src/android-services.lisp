@@ -728,8 +728,64 @@
 
 (defun vector-address (v) (+ (modus-int::%gc-word-of v (modus-int::%conv-addr #x100050A0)) 7))
 
+;;; BATCHING.  Every request is a round trip to the launcher's GPU thread: two writes and a wait for its reply.  A
+;;; mesh drawn is several (pipeline, buffers, constants, depth, cull, texture, the draw), and on a Quest those waits
+;;; were a sixth of the frame.  The commands whose replies nothing reads -- +GPU-BATCHED+ -- are kept here and go as
+;;; one request (sub 26: records <sub, n, n bytes padded to 4>) when a command that answers comes, and at each pass's
+;;; end, so the order the GPU sees is the order they were made in.  Large data (over *GPU-BATCH-INLINE* bytes) goes
+;;; on its own, after the queue.
+
+(defconstant +gpu-batched+
+  (loop for s in '(7 9 12 13 14 15 16 17 18 19 20 22 23 24 25) sum (ash 1 s))
+  "The subs batched: a buffer's write and free, a pass's end, pipeline, buffer, constants, draws, depth, cull,
+   texture, dispatch, a compute pass's end, viewport and scissor.")
+(defvar *gpu-batching* t "NIL: every request on its own, as before.")
+(defparameter *gpu-batch-inline* 4096 "The most data a batched command copies into the queue.")
+(defvar *gpu-batch* nil "The queue: a raw buffer.")
+(defvar *gpu-batch-cap* 0)
+(defvar *gpu-batch-used* 0)
+
+(defun gpu-flush ()
+  "Send the queued commands, if any: the first failure's reply, else 0."
+  (if (zerop *gpu-batch-used*)
+      0
+      (let ((n *gpu-batch-used*))
+        (setf *gpu-batch-used* 0)
+        (modus-jni:ui-send 1017 26 n 0)
+        (modus-jni:ui-write-all *gpu-batch* n)
+        (modus-jni:ui-reply))))
+
+(defun %gpu-batch-room (n)
+  "Room for N more bytes in the queue (sent first when it is full): the address to write them at."
+  (when (null *gpu-batch*)
+    (setf *gpu-batch-cap* 262144 *gpu-batch* (modus-jni::sys-mmap *gpu-batch-cap*)))
+  (when (> (+ *gpu-batch-used* n) *gpu-batch-cap*) (gpu-flush))
+  (prog1 (+ *gpu-batch* *gpu-batch-used*) (incf *gpu-batch-used* n)))
+
+(defun %copy-bytes (to from n)
+  "N bytes from address FROM to address TO, a word at a time."
+  (let ((w (floor n 4)))
+    (dotimes (i w) (setf (mem-ref (+ to (* 4 i)) :u32) (mem-ref (+ from (* 4 i)) :u32)))
+    (loop for i from (* 4 w) below n do (setf (mem-ref (+ to i) :u8) (mem-ref (+ from i) :u8)))))
+
+(defun %gpu-queue (sub args data nd floats tail nt)
+  (let* ((na (* 4 (length args))) (n (+ na nd nt))
+         (p (%gpu-batch-room (+ 8 (* 4 (ceiling n 4)))))
+         (q (+ p 8 na)))
+    (setf (mem-ref p :u32) sub (mem-ref (+ p 4) :u32) n)
+    (loop for x in args for i from 0 do (setf (mem-ref (+ p 8 (* 4 i)) :u32) (logand x #xFFFFFFFF)))
+    (cond ((zerop nd))
+          (floats (dotimes (i (floor nd 4))
+                    (setf (mem-ref (+ q (* 4 i)) :u32) (logand (modus-int::%single->bits (aref data i)) #xFFFFFFFF))))
+          (t (%copy-bytes q (vector-address data) nd)))          ; nothing allocates while it is copied
+    (when tail
+      (dotimes (i nt) (setf (mem-ref (+ q nd i) :u8) (aref tail i))))
+    ;; a pass's end shows the frame: it goes now
+    (if (= sub 12) (gpu-flush) 0)))
+
 (defun gpu-send (sub args &optional data (nbytes 0) tail)
-  "Ask the launcher's GPU SUB with the u32 ARGS, then DATA (a vector, NBYTES of it), then TAIL (octets): its reply."
+  "Ask the launcher's GPU SUB with the u32 ARGS, then DATA (a vector, NBYTES of it), then TAIL (octets): its reply.
+   A command in +GPU-BATCHED+ is queued (its reply 0, or a queued command's failure when it ends a pass)."
   ;; A plain packed single-float vector (#x12) already holds IEEE singles in the CPU's byte order (little-endian on
   ;; every Android ABI), where an octet vector's bytes are: it is written from its own memory too.  Converting lane by
   ;; lane through %SINGLE->BITS was a fifth of an in-app frame (stage's vertex and uniform data), mostly bignum shifts.
@@ -738,8 +794,13 @@
          (nd (if (vectorp data)
                  (min nbytes (if (or floats (modus-int::%f32-bare-p data)) (* 4 (length data)) (length data)))
                  0))
-         (nt (if tail (length tail) 0))
-         (na (* 4 (length args)))
+         (nt (if tail (length tail) 0)))
+    (if (and *gpu-batching* (logbitp sub +gpu-batched+) (<= (+ nd nt) *gpu-batch-inline*))
+        (%gpu-queue sub args data nd floats tail nt)
+        (progn (gpu-flush) (%gpu-send-now sub args data nd floats tail nt)))))
+
+(defun %gpu-send-now (sub args data nd floats tail nt)
+  (let* ((na (* 4 (length args)))
          (p (modus-jni::%buf (+ na (if floats nd 0) nt))))
     (loop for x in args for i from 0 do (setf (mem-ref (+ p (* 4 i)) :u32) (logand x #xFFFFFFFF)))
     (modus-jni:ui-send 1017 sub (+ na nd nt) 0)
@@ -795,6 +856,7 @@
           (setf n (min n (if floats (* 4 (length v)) (length v))))
           (let ((p (modus-jni::%buf 12)))
             (setf (mem-ref p :u32) b (mem-ref (+ p 4) :u32) off (mem-ref (+ p 8) :u32) n)
+            (gpu-flush)
             (modus-jni:ui-send 1017 8 12 0)
             (modus-jni:ui-write-all p 12))
           (let ((k (modus-jni:ui-reply)))
@@ -865,6 +927,7 @@
   "SUB's reply for I: COUNT single-floats after it, into the vector A names.  1, or 0."
   (let ((v (token-array a)) (p (modus-jni::%buf 4)))
     (setf (mem-ref p :u32) i)
+    (gpu-flush)
     (modus-jni:ui-send 1017 sub 4 0)
     (modus-jni:ui-write-all p 4)
     (let ((k (modus-jni:ui-reply)))
@@ -903,6 +966,7 @@
   (if (not *xr-eye-views*)
       0
       (progn
+        (gpu-flush)
         (modus-jni:ui-send 1017 47 0 0)
         (let ((k (modus-jni:ui-reply)) (v (token-array a)))
           (if (not (plusp k))

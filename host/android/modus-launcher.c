@@ -1833,18 +1833,12 @@ static GLenum gpu_prim(uint32_t p) { return p == 1 ? GL_TRIANGLE_STRIP : p == 2 
 #include "modus-xr.c"
 #endif
 
-// One 1017 request: SUB, and its N bytes (arguments, then data); nonzero when the socket failed.
-static int gpu_request(uint32_t sub, uint32_t n) {
-    uint8_t *in = n ? malloc(n) : NULL;
-    if (n && (!in || read_full(sock, in, n))) { free(in); return 1; }
+// One GPU command SUB with its N bytes of arguments and data: its reply (0, a value, or < 0).  Nothing is written.
+static int64_t gpu_exec(uint32_t sub, const uint8_t *in, uint32_t n) {
     const uint32_t *a = (const uint32_t *)in;
     int64_t reply = 0;
     #define ARGS(k) if (n < 4 * (k)) { reply = -22; break; }
     #define DATA(k) (in + 4 * (k)), (n - 4 * (k))
-    if (sub != 0 && gpu_init()) { free(in); reply = -1; return write_full(sock, &reply, 8); }
-#ifdef MODUS_XR
-    if (sub >= 40 && sub <= 49) { int bad = xr_request(sub, in, n); free(in); return bad; }   // a headset: modus-xr.c
-#endif
     switch (sub) {
     case 0: reply = 4; break;                                        // the language: GLSL ES
     case 1: {                                                        // view id, surface handle (0: none)
@@ -1912,22 +1906,6 @@ static int gpu_request(uint32_t sub, uint32_t n) {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, o->name);
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, a[1], n - 8, in + 8);
         break;
-    }
-    case 8: {                                                        // buffer id, offset, count: the count, then the bytes
-        ARGS(3);
-        struct gobj *o = gobj(a[0], G_BUFFER);
-        uint64_t k = o && a[1] + (uint64_t)a[2] <= (uint64_t)o->size ? a[2] : 0;
-        void *m = NULL;
-        if (k) {
-            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, o->name);
-            m = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, a[1], k, GL_MAP_READ_BIT);
-            if (!m) k = 0;
-        }
-        int bad = write_full(sock, &k, 8) || (k && write_full(sock, m, k));
-        if (m) glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-        free(in);
-        return bad;
     }
     case 9: {                                                        // buffer id: freed
         ARGS(1);
@@ -2049,6 +2027,50 @@ static int gpu_request(uint32_t sub, uint32_t n) {
     #undef DATA
     GLenum e = glGetError();
     if (e != GL_NO_ERROR) { LOGE("gpu: request %u: GL error %x", sub, e); if (!reply) reply = -(int64_t)e; }
+    return reply;
+}
+
+// One 1017 request: SUB, and its N bytes (arguments, then data); nonzero when the socket failed.
+// SUB 26 is a BATCH: records <sub u32, n u32, n bytes padded to 4>, run in order with one reply -- the first
+// negative one, else 0.  The child batches the commands whose replies it never reads (state, uploads, draws, a
+// pass's end), so a frame is a few requests and not a round trip per call (16% of a Quest frame was these waits).
+static int gpu_request(uint32_t sub, uint32_t n) {
+    uint8_t *in = n ? malloc(n) : NULL;
+    if (n && (!in || read_full(sock, in, n))) { free(in); return 1; }
+    const uint32_t *a = (const uint32_t *)in;
+    int64_t reply = 0;
+    if (sub != 0 && gpu_init()) { free(in); reply = -1; return write_full(sock, &reply, 8); }
+#ifdef MODUS_XR
+    if (sub >= 40 && sub <= 49) { int bad = xr_request(sub, in, n); free(in); return bad; }   // a headset: modus-xr.c
+#endif
+    if (sub == 8) {  // buffer id, offset, count: the count, then the bytes
+        if (n < 12) { int64_t r = -22; free(in); return write_full(sock, &r, 8); }
+        struct gobj *o = gobj(a[0], G_BUFFER);
+        uint64_t k = o && a[1] + (uint64_t)a[2] <= (uint64_t)o->size ? a[2] : 0;
+        void *m = NULL;
+        if (k) {
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, o->name);
+            m = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, a[1], k, GL_MAP_READ_BIT);
+            if (!m) k = 0;
+        }
+        int bad = write_full(sock, &k, 8) || (k && write_full(sock, m, k));
+        if (m) glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        free(in);
+        return bad;
+    }
+    if (sub == 26) {
+        uint32_t off = 0;
+        while (off + 8 <= n) {
+            uint32_t s = a[off / 4], k = a[off / 4 + 1];
+            off += 8;
+            if (k > n - off || s == 8 || s == 26 || (s >= 40 && s <= 49)) { if (!reply) reply = -22; break; }
+            int64_t r = gpu_exec(s, in + off, k);
+            if (r < 0 && !reply) reply = r;
+            off += (k + 3) & ~3u;
+        }
+    } else
+        reply = gpu_exec(sub, in, n);
     free(in);
     return write_full(sock, &reply, 8);
 }
