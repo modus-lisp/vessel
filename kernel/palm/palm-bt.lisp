@@ -88,6 +88,8 @@
 (defvar *bt-bnep-state* nil "NIL, :waiting, :up or (:refused CODE).")
 (defvar *bt-net-rx* '() "Ethernet frames from BNEP not yet taken (vectors), oldest first.")
 (defvar *bt-log* '())
+(defvar *bt-net-fns* nil
+  "A network build's (UP IP PING-GATEWAY) functions (kernel/palm/palm-net.lisp), set at boot; else NIL.")
 (defvar *bt-on* nil "True once BT-INIT found the radio: the desk then polls it.")
 
 (defun bt-log (fmt &rest args)

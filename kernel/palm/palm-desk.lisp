@@ -1019,7 +1019,9 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
                               (dotimes (i 512) (when (< at n) (setf (char text at) (code-char (aref d i))) (incf at)))))
                    (let ((pl (read-from-string text)))
                      (setq *pd-memos* (getf pl :memos))
-                     (when (getf pl :cal) (setq *pm-cal* (getf pl :cal))))
+                     (when (getf pl :cal) (setq *pm-cal* (getf pl :cal)))
+                     (let ((bt (getf pl :bt)))
+                       (when bt (setq *bt-paired* (first bt) *pd-bt-kind* (second bt)))))
                    (when sketch
                      (setq *pd-sketch-bits* (make-array (* 40 +pd-sketch-h+) :element-type '(unsigned-byte 8)))
                      (let ((at 0))
@@ -1035,7 +1037,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   "The memos, the calibration and the sketch to MODUS.DAT: true if it was written."
   (when *sd-file*
     (handler-case
-        (let* ((text (prin1-to-string (list :memos *pd-memos* :cal *pm-cal*)))
+        (let* ((text (prin1-to-string (list :memos *pd-memos* :cal *pm-cal* :bt (list *bt-paired* *pd-bt-kind*))))
                (n (min (length text) (* 63 512)))
                (b (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
           (dotimes (i 8) (setf (aref b i) (char-code (char "MODUSDAT" i))))
@@ -1102,9 +1104,12 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
       (pd-text 8 202 (format nil "Read ~D, written ~D sectors" *usb-reads* *usb-writes*) :fg *pd-grey*)
       (pd-text 8 246 "Any button: stop" :fg *pd-accent*))))
 
-;;; ---- Bluetooth: a keyboard (kernel/palm/palm-bt.lisp) -----------------------------------------
+;;; ---- Bluetooth: keyboards and the network (kernel/palm/palm-bt.lisp, kernel/palm/palm-net.lisp) ----
 
-(defvar *pd-bt-found* '()) (defvar *pd-bt-status* nil)
+(defvar *pd-bt-found* '() "The last Find's devices: (ADDRESS-STRING NAME CLASS ADDRESS-BYTES) each.")
+(defvar *pd-bt-status* nil)
+(defvar *pd-bt-kind* '() "(ADDRESS-BYTES . :NET or :KEYS): what a paired device was used as, kept in the store.")
+(defvar *pd-bt-link* nil "(NAME KIND) while connected.")
 
 (defun pd-icon-bt (x y)
   (pd-rrect (+ x 10) (+ y 2) 28 44 *pd-accent*)
@@ -1114,38 +1119,123 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   (pd-line (+ x 24) (+ y 40) (+ x 32) (+ y 32) *pd-white* 3)
   (pd-line (+ x 32) (+ y 32) (+ x 16) (+ y 16) *pd-white* 3))
 
+(defun pd-bt-class-kind (class)
+  "A device class's use here: a peripheral (major class 5: keyboards) types, anything else is
+   tried as a network access point."
+  (if (= (logand (ash class -8) #x1F) 5) :keys :net))
+
+(defun pd-bt-rows ()
+  "The device list: the paired ones (ADDRESS-BYTES NAME KIND T), then those the last Find saw that
+   are not paired (ADDRESS-BYTES NAME KIND NIL)."
+  (append (mapcar (lambda (p) (list (first p) (third p)
+                                    (or (cdr (assoc (first p) *pd-bt-kind* :test #'equal)) :net) t))
+                  *bt-paired*)
+          (loop for f in *pd-bt-found*
+                unless (assoc (fourth f) *bt-paired* :test #'equal)
+                  collect (list (fourth f) (or (second f) (first f)) (pd-bt-class-kind (third f)) nil))))
+
+(defun pd-bt-net-ip ()
+  (and *bt-net-fns* (eq *bt-bnep-state* :up) (funcall (second *bt-net-fns*))))
+
 (defun pd-bt-open ()
+  (unless *bt-handle* (setq *pd-bt-link* nil))
   (pd-text 8 28 "Bluetooth")
+  (pd-text 200 28 (cond ((null *bt-on*) "radio off") (*bt-handle* "linked") (t "radio on"))
+           :fg *pd-grey*)
   (pd-fill 8 48 304 1 *pd-grey*)
-  (pd-text 8 56 "A keyboard: put it in pairing")
-  (pd-text 8 76 "mode, then Find. Bluetooth on")
-  (pd-text 8 96 "in Palm OS before Modus starts.")
-  (pd-text 8 122 (or *pd-bt-status* (if *bt-on* "Radio on" "Radio not started")) :fg *pd-grey*)
-  (pd-button 8 146 304 34 "Find devices" #'pd-bt-find :solid)
-  (loop for f in *pd-bt-found* for y from 188 by 40 repeat 3
-        do (let ((f f))
-             (pd-button 8 y 304 34 (format nil "~A~@[ ~A~]" (or (second f) (first f))
-                                           (and (= (logand (third f) #x1F00) #x0500) "(input)"))
-                        (lambda () (pd-bt-connect f))))))
+  (pd-text 8 54 (or *pd-bt-status* "Find: nearby devices; tap one.") :fg *pd-grey*)
+  (cond (*pd-bt-link*
+         (let ((ip (pd-bt-net-ip)))
+           (pd-text 8 76 (if (eq (second *pd-bt-link*) :keys)
+                             (format nil "Typing from ~A" (first *pd-bt-link*))
+                             (format nil "~A via ~A" (or ip "no address") (first *pd-bt-link*)))
+                    :fg *pd-accent*))
+         (if (and (eq (second *pd-bt-link*) :net) (pd-bt-net-ip))
+             (pd-button 8 100 148 34 "Ping" #'pd-bt-ping)
+             (pd-button 8 100 148 34 "Find" #'pd-bt-find :solid))
+         (pd-button 164 100 148 34 "Disconnect" #'pd-bt-disconnect))
+        (t (pd-text 8 76 (format nil "PIN for pairing: ~A" *bt-pin*))
+           (pd-button 8 100 304 34 "Find devices" #'pd-bt-find :solid)))
+  (pd-fill 8 144 304 1 *pd-grey*)
+  (let ((rows (pd-bt-rows)))
+    (if (null rows)
+        (pd-text 8 152 "No devices yet." :fg *pd-grey*)
+        (loop for r in rows for y from 150 by 40 repeat 4
+              do (let ((r r))
+                   (pd-button 8 y (if (fourth r) 256 304) 34
+                              (format nil "~A ~A" (if (eq (third r) :keys) "kbd" "net") (second r))
+                              (lambda () (pd-bt-use r)))
+                   (when (fourth r)
+                     (pd-button 268 y 44 34 "X" (lambda () (pd-bt-forget r)))))))))
+
+(defun pd-bt-say (s)
+  "A status line now, before a wait (the screen is redrawn after)."
+  (pd-fill 0 52 320 22 *pd-paper*)
+  (pd-text 8 54 s :fg *pd-grey*))
+
+(defun pd-bt-radio ()
+  "The radio started if it is not: its address string, or NIL."
+  (or (and *bt-on* *bt-local* t)
+      (handler-case (bt-init) (t () nil))))
 
 (defun pd-bt-find ()
-  (pd-fill 0 116 320 204 *pd-paper*)
-  (pd-text 8 122 "Looking (5 seconds)..." :fg *pd-grey*)
-  (let ((addr (handler-case (bt-init) (t () nil))))
+  (pd-bt-say "Looking (5 seconds)...")
+  (let ((addr (pd-bt-radio)))
     (setq *pd-bt-found* (and addr (handler-case (bt-inquiry 4) (t () nil)))
-          *pd-bt-status* (cond ((null addr) "No radio: is Bluetooth on in Palm OS?")
-                               (*pd-bt-found* (format nil "Found ~D near ~A" (length *pd-bt-found*) addr))
-                               (t (format nil "Nothing found near ~A" addr)))))
+          *pd-bt-status* (cond ((null addr) "No radio: Bluetooth on in Palm OS?")
+                               (*pd-bt-found* (format nil "Found ~D." (length *pd-bt-found*)))
+                               (t "Nothing found."))))
   (pd-go "Bluetooth"))
 
-(defun pd-bt-connect (f)
-  (pd-fill 0 116 320 204 *pd-paper*)
-  (pd-text 8 122 (format nil "Connecting to ~A..." (or (second f) (first f))) :fg *pd-grey*)
-  (setq *pd-bt-status*
-        (if (handler-case (bt-connect-keyboard (fourth f)) (t () nil))
-            (format nil "Typing: ~A" (or (second f) (first f)))
-            (format nil "No connection: ~A" (or (first *bt-log*) "?"))))
+(defun pd-bt-use (r)
+  "Connect to row R's device: a keyboard types into the screen's text field, an access point
+   brings the network up."
+  (let ((addr (first r)) (name (second r)) (kind (third r)) (paired (fourth r)))
+    (cond ((null (pd-bt-radio)) (setq *pd-bt-status* "No radio: Bluetooth on in Palm OS?"))
+          (*bt-handle* (setq *pd-bt-status* "Disconnect first."))
+          (t
+           (pd-bt-say (format nil "~A ~A..." (if paired "Connecting to" "Pairing with") name))
+           (let ((ok (handler-case
+                         (if (eq kind :keys)
+                             (bt-connect-keyboard addr name)
+                             (if *bt-net-fns*
+                                 (funcall (first *bt-net-fns*) addr name)
+                                 (bt-connect-network addr name)))
+                       (t () nil))))
+             (cond (ok
+                    (setq *pd-bt-kind* (cons (cons addr kind) (remove addr *pd-bt-kind* :key #'car :test #'equal))
+                          *pd-bt-link* (list name kind)
+                          *pd-bt-status* (cond ((eq kind :keys) "Connected.")
+                                               (*bt-net-fns* "Online.")
+                                               (t "Linked (no IP stack in this image).")))
+                    (handler-case (pd-store-save) (t () nil)))
+                   ((and *bt-handle* (eq kind :net) (eq *bt-bnep-state* :up))
+                    (setq *pd-bt-link* (list name kind)
+                          *pd-bt-status* "Linked, but DHCP gave no address."))
+                   (t (setq *pd-bt-status* (format nil "Failed: ~A" (or (first *bt-log*) "?")))))))))
   (pd-go "Bluetooth"))
+
+(defun pd-bt-ping ()
+  (pd-bt-say "Ping the gateway...")
+  (let ((ms (handler-case (funcall (third *bt-net-fns*)) (t () nil))))
+    (setq *pd-bt-status* (if ms (format nil "Gateway answered in ~D ms." ms) "No answer from the gateway.")))
+  (pd-go "Bluetooth"))
+
+(defun pd-bt-disconnect ()
+  (handler-case (bt-disconnect) (t () nil))
+  (setq *pd-bt-link* nil *bt-bnep* nil *bt-bnep-state* nil *pd-bt-status* "Disconnected.")
+  (pd-go "Bluetooth"))
+
+(defun pd-bt-forget (r)
+  (bt-forget (first r))
+  (setq *pd-bt-kind* (remove (first r) *pd-bt-kind* :key #'car :test #'equal)
+        *pd-bt-status* (format nil "Forgot ~A." (second r)))
+  (handler-case (pd-store-save) (t () nil))
+  (pd-go "Bluetooth"))
+
+(defun pd-bt-paired ()
+  "A new pairing: kept on the card."
+  (handler-case (pd-store-save) (t () nil)))
 
 (defun pd-bt-key (k)
   "A Bluetooth keyboard's key: to the text field on the screen, if there is one."
@@ -1282,7 +1372,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (ink-init)
   (setq *pd-pad* nil *pd-pad-shown* nil *pd-pad-box* nil *pd-pad-pts* '() *pd-pad-shift* nil *pd-silk* nil
         *pd-pad-help* nil *pd-text-redraw* nil)
-  (setq *bt-key-hook* #'pd-bt-key)
+  (setq *bt-key-hook* #'pd-bt-key *bt-paired-hook* #'pd-bt-paired)
   (setq *pd-pen-ups* 0 *pd-asleep* nil *pd-pwr-idle* (pm-power-level) *pd-pwr-last* (pm-power-level) *pd-pwr-at* 0)
   (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1
         *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0
