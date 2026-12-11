@@ -177,7 +177,7 @@ def eth_out(dst_mac, etype, payload):
 
 def dhcp_reply(req, kind):
     xid, chaddr = req[4:8], req[28:44]
-    b = struct.pack('!BBBB', 2, 1, 6, 0) + xid + bytes(8) + bytes(4) + LEASE_IP + NAP_IP + bytes(4) + chaddr
+    b = struct.pack('!BBBB', 2, 1, 6, 0) + xid + bytes(8) + LEASE_IP + NAP_IP + bytes(4) + chaddr
     b += bytes(192) + bytes([99, 130, 83, 99])
     b += bytes([53, 1, kind, 54, 4]) + NAP_IP + bytes([51, 4, 0, 1, 81, 128, 1, 4, 255, 255, 255, 0, 3, 4]) + NAP_IP
     b += bytes([6, 4]) + NAP_IP + bytes([255])
