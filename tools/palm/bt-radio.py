@@ -3,25 +3,33 @@
 
 The Tungsten|E2's radio (a Broadcom BCM2035, Bluetooth 1.2) sits on the PXA255's HWUART, speaking
 HCI in H4 framing: #x01 command (opcode, length, parameters), #x02 ACL data (handle, length, data),
-#x04 event (code, length, parameters).  This is that radio, with one simulated peer in range -- a
-Bluetooth HID keyboard -- ported from the PowerBook's QEMU usb-bt-hci model (qemu-ppc
-hw/usb/dev-bt-hci.c), which answers the same commands over USB.
+#x04 event (code, length, parameters).  This is that radio, with two devices in range:
+
+  - a Bluetooth HID keyboard (00:1F:20:4D:6F:64, --peer-name), ported from the PowerBook's QEMU
+    usb-bt-hci model (qemu-ppc hw/usb/dev-bt-hci.c): no pairing needed (any PIN taken if the host
+    asks), HID control and interrupt channels; with --type TEXT it types TEXT (a key pressed and let
+    go a character) --delay seconds after the host opened its interrupt channel;
+  - a PAN network access point, "modulator" (00:1A:7D:DA:71:13, as the Pi's BlueZ would be):
+    legacy pairing with PIN 0000 and encryption before BNEP (PSM #x0F, else "security block"); its
+    connection answered "pending" first and an Information Request sent, as Linux does; BNEP setup
+    as NAP; behind it a small IP host, 10.77.0.1: ARP, DHCP (the Palm gets 10.77.0.10), ICMP echo,
+    UDP echo (port 7), and HTTP on port 80 (one canned page, connection closed).
+
+ACL goes both ways in pieces of the buffer size Read Buffer Size gives (339 bytes), so L2CAP
+reassembly and fragmentation are exercised; Number of Completed Packets follows each host packet.
 
 QEMU serves the HWUART as its fourth serial port, a socket this connects to:
     -serial null -serial null -chardev socket,id=bt,path=SOCKET,server=on,wait=off -serial chardev:bt
-(after desk-run.py's own -serial, the console).  With --type TEXT, the keyboard types TEXT (a key
-pressed and let go for each character) once the host has opened its HID interrupt channel, --delay
-seconds after.
-
-Commands answered: Reset; Read Local Version (HCI 1.2, Broadcom, as a BCM2035), Features, Buffer
-Size, BD_ADDR, Local Name; OGF 3's Write/Set commands (success); Inquiry (one result: the peer);
-Remote Name Request; Create Connection (no pairing); Disconnect.  Others: "unknown HCI command".
+(after desk-run.py's own -serial, the console).
 """
 import argparse, os, socket, struct, sys, time
 
 LOCAL = bytes([0x01, 0x00, 0x00, 0x2d, 0x0e, 0x00])     # 00:0E:2D:00:00:01, little-endian
-PEER = bytes([0x64, 0x6f, 0x4d, 0x20, 0x1f, 0x00])      # 00:1F:20:4D:6F:64
-HANDLE, CID_CTRL, CID_INTR = 0x0001, 0x0040, 0x0041
+KBD = bytes([0x64, 0x6f, 0x4d, 0x20, 0x1f, 0x00])       # 00:1F:20:4D:6F:64
+NAP = bytes([0x13, 0x71, 0xda, 0x7d, 0x1a, 0x00])       # 00:1A:7D:DA:71:13
+ACL_MTU, ACL_BUFS = 339, 8
+NAP_IP, LEASE_IP = bytes([10, 77, 0, 1]), bytes([10, 77, 0, 10])
+PAGE = b'<html><body>hello from the Bluetooth access point</body></html>\n'
 
 ap = argparse.ArgumentParser()
 ap.add_argument('sock'); ap.add_argument('--type', default=''); ap.add_argument('--peer-name', default='Modus Keyboard')
@@ -39,55 +47,89 @@ for _ in range(3000):
 else: sys.exit('bt-radio: no socket ' + a.sock)
 log('connected')
 
-st = {'name': b'Tungsten E2', 'conn': False, 'ident': 0, 'ctrl': None, 'intr': None, 'typed': False}
+PEERS = {KBD: dict(name=a.peer_name.encode(), cls=(0x40, 0x25, 0x00), kind='kbd', pin=None, handle=1),
+         NAP: dict(name=b'modulator', cls=(0x00, 0x03, 0x02), kind='nap', pin=b'0000', handle=2)}
+st = {'name': b'Tungsten E2', 'peer': None, 'ident': 0, 'chans': {}, 'typed': False, 'auth': False, 'enc': False,
+      'keys': {}, 'pairing': None, 'frag': b'', 'tcp': {}}
 
 def out(b): s.sendall(b)
-def event(code, params): log('event %02x %s' % (code, params.hex())); out(bytes([4, code, len(params)]) + params)
+def event(code, params): log('event %02x %s' % (code, params.hex()[:80])); out(bytes([4, code, len(params)]) + params)
 def complete(op, status, rest=b''): event(0x0e, bytes([1]) + struct.pack('<HB', op, status) + rest)
 def status(op, st_): event(0x0f, bytes([st_, 1]) + struct.pack('<H', op))
-def l2cap(cid, data):
-    log('acl cid %04x %s' % (cid, data.hex()))
-    out(bytes([2]) + struct.pack('<HHHH', HANDLE | (2 << 12), len(data) + 4, len(data), cid) + data)
-def sig(code, ident, data): l2cap(1, bytes([code, ident]) + struct.pack('<H', len(data)) + data)
+def handle(): return PEERS[st['peer']]['handle'] if st['peer'] else 0
 
-def chan_by_local(cid):
-    for k in ('ctrl', 'intr'):
-        c = st[k]
-        if c and c['local'] == cid: return c
-    return None
+def l2cap(cid, data):
+    """An L2CAP frame to the host, in ACL pieces of ACL_MTU."""
+    log('acl cid %04x %s' % (cid, data.hex()[:80]))
+    frame, pb = struct.pack('<HH', len(data), cid) + data, 2
+    while frame:
+        piece, frame = frame[:ACL_MTU], frame[ACL_MTU:]
+        out(bytes([2]) + struct.pack('<HH', handle() | (pb << 12), len(piece)) + piece); pb = 1
+
+def sig(code, ident, data): l2cap(1, bytes([code, ident]) + struct.pack('<H', len(data)) + data)
+def new_ident():
+    st['ident'] = st['ident'] % 255 + 1; return st['ident']
+
+# ---- L2CAP signalling, as the peer ----------------------------------------------------------------
+
+LOCAL_CID = {0x11: 0x0040, 0x13: 0x0041, 0x0f: 0x0042}
+
+def open_chan(c, ident):
+    sig(0x03, ident, struct.pack('<HHHH', c['local'], c['remote'], 0, 0))
+    opts = struct.pack('<BBH', 1, 2, 1691) if c['psm'] == 0x0f else b''
+    sig(0x04, new_ident(), struct.pack('<HH', c['remote'], 0) + opts)
 
 def peer_signal(p):
+    kind = PEERS[st['peer']]['kind']
     while len(p) >= 4:
         code, ident, clen = p[0], p[1], p[2] | p[3] << 8
         d = p[4:4 + clen]
         if code == 0x02:                                  # Connection Request
             psm, scid = struct.unpack('<HH', d[:4])
-            k = {0x11: 'ctrl', 0x13: 'intr'}.get(psm)
-            if k: st[k] = {'psm': psm, 'local': CID_CTRL if k == 'ctrl' else CID_INTR, 'remote': scid, 'open': False}
-            sig(0x03, ident, struct.pack('<HHHH', st[k]['local'] if k else 0, scid, 0 if k else 2, 0))
-            if k:
-                st['ident'] = st['ident'] % 255 + 1
-                sig(0x04, st['ident'], struct.pack('<HH', scid, 0))
+            ok = (kind == 'kbd' and psm in (0x11, 0x13)) or (kind == 'nap' and psm == 0x0f)
+            if not ok:
+                sig(0x03, ident, struct.pack('<HHHH', 0, scid, 2, 0))
+            elif kind == 'nap' and not st['enc']:
+                sig(0x03, ident, struct.pack('<HHHH', 0, scid, 3, 0))     # security block
+            else:
+                c = dict(psm=psm, local=LOCAL_CID[psm], remote=scid, open=False)
+                st['chans'][c['local']] = c
+                if kind == 'nap':                         # as Linux: pending, and what can you do?
+                    sig(0x03, ident, struct.pack('<HHHH', c['local'], scid, 1, 0))
+                    st['info'] = (new_ident(), c, ident)
+                    sig(0x0a, st['info'][0], struct.pack('<H', 2))
+                else:
+                    open_chan(c, ident)
+        elif code == 0x0b:                                # Information Response
+            if st.get('info') and st['info'][0] == ident:
+                _, c, cident = st.pop('info')
+                log('information response %s' % d.hex())
+                open_chan(c, cident)
         elif code == 0x04:                                # Configure Request
-            c = chan_by_local(struct.unpack('<H', d[:2])[0])
+            c = st['chans'].get(struct.unpack('<H', d[:2])[0])
             sig(0x05, ident, struct.pack('<HHH', c['remote'] if c else 0, 0, 0))
             if c: c['open'] = True
         elif code == 0x05: pass                           # Configure Response
         elif code == 0x06:                                # Disconnection Request
-            c = chan_by_local(struct.unpack('<H', d[:2])[0])
             sig(0x07, ident, d[:4])
-            for k in ('ctrl', 'intr'):
-                if st[k] is c: st[k] = None
+            st['chans'].pop(struct.unpack('<H', d[:2])[0], None)
         elif code == 0x08: sig(0x09, ident, d[:32])       # Echo
         elif code == 0x0a: sig(0x0b, ident, d[:2] + b'\x01\x00')   # Information: not supported
+        elif code in (0x01, 0x03, 0x07, 0x09): pass
         else: sig(0x01, ident, b'\x00\x00')               # Command Reject
         p = p[4 + clen:]
+
+def chan(psm):
+    for c in st['chans'].values():
+        if c['psm'] == psm and c['open']: return c
+
+# ---- the keyboard ---------------------------------------------------------------------------------
 
 def hid_control(p):
     if not p: return
     t = p[0] & 0xf0
     if t == 0x10: return
-    l2cap(st['ctrl']['remote'], bytes([0x00 if t in (0x70, 0x90, 0x50) else 0x03]))
+    l2cap(chan(0x11)['remote'], bytes([0x00 if t in (0x70, 0x90, 0x50) else 0x03]))
 
 KEYS = {**{chr(ord('a') + i): (0, 4 + i) for i in range(26)}, **{chr(ord('A') + i): (2, 4 + i) for i in range(26)},
         **{str(i): (0, 0x1d + i) for i in range(1, 10)}, '0': (0, 0x27), '\n': (0, 0x28), ' ': (0, 0x2c),
@@ -100,47 +142,208 @@ def type_text():
         mod, key = KEYS.get(ch, (0, 0))
         if not key: continue
         for rep in (bytes([mod, 0, key, 0, 0, 0, 0, 0]), bytes(8)):
-            l2cap(st['intr']['remote'], b'\xa1\x01' + rep); time.sleep(0.05)
+            l2cap(chan(0x13)['remote'], b'\xa1\x01' + rep); time.sleep(0.05)
     st['typed'] = True
 
+# ---- the access point: BNEP and a small IP host ----------------------------------------------------
+
+NAP_MAC = NAP[::-1]
+
+def csum(b):
+    if len(b) % 2: b += b'\0'
+    t = sum(struct.unpack('!%dH' % (len(b) // 2), b))
+    while t >> 16: t = (t & 0xffff) + (t >> 16)
+    return (~t) & 0xffff
+
+def ipv4(dst, proto, payload):
+    h = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(payload), 0, 0, 64, proto, 0, NAP_IP, dst)
+    return h[:10] + struct.pack('!H', csum(h)) + h[12:] + payload
+
+def udp(src_ip, dst_ip, sport, dport, data):
+    u = struct.pack('!HHHH', sport, dport, 8 + len(data), 0) + data
+    c = csum(src_ip + dst_ip + struct.pack('!BBH', 0, 17, len(u)) + u) or 0xffff
+    return u[:6] + struct.pack('!H', c) + u[8:]
+
+def tcp_seg(dst_ip, sport, dport, seq, ack, flags, data=b''):
+    t = struct.pack('!HHIIBBHHH', sport, dport, seq, ack, 5 << 4, flags, 4096, 0, 0) + data
+    c = csum(NAP_IP + dst_ip + struct.pack('!BBH', 0, 6, len(t)) + t)
+    return t[:16] + struct.pack('!H', c) + t[18:]
+
+def eth_out(dst_mac, etype, payload):
+    """To the host over BNEP: compressed when both ends are the link's own."""
+    if dst_mac == st['host_mac']: frame = bytes([2]) + struct.pack('!H', etype) + payload
+    else: frame = bytes([0]) + dst_mac + NAP_MAC + struct.pack('!H', etype) + payload
+    l2cap(chan(0x0f)['remote'], frame)
+
+def dhcp_reply(req, kind):
+    xid, chaddr = req[4:8], req[28:44]
+    b = struct.pack('!BBBB', 2, 1, 6, 0) + xid + bytes(8) + bytes(4) + LEASE_IP + NAP_IP + bytes(4) + chaddr
+    b += bytes(192) + bytes([99, 130, 83, 99])
+    b += bytes([53, 1, kind, 54, 4]) + NAP_IP + bytes([51, 4, 0, 1, 81, 128, 1, 4, 255, 255, 255, 0, 3, 4]) + NAP_IP
+    b += bytes([6, 4]) + NAP_IP + bytes([255])
+    return b
+
+def ip_in(src_mac, p):
+    if len(p) < 20: return
+    ihl, proto, src, dst = (p[0] & 15) * 4, p[9], p[12:16], p[16:20]
+    body = p[ihl:struct.unpack('!H', p[2:4])[0]]
+    if proto == 17 and len(body) >= 8:
+        sport, dport = struct.unpack('!HH', body[:4]); data = body[8:]
+        if dport == 67 and len(data) > 240:
+            opts, kind = data[240:], None
+            i = 0
+            while i < len(opts) and opts[i] != 255:
+                if opts[i] == 0: i += 1; continue
+                if opts[i] == 53: kind = opts[i + 2]
+                i += 2 + opts[i + 1]
+            reply = {1: 2, 3: 5}.get(kind)
+            log('DHCP %s -> %s' % (kind, reply))
+            if reply:
+                d = dhcp_reply(data, reply)
+                eth_out(b'\xff' * 6, 0x0800, ipv4(b'\xff' * 4, 17, udp(NAP_IP, b'\xff' * 4, 67, 68, d)))
+        elif dport == 7 and dst == NAP_IP:
+            eth_out(src_mac, 0x0800, ipv4(src, 17, udp(NAP_IP, src, 7, sport, data)))
+    elif proto == 1 and dst == NAP_IP and body[:1] == b'\x08':       # echo request
+        r = b'\x00\x00\x00\x00' + body[4:]
+        r = r[:2] + struct.pack('!H', csum(r)) + r[4:]
+        log('ping from %s' % '.'.join(map(str, src)))
+        eth_out(src_mac, 0x0800, ipv4(src, 1, r))
+    elif proto == 6 and dst == NAP_IP and len(body) >= 20:
+        sport, dport, seq, ack, off, flags = struct.unpack('!HHIIBB', body[:14])
+        data = body[(off >> 4) * 4:]
+        if dport != 80: return
+        if flags & 0x02:                                              # SYN
+            st['tcp'][sport] = dict(seq=1000, rcv=seq + 1, sent=False)
+            eth_out(src_mac, 0x0800, ipv4(src, 6, tcp_seg(src, 80, sport, 1000, seq + 1, 0x12)))
+            st['tcp'][sport]['seq'] = 1001
+            return
+        c = st['tcp'].get(sport)
+        if not c: return
+        if data:
+            c['rcv'] = seq + len(data)
+            if b'\r\n\r\n' in data and not c['sent']:
+                log('HTTP %r' % data.split(b'\r\n')[0])
+                resp = b'HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n' % len(PAGE) + PAGE
+                eth_out(src_mac, 0x0800, ipv4(src, 6, tcp_seg(src, 80, sport, c['seq'], c['rcv'], 0x19, resp)))
+                c['seq'] += len(resp) + 1; c['sent'] = True
+            else:
+                eth_out(src_mac, 0x0800, ipv4(src, 6, tcp_seg(src, 80, sport, c['seq'], c['rcv'], 0x10)))
+        if flags & 0x01:                                              # FIN
+            c['rcv'] = seq + len(data) + 1
+            eth_out(src_mac, 0x0800, ipv4(src, 6, tcp_seg(src, 80, sport, c['seq'], c['rcv'], 0x10)))
+            st['tcp'].pop(sport, None)
+
+def eth_in(dst, src, etype, payload):
+    st['host_mac'] = src
+    if etype == 0x0806 and len(payload) >= 28 and payload[24:28] == NAP_IP and payload[6:8] == b'\x00\x01':
+        log('ARP who-has 10.77.0.1')
+        r = struct.pack('!HHBBH', 1, 0x0800, 6, 4, 2) + NAP_MAC + NAP_IP + payload[8:14] + payload[14:18]
+        eth_out(src, 0x0806, r)
+    elif etype == 0x0800:
+        ip_in(src, payload)
+
+def bnep_in(d):
+    if not d: return
+    t, ext = d[0] & 0x7f, d[0] & 0x80
+    host = st.get('host_mac') or LOCAL[::-1]
+    if t == 1:
+        ctl = d[1]
+        if ctl == 1:                                                  # setup request
+            uuid = d[2]; dst, src = d[3:3 + uuid], d[3 + uuid:3 + 2 * uuid]
+            log('BNEP setup %s from %s' % (dst.hex(), src.hex()))
+            ok = dst[-2:] == b'\x11\x16' and src[-2:] == b'\x11\x15'
+            l2cap(chan(0x0f)['remote'], bytes([1, 2]) + (b'\x00\x00' if ok else b'\x00\x02'))
+            st['host_mac'] = LOCAL[::-1]
+        elif ctl in (3, 5): l2cap(chan(0x0f)['remote'], bytes([1, ctl + 1, 0, 0]))
+        return
+    if t == 0: dst, src, at = d[1:7], d[7:13], 13
+    elif t == 2: dst, src, at = NAP_MAC, host, 1
+    elif t == 3: dst, src, at = NAP_MAC, d[1:7], 7
+    elif t == 4: dst, src, at = d[1:7], host, 7
+    else: return
+    etype = struct.unpack('!H', d[at:at + 2])[0]; at += 2
+    while ext:
+        ext = d[at] & 0x80; at += 2 + d[at + 1]
+    eth_in(dst, src, etype, d[at:])
+
+# ---- ACL and commands -------------------------------------------------------------------------------
+
 def acl(p):
-    handle = (p[0] | p[1] << 8) & 0xfff
-    dlen = p[2] | p[3] << 8
-    if handle == HANDLE and st['conn'] and dlen >= 4:
-        l2len, cid = struct.unpack('<HH', p[4:8])
-        d = p[8:8 + min(l2len, dlen - 4)]
-        if cid == 1: peer_signal(d)
-        elif st['ctrl'] and st['ctrl']['open'] and cid == st['ctrl']['local']: hid_control(d)
-    event(0x13, bytes([1]) + struct.pack('<HH', handle, 1))   # Number of Completed Packets
+    h, pb, dlen = (p[0] | p[1] << 8) & 0xfff, (p[1] >> 4) & 3, p[2] | p[3] << 8
+    event(0x13, bytes([1]) + struct.pack('<HH', h, 1))                # Number of Completed Packets
+    if not st['peer'] or h != handle(): return
+    st['frag'] = p[4:4 + dlen] if pb != 1 else st['frag'] + p[4:4 + dlen]
+    f = st['frag']
+    if len(f) < 4 or len(f) < 4 + (f[0] | f[1] << 8): return
+    st['frag'] = b''
+    l2len, cid = struct.unpack('<HH', f[:4]); d = f[4:4 + l2len]
+    if cid == 1: peer_signal(d); return
+    c = st['chans'].get(cid)
+    if not c or not c['open']: return
+    if c['psm'] == 0x11: hid_control(d)
+    elif c['psm'] == 0x0f: bnep_in(d)
+
+def auth_done(ok):
+    st['auth'] = ok; st['pairing'] = None
+    event(0x06, bytes([0 if ok else 0x05]) + struct.pack('<H', handle()))
 
 def command(op, d):
-    log('command %04x %s' % (op, d.hex()))
-    name = a.peer_name.encode()[:248]
+    log('command %04x %s' % (op, d.hex()[:80]))
     if op == 0x0401:                                      # Inquiry
         status(op, 0)
-        event(0x02, bytes([1]) + PEER + bytes([1, 0, 0, 0x40, 0x25, 0x00, 0, 0]))
+        for addr, p in PEERS.items():
+            event(0x02, bytes([1]) + addr + bytes([1, 0, 0]) + bytes(p['cls']) + bytes(2))
         event(0x01, b'\x00')
     elif op == 0x0419:                                    # Remote Name Request
         status(op, 0)
-        if d[:6] == PEER: event(0x07, b'\x00' + PEER + name.ljust(248, b'\0'))
-        else: event(0x07, b'\x04' + (d[:6] or PEER) + bytes(248))
+        p = PEERS.get(d[:6])
+        event(0x07, (b'\x00' + d[:6] + p['name'].ljust(248, b'\0')) if p else (b'\x04' + d[:6] + bytes(248)))
     elif op == 0x0405:                                    # Create Connection
         status(op, 0)
-        if d[:6] == PEER:
-            st.update(conn=True, ctrl=None, intr=None); st.pop('open_at', None)
-            event(0x03, b'\x00' + struct.pack('<H', HANDLE) + PEER + b'\x01\x00')
-        else: event(0x03, b'\x04\x00\x00' + (d[:6] or PEER) + b'\x01\x00')
+        p = PEERS.get(d[:6])
+        if p:
+            st.update(peer=d[:6], chans={}, auth=False, enc=False, frag=b'', tcp={}); st.pop('open_at', None)
+            event(0x03, b'\x00' + struct.pack('<H', p['handle']) + d[:6] + b'\x01\x00')
+        else: event(0x03, b'\x04\x00\x00' + d[:6] + b'\x01\x00')
     elif op == 0x0406:                                    # Disconnect
         status(op, 0)
-        event(0x05, bytes([0 if st['conn'] else 2]) + d[:2].ljust(2, b'\0') + b'\x16')
-        st.update(conn=False, ctrl=None, intr=None)
+        event(0x05, bytes([0 if st['peer'] else 2]) + d[:2] + b'\x16')
+        st.update(peer=None, chans={}, auth=False, enc=False)
+    elif op == 0x0411:                                    # Authentication Requested
+        status(op, 0 if st['peer'] else 0x02)
+        if st['peer']:
+            st['pairing'] = 'key'; event(0x17, st['peer'])                       # Link Key Request
+    elif op == 0x040b:                                    # Link Key Request Reply
+        complete(op, 0, d[:6])
+        if st['pairing'] == 'key':
+            if st['keys'].get(d[:6]) == d[6:22]: auth_done(True)
+            else: auth_done(False)
+    elif op == 0x040c:                                    # Link Key Request Negative Reply
+        complete(op, 0, d[:6])
+        if st['pairing'] == 'key': st['pairing'] = 'pin'; event(0x16, st['peer'])   # PIN Code Request
+    elif op == 0x040d:                                    # PIN Code Request Reply
+        complete(op, 0, d[:6])
+        pin = d[7:7 + d[6]]; want = PEERS[st['peer']]['pin']
+        log('PIN %r (wanted %r)' % (pin, want))
+        if want is None or pin == want:
+            key = os.urandom(16); st['keys'][st['peer']] = key
+            event(0x18, st['peer'] + key + b'\x00')                               # Link Key Notification
+            auth_done(True)
+        else: auth_done(False)
+    elif op == 0x040e:                                    # PIN Code Request Negative Reply
+        complete(op, 0, d[:6]); auth_done(False)
+    elif op == 0x0413:                                    # Set Connection Encryption
+        status(op, 0)
+        st['enc'] = st['auth'] and d[2] == 1
+        event(0x08, bytes([0 if st['auth'] else 0x05]) + d[:2] + bytes([1 if st['enc'] else 0]))
+    elif op == 0x0409: complete(op, 0, d[:6])             # Accept Connection Request
     elif op == 0x1001: complete(op, 0, struct.pack('<BHBHH', 2, 0, 2, 0x000f, 0))   # 1.2, Broadcom
     elif op == 0x1003: complete(op, 0, bytes([0xff, 0xff, 0x8d, 0xfe, 0x9b, 0xf9, 0x00, 0x80]))
-    elif op == 0x1005: complete(op, 0, struct.pack('<HBHH', 339, 64, 8, 0))
+    elif op == 0x1005: complete(op, 0, struct.pack('<HBHH', ACL_MTU, 64, ACL_BUFS, 0))
     elif op == 0x1009: complete(op, 0, LOCAL)
     elif op == 0x0c14: complete(op, 0, st['name'][:248].ljust(248, b'\0'))
     elif op == 0x0c13: st['name'] = d.split(b'\0')[0]; complete(op, 0)
-    elif op == 0x0c03: st.update(conn=False, ctrl=None, intr=None); complete(op, 0)
+    elif op == 0x0c03: st.update(peer=None, chans={}, auth=False, enc=False); complete(op, 0)
     elif op >> 10 == 3: complete(op, 0)
     else: log('unknown command %04x' % op); complete(op, 0x01)
 
@@ -160,7 +363,8 @@ while True:
             n = 5 + (buf[3] | buf[4] << 8); acl(buf[1:n]); buf = buf[n:]
         elif t not in (1, 2): log('dropped %02x' % t); buf = buf[1:]
         else: break
-    if a.type and not st['typed'] and st['intr'] and st['intr']['open']:
+    c = chan(0x13)
+    if a.type and not st['typed'] and c:
         st.setdefault('open_at', time.time())
         if time.time() - st['open_at'] >= a.delay: type_text()
 log('closed')
