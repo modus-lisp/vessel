@@ -1102,6 +1102,55 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
       (pd-text 8 202 (format nil "Read ~D, written ~D sectors" *usb-reads* *usb-writes*) :fg *pd-grey*)
       (pd-text 8 246 "Any button: stop" :fg *pd-accent*))))
 
+;;; ---- Bluetooth: a keyboard (kernel/palm/palm-bt.lisp) -----------------------------------------
+
+(defvar *pd-bt-found* '()) (defvar *pd-bt-status* nil)
+
+(defun pd-icon-bt (x y)
+  (pd-rrect (+ x 10) (+ y 2) 28 44 *pd-accent*)
+  (pd-line (+ x 24) (+ y 8) (+ x 24) (+ y 40) *pd-white* 3)
+  (pd-line (+ x 24) (+ y 8) (+ x 32) (+ y 16) *pd-white* 3)
+  (pd-line (+ x 32) (+ y 16) (+ x 16) (+ y 32) *pd-white* 3)
+  (pd-line (+ x 24) (+ y 40) (+ x 32) (+ y 32) *pd-white* 3)
+  (pd-line (+ x 32) (+ y 32) (+ x 16) (+ y 16) *pd-white* 3))
+
+(defun pd-bt-open ()
+  (pd-text 8 28 "Bluetooth")
+  (pd-fill 8 48 304 1 *pd-grey*)
+  (pd-text 8 56 "A keyboard: put it in pairing")
+  (pd-text 8 76 "mode, then Find. Bluetooth on")
+  (pd-text 8 96 "in Palm OS before Modus starts.")
+  (pd-text 8 122 (or *pd-bt-status* (if *bt-on* "Radio on" "Radio not started")) :fg *pd-grey*)
+  (pd-button 8 146 304 34 "Find devices" #'pd-bt-find :solid)
+  (loop for f in *pd-bt-found* for y from 188 by 40 repeat 3
+        do (let ((f f))
+             (pd-button 8 y 304 34 (format nil "~A~@[ ~A~]" (or (second f) (first f))
+                                           (and (= (logand (third f) #x1F00) #x0500) "(input)"))
+                        (lambda () (pd-bt-connect f))))))
+
+(defun pd-bt-find ()
+  (pd-fill 0 116 320 204 *pd-paper*)
+  (pd-text 8 122 "Looking (5 seconds)..." :fg *pd-grey*)
+  (let ((addr (handler-case (bt-init) (t () nil))))
+    (setq *pd-bt-found* (and addr (handler-case (bt-inquiry 4) (t () nil)))
+          *pd-bt-status* (cond ((null addr) "No radio: is Bluetooth on in Palm OS?")
+                               (*pd-bt-found* (format nil "Found ~D near ~A" (length *pd-bt-found*) addr))
+                               (t (format nil "Nothing found near ~A" addr)))))
+  (pd-go "Bluetooth"))
+
+(defun pd-bt-connect (f)
+  (pd-fill 0 116 320 204 *pd-paper*)
+  (pd-text 8 122 (format nil "Connecting to ~A..." (or (second f) (first f))) :fg *pd-grey*)
+  (setq *pd-bt-status*
+        (if (handler-case (bt-connect-keyboard (fourth f)) (t () nil))
+            (format nil "Typing: ~A" (or (second f) (first f)))
+            (format nil "No connection: ~A" (or (first *bt-log*) "?"))))
+  (pd-go "Bluetooth"))
+
+(defun pd-bt-key (k)
+  "A Bluetooth keyboard's key: to the text field on the screen, if there is one."
+  (when *pd-kbd-sink* (funcall *pd-kbd-sink* k)))
+
 (defun pd-usb-start ()
   (setq *pd-buttons* '())
   (pd-fill 0 116 320 204 *pd-paper*)
@@ -1125,7 +1174,8 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
         (make-pd-app "Prefs" #'pd-icon-prefs #'pd-prefs-open)
         (make-pd-app "Info" #'pd-icon-info #'pd-info-open :tick #'pd-info-tick)
         (make-pd-app "Digitizer" #'pd-icon-digitizer #'pd-cal-open :event #'pd-cal-event)
-        (make-pd-app "USB" #'pd-icon-usb #'pd-usb-open :tick #'pd-usb-tick)))
+        (make-pd-app "USB" #'pd-icon-usb #'pd-usb-open :tick #'pd-usb-tick)
+        (make-pd-app "Bluetooth" #'pd-icon-bt #'pd-bt-open)))
 
 (defparameter +pd-app-keys+
   '((11 . "Date") (5 . "Memo") (7 . "Calc") (13 . "Lisp") (4 . "Home"))
@@ -1214,6 +1264,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (pd-poll)
   ;; asleep, the core stops between looks at the buttons: a twentieth of a second at a time
   (when *pd-asleep* (pm-idle 184320) (return-from pd-tick))
+  (when *bt-on* (handler-case (bt-poll) (t () (setq *bt-on* nil))))
   (when (and *pd-app* (pd-app-tick *pd-app*)) (funcall (pd-app-tick *pd-app*)))
   (let ((m (floor (get-universal-time) 60)))
     (unless (eql m *pd-minute*) (setq *pd-minute* m) (pd-title-time))))
@@ -1231,6 +1282,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (ink-init)
   (setq *pd-pad* nil *pd-pad-shown* nil *pd-pad-box* nil *pd-pad-pts* '() *pd-pad-shift* nil *pd-silk* nil
         *pd-pad-help* nil *pd-text-redraw* nil)
+  (setq *bt-key-hook* #'pd-bt-key)
   (setq *pd-pen-ups* 0 *pd-asleep* nil *pd-pwr-idle* (pm-power-level) *pd-pwr-last* (pm-power-level) *pd-pwr-at* 0)
   (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1
         *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0

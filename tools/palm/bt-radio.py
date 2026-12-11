@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bt-radio.py SOCKET [--type TEXT] [--peer-name NAME] [--log]: a Bluetooth radio on QEMU palmte2's HWUART.
+"""bt-radio.py SOCKET [--type TEXT [--delay S]] [--peer-name NAME] [--log]: a Bluetooth radio on QEMU palmte2's HWUART.
 
 The Tungsten|E2's radio (a Broadcom BCM2035, Bluetooth 1.2) sits on the PXA255's HWUART, speaking
 HCI in H4 framing: #x01 command (opcode, length, parameters), #x02 ACL data (handle, length, data),
@@ -10,7 +10,8 @@ hw/usb/dev-bt-hci.c), which answers the same commands over USB.
 QEMU serves the HWUART as its fourth serial port, a socket this connects to:
     -serial null -serial null -chardev socket,id=bt,path=SOCKET,server=on,wait=off -serial chardev:bt
 (after desk-run.py's own -serial, the console).  With --type TEXT, the keyboard types TEXT (a key
-pressed and let go for each character) once the host has opened its HID interrupt channel.
+pressed and let go for each character) once the host has opened its HID interrupt channel, --delay
+seconds after.
 
 Commands answered: Reset; Read Local Version (HCI 1.2, Broadcom, as a BCM2035), Features, Buffer
 Size, BD_ADDR, Local Name; OGF 3's Write/Set commands (success); Inquiry (one result: the peer);
@@ -25,6 +26,7 @@ HANDLE, CID_CTRL, CID_INTR = 0x0001, 0x0040, 0x0041
 ap = argparse.ArgumentParser()
 ap.add_argument('sock'); ap.add_argument('--type', default=''); ap.add_argument('--peer-name', default='Modus Keyboard')
 ap.add_argument('--log', action='store_true')
+ap.add_argument('--delay', type=float, default=0.0, help='seconds from the HID channel open to the typing')
 a = ap.parse_args()
 
 def log(*x):
@@ -125,7 +127,7 @@ def command(op, d):
     elif op == 0x0405:                                    # Create Connection
         status(op, 0)
         if d[:6] == PEER:
-            st.update(conn=True, ctrl=None, intr=None)
+            st.update(conn=True, ctrl=None, intr=None); st.pop('open_at', None)
             event(0x03, b'\x00' + struct.pack('<H', HANDLE) + PEER + b'\x01\x00')
         else: event(0x03, b'\x04\x00\x00' + (d[:6] or PEER) + b'\x01\x00')
     elif op == 0x0406:                                    # Disconnect
@@ -158,5 +160,7 @@ while True:
             n = 5 + (buf[3] | buf[4] << 8); acl(buf[1:n]); buf = buf[n:]
         elif t not in (1, 2): log('dropped %02x' % t); buf = buf[1:]
         else: break
-    if a.type and not st['typed'] and st['intr'] and st['intr']['open']: type_text()
+    if a.type and not st['typed'] and st['intr'] and st['intr']['open']:
+        st.setdefault('open_at', time.time())
+        if time.time() - st['open_at'] >= a.delay: type_text()
 log('closed')
