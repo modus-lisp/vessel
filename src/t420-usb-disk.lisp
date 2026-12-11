@@ -23,9 +23,23 @@
 (defvar *t4d* nil
   "The disk once taken: a plist (:ctl :devices :dev :in :out :mps :tag :blocks :ok :errors).")
 
+(defun %t4d-main-only ()
+  "Signal when a thread (not the main one) reaches the boot disk's controller.  Every transfer
+   goes through ONE schedule and the one buffer at #x30000, and core-0 threads switch at
+   safepoints, so a thread's transfer can interleave with main's and leave the schedule or the
+   buffer half-written.  Seen with the gateway: relay threads' TLS handshakes stat'ed the CA
+   bundle on the data volume (LUN 1) on every connect, and the log and command channel died
+   after the relays came up (no longer seen once seal's trust store was pinned and this guard
+   added; the interleaving itself was not caught in the act).  Loud is better: the thread's
+   caller sees an error, the disk stays the main thread's."
+  (when (and (fboundp 'modus-int::%bt-slot-p) (funcall 'modus-int::%bt-slot-p))
+    (error "the USB disk is the main thread's: a thread may not read or write it")))
+
 (defmacro with-t4d-bus (&body body)
-  `(let ((*t4-usb* (getf *t4d* :ctl)) (*t4u-area* +t4d-area+) (*t4-usb-devices* (getf *t4d* :devices)))
-     ,@body))
+  `(progn
+     (%t4d-main-only)
+     (let ((*t4-usb* (getf *t4d* :ctl)) (*t4u-area* +t4d-area+) (*t4-usb-devices* (getf *t4d* :devices)))
+       ,@body)))
 
 (defun %t4d-mark (k)
   "Startup progress, for a camera: band K (8 pixels) across the top of the screen, green.
