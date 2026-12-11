@@ -73,7 +73,12 @@
    (ready :initform nil :accessor tl-ready)
    (ion :initform nil :initarg :ion :accessor tl-ion)))
 
-(defun %ion-p () (and (fboundp 'ion-on-p) (ion-on-p)))
+;; ASKED ON EVERY NET-PUMP, and on a desk with relay links that is ~1500 times a second.  Where
+;; io-net.lisp is not in the image ION-ON-P has no definition, and FBOUNDP of a name with none
+;; is the slow, allocating answer (modus SPECIAL-OPERATOR-P and MACRO-FUNCTION run for it):
+;; the T420's relay polls made megabytes a second of garbage here.  io-net.lisp defines
+;; *ION-PRESENT*, and BOUNDP of an unbound name is a load and a compare.
+(defun %ion-p () (and (boundp '*ion-present*) (fboundp 'ion-on-p) (ion-on-p)))
 
 (defun %tcpc-wrap (h)
   "A TCP-CONN for I/O-core connection H."

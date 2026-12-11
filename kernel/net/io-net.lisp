@@ -81,6 +81,9 @@
 ;; ON means on IN THIS BOOT: the block is not cleared by a reset, and DRAM decays during one
 ;; (a reset left records of 0xAAAAAAAA that core 1 then served as connections).  +0x60 holds
 ;; the kmsg boot number it started under, as the engine's +0x64 does.
+;; This file is loaded: tcp-conns.lisp %ION-P asks BOUNDP of this before FBOUNDP of ION-ON-P.
+(defvar *ion-present* t)
+
 (defun ion-on-p ()
   (and (= (ion-get 0) #x544E4F49) (= (ion-get 4) 1) (= (ion-get #x60) (%usbe-boot))))
 
