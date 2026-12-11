@@ -46,7 +46,8 @@
 (defvar *net-lock* (sb-thread:make-mutex :name "net") "See ANY THREAD MAY RUN THE NETWORK above.")
 (defmacro with-net-lock (&body body)
   `(sb-thread:with-recursive-lock (*net-lock*) ,@body))
-(defvar *net-pump-other* nil "Called with (buf len) for frames that are not TCP/UDP for us (ARP).")
+(defvar *net-pump-other* nil "Called with (buf len) for frames that are not TCP/UDP for us, after
+   the pump has answered an ARP request for our address itself.")
 
 (defclass tcp-conn ()
   ((lport :initarg :lport :accessor tc-lport)
@@ -293,7 +294,15 @@
                   (cond ((= proto 6) (%tcp-input buf ihl src))
                         ((= proto 17) (%udp-input buf ihl src))
                         (*net-pump-other* (funcall *net-pump-other* buf len)))))
-              (when *net-pump-other* (funcall *net-pump-other* buf len))))))
+              (progn
+                ;; AN ARP REQUEST FOR US IS ANSWERED HERE.  This pump owns the NIC while it runs,
+                ;; and nothing set *NET-PUMP-OTHER*: on the T420's wired port the router's
+                ;; who-has for us went unanswered, so it never delivered a reply -- every DNS
+                ;; query went out and none came back (QEMU's user network learns MACs without
+                ;; asking, so it never showed there).  net/ip.lisp's ARP-ANSWER replies only to
+                ;; requests for our own address.
+                (when (fboundp 'arp-answer) (funcall 'arp-answer buf))
+                (when *net-pump-other* (funcall *net-pump-other* buf len)))))))
     (%tcp-retransmit)
     n))
 
