@@ -135,7 +135,17 @@ for step in a.steps:
         qmp('send-key', {'keys': [{'type': 'qcode', 'data': keys[name]}], 'hold-time': ms}); time.sleep(ms / 1000 + 0.5)
     elif kind == 'wait': time.sleep(float(arg))
     elif kind == 'say': state['say'] = arg
-    elif kind == 'send': ser.setblocking(True); ser.sendall(arg.encode() + b'\r'); ser.setblocking(False)
+    elif kind == 'send':
+        # paced by the echo, 16 bytes at a time: the UART model drops what overruns its FIFO, and a
+        # long line sent while the desk ticks (a loaded host) lost whole lines
+        data = arg.encode(); mark = len(console); i = 0
+        while i < len(data):
+            chunk = data[i:i + 16]
+            ser.setblocking(True); ser.sendall(chunk); ser.setblocking(False)
+            i += len(chunk); t2 = time.time()
+            while len(console) - mark < i and time.time() - t2 < 30 and p.poll() is None:
+                pump(); time.sleep(0.002)
+        ser.setblocking(True); ser.sendall(b'\r'); ser.setblocking(False)
     elif kind == 'until': until(arg, a.wait)
     elif kind == 'shot':
         f = f'{out}/{arg}.ppm'
