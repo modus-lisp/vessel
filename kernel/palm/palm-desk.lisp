@@ -210,7 +210,7 @@
   "APP on the screen: the last one closed, the buttons dropped, the title, APP's own picture."
   (when (and *pd-app* (pd-app-close *pd-app*)) (funcall (pd-app-close *pd-app*)))
   (setq *pd-app* app *pd-buttons* '() *pd-pressed* nil *pd-pad-shown* nil *pd-pad-box* nil
-        *pd-pad-help* nil *pd-text-redraw* nil)
+        *pd-pad-help* nil *pd-text-redraw* nil *pd-kbd-sink* nil)
   (pd-title (pd-app-name app))
   (pd-clear)
   (funcall (pd-app-open app)))
