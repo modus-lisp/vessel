@@ -1464,9 +1464,13 @@
               (if vsync
                   (%kiln-timed (:wait) (if *kiln-vsync-wait* (funcall *kiln-vsync-wait*) (%kiln-sys 1008 34 0 0)))
                   (let ((left (- 16 (floor (- (get-internal-real-time) t0) 1000))))
-                    (when (> left 1)
-                      (%kiln-timed (:wait)
-                        (if (fboundp '%kiln-frame-wait) (funcall '%kiln-frame-wait left) (modus-int::%sleep-ms left)))))))
+                    ;; A platform frame wait (the T420's) runs even with no time left: it is where
+                    ;; that desk ticks its gateway, reads its command channel and lets its threads
+                    ;; run, and a desk whose frames all ran long did none of it.
+                    (cond ((fboundp '%kiln-frame-wait)
+                           (%kiln-timed (:wait) (funcall '%kiln-frame-wait (max left 0))))
+                          ((> left 1)
+                           (%kiln-timed (:wait) (modus-int::%sleep-ms left)))))))
             (let ((type (logand (floor e 1099511627776) #xFF))
                   (y (logand (floor e 1048576) #xFFFFF))
                   (x (logand e #xFFFFF)))

@@ -461,14 +461,26 @@
   "A function the desk calls once a frame, or NIL: a remote viewer's sender (zero-rfbs.lisp
    RFBS-TICK, set by whoever attached one), so it sends what the frame drew.")
 
+(defun %t4-threads-p ()
+  "Whether this image has core-0 threads up (MODUS_X64_THREADS, modus net/bare-threads.lisp)."
+  (and (fboundp 'modus-int::%bt-up-p) (fboundp 'modus-int::bt-yield)
+       (funcall 'modus-int::%bt-up-p)))
+
 (defun %kiln-frame-wait (ms)
   "Sleep out the rest of a frame, polling the keyboard and mouse meanwhile; the log goes to
-   the disk from here when it has news."
+   the disk from here when it has news.
+   THE THREADS RUN HERE.  On bare x64 the main thread is never preempted: a thread runs only
+   while main waits or yields (modus docs/x64-bare-threads.md), and this wait only polled -- so a
+   desk with threads (the gateway's relay links) ran them only inside a blocking call, and they
+   never retried a relay.  Each pass now gives the ready threads their turn (BT-YIELD: one runs
+   until it blocks or its 10 ms slice ends), at least once a frame, even one with no time left."
   (let ((tick *t4-remote-tick*))
     (when tick (handler-case (funcall tick) (error () nil))))
   (%t4-log-idle)
-  (let ((end (+ (get-internal-real-time) (* ms (floor internal-time-units-per-second 1000)))))
+  (let ((end (+ (get-internal-real-time) (* ms (floor internal-time-units-per-second 1000))))
+        (threads (%t4-threads-p)))
     (loop (%t4-poll)
+          (when threads (funcall 'modus-int::bt-yield))
           (when (or *t4-events* (>= (get-internal-real-time) end)) (return)))))
 
 ;;; --- the log on the boot disk --------------------------------------------------------------------

@@ -1,0 +1,234 @@
+;;;; t420-gateway.lisp — the nostr gateway IN the ThinkPad's desk: no socket between them.
+;;;;
+;;;; kiln's Pi Zero gateway (zero-gateway.lisp) runs the gateway on a thread and reaches the desk,
+;;;; and the admission service beside it, over loopback TCP.  Here the gateway and the desk are one
+;;;; image and one loop.  The desk's frame calls TICK (t420.lisp *T4-REMOTE-TICK*), and one tick:
+;;;;   - turns the gateway once (glass-webrtc START-NOSTR-GATEWAY :STEP -- the relays pumped, the
+;;;;     network loop turned, answers published, without waiting);
+;;;;   - sends each viewer what the frame drew (zero-rfbs.lisp RFBS-TICK);
+;;;;   - does the DM bot's owner work (glass RUN-OWNER-HOOKS).
+;;;; A viewer is attached in the same process (*GLASS-IN-PROCESS* -> RFBS-ATTACH), and the gateway
+;;;; asks admission questions of the ADMISSION-SERVICE this file installs, which has no socket:
+;;;; glass-webrtc's %LOCAL-ADMISSION answers them through ADMISSION-SERVE directly.  The threads
+;;;; are the DM bot's (glass's %BOT-MAIN, its crypto off the desk's frame) and cl-nostr's, one per
+;;;; relay: an image built with MODUS_X64_THREADS=1, its sockets the Zero's (modus net/tcp-conns,
+;;;; vessel kernel/net/bare-sockets, which kiln puts in this file's system).  They run while the
+;;;; desk's frame waits (t420.lisp %KILN-FRAME-WAIT), and never touch the disk (below).
+;;;;
+;;;; WHAT IS NOT IN ANY BUILD.  Everything that names a person or is a key lives on the data volume
+;;;; (t420-data.lisp), never in a core or a repo:
+;;;;   /settings.lisp      :owner  "npub1..." / hex / NIP-05 -- who may connect and is sent the link
+;;;;                       :relays ("wss://..." ...)  optional
+;;;;                       :turn   "turn:host:port user pass"  optional
+;;;;   /glass/box.sec      the box's nostr secret, 64 hex; made here on first start when absent
+;;;; With no :OWNER the desk is the plain desk and nothing here runs.
+
+(defpackage #:t420-gateway
+  (:use #:cl)
+  (:export #:tick #:start #:status #:*state* #:*box-secret-file*))
+(in-package #:t420-gateway)
+
+(defparameter *box-secret-file* "/glass/box.sec"
+  "The box's identity on the data volume.  Its SSH key is the Zero's, not this; this is nostr's.")
+(defparameter *start-after* 5
+  "Seconds after the first frame before the gateway starts: the desk paints first, and the start
+   (TLS to every relay) holds the frame for a few seconds.")
+
+(defvar *state* :waiting
+  ":WAITING (not started), :OFF (no owner or no network; nothing runs), :RUNNING, or (:FAILED why).")
+(defvar *step* nil "The gateway's one pass (START-NOSTR-GATEWAY :STEP).")
+(defvar *first-tick-at* nil)
+(defvar *ticks* 0)
+(defvar *last-error* nil "The last error a tick swallowed, as a string, for STATUS.")
+
+(defun %call (pkg name &rest args) (apply #'zero-gateway::%call pkg name args))
+(defun %setting (key) (%call "COMMON-LISP-USER" "T4-SETTING" key))
+(defun %log (fmt &rest args)
+  (let ((m (apply #'format nil fmt args)))
+    (ignore-errors (%call "COMMON-LISP-USER" "T4-LOG" "~A" m))
+    m))
+
+(defun %hex (bytes)
+  (with-output-to-string (s) (loop for b across bytes do (format s "~(~2,'0x~)" b))))
+
+(defun %box-secret ()
+  "The box's 64-hex secret from the data volume, made and written there the first time."
+  (let ((old (ignore-errors
+              (with-open-file (s *box-secret-file*) (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                                                  (read-line s nil ""))))))
+    (if (and old (= (length old) 64) (every (lambda (c) (digit-char-p c 16)) old))
+        old
+        ;; A FRESH IDENTITY: 32 bytes from natrium (t420-entropy.lisp seeded it at boot), checked
+        ;; as a secp256k1 scalar by making the keypair from it -- drawn again in the vanishing case
+        ;; that it is not one.
+        (let ((hex (loop (let* ((b (make-array 32 :element-type '(unsigned-byte 8)))
+                                (h (progn (%call "NATRIUM" "RANDOM-BYTES-INTO" b) (%hex b))))
+                           (fill b 0)
+                           (when (ignore-errors (%call "CL-NOSTR.KEYS" "KEYPAIR-WIPE"
+                                                       (%call "CL-NOSTR.KEYS" "KEYPAIR-FROM-SECRET" h))
+                                                t)
+                             (return h))))))
+          (with-open-file (s *box-secret-file* :direction :output :if-exists :supersede
+                                               :if-does-not-exist :create)
+            (write-line hex s))
+          (%log "gateway: a new box identity, kept in ~A" *box-secret-file*)
+          hex))))
+
+(defun %network-up-p ()
+  (let ((s (find-symbol "*T4-IP*" "COMMON-LISP-USER")))
+    (and s (boundp s) (consp (symbol-value s)) (integerp (first (symbol-value s)))
+         (plusp (first (symbol-value s))))))
+
+(defun %glass-sym (name) (or (find-symbol name "GLASS") (error "t420-gateway: no GLASS::~a" name)))
+
+(defun %admission-here ()
+  "Glass's identity and admission, in this image with no socket: the allowlist, the enrolment
+   store, and an ADMISSION-SERVICE the gateway asks directly (glass-webrtc %LOCAL-ADMISSION).
+   START-SESSION-NOSTR would open a TCP listener and a thread to accept on it; nothing here
+   connects, so neither is made."
+  (%call "GLASS" "REFRESH-NOSTR-ALLOW")
+  (%call "GLASS" "LOAD-ENROLMENTS")
+  (setf (symbol-value (%glass-sym "*SESSION-ADMISSION-SERVICE*"))
+        (funcall (%glass-sym "%MAKE-ADMISSION-SERVICE") :port 0 :running t)))
+
+(defun %pin-trust-store ()
+  "Parse the CA bundle HERE, on the desk's thread, and make it what :SYSTEM means (seal
+   *SYSTEM-TRUST-STORE*): the relays' TLS handshakes run on their own threads, and the files are
+   on the main thread's USB disk (t420-usb-disk.lisp %T4D-MAIN-ONLY).  A seal without the variable
+   is older than this: then the threads read the bundle, which that guard refuses."
+  (let ((v (find-symbol "*SYSTEM-TRUST-STORE*" "SEAL")))
+    (unless v (error "t420-gateway: this seal has no *SYSTEM-TRUST-STORE*; its relay threads would read the disk"))
+    (setf (symbol-value v) (%call "SEAL" "LOAD-SYSTEM-TRUST-STORE"))))
+
+(defun %dhcp-dns-first ()
+  "The resolver DHCP named, ahead of bare-sockets' public ones (*BARE-DNS-SERVERS*): a network
+   that blocks outside DNS still answers its own.  The address is the IP state block's +#x58."
+  (let ((v (find-symbol "*BARE-DNS-SERVERS*" "MODUS-INT"))
+        (dns (ignore-errors (cl-user::mem-ref (+ (%call "MODUS-INT" "E1000-STATE-BASE") #x58) :u32))))
+    (when (and v (boundp v) (integerp dns) (plusp dns))
+      (setf (symbol-value v) (cons dns (remove dns (symbol-value v)))))))
+
+(defun %in-process (send ready)
+  "glass-webrtc *GLASS-IN-PROCESS*: a viewer of this desk, attached with no socket."
+  (let ((c (%call "KILN-ZERO-RFBS" "RFBS-ATTACH" send :ready ready)))
+    (values (lambda (bytes) (%call "KILN-ZERO-RFBS" "RFBS-INPUT" c bytes))
+            (lambda () (%call "KILN-ZERO-RFBS" "RFBS-DETACH" c)))))
+
+(defun start (&key (owner (%setting :owner)) (relays (%setting :relays)) (turn (%setting :turn))
+                   (login-ttl 3600)
+                   (login-url-base (format nil "https://~a.~a/" zero-gateway::*client-npub*
+                                           zero-gateway::*client-nsite*)))
+  "Start the gateway for OWNER (the data volume's :OWNER): identity, admission, the DM bot, and the
+   gateway's step function in *STEP*.  OWNER is sent the login link once the gateway is ready."
+  (unless owner (error "t420-gateway: no :owner in the data volume's settings"))
+  (let ((secret (%box-secret)) (setenv #'zero-gateway:setenv))
+    (funcall setenv "NOSTR_SEC" secret)
+    (funcall setenv "GLASS_NOSTR_SEC" secret)
+    (funcall setenv "GLASS_NOSTR_ALLOW" owner)
+    (when relays (funcall setenv "NOSTR_RELAYS" (format nil "~{~a~^,~}" relays)))
+    (when turn
+      ;; "turn:host:port user pass", as zero-gateway:start takes it
+      (let* ((p1 (position #\Space turn)) (p2 (and p1 (position #\Space turn :start (1+ p1)))))
+        (when p2
+          (funcall setenv "TURN_ICE" turn)
+          (funcall setenv "TURN_SERVER" (let ((srv (subseq turn 0 p1)))
+                                          (if (and (> (length srv) 5) (string-equal "turn:" srv :end2 5))
+                                              (subseq srv 5) srv)))
+          (funcall setenv "TURN_USER" (subseq turn (1+ p1) p2))
+          (funcall setenv "TURN_PASS" (subseq turn (1+ p2)))
+          (zero-gateway::%set-by-name "GLASS" "*TURN-ICE*"
+                                      (list (subseq turn 0 p1) (subseq turn (1+ p1) p2)
+                                            (subseq turn (1+ p2)))))))
+    (unless (zero-gateway::%install-ca-bundle)
+      (error "t420-gateway: no CA bundle, so no relay's TLS certificate can be checked"))
+    (%pin-trust-store)
+    (%dhcp-dns-first)
+    (zero-gateway::%install-payload)
+    (flet ((set (pkg name v) (zero-gateway::%set-by-name pkg name v)))
+      ;; read at LOAD by glass/nostr and the gateway, which for a core was build time
+      (set "GLASS" "*BOX-SECRET*" secret)
+      (set "GLASS" "*ENROLMENT-FILE*" "/glass/devices")
+      (set "GLASS" "*SEAT-KEY-FILE*" "/glass/seats")
+      (set "GLASS" "*LOGIN-CODE-FILE*" nil)
+      (set "GLASS" "*LOGIN-TTL*" login-ttl)
+      (set "GLASS" "*LOGIN-URL-BASE*" login-url-base)
+      (set "WEBRTC-DATA" "*BOX-SECRET*" secret)
+      (set "WEBRTC-DATA" "*STATS-FILE*" "/glass/stats.sexp")
+      (set "WEBRTC-DATA" "*OFFER-BACKLOG*" 3)
+      (set "WEBRTC-DATA" "*GLASS-IN-PROCESS*" #'%in-process)
+      (when relays
+        (set "GLASS" "*NOSTR-RELAYS*" relays)
+        (set "WEBRTC-DATA" "*RELAYS*" relays))
+      ;; the desk sends on its own frame: RFBS-TICK, not a timer on a loop.  What it sends is
+      ;; this desk's framebuffer: left NIL, the server asks the Zero's HDMI console for its
+      ;; geometry (MODUS-INT::HCON-GET, not in this image), its ClientInit errs, and every viewer
+      ;; was dropped at rfb=connecting with the data channel open.
+      (set "KILN-ZERO-RFBS" "*SCREEN*" (cl-user::t4-rfb-screen))
+      (%admission-here)
+      ;; the DM bot: its owner work on this (the desk's) thread through the owner hooks
+      (%call "GLASS" "START-NOSTR-BOT" :service :hook)
+      ;; THE LINK, once a relay has it.  The gateway is ready before the bot's relays have all
+      ;; connected (each is a thread, a DNS lookup and a TLS handshake), and the first boot's
+      ;; link went to no relay: TICK tries again until SEND-LOGIN-LINK says a relay took it.
+      (setf *link-owner* owner *link-tries* 0 *link-at* 0)
+      (set "WEBRTC-DATA" "*ON-READY*" (lambda () (setf *link-due* t)))
+      (setf *step* (%call "WEBRTC-DATA" "START-NOSTR-GATEWAY" :step t))
+      (setf *state* :running))))
+
+(defvar *link-due* nil "T while the owner's login link is still to be sent.")
+(defvar *link-owner* nil)
+(defvar *link-tries* 0)
+(defvar *link-at* 0 "GET-INTERNAL-REAL-TIME of the last try.")
+(defvar *link-result* nil ":SENT, :GAVE-UP, or NIL while pending / never started.")
+(defparameter *link-every* 15 "Seconds between tries at the login link.")
+(defparameter *link-max-tries* 40 "Then it is given up on, and said so (about ten minutes).")
+
+(defun %link-tick ()
+  (when (and *link-due*
+             (>= (- (get-internal-real-time) *link-at*) (* *link-every* internal-time-units-per-second)))
+    (setf *link-at* (get-internal-real-time))
+    (incf *link-tries*)
+    (cond ((ignore-errors (%call "GLASS" "SEND-LOGIN-LINK" *link-owner*))
+           (setf *link-due* nil *link-result* :sent) (%log "gateway: login link sent (try ~D)" *link-tries*))
+          ((>= *link-tries* *link-max-tries*)
+           (setf *link-due* nil *link-result* :gave-up)
+           (%log "gateway: login link NOT sent after ~D tries: no relay took it" *link-tries*)))))
+
+(defun tick ()
+  "The desk's once-a-frame call (*T4-REMOTE-TICK*): start the gateway a few seconds into the desk,
+   when the data volume names an owner and the network is up; then one pass of everything."
+  (incf *ticks*)
+  (case *state*
+    (:running
+     (handler-case (funcall *step*)
+       (error (e) (setf *last-error* (princ-to-string e))))
+     (handler-case (%call "KILN-ZERO-RFBS" "RFBS-TICK")
+       (error (e) (setf *last-error* (princ-to-string e))))
+     (handler-case (%call "GLASS" "RUN-OWNER-HOOKS")
+       (error (e) (setf *last-error* (princ-to-string e))))
+     (handler-case (%link-tick)
+       (error (e) (setf *last-error* (princ-to-string e)))))
+    (:waiting
+     (let ((now (get-internal-real-time)))
+       (unless *first-tick-at* (setf *first-tick-at* now))
+       (when (>= (- now *first-tick-at*) (* *start-after* internal-time-units-per-second))
+         (cond ((not (%setting :owner))
+                (setf *state* :off) (%log "gateway: off (no :owner in /settings.lisp)"))
+               ((not (%network-up-p))
+                (setf *state* :off) (%log "gateway: off (no network)"))
+               (t
+                (%log "gateway: starting")
+                (handler-case (progn (start) (%log "gateway: running"))
+                  (error (e)
+                    (setf *state* (list :failed (princ-to-string e)))
+                    (%log "gateway: not started: ~A" e))))))))))
+
+(defun status ()
+  (list :state *state* :ticks *ticks* :last-error *last-error*
+        :link (if *link-due* (list :due :tries *link-tries*) *link-result*)
+        :admission (ignore-errors (%call "GLASS" "ADMISSION-SERVICE-REPORT"))
+        :viewers (ignore-errors (%call "KILN-ZERO-RFBS" "RFBS-STATUS"))))
+
+;;; The desk calls it from here on: a core carries this setting, and TICK does nothing until the
+;;; data volume says whom to serve.
+(setf (symbol-value (intern "*T4-REMOTE-TICK*" "COMMON-LISP-USER")) 'tick)
