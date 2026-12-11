@@ -67,9 +67,9 @@
 ;;; ---- the display's power, and the power button ------------------------------------------------
 ;;; As Linux's palmte2.c: GPIO 37 powers the panel, GPIO 56 the backlight.  Off: the controller
 ;;; stopped at a frame's end (DIS, then LCSR's LDD), then the backlight and the panel; on: the
-;;; reverse, the frame as it was.  The power button is taken to be GPIO 0, the PXA255's wake-up pin
-;;; (Linux does not name it); PM-POWER-LEVEL is its level, a press being a change from the level at
-;;; start.
+;;; reverse, the frame as it was.  The power button is GPIO 2, high while held (found on a device,
+;;; from Info's GPIO levels; Linux does not name it); PM-POWER-LEVEL is its level, a press being a
+;;; change from the level at start.
 
 (defun %pm-gpio-out (n on)
   "GPIO N an output, driven high if ON, else low."
@@ -91,7 +91,7 @@
   (%pm-lcd-start)
   (%pm-gpio-out 56 t))
 
-(defun pm-power-level () (logand (%ip-in32 +pm-gpio+) 1))
+(defun pm-power-level () (ldb (byte 1 2) (%ip-in32 +pm-gpio+)))
 
 (defun pm-gpio-levels ()
   "GPLR0 and GPLR1 (two values): every GPIO's level, for finding a button."
