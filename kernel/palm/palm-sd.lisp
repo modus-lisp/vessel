@@ -179,3 +179,20 @@
       (unless (and (plusp (length l)) (every (lambda (s) (and (>= s data) (< s end))) l))
         (setq *sd-why* "MODUS.DAT's clusters do not add up") (return-from sd-open-file nil))
       (setq *sd-file* l *sd-why* "ready"))))
+
+;;; ---- timing ---------------------------------------------------------------------------------
+
+(defun sd-bench (&optional (n 64))
+  "Microseconds each (a plist, N of each, compiled -- the REPL's own loops are too slow to time
+   these): 100 register reads, a stop of the clock, a command with no data (CMD13, the card's
+   status), a sector read (CMD17 and 512 bytes).  The card must be selected (SD-INIT)."
+  (macrolet ((each (k form)
+               `(let ((t0 (get-internal-real-time)))
+                  (dotimes (i ,k) ,form)
+                  (floor (* (- (get-internal-real-time) t0) 1000000)
+                         (* ,k internal-time-units-per-second)))))
+    (list :reg100 (each n (dotimes (j 100) (%sd-r 4)))
+          :clock-off (each n (%sd-clock-off))
+          :cmd (each n (sd-cmd 13 *sd-rca* 1))
+          :read (each n (sd-read i)))))
+(defvar *sd-bench* 'sd-bench "Named at top level: kept through MODUS_SHAKE for the REPL.")
