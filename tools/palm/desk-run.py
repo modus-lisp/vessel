@@ -6,7 +6,7 @@ ATAGs saying --mb MB (16), the RTC where Palm OS keeps it -- then driven:
     tap:X,Y            the pen down and up at screen pixel X Y
     drag:X,Y,X2,Y2     down at X Y, moved in steps to X2 Y2, up
     path:X,Y;X,Y;...   down at the first point, through the rest (a handwritten stroke), up
-    key:NAME           a button: left right up down center contacts calendar tasks notes hotsync power
+    key:NAME[:MS]      a button, held MS ms (300): left right up down center contacts calendar tasks notes hotsync power
     wait:S             S seconds
     shot:NAME          a screendump, OUT/NAME.png
     send:TEXT          TEXT and a return on the serial console (the REPL)
@@ -46,7 +46,7 @@ cmd = [a.qemu, '-M', 'palmte2', '-m', str(max(64, a.mb)), '-drive', f'if=sd,form
        '-qmp', f'unix:{out}/qmp.sock,server,nowait', '-no-reboot']
 if a.record: cmd += ['-qmp', f'unix:{out}/rec.sock,server,nowait']     # QMP takes one client a socket
 p = subprocess.Popen(cmd, stderr=open(f'{out}/qemu.err', 'w'))
-for _ in range(600):                                                   # up to a minute: a busy host
+for _ in range(3000):                                                  # up to five minutes: a busy host
     if (os.path.exists(f'{out}/qmp.sock') and os.path.exists(f'{out}/serial.sock')
             and (not a.record or os.path.exists(f'{out}/rec.sock'))): break
     time.sleep(0.1)
@@ -131,7 +131,8 @@ for step in a.steps:
         for x, y in pts[1:]: pen(x, y); time.sleep(0.06)
         pen(*pts[-1], False); time.sleep(0.5)
     elif kind == 'key':
-        qmp('send-key', {'keys': [{'type': 'qcode', 'data': keys[arg]}], 'hold-time': 300}); time.sleep(0.8)
+        name, _, ms = arg.partition(':'); ms = int(ms or 300)
+        qmp('send-key', {'keys': [{'type': 'qcode', 'data': keys[name]}], 'hold-time': ms}); time.sleep(ms / 1000 + 0.5)
     elif kind == 'wait': time.sleep(float(arg))
     elif kind == 'say': state['say'] = arg
     elif kind == 'send': ser.setblocking(True); ser.sendall(arg.encode() + b'\r'); ser.setblocking(False)
