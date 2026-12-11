@@ -100,7 +100,12 @@
 
 (defun %data-address (v)
   "Where byte vector V's elements start (V must not move before the address is used)."
-  (+ (modus-int::%gc-word-of v (modus-int::%conv-addr #x100050A0)) 7))
+  ;; %VAL->WORD, the register itself -- NOT %GC-WORD-OF through #x100050A0: that word is the
+  ;; hosted window's scratch, and on bare x64 it is an ordinary HEAP address.  Every row looked
+  ;; at stored the row there, over whatever lived at it -- on the T420 gateway an element of a
+  ;; live vector of conses, so the ICE, SCTP-stats and relay-TLS code all failed with
+  ;; "#(...a desk row...) is not of type LIST" a while into a session, layout permitting.
+  (+ (modus-int::%val->word v) 7))
 
 (defun %row-diff (a b &optional (from 0) to)
   "(values FIRST LAST+1), the byte range where row buffers A and B differ, or NIL -- four bytes
@@ -608,9 +613,12 @@
       (ignore-errors (%desk-pointer t)))))
 
 (defun %guarded (c fn)
-  "FN of C, and an error ends C rather than reaching the loop."
+  "FN of C, and an error ends C rather than reaching the loop -- and says why: a silent drop left
+   a viewer at rfb=connecting with nothing anywhere to say the server had erred."
   (handler-case (funcall fn c)
-    (error () (%drop c))))
+    (error (e)
+      (ignore-errors (format *error-output* "~&[rfbs] client dropped (~(~a~)): ~a~%" (cl-phase c) e))
+      (%drop c))))
 
 (defun %accept (listener)
   (let ((ts (%sk "TCP-ACCEPT" listener :timeout-ms 0)))
