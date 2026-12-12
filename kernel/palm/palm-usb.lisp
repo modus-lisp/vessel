@@ -377,6 +377,10 @@
 ;;; host read, and are dropped when the host takes none for a while.
 
 (defvar *usb-console* nil "True while the REPL's console is on USB too.")
+(defvar *usb-tx-patience* 2000
+  "How many polls a packet waits for the host to take the one before it, while a terminal has the
+port open, before what waits is dropped.  The REPL's console must never stall the Palm, so a few;
+an application whose every byte matters (the Signer: a signed event) binds it high.")
 (defvar *usb-rx* nil)   (defvar *usb-rx-at* 0)   (defvar *usb-rx-n* 0)
 (defvar *usb-tx* nil)   (defvar *usb-tx-n* 0)
 
@@ -398,7 +402,7 @@
   "The bytes waiting to go, as one short packet if the host takes it soon; else dropped."
   (when (plusp *usb-tx-n*)
     (when (and (plusp *usb-config*) *usb-dtr*
-               (dotimes (i 2000 nil)
+               (dotimes (i *usb-tx-patience* nil)
                  (when (logtest (%ud-r #x14) 1) (return t))
                  (when (zerop (mod i 64)) (%usb-ep0-poll))))
       (%usb-fill *usb-tx* 0 *usb-tx-n*)
