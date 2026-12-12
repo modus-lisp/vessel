@@ -1,0 +1,277 @@
+;;;; tools/palm/signer/signer.lisp -- the Signer: the Palm Tungsten|E2 as a NIP-46 bunker (a boot
+;;;; payload's --extra file, after cl-nostr/nip46).  The key never leaves the Palm: requests come in
+;;;; over the USB serial port from a bridge (tools/palm/nip46-bridge.py on the computer at the other
+;;;; end of the cable, which alone talks to relays), are checked and decrypted here, and what needs
+;;;; the user -- connecting an app, signing an event, encrypting or decrypting for it -- waits on the
+;;;; screen for Approve or Deny.  Answers go back the same way, signed and encrypted here.
+;;;;
+;;;; THE LINK, one line each way (LF; the Palm's CR before it is the bridge's to drop):
+;;;;   bridge -> Palm   HELLO                  who are you (sent until SIGNER comes back)
+;;;;                    RELAYS <url> ...       where the bridge listens: the bunker URI names them
+;;;;                    EVENT <json>           a kind-24133 event addressed to this signer
+;;;;   Palm -> bridge   SIGNER <pubkey-hex>    the signer's (and the user's) public key
+;;;;                    URI <bunker-uri>       for the person setting up a client (with a secret
+;;;;                                           while one is open, which a connect then spends)
+;;;;                    PUBLISH <json>         a response event, for the relays
+;;;;                    LOG <text>             what happened, for the bridge's terminal
+;;;; The app has the port to itself while it is open (palm-desk *PD-USB-OWNER*: the REPL's console
+;;;; leaves it alone); the bridge opens it as a terminal would (DTR), as the Lisp console's is.
+;;;;
+;;;; THE STORE: MODUS.DAT's sectors 96..103 (the desk's own end at 87): "MODUSSIG", the text's
+;;;; length (u32 at +8), then the text from sector 97 -- (:key HEX :clients (HEX ...) :secret S).
+;;;; THE KEY IS IN THE CLEAR ON THE CARD: whoever has the card has the key.  Nor is it in fixed
+;;;; memory (below): a collection can leave copies of it in RAM.
+
+(in-package :modus.mvm)
+
+;; The Palm has no fixed memory (no static region: gossamer's FIXED-BACKEND is :NONE), so the key's
+;; buffers are ordinary heap vectors, which a collection copies, leaving the old copy behind until
+;; it is written over.  gossamer's checks would refuse every key; they are told not to, here only.
+;; Against a key in the clear on the card, a stale copy in RAM adds little.
+(when (eq (gossamer:fixed-backend) :none)
+  (setq gossamer:*allow-unfixed* t))
+
+(defvar *sg-signer* nil "The cl-nostr.nip46 signer, once there is a key.")
+(defvar *sg-queue* '() "Requests waiting for the user, oldest first.")
+(defvar *sg-log* '() "Recent lines for the screen, newest first.")
+(defvar *sg-line* nil "The line coming in from the bridge.")
+(defvar *sg-linked* nil "The bridge has said HELLO since the app opened.")
+(defvar *sg-why* "" "Why there is no key, or what went wrong.")
+(defvar *sg-console-was* nil "The Lisp console's state before the app took the port.")
+(defvar *sg-shown* nil)
+(defvar *sg-handled* 0)
+
+(defconstant +sg-sector+ 96)
+
+;;; ---- the store -------------------------------------------------------------------------------
+
+(defun sg-store-load ()
+  "The store's plist, or NIL (no MODUS.DAT, or nothing of the Signer's in it)."
+  (handler-case
+      (when (and (or *sd-file* (sd-open-file)) (>= (length *sd-file*) (+ +sg-sector+ 8)))
+        (let ((b (sd-read (nth +sg-sector+ *sd-file*))))
+          (when (and b (dotimes (i 8 t) (unless (= (aref b i) (char-code (char "MODUSSIG" i))) (return nil))))
+            (let* ((n (min (* 7 512) (%le b 8 4))) (text (make-string n)) (at 0))
+              (loop for s in (subseq *sd-file* (+ +sg-sector+ 1) (+ +sg-sector+ 8)) while (< at n)
+                    do (let ((d (sd-read s)))
+                         (dotimes (i 512) (when (< at n) (setf (char text at) (code-char (aref d i))) (incf at)))))
+              (let ((*read-eval* nil)) (read-from-string text))))))
+    (t () nil)))
+
+(defun sg-store-save ()
+  "The key, the clients and the open secret to MODUS.DAT: true if written."
+  (when (and *sg-signer* (or *sd-file* (sd-open-file)) (>= (length *sd-file*) (+ +sg-sector+ 8)))
+    (handler-case
+        (let* ((s *sg-signer*)
+               (text (prin1-to-string (list :key (cl-nostr.keys:secret-hex (cl-nostr.nip46:signer-keypair s))
+                                            :clients (cl-nostr.nip46:signer-clients s)
+                                            :secret (cl-nostr.nip46:signer-secret s))))
+               (n (min (length text) (* 7 512)))
+               (b (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
+          (dotimes (i 8) (setf (aref b i) (char-code (char "MODUSSIG" i))))
+          (setf (aref b 8) (logand n 255) (aref b 9) (ash n -8))
+          (unless (sd-write (nth +sg-sector+ *sd-file*) b) (error "header"))
+          (let ((at 0))
+            (loop for sec in (subseq *sd-file* (+ +sg-sector+ 1) (+ +sg-sector+ 8))
+                  do (fill b 0)
+                     (dotimes (i 512) (when (< at n) (setf (aref b i) (logand (char-code (char text at)) #xFF)) (incf at)))
+                     (unless (sd-write sec b) (error "text"))))
+          (fill text #\Space)
+          t)
+      (t () (setq *sg-why* "card error while saving") nil))))
+
+(defun sg-load-signer ()
+  "The signer from the store, if it holds a key."
+  (let ((pl (sg-store-load)))
+    (when (getf pl :key)
+      (setq *sg-signer*
+            (cl-nostr.nip46:make-signer (cl-nostr.keys:keypair-from-secret (getf pl :key))
+                                        :clients (getf pl :clients)))
+      (setf (cl-nostr.nip46:signer-secret *sg-signer*) (getf pl :secret))
+      (setf (getf pl :key) nil))
+    *sg-signer*))
+
+;;; ---- the link --------------------------------------------------------------------------------
+
+(defun sg-send (tag text)
+  "One line to the bridge: TAG, a space, TEXT -- every byte: the console's sends give up on a slow
+host, which the REPL wants and a signed event cannot have (a few seconds' patience a packet)."
+  (when *usb-console*
+    (let ((*usb-tx-patience* 400000))
+      (loop for c across tag do (usb-console-write (char-code c)))
+      (usb-console-write 32)
+      (loop for c across text do (usb-console-write (logand (char-code c) #xFF)))
+      (usb-console-write 10))))
+
+(defun sg-note (fmt &rest args)
+  (let ((s (apply #'format nil fmt args)))
+    (push s *sg-log*)
+    (when (> (length *sg-log*) 20) (setq *sg-log* (subseq *sg-log* 0 20)))
+    (sg-send "LOG" s)))
+
+(defun sg-announce ()
+  (when *sg-signer*
+    (sg-send "SIGNER" (cl-nostr.nip46:signer-pubkey *sg-signer*))
+    (sg-send "URI" (cl-nostr.nip46:bunker-uri *sg-signer*))))
+
+(defun sg-publish (event)
+  (sg-send "PUBLISH" (cl-nostr.event:event->json event)))
+
+(defun sg-event (json)
+  "A kind-24133 event from the bridge: answered now, refused now, or queued for the user."
+  (unless *sg-signer* (return-from sg-event nil))
+  (sg-status "Working...")
+  (let ((r (cl-nostr.nip46:signer-open *sg-signer* json)))
+    (if (null r)
+        (sg-note "an event that is not a request for this signer")
+        (multiple-value-bind (action why) (cl-nostr.nip46:request-action *sg-signer* r)
+          (ecase action
+            (:answer (sg-publish (cl-nostr.nip46:signer-reply *sg-signer* r t))
+                     (incf *sg-handled*)
+                     (sg-note "~A: answered" (cl-nostr.nip46:request-method r)))
+            (:refuse (sg-publish (cl-nostr.nip46:signer-reply *sg-signer* r nil why))
+                     (sg-note "~A: refused (~A)" (cl-nostr.nip46:request-method r) why))
+            (:ask (setq *sg-queue* (append *sg-queue* (list r)))
+                  (sg-note "~A: waiting for you" (cl-nostr.nip46:request-method r))))))
+    (sg-draw)))
+
+(defun sg-line (line)
+  (let* ((sp (position #\Space line)) (tag (subseq line 0 sp)) (rest (if sp (subseq line (1+ sp)) "")))
+    (cond ((string= tag "HELLO") (setq *sg-linked* t) (sg-announce) (sg-draw))
+          ((string= tag "RELAYS")
+           (when *sg-signer*
+             (setf (cl-nostr.nip46:signer-relays *sg-signer*)
+                   (let ((out '()) (start 0))
+                     (loop (let ((e (position #\Space rest :start start)))
+                             (when (< start (or e (length rest))) (push (subseq rest start e) out))
+                             (if e (setq start (1+ e)) (return))))
+                     (nreverse out)))
+             (sg-announce)))
+          ((string= tag "EVENT") (sg-event rest))
+          (t (sg-note "the bridge said ~A" tag)))))
+
+(defun sg-poll ()
+  "The bytes the bridge sent since the last look; each whole line handled."
+  (loop
+    (let ((c (handler-case (usb-console-read) (t () nil))))
+      (unless c (return))
+      (cond ((or (= c 10) (= c 13))
+             (when (plusp (fill-pointer *sg-line*))
+               (let ((line (coerce *sg-line* 'simple-string)))
+                 (setf (fill-pointer *sg-line*) 0)
+                 (handler-case (sg-line line)
+                   (error (e) (sg-note "error: ~A" e) (sg-draw))))))
+            ((< (fill-pointer *sg-line*) 65536)
+             (vector-push-extend (code-char c) *sg-line*))))))
+
+;;; ---- the screen ------------------------------------------------------------------------------
+
+(defun sg-status (text)
+  (pd-fill 0 56 320 20 *pd-paper*)
+  (pd-text 8 56 text :fg *pd-accent*))
+
+(defun sg-short (hex) (format nil "~A...~A" (subseq hex 0 10) (subseq hex (- (length hex) 6))))
+
+(defun sg-approve (yes)
+  (let ((r (pop *sg-queue*)))
+    (when r
+      (sg-status (if yes "Signing..." "Refusing..."))
+      (handler-case
+          (progn
+            (sg-publish (cl-nostr.nip46:signer-reply *sg-signer* r yes))
+            (incf *sg-handled*)
+            (sg-note "~A: ~A" (cl-nostr.nip46:request-method r) (if yes "approved" "denied"))
+            (when (and yes (string= (cl-nostr.nip46:request-method r) "connect"))
+              (sg-store-save)
+              (sg-announce)))
+        (error (e) (sg-note "error: ~A" e)))))
+  (sg-draw))
+
+(defun sg-new-code ()
+  (cl-nostr.nip46:signer-new-secret *sg-signer*)
+  (sg-store-save)
+  (sg-announce)
+  (sg-note "a new connect code")
+  (sg-draw))
+
+(defun sg-make-key ()
+  (sg-status "Making a key (entropy)...")
+  (handler-case
+      (progn
+        (setq *sg-signer* (cl-nostr.nip46:make-signer (cl-nostr.keys:generate-keypair)))
+        (cl-nostr.nip46:signer-new-secret *sg-signer*)
+        (if (sg-store-save)
+            (sg-note "a new key, saved to MODUS.DAT")
+            (sg-note "a new key -- NOT saved (no MODUS.DAT)"))
+        (sg-announce))
+    (error (e) (setq *sg-signer* nil *sg-why* (format nil "no key: ~A" e))))
+  (pd-go "Signer"))
+
+(defun sg-draw ()
+  (setq *pd-buttons* '())
+  (pd-fill 0 22 320 298 *pd-paper*)
+  (cond
+    ((null *sg-signer*)
+     (pd-text 8 28 "No key on this Palm yet.")
+     (pd-text 8 56 *sg-why* :fg *pd-grey*)
+     (pd-text 8 90 "A new one is made from timing")
+     (pd-text 8 110 "noise and kept in MODUS.DAT on")
+     (pd-text 8 130 "the card -- in the clear.")
+     (pd-button 8 238 304 34 "Make a key" #'sg-make-key :solid))
+    (t
+     (pd-text 8 28 (sg-short (cl-nostr.nip46:signer-pubkey *sg-signer*)))
+     (pd-fill 8 50 304 1 *pd-grey*)
+     (sg-status (cond (*sg-queue* (format nil "~D waiting for you" (length *sg-queue*)))
+                      (*sg-linked* (format nil "Bridge up, ~D answered" *sg-handled*))
+                      (*usb-dtr* "Cable up, waiting for the bridge")
+                      (t "Waiting for the bridge (USB)")))
+     (let ((r (first *sg-queue*)) (y 84))
+       (if r
+           (progn
+             (dolist (l (cl-nostr.nip46:request-summary r 200))
+               (dolist (w (pd-wrap l 38))
+                 (when (< y 216) (pd-text 8 y w) (incf y 20))))
+             (pd-button 8 238 146 34 "Deny" (lambda () (sg-approve nil)))
+             (pd-button 166 238 146 34 "Approve" (lambda () (sg-approve t)) :solid))
+           (progn
+             (dolist (l (reverse (subseq *sg-log* 0 (min 6 (length *sg-log*)))))
+               (pd-text 8 y (if (> (length l) 38) (subseq l 0 38) l) :fg *pd-grey*) (incf y 20))
+             (pd-button 8 238 304 34 (if (cl-nostr.nip46:signer-secret *sg-signer*)
+                                         (format nil "Code ~A..." (subseq (cl-nostr.nip46:signer-secret *sg-signer*) 0 8))
+                                         "New connect code")
+                        #'sg-new-code))))
+     (pd-text 8 284 (format nil "~D app~:P connected" (length (cl-nostr.nip46:signer-clients *sg-signer*)))
+              :fg *pd-grey*))))
+
+(defun sg-open ()
+  (unless *sg-line* (setq *sg-line* (make-array 256 :element-type 'character :fill-pointer 0 :adjustable t)))
+  (setf (fill-pointer *sg-line*) 0)
+  (unless *sg-signer* (sg-load-signer))
+  (setq *sg-console-was* *usb-console* *sg-linked* nil *sg-shown* nil)
+  (usb-console-on)
+  (setq *pd-usb-owner* :signer)
+  (sg-draw))
+
+(defun sg-tick ()
+  (sg-poll)
+  (let ((now (list *usb-dtr* *sg-linked*)))
+    (unless (or *sg-queue* (equal now *sg-shown*))
+      (setq *sg-shown* now)
+      (sg-draw))))
+
+(defun sg-close ()
+  (setq *pd-usb-owner* nil)
+  (unless *sg-console-was* (usb-console-off)))
+
+(defun sg-icon (x y)
+  "A key."
+  (pd-disc (+ x 14) (+ y 24) 12 *pd-accent*) (pd-disc (+ x 14) (+ y 24) 5 *pd-white*)
+  (pd-fill (+ x 24) (+ y 21) 22 6 *pd-accent*)
+  (pd-fill (+ x 36) (+ y 27) 4 8 *pd-accent*) (pd-fill (+ x 42) (+ y 27) 4 6 *pd-accent*))
+
+(dolist (f '(sg-store-load sg-store-save sg-load-signer sg-send sg-note sg-announce sg-publish
+             sg-event sg-line sg-poll sg-status sg-short sg-approve sg-new-code sg-make-key sg-draw
+             sg-open sg-tick sg-close sg-icon))
+  (compile f))
+
+(pd-add-app "Signer" #'sg-icon #'sg-open :tick #'sg-tick :close #'sg-close)
