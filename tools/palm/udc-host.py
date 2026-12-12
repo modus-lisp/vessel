@@ -11,6 +11,9 @@ Command line: enumerate, then if the device is a USB mass-storage (Bulk-Only Tra
 INQUIRY, TEST UNIT READY, READ CAPACITY(10), READ(10), WRITE(10) + read back; if it is a CDC ACM
 serial port, line coding and DTR, then --eval TEXT sent and --expect TEXT awaited:
     udc-host.py /tmp/udc.sock [--lba 100] [--no-write] [--eval '(* 6 7)' --expect 42] [-v]
+or, with --pty LINK, the serial port carried to a pseudo-terminal whose name LINK points at (what a
+program on the host opens as it would /dev/ttyACM0), re-enumerating when the device goes and comes:
+    udc-host.py /tmp/udc.sock --pty /tmp/palm-tty
 
 As a library (the file name has a hyphen, so load it by path):
     import importlib.util
@@ -38,6 +41,8 @@ The model NAKs while the guest has not loaded (IN) or emptied (OUT) a FIFO; this
 """
 
 import argparse
+import os
+import select
 import socket
 import struct
 import sys
@@ -306,6 +311,70 @@ class Console:
         return got
 
 
+def pty_pump(h, link, verbose=False):
+    """The device's serial port to a pseudo-terminal (LINK a symlink to it), both ways at once, for
+    as long as this runs: when the device goes (the app closing the port) it is waited for and enumerated
+    again.  The pty is raw: bytes pass as they are."""
+    import tty
+    master, slave = os.openpty()
+    tty.setraw(slave)
+    name = os.ttyname(slave)
+    if os.path.lexists(link):
+        os.unlink(link)
+    os.symlink(name, link)
+    print('pty: %s -> %s' % (link, name), flush=True)
+    os.set_blocking(master, False)
+    full = h.timeout
+    while True:
+        try:
+            h.wait_present(timeout=None)
+            h.reset()
+            dev = h.enumerate()
+            if not any(i['bInterfaceClass'] == 0x0A for i in dev['interfaces']):
+                print('not a serial port: waiting for another', flush=True)
+                while h.status()['present']:
+                    time.sleep(0.5)
+                continue
+            con = Console(h, dev)
+            con.open()
+            print('serial port up', flush=True)
+            # both ways at once, as a host's driver is: a packet out only when the device takes it
+            # (never waiting on it -- the device may be busy sending, and waiting for us to take that)
+            pending = b''
+            while True:
+                if len(pending) < 4096:
+                    r, _, _ = select.select([master], [], [], 0)
+                    if r:
+                        try:
+                            pending += os.read(master, 4096)
+                        except BlockingIOError:
+                            pass
+                moved = False
+                h.timeout = 0.005
+                if pending:
+                    try:
+                        h.out_packet(con.ep_out, pending[:64])
+                        pending = pending[64:]
+                        moved = True
+                    except Timeout:
+                        pass
+                try:
+                    p = h.in_packet(con.ep_in, 64)
+                except Timeout:
+                    p = b''
+                if p:
+                    moved = True
+                    if verbose:
+                        print('<- %r' % p, flush=True)
+                    os.write(master, p)
+                if not moved:
+                    time.sleep(0.002)
+        except (NoDevice, Stall, USBError) as e:
+            h.timeout = full
+            print('device gone (%s): waiting' % e.__class__.__name__, flush=True)
+            time.sleep(0.2)
+
+
 def parse_config(cfg):
     itfs, i = [], 0
     while i + 2 <= len(cfg) and cfg[i]:
@@ -431,10 +500,13 @@ def main():
     ap.add_argument('--eval', default='(* 6 7)', help='a serial port: this sent, with a return')
     ap.add_argument('--expect', default='42', help='... and this awaited in what comes back')
     ap.add_argument('--timeout', type=float, default=60.0)
+    ap.add_argument('--pty', metavar='LINK', help='carry the serial port to a pty named by LINK')
     ap.add_argument('-v', '--verbose', action='store_true')
     a = ap.parse_args()
 
     h = UDCHost(a.socket, timeout=a.timeout, verbose=a.verbose)
+    if a.pty:
+        pty_pump(h, a.pty, a.verbose)
     print('waiting for the device...')
     print('bus:', h.wait_present())
     h.reset()
