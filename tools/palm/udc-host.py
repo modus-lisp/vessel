@@ -369,6 +369,9 @@ def pty_pump(h, link, verbose=False):
                     os.write(master, p)
                 if not moved:
                     time.sleep(0.002)
+        except (ConnectionError, BrokenPipeError):
+            print('the machine went: done', flush=True)
+            return
         except (NoDevice, Stall, USBError) as e:
             h.timeout = full
             print('device gone (%s): waiting' % e.__class__.__name__, flush=True)
