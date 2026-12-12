@@ -105,7 +105,34 @@
   ;; at stored the row there, over whatever lived at it -- on the T420 gateway an element of a
   ;; live vector of conses, so the ICE, SCTP-stats and relay-TLS code all failed with
   ;; "#(...a desk row...) is not of type LIST" a while into a session, layout permitting.
-  (+ (modus-int::%val->word v) 7))
+  (let ((off (%data-offset)))               ; first: finding it allocates, and V could move
+    (+ (modus-int::%val->word v) off)))
+
+(defvar *data-offset* nil "From a byte vector's word to its first element; %DATA-OFFSET.")
+(defun %data-offset ()
+  "From a byte vector's word (%VAL->WORD) to its first element: found once, by looking for a
+   known vector's bytes -- 7 on x64 and AArch64, another number on a 32-bit target's layout
+   (the PowerPC Mac's)."
+  (or *data-offset*
+      (setf *data-offset*
+            (let* ((v (make-array 16 :element-type '(unsigned-byte 8)))
+                   (w (progn (dotimes (i 16) (setf (aref v i) (- 200 (* 7 i))))
+                             (modus-int::%val->word v))))
+              (or (loop for d from -16 to 32
+                        when (loop for i below 16
+                                   always (eql (cl-user::mem-ref (+ w d i) :u8) (- 200 (* 7 i))))
+                          return d)
+                  (error "rfbs: no byte vector layout found"))))))
+
+(defvar *big-endian* :unknown)
+(defun %big-endian-p ()
+  "True on a big-endian machine (the PowerPC Mac): a row's B,G,R,X bytes are not then the
+   32-bit word #xXXRRGGBB."
+  (if (eq *big-endian* :unknown)
+      (setf *big-endian*
+            (let ((v (make-array 4 :element-type '(unsigned-byte 8) :initial-contents '(1 0 0 0))))
+              (/= 1 (cl-user::mem-ref (%data-address v) :u32))))
+      *big-endian*))
 
 (defun %row-diff (a b &optional (from 0) to)
   "(values FIRST LAST+1), the byte range where row buffers A and B differ, or NIL -- four bytes
@@ -227,11 +254,18 @@
                     b
                     (setf *tile-buf* (make-array (max need (if b (* 2 (length b)) 65536))
                                                  :element-type '(unsigned-byte 8))))))
-         (pal *tile-pal*) (i 0))
+         (pal *tile-pal*) (i 0) (be (%big-endian-p)))
     ;; A pixel is one 32-bit load at the row's data address (taken per row: nothing in a row's
     ;; loop allocates, so the row cannot move under it).  Three AREFs a pixel were most of the
     ;; sender's time on the board.
-    (labels ((px (ra x) (logand (cl-user::mem-ref (+ ra (* 4 x)) :u32) #xFFFFFF))
+    ;; Big-endian, the word would be #xBBGGRRXX -- and on ppc32 a bignum, allocated -- so the
+    ;; pixel is put together from its two 16-bit halves, B,G and R,X.
+    (labels ((px (ra x)
+               (if be
+                   (let* ((a (+ ra (* 4 x))) (bg (cl-user::mem-ref a :u16))
+                          (rx (cl-user::mem-ref (+ a 2) :u16)))
+                     (logior (ash (logand rx #xFF00) 8) (ash (logand bg #xFF) 8) (ash bg -8)))
+                   (logand (cl-user::mem-ref (+ ra (* 4 x)) :u32) #xFFFFFF)))
              (cpix (p)
                (let ((b (logand p 255)) (g (logand (ash p -8) 255)) (r (ash p -16)))
                  (cond ((eq fmt :bgr)
