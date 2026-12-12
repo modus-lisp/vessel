@@ -235,7 +235,7 @@
              (native-at (up (+ blob-at blob-len) 4096))     ; the stub maps it at its area
              (total (if (or paged-native (zerop native-len)) (+ blob-at blob-len) (+ native-at native-len)))
              (file (octets total)))
-        (unless paged-native (replace file native :start1 native-at))
+        (unless (or paged-native (zerop native-len)) (replace file native :start1 native-at))
         (replace file head)
         (replace file core+ :start1 h)
         (loop for x in (list #x4741504D h code-end index-off cache (if paged-native native-len 0) 0 0 (length core+) 0 0 0 0 0
