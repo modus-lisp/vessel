@@ -258,7 +258,10 @@
           (let ((b (svref u 1)))
             (%tcp-segment c (svref u 2) (svref u 0) b 0 (length b)))
           (setf (svref u 3) now (svref u 4) (min 4000 (* 2 (svref u 4))) (svref u 5) (+ 1 (svref u 5))))))
-    (setf *tcp-conns* (remove :closed *tcp-conns* :key #'tc-state))))
+    ;; rebuilt only when one has closed: REMOVE with :KEY conses its keyword lists and a fresh
+    ;; list every call, and this runs on every pump (hundreds a second with relays open)
+    (when (dolist (c *tcp-conns* nil) (when (eq (tc-state c) :closed) (return t)))
+      (setf *tcp-conns* (remove :closed *tcp-conns* :key #'tc-state)))))
 
 ;;; WHEN SOMETHING ELSE OWNS THE NIC, NET-PUMP takes nothing and a wait (%PUMP-UNTIL) sleeps on
 ;;; the owner's generation word instead of pumping: the I/O core's stack (net/io-net.lisp,
