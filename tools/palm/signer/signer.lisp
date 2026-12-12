@@ -205,7 +205,9 @@ host, which the REPL wants and a signed event cannot have (a few seconds' patien
             (sg-note "a new key -- NOT saved (no MODUS.DAT)"))
         (sg-announce))
     (error (e) (setq *sg-signer* nil *sg-why* (format nil "no key: ~A" e))))
-  (pd-go "Signer"))
+  ;; drawn again in place: PD-GO would close and open the app, and with it the USB port, losing
+  ;; what the bridge sends meanwhile (its RELAYS, answering the SIGNER just sent)
+  (sg-draw))
 
 (defun sg-draw ()
   (setq *pd-buttons* '())
@@ -250,6 +252,7 @@ host, which the REPL wants and a signed event cannot have (a few seconds' patien
   (setq *sg-console-was* *usb-console* *sg-linked* nil *sg-shown* nil)
   (usb-console-on)
   (setq *pd-usb-owner* :signer)
+  (when *usb-dtr* (sg-announce))           ; a bridge already listening (the port was ours before)
   (sg-draw))
 
 (defun sg-tick ()
