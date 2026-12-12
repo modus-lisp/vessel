@@ -12,6 +12,9 @@
 ;;;;   PREVIEWS.  warren decodes a picture on a thread of its own, which this desk does not have; the
 ;;;;   decode is made here and now instead (WARREN:*PREVIEW-FN*), for pictures up to 4 MB.
 ;;;;
+;;;; The root is warren's places: Data (the volume, "/") under Local, and each file share of the
+;;;; settings under Network (t420-shares.lisp), mounted at /Volumes/NAME when it is chosen.
+;;;;
 ;;;; warren comes with kiln t420's libraries, installed AFTER the desk is compiled, so its functions
 ;;;; are called by name (%T4F).  Files is on the root menu when warren is there and the volume is
 ;;;; mounted.
@@ -51,9 +54,17 @@
   (unless (t4-data-mounted-p) (t4-data-mount))
   (%t4f-seed-fonts)
   (setf (symbol-value (find-symbol "*PREVIEW-FN*" "WARREN")) #'%t4f-preview)
+  ;; PLACES: the data volume under Local, the settings' file shares under Network
+  ;; (t420-shares.lisp) -- where warren has places; an older one starts at "/"
+  (let ((places (find-symbol "*PLACES*" "WARREN")))
+    (when (and places (find-symbol "ADD-PLACE" "WARREN"))
+      (setf (symbol-value places) nil)
+      (%t4f "WARREN" "ADD-PLACE" :local "Data" #p"/")
+      (t4-share-places)))
   ;; RESIZE-FN, the sixth: a warren that answers the whole app contract can be resized
   (multiple-value-bind (on-key on-pointer dirty-p copy-p close-fn resize-fn)
-      (%t4f "WARREN" "DESKTOP-SURFACE" fb :root #p"/")
+      (%t4f "WARREN" "DESKTOP-SURFACE" fb
+            :root (if (find-symbol "ADD-PLACE" "WARREN") :places #p"/"))
     (values on-key on-pointer dirty-p copy-p close-fn resize-fn nil)))
 
 (defun %t4f-on-desk (desk dw dh)
