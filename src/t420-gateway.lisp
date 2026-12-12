@@ -47,7 +47,8 @@
 ;;; (FIND-PACKAGE, FIND-SYMBOL: lists made at every call on modus), and TICK runs every frame.
 (defvar *frame-fns* nil "((pkg name . function) ...): what TICK calls, found the first time.")
 (defun %frame-fn (pkg name)
-  (let ((hit (find-if (lambda (e) (and (string= (car e) pkg) (string= (cadr e) name))) *frame-fns*)))
+  (let ((hit (dolist (e *frame-fns*)                    ; not FIND-IF: its closure is made per call
+               (when (and (string= (car e) pkg) (string= (cadr e) name)) (return e)))))
     (if hit
         (cddr hit)
         (let* ((sym (and (find-package pkg) (find-symbol name pkg)))

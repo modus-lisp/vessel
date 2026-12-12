@@ -723,8 +723,8 @@
 ;;; asks for glass.wm's functions every frame.  Only symbols found are kept (glass.wm may load later).
 (defvar *wm-syms* nil "((name . symbol) ...) found in GLASS.WM.")
 (defun %wm-sym (name)
-  (let ((hit (assoc name *wm-syms* :test #'string=)))
-    (if hit
+  (let ((hit (dolist (e *wm-syms*) (when (string= (car e) name) (return e)))))   ; no keyword call:
+    (if hit                                                                      ; that conses too
         (cdr hit)
         (let ((s (and (find-package "GLASS.WM") (find-symbol name "GLASS.WM"))))
           (when s (push (cons name s) *wm-syms*))
