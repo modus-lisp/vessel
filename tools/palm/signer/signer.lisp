@@ -95,9 +95,10 @@
 
 (defun sg-send (tag text)
   "One line to the bridge: TAG, a space, TEXT -- every byte: the console's sends give up on a slow
-host, which the REPL wants and a signed event cannot have (a few seconds' patience a packet)."
+host, which the REPL wants and a signed event cannot have (15 s a packet, while the bridge has the
+port open)."
   (when *usb-console*
-    (let ((*usb-tx-patience* 400000))
+    (let ((*usb-tx-wait-ms* 15000))
       (loop for c across tag do (usb-console-write (char-code c)))
       (usb-console-write 32)
       (loop for c across text do (usb-console-write (logand (char-code c) #xFF)))
