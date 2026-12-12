@@ -1347,6 +1347,11 @@
     (let ((app (and (find-package "KILN-BROWSER") (find-symbol "BROWSER-APP" "KILN-BROWSER"))))
       (when (and app (fboundp app))
         (%kiln-desk-register-app desk "Web" (symbol-function app) :width dw :height (min dh 680))))
+    ;; PODCASTS (spool/desk), where the image has it: subscriptions, episodes and the player, in a
+    ;; plain glass window; it plays into the desk's mixer where there is one
+    (let ((app (and (find-package "SPOOL.DESK") (find-symbol "PODCASTS-APP" "SPOOL.DESK"))))
+      (when (and app (fboundp app))
+        (%kiln-desk-register-app desk "Podcasts" (symbol-function app) :width (min dw 640) :height (min dh 560))))
     ;; FILES (files.lisp), where the image has it: warren, the column file browser, over Documents/
     (let ((app (and (find-package "KILN-FILES") (find-symbol "FILES-APP" "KILN-FILES"))))
       (when (and app (fboundp app))
