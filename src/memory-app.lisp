@@ -45,54 +45,110 @@
 (defun %mem-subtag-name (st)
   (or (modus-int::%subtag-name st) (format nil "subtag #x~2,'0X" st)))
 
+;;; THE LAYOUT.  A 64-bit target: a 16-byte header, 8-byte slots, and the cons bitmap modus's
+;;; census reads.  A 32-bit one (the PowerPC Mac): a 4-byte header and 4-byte slots, and no
+;;; bitmap -- its collector keeps a KIND BYTE per 16-byte granule instead (1 an object starts
+;;; there, 2 a cons, 0 neither; translate-ppc.lisp), which its desk names in *MEM-KIND-MAP*.
+;;; Either way a cons takes a 16-byte granule and pointers are tagged +1 (cons) or +9.
+(defvar *mem-kind-map* nil
+  "K, when the collector keeps a kind map: the kind byte of address A is at K + A/16.  NIL: the
+   census's cons bitmap.  The PowerPC Mac's desk sets it.")
+
+(defun %mem-wide-p () (> most-positive-fixnum #x3FFFFFFF))
+(defun %mem-slot0 () (if (%mem-wide-p) 16 4))
+(defun %mem-word () (if (%mem-wide-p) 8 4))
+
+(defun %mem-split (w)
+  "(values P0 P1): word W as the two pieces a slot holding it reads as -- two :U32 at a 64-bit
+   slot, two :U16 at a 32-bit one (no :U32 there: a word past 2^29 would read as a bignum)."
+  (cond ((%mem-wide-p) (values (logand w #xFFFFFFFF) (ash w -32)))
+        ((modus-int::%target-big-endian-p) (values (logand (ash w -16) #xFFFF) (logand w #xFFFF)))
+        (t (values (logand w #xFFFF) (logand (ash w -16) #xFFFF)))))
+
 (defun %mem-young ()
-  "(values FROM FRONTIER SIZE) of region 0, raw addresses, or NIL when this code cannot read it."
-  (let* ((rcb (modus-int::%gc-region-0)) (span (modus-int::%census-span rcb)))
-    (when span
-      (values (car span) (cdr span)
-              (modus-int::%gc-meta-read (+ rcb #x10) (modus-int::%gc-meta-scale))))))
+  "(values FROM FRONTIER SIZE) of region 0, raw addresses, or NIL when this code cannot read it.
+   With a kind map the frontier is the allocation pointer: the conses the last collection kept
+   are at the top of the semispace (%MEM-TAIL), not in the span."
+  (if *mem-kind-map*
+      (let* ((rcb (modus-int::%gc-region-0)) (k (modus-int::%gc-meta-scale))
+             (from (modus-int::%gc-meta-read rcb k)) (size (modus-int::%gc-meta-read (+ rcb #x10) k))
+             (va (get-alloc-ptr)))
+        (when (and (> va from) (<= va (+ from size)))
+          (values from va size)))
+      (let* ((rcb (modus-int::%gc-region-0)) (span (modus-int::%census-span rcb)))
+        (when span
+          (values (car span) (cdr span)
+                  (modus-int::%gc-meta-read (+ rcb #x10) (modus-int::%gc-meta-scale)))))))
+
+(defun %mem-tail ()
+  "(values LO HI): with a kind map, the stretch from the allocation limit to the semispace's end,
+   where the last collection put the conses it kept (below them its margin, kind bytes 0).  NIL
+   without one."
+  (when *mem-kind-map*
+    (let* ((rcb (modus-int::%gc-region-0)) (k (modus-int::%gc-meta-scale))
+           (from (modus-int::%gc-meta-read rcb k)) (size (modus-int::%gc-meta-read (+ rcb #x10) k))
+           (vl (get-alloc-limit)))
+      (when (and (> vl from) (< vl (+ from size)))
+        (values vl (+ from size))))))
 
 (defun %mem-page () (modus-int::%gc-meta-read (modus-int::%conv-addr #x10000E00) (modus-int::%gc-meta-scale)))
+
+(defun %mem-granule-kind (a km page cbm)
+  "What starts at the granule at A: 2 a cons, 1 another object, 0 nothing (a kind map's
+   continuation or free granule)."
+  (if km
+      (mem-ref (+ km (ash a -4)) :u8)
+      (if (modus-int::%census-cons-p a page cbm) 2 1)))
 
 ;;; A SNAPSHOT is two walks inside one collection epoch: the census by column and subtag, then a
 ;;; stride sample of every subtag at once.  Both write only vectors made before them, so the
 ;;; snapshot -- histograms for any stretch of columns, and objects to look at -- stays usable
 ;;; after the collections that follow it (the sampled objects are held, so they live on).
+;;; Column arithmetic divides first ((A - FROM) / column bytes): (A - FROM) * columns passes a
+;;; 32-bit target's fixnums, and a bignum is an allocation -- in a walk that must make none.
 
 (defun %mem-walk-1 (from end size colc colb)
   "Walk [FROM, END) into COLC and COLB (+MEM-COLS+ x 257: objects and bytes by column, subtag;
    256 = conses).  ALLOCATES NOTHING.  The address a header ran past END at, or 0."
-  (let ((cbm (modus-int::%census-cons-bitmap)) (page (%mem-page))
-        (a from) (bad 0) (cols +mem-cols+))
+  (let* ((cbm (if *mem-kind-map* 0 (modus-int::%census-cons-bitmap))) (page (%mem-page))
+         (km *mem-kind-map*) (a from) (bad 0) (cols +mem-cols+)
+         (cb (max 16 (ceiling size cols))))
     (fill colc 0) (fill colb 0)
     (loop
       (when (>= a end) (return nil))
-      (let ((st 256) (sz 16))
-        (unless (modus-int::%census-cons-p a page cbm)
-          (multiple-value-bind (s n) (modus-int::%census-header a)
-            (setq st s sz (modus-int::%census-size s n))))
-        (when (> (+ a sz) end) (setq bad a) (return nil))
-        (let ((i (+ (* 257 (floor (* (- a from) cols) size)) st)))
-          (setf (svref colc i) (+ (svref colc i) 1)
-                (svref colb i) (+ (svref colb i) sz)))
-        (setq a (+ a sz))))
+      (let ((kind (%mem-granule-kind a km page cbm)))
+        (if (= kind 0)
+            (setq a (+ a 16))
+            (let ((st 256) (sz 16))
+              (unless (= kind 2)
+                (multiple-value-bind (s n) (modus-int::%census-header a)
+                  (setq st s sz (modus-int::%census-size s n))))
+              (when (> (+ a sz) end) (setq bad a) (return nil))
+              (let ((i (+ (* 257 (min (1- cols) (floor (- a from) cb))) st)))
+                (setf (svref colc i) (+ (svref colc i) 1)
+                      (svref colb i) (+ (svref colb i) sz)))
+              (setq a (+ a sz))))))
     bad))
 
 (defun %mem-fill-1 (from end objs subs)
   "Every object in [FROM, END), in order, into OBJS (a simple-vector) and its subtag into SUBS (a
    u8 vector; 0 for a cons); how many.  The walk allocates nothing, and nothing allocates between it
    and making OBJS' words objects -- from then on the collector keeps and updates them."
-  (let ((cbm (modus-int::%census-cons-bitmap)) (page (%mem-page)) (a from) (i 0) (n (length objs)))
+  (let ((cbm (if *mem-kind-map* 0 (modus-int::%census-cons-bitmap))) (page (%mem-page))
+        (km *mem-kind-map*) (a from) (i 0) (n (length objs)))
     (loop
       (when (or (>= a end) (>= i n)) (return nil))
-      (let ((st 256) (sz 16))
-        (unless (modus-int::%census-cons-p a page cbm)
-          (multiple-value-bind (s c) (modus-int::%census-header a)
-            (setq st s sz (modus-int::%census-size s c))))
-        (when (> (+ a sz) end) (return nil))
-        (setf (svref objs i) (+ a (if (= st 256) 1 9))
-              (aref subs i) (if (= st 256) 0 st))
-        (setq i (+ i 1) a (+ a sz))))
+      (let ((kind (%mem-granule-kind a km page cbm)))
+        (if (= kind 0)
+            (setq a (+ a 16))
+            (let ((st 256) (sz 16))
+              (unless (= kind 2)
+                (multiple-value-bind (s c) (modus-int::%census-header a)
+                  (setq st s sz (modus-int::%census-size s c))))
+              (when (> (+ a sz) end) (return nil))
+              (setf (svref objs i) (+ a (if (= st 256) 1 9))
+                    (aref subs i) (if (= st 256) 0 st))
+              (setq i (+ i 1) a (+ a sz))))))
     (dotimes (j i) (setf (svref objs j) (modus-int::%word->val (svref objs j))))
     i))
 
@@ -102,46 +158,56 @@
       (multiple-value-bind (st n) (modus-int::%census-header (logandc2 (modus-int::%val->word x) 15))
         (modus-int::%census-size st n))))
 
-(defun %mem-refs-span (a end tlo thi found k)
-  "Scan the objects in [A, END) for a slot holding the word TLO:THI; each holder's tagged address
-   into FOUND from K on.  The new K.  Allocates nothing."
-  (let ((cbm (modus-int::%census-cons-bitmap)) (page (%mem-page)) (max (length found)))
-    (flet ((hit (p) (and (= (mem-ref p :u32) tlo) (= (mem-ref (+ p 4) :u32) thi))))
-      (loop
-        (when (or (>= a end) (>= k max)) (return nil))
-        (if (modus-int::%census-cons-p a page cbm)
-            (progn (when (or (hit a) (hit (+ a 8)))
-                     (setf (svref found k) (+ a 1)) (setq k (+ k 1)))
-                   (setq a (+ a 16)))
-            (multiple-value-bind (st n) (modus-int::%census-header a)
-              (let ((sz (modus-int::%census-size st n)))
-                (when (or (> (+ a sz) end) (< sz 16)) (return nil))
-                (unless (modus-int::%gc-old-leaf-p st)
-                  (dotimes (i n)
-                    (when (hit (+ a 16 (* 8 i)))
-                      (setf (svref found k) (+ a 9)) (setq k (+ k 1))
-                      (return nil))))
-                (setq a (+ a sz)))))))
+(defun %mem-hit (p p0 p1 wide)
+  "Whether the slot at P holds the word whose %MEM-SPLIT pieces are P0 P1."
+  (if wide
+      (and (= (mem-ref p :u32) p0) (= (mem-ref (+ p 4) :u32) p1))
+      (and (= (mem-ref p :u16) p0) (= (mem-ref (+ p 2) :u16) p1))))
+
+(defun %mem-refs-span (a end p0 p1 found k)
+  "Scan the objects in [A, END) for a slot holding the word P0:P1 (%MEM-SPLIT); each holder's
+   tagged address into FOUND from K on.  The new K.  Allocates nothing."
+  (let ((cbm (if *mem-kind-map* 0 (modus-int::%census-cons-bitmap))) (page (%mem-page))
+        (km *mem-kind-map*) (max (length found))
+        (wide (%mem-wide-p)) (s0 (%mem-slot0)) (ws (%mem-word)))
+    (loop
+      (when (or (>= a end) (>= k max)) (return nil))
+      (let ((kind (%mem-granule-kind a km page cbm)))
+        (cond ((= kind 0) (setq a (+ a 16)))
+              ((= kind 2)
+               (when (or (%mem-hit a p0 p1 wide) (%mem-hit (+ a ws) p0 p1 wide))
+                 (setf (svref found k) (+ a 1)) (setq k (+ k 1)))
+               (setq a (+ a 16)))
+              (t
+               (multiple-value-bind (st n) (modus-int::%census-header a)
+                 (let ((sz (modus-int::%census-size st n)))
+                   (when (or (> (+ a sz) end) (< sz 16)) (return nil))
+                   (unless (modus-int::%gc-old-leaf-p st)
+                     (dotimes (i n)
+                       (when (%mem-hit (+ a s0 (* ws i)) p0 p1 wide)
+                         (setf (svref found k) (+ a 9)) (setq k (+ k 1))
+                         (return nil))))
+                   (setq a (+ a sz))))))))
     k))
 
-(defun %mem-refs-in-1 (objs subs tlo thi found)
+(defun %mem-refs-in-1 (objs subs p0 p1 found)
   "The snapshot's objects (OBJS, SUBS as %MEM-FILL-1 made them) with a slot holding the word
-   TLO:THI, as indexes into OBJS, into FOUND; how many.  Reads each object where it is NOW, so
+   P0:P1, as indexes into OBJS, into FOUND; how many.  Reads each object where it is NOW, so
    the caller keeps it inside one epoch.  Allocates nothing."
-  (let ((k 0) (max (length found)))
-    (flet ((hit (p) (and (= (mem-ref p :u32) tlo) (= (mem-ref (+ p 4) :u32) thi))))
-      (dotimes (i (length objs))
-        (when (>= k max) (return nil))
-        (let* ((sub (aref subs i)) (a (logandc2 (modus-int::%val->word (svref objs i)) 15)))
-          (if (= sub 0)
-              (when (or (hit a) (hit (+ a 8))) (setf (svref found k) i) (setq k (+ k 1)))
-              (unless (modus-int::%gc-old-leaf-p sub)
-                (multiple-value-bind (st n) (modus-int::%census-header a)
-                  (declare (ignore st))
-                  (dotimes (j n)
-                    (when (hit (+ a 16 (* 8 j)))
-                      (setf (svref found k) i) (setq k (+ k 1))
-                      (return nil)))))))))
+  (let ((k 0) (max (length found)) (wide (%mem-wide-p)) (s0 (%mem-slot0)) (ws (%mem-word)))
+    (dotimes (i (length objs))
+      (when (>= k max) (return nil))
+      (let* ((sub (aref subs i)) (a (logandc2 (modus-int::%val->word (svref objs i)) 15)))
+        (if (= sub 0)
+            (when (or (%mem-hit a p0 p1 wide) (%mem-hit (+ a ws) p0 p1 wide))
+              (setf (svref found k) i) (setq k (+ k 1)))
+            (unless (modus-int::%gc-old-leaf-p sub)
+              (multiple-value-bind (st n) (modus-int::%census-header a)
+                (declare (ignore st))
+                (dotimes (j n)
+                  (when (%mem-hit (+ a s0 (* ws j)) p0 p1 wide)
+                    (setf (svref found k) i) (setq k (+ k 1))
+                    (return nil))))))))
     k))
 
 (defun %mem-refs-in (x objs subs &optional (max 500))
@@ -149,30 +215,32 @@
   (let ((found (make-array max :initial-element 0)))
     (dotimes (try 6 nil)
       (declare (ignorable try))
-      (let* ((e (modus-int::%gc-epoch)) (w (modus-int::%val->word x))
-             (k (%mem-refs-in-1 objs subs (logand w #xFFFFFFFF) (ash w -32) found)))
-        (when (= e (modus-int::%gc-epoch))
-          (return (loop for i below k collect (svref objs (svref found i)))))))))
+      (let ((e (modus-int::%gc-epoch)))
+        (multiple-value-bind (p0 p1) (%mem-split (modus-int::%val->word x))
+          (let ((k (%mem-refs-in-1 objs subs p0 p1 found)))
+            (when (= e (modus-int::%gc-epoch))
+              (return (loop for i below k collect (svref objs (svref found i)))))))))))
 
 (defun %mem-referrers (x &optional ignore (max 200))
-  "The objects in the young space and the old space holding a pointer to X (up to MAX), IGNORE
-   (the snapshot's own vector) left out."
+  "The objects in the young space (and the conses a kind-map collection kept, and the old space)
+   holding a pointer to X (up to MAX), IGNORE (the snapshot's own vector) left out."
   (let ((found (make-array max :initial-element 0)))
     (dotimes (try 6 nil)
                  (declare (ignorable try))
       (let ((e (modus-int::%gc-epoch)))
         (multiple-value-bind (from end) (%mem-young)
           (when from
-            (let* ((w (modus-int::%val->word x))
-                   (tlo (logand w #xFFFFFFFF)) (thi (ash w -32))
-                   (k (%mem-refs-span from end tlo thi found 0)))
-              (when (modus-int::%gc-old-space-p)
-                (setq k (%mem-refs-span (modus-int::%gc-old-lo) (modus-int::%gc-old-hi) tlo thi found k)))
-              (dotimes (i k) (setf (svref found i) (modus-int::%word->val (svref found i))))
-              (when (= e (modus-int::%gc-epoch))
-                (return (let ((r nil))
-                          (dotimes (i k) (unless (eq (svref found i) ignore) (push (svref found i) r)))
-                          (nreverse r)))))))))))
+            (multiple-value-bind (p0 p1) (%mem-split (modus-int::%val->word x))
+              (let ((k (%mem-refs-span from end p0 p1 found 0)))
+                (multiple-value-bind (lo hi) (%mem-tail)
+                  (when lo (setq k (%mem-refs-span lo hi p0 p1 found k))))
+                (when (modus-int::%gc-old-space-p)
+                  (setq k (%mem-refs-span (modus-int::%gc-old-lo) (modus-int::%gc-old-hi) p0 p1 found k)))
+                (dotimes (i k) (setf (svref found i) (modus-int::%word->val (svref found i))))
+                (when (= e (modus-int::%gc-epoch))
+                  (return (let ((r nil))
+                            (dotimes (i k) (unless (eq (svref found i) ignore) (push (svref found i) r)))
+                            (nreverse r))))))))))))
 
 ;;; ---------------------------------------------------------------- describing objects
 
@@ -274,7 +342,10 @@
          (objs nil) (subs nil) (colidx (make-array (1+ +mem-cols+) :initial-element 0))
          (snap nil) (from 0) (end 0) (size 1) (bad 0) (took 0) (at 0)
          ;; ARMED: collect, then take the snapshot when the young space holds TARGET bytes
-         (target (* 100 1048576)) (armed nil) (armed-epoch 0)
+         (target (multiple-value-bind (f e s) (%mem-young)
+                   (declare (ignore f e))
+                   (if s (min (* 100 1048576) (* 25 1048576 (max 1 (floor s (* 50 1048576))))) (* 100 1048576))))
+         (armed nil) (armed-epoch 0)
          (sel0 0) (sel1 +mem-cols+) (dragging nil) (drag0 0)
          ;; the views: a stack of (title columns rows scroll sort-col); rows are vectors
          ;; #(action sort-keys cells)
@@ -298,9 +369,9 @@
                (push (list kind x y w h) hits))
              (mb (b) (format nil "~,1F MB" (/ b 1048576.0)))
              (kb (b) (if (< b 1048576) (format nil "~,1F KB" (/ b 1024.0)) (mb b)))
-             (col-off (c) (floor (* c size) +mem-cols+))
+             (col-off (c) (* c (max 16 (ceiling size +mem-cols+))))   ; %MEM-WALK-1's columns
              (whole-p () (and (= sel0 0) (= sel1 +mem-cols+)))
-             (in-sel-p (off) (let ((c (floor (* off +mem-cols+) size))) (and (>= c sel0) (< c sel1))))
+             (in-sel-p (off) (let ((c (floor off (max 16 (ceiling size +mem-cols+))))) (and (>= c sel0) (< c sel1))))
              (capture ()
                ;; the census by column, then every object held: both inside one epoch
                (dotimes (try 6 nil)
@@ -546,7 +617,10 @@
                  (let ((bx (- w 12)))
                    (decf bx 52) (button bx 10 52 24 "Now" (list :now))
                    (decf bx 96) (button bx 10 90 24 (if armed "Waiting" "Snapshot") (list :snapshot) :on armed)
-                   (dolist (mbs (list 200 100 50 25))
+                   ;; the targets the young semispace can reach (a PowerBook's is ~64 MB)
+                   (dolist (mbs (multiple-value-bind (f e s) (%mem-young)
+                                  (declare (ignore f e))
+                                  (remove-if (lambda (m) (and s (>= (* m 1048576) s))) (list 200 100 50 25))))
                      (decf bx 42) (button bx 10 38 24 (princ-to-string mbs) (list :target mbs)
                                           :on (= target (* mbs 1048576)) :size 11)))
                  (let ((y 52))
@@ -653,6 +727,10 @@
               (lambda () (setf objs nil subs nil views nil armed nil))
               (lambda (w h) (glass:fb-resize fb w h +mem-bg+) (setf dirty t))
               nil))))
+
+;; app.lisp's, for a desk that loads this file without it (the PowerPC Mac's)
+(defvar *kiln-desk-setup-hooks* nil)
+(defvar *kiln-frame-queue* nil)
 
 (defun %kiln-memory-on-desk (desk dw dh)
   "app.lisp's desk-setup hook: Memory on the root menu."
