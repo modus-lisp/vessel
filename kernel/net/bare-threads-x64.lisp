@@ -161,7 +161,15 @@
     ;; its handler frames, when the image keeps them at FS:#x0FD00000 (32 KB)
     (dotimes (k 4096) (%gc-write64 (+ (- w #x300000) (* k 8)) 0))
     (%gc-write64 (+ w #xC30) (- w #x10000000))        ; the self slot: its delta
-    (setf (mem-ref (+ w #xC60) :u64) (%bt-dynb-stack i))
+    ;; ITS BINDING STACK, laid out as modus's prelude reads one (THE EXTENSION, AN EXTENSION
+    ;; GROWS): the capacity in the word below entry 0, the entries from +16, the 1 KB index
+    ;; cache after the last of them -- 959 entries and the cache fill the 16 KB.  Pointed at
+    ;; the area itself, with no capacity word, the capacity was read from the word before it
+    ;; (the last of the previous slot's cache) and the cache was written wherever that said:
+    ;; the T420's relay threads corrupted the heap -- desks hung at their first frame, or the
+    ;; gateway's start died on an illegal instruction.
+    (setf (mem-ref (+ (%bt-dynb-stack i) 8) :u64) 959)
+    (setf (mem-ref (+ w #xC60) :u64) (+ (%bt-dynb-stack i) 16))
     (setf (mem-ref (+ pc 16) :u64) i)                 ; CPU id = record index (2i raw)
     (dotimes (k 16) (%gc-write64 (+ rec (* k 8)) 0))
     (setf (mem-ref (+ rec #x20) :u32) 0)              ; home: core 0

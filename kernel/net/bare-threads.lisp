@@ -335,7 +335,10 @@
         (%gc-write64 (+ w #x5040) a)
         (%gc-write64 (+ w #x5048) (+ a (%bt-region-size)))
         (%gc-write64 (+ w #x5050) (%bt-region-size))))
-    (setf (mem-ref (+ w #xC60) :u64) (+ #x10740000 (* i #x4000)))
+    ;; its binding stack: capacity word, then 959 entries from +16, then the index cache
+    ;; (modus prelude, AN EXTENSION GROWS; bare-threads-x64.lisp says what its absence did)
+    (setf (mem-ref (+ #x10740000 (* i #x4000) 8) :u64) 959)
+    (setf (mem-ref (+ w #xC60) :u64) (+ #x10740000 (* i #x4000) 16))
     (setf (mem-ref (+ pc 16) :u64) i)                 ; CPU id = record index
     (%gc-write64 (+ #x10000F08 (* 8 i)) rcb)          ; its active region: the core's
     (dotimes (k 16) (%gc-write64 (+ rec (* k 8)) 0))
