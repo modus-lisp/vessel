@@ -17,11 +17,18 @@
 ;;;;           gap cut out (the stub's paged core boot puts them back)
 ;;;;   ..      from the next 4 KB, THE BLOB, every offset in it from its start:
 ;;;;   +#x200  the descriptor: "MPAG", H, the code's end VA, the index's offset, the page cache's
-;;;;           bytes, 0 x 3, the core's bytes, 0 x 5, the demand-zero pool's bytes, 0 x 2, the
+;;;;           bytes, the paged native code's bytes (0: none), 0 x 2, the core's bytes, 0 x 5, the demand-zero pool's bytes, 0 x 2, the
 ;;;;           blob's bytes (+#x44)
 ;;;;   +#x400  the index: per 8 KB page of IMAGE a u32 offset of its stream, and one more; the head's
 ;;;;           pages and the boot-only code's (IMAGE.tail: a core boot never runs it) have none
 ;;;;   ..      the streams: LZ4 blocks (LZ4-COMPRESS below), each 8 KB raw
+;;;;   ..      from the next 4 KB, the native tier's code (MODUS_ARM32_JIT=1), as the core image
+;;;;           carried it, the core trailer's last word its length: the stub maps it at its area --
+;;;;           unless the save ended it on an 8 KB page, when its pages are paged ones at their VAs
+;;;;           instead and the descriptor's word 5 says how many bytes (the stub maps the slack only)
+;;;;   The blob's pages run past the image when the save moved interpreted modules' bytecode to
+;;;;   the native area's top (the core header's +52/+56, modus jit-arm32-native
+;;;;   %JIT-PAGE-OUT-BYTECODE): those pages are paged too, at their VAs, the ones between absent
 
 (defconstant +page+ 8192)
 
@@ -134,12 +141,43 @@
                           (u32 full (- n 12))))
          (core-len (u32 full (- n 8)))
          (core (subseq full core-off (+ core-off core-len)))
+         ;; the native tier's code (MODUS_ARM32_JIT=1): modus scripts/arm32-core.py wrote it where it
+         ;; loads at its area, then +ARM32-NATIVE-SLACK+ (512 KB), then the core; its length the
+         ;; trailer's last word
+         (native-len (u32 full (- n 4)))
+         ;; where: the core header's +60 (the area's VA) when the save wrote it, else as it used to
+         ;; be laid out, the slack and the core right after the code
+         (native (let ((at (if (plusp (u32 core 60))
+                               (- (u32 core 60) #x10000)
+                               (- core-off (up native-len 4096) #x80000))))
+                   (assert (or (zerop native-len) (>= at (length img)))
+                           () "the native code would start at ~D, inside the image" at)
+                   (subseq full at (+ at native-len))))
          (stub-end (- (first-function-va symmap) #x10000))
          (h (up stub-end +page+))
          (tail (let ((tf (concatenate 'string (first args) ".tail")))
                  (with-open-file (s tf) (list (read s) (read s)))))
-         (npages (ceiling (length img) +page+))
+         ;; the cold span (modus jit-arm32-native %JIT-PAGE-OUT-BYTECODE): interpreted modules'
+         ;; bytecode a save moved to the native area's top, [cold-lo, + its bytes), 8 KB pages --
+         ;; paged code here, as the image's, past it in VA: the pages between are absent (the
+         ;; native code's the stub maps in place over them)
+         (cold-lo (u32 core 52))
+         (cold (if (plusp cold-lo)
+                   (subseq full (- cold-lo #x10000) (+ (- cold-lo #x10000) (u32 core 56)))
+                   (octets 0)))
+         ;; the native code as paged code too, when the save ended it on a page (modus
+         ;; jit-arm32-native %JIT-PAGE-OUT-BYTECODE does): written once and holding no heap
+         ;; pointers, it is as read-only as the image's; the stub then maps only the slack
+         (native-va (u32 core 60))
+         (paged-native (and (plusp native-va) (plusp native-len)
+                            (zerop (mod native-va +page+)) (zerop (mod native-len +page+))))
+         (npages (max (ceiling (length img) +page+)
+                      (if (plusp cold-lo) (/ (- (+ cold-lo (length cold)) #x10000) +page+) 0)
+                      (if paged-native (/ (- (+ native-va native-len) #x10000) +page+) 0)))
          (code-end (+ #x10000 (* npages +page+))))
+    (when (plusp cold-lo)
+      (assert (and (zerop (mod cold-lo +page+)) (zerop (mod (length cold) +page+))))
+      (format t "cold bytecode: ~D KB at ~X~%" (floor (length cold) 1024) cold-lo))
     ;; the core: as tools/nokia/nokia-pack.lisp
     (put32 core 36 0) (put32 core 40 0)
     (let* ((low-len (u32 core 28)) (npg (floor low-len 4096)) (kept '()))
@@ -168,7 +206,8 @@
           (progn (put32 core 44 kind-len) (put32 core 48 kind-len))))
     (let* ((core+ (concatenate '(vector (unsigned-byte 8)) core
                                (let ((v (octets 16)))
-                                 (put32 v 0 #x524F434D) (put32 v 4 h) (put32 v 8 core-len) v)))
+                                 (put32 v 0 #x524F434D) (put32 v 4 h) (put32 v 8 core-len)
+                                 (put32 v 12 native-len) v)))
            (head (subseq img 0 h))
            (blob-at (up (+ h (length core+)) 4096))
            (streams '()) (index (make-array (1+ npages)))
@@ -178,20 +217,28 @@
       (dotimes (p npages)
         (setf (aref index p) pos)
         (let ((lo (* p +page+)) (va (+ #x10000 (* p +page+))))
-          (if (or (< lo h) (and (>= va (first tail)) (<= (+ va +page+) (second tail))))
+          (if (or (< lo h) (and (>= va (first tail)) (<= (+ va +page+) (second tail)))
+                  (and (>= lo (length img)) (or (zerop cold-lo) (< va cold-lo))
+                       (not (and paged-native (<= native-va va) (< va (+ native-va native-len))))))
               (incf absent)
               (let ((raw (octets +page+)))
-                (replace raw img :start2 lo :end2 (min (length img) (+ lo +page+)))
+                (cond ((and (plusp cold-lo) (>= va cold-lo))
+                       (replace raw cold :start2 (- va cold-lo)))
+                      ((and paged-native (<= native-va va) (< va (+ native-va native-len)))
+                       (replace raw native :start2 (- va native-va)))
+                      (t (replace raw img :start2 lo :end2 (min (length img) (+ lo +page+)))))
                 (let ((z (lz4-compress raw)))
                   (assert (equalp (lz4-decompress z +page+) raw))
                   (push z streams) (incf pos (length z)))))))
       (setf (aref index npages) pos)
       (let* ((blob-len (up pos 16))
-             (total (+ blob-at blob-len))
+             (native-at (up (+ blob-at blob-len) 4096))     ; the stub maps it at its area
+             (total (if (or paged-native (zerop native-len)) (+ blob-at blob-len) (+ native-at native-len)))
              (file (octets total)))
+        (unless paged-native (replace file native :start1 native-at))
         (replace file head)
         (replace file core+ :start1 h)
-        (loop for x in (list #x4741504D h code-end index-off cache 0 0 0 (length core+) 0 0 0 0 0
+        (loop for x in (list #x4741504D h code-end index-off cache (if paged-native native-len 0) 0 0 (length core+) 0 0 0 0 0
                              demand 0 0 blob-len)
               for i from 0 do (put32 file (+ blob-at #x200 (* 4 i)) x))
         (dotimes (p (1+ npages)) (put32 file (+ blob-at index-off (* 4 p)) (aref index p)))
@@ -200,7 +247,7 @@
         (with-open-file (o out :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
           (write-sequence file o))
         (format t "~A: ~D bytes: head ~D, core ~D at ~D, blob ~D at ~D (~D pages of 8 KB, ~D absent, ~
-                   streams ~D: ~,2Fx); cache ~D KB, demand ~D KB~%"
+                   streams ~D: ~,2Fx), native code ~D ~:[at ~D~;paged~*~]; cache ~D KB, demand ~D KB~%"
                 out total h (length core+) h blob-len blob-at npages absent (- pos streams-off)
                 (/ (* +page+ (- npages absent)) (max 1 (- pos streams-off)))
-                (floor cache 1024) (floor demand 1024))))))
+                native-len paged-native native-at (floor cache 1024) (floor demand 1024))))))
