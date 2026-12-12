@@ -719,10 +719,24 @@
 ;;; one.  Both take the same apps; these say the few things the loop and the apps ask of either, and
 ;;; name glass.wm by string so this file reads where glass.wm was never loaded.
 
-(defun %wm-sym (name) (and (find-package "GLASS.WM") (find-symbol name "GLASS.WM")))
+;;; Found once each: FIND-PACKAGE and FIND-SYMBOL make lists at every call on modus, and the desk
+;;; asks for glass.wm's functions every frame.  Only symbols found are kept (glass.wm may load later).
+(defvar *wm-syms* nil "((name . symbol) ...) found in GLASS.WM.")
+(defun %wm-sym (name)
+  (let ((hit (assoc name *wm-syms* :test #'string=)))
+    (if hit
+        (cdr hit)
+        (let ((s (and (find-package "GLASS.WM") (find-symbol name "GLASS.WM"))))
+          (when s (push (cons name s) *wm-syms*))
+          s))))
 (defun %wm-call (name &rest args) (apply (symbol-function (%wm-sym name)) args))
+(defvar *wm-desk-last* nil "The last desk %WM-DESK-P said yes to.")
 (defun %wm-desk-p (desk)
-  (let ((ty (%wm-sym "WM"))) (and ty (typep desk ty))))
+  (or (and desk (eq desk *wm-desk-last*))
+      (let ((ty (%wm-sym "WM")))
+        (when (and ty (typep desk ty))
+          (setf *wm-desk-last* desk)
+          t))))
 
 (defvar *kiln-wm-scale* 2
   "glass.wm's density for the desk's chrome: 2, touch-sized, unless the platform says otherwise

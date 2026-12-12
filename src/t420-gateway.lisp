@@ -42,6 +42,24 @@
 (defvar *last-error* nil "The last error a tick swallowed, as a string, for STATUS.")
 
 (defun %call (pkg name &rest args) (apply #'zero-gateway::%call pkg name args))
+
+;;; THE FRAME'S CALLS, RESOLVED ONCE.  %CALL finds its function by package and name each time
+;;; (FIND-PACKAGE, FIND-SYMBOL: lists made at every call on modus), and TICK runs every frame.
+(defvar *frame-fns* nil "((pkg name . function) ...): what TICK calls, found the first time.")
+(defun %frame-fn (pkg name)
+  (let ((hit (find-if (lambda (e) (and (string= (car e) pkg) (string= (cadr e) name))) *frame-fns*)))
+    (if hit
+        (cddr hit)
+        (let* ((sym (and (find-package pkg) (find-symbol name pkg)))
+               (f (and sym (fboundp sym) (symbol-function sym))))
+          (when f (push (list* pkg name f) *frame-fns*))
+          (or f (error "~A::~A is not defined" pkg name))))))
+
+(defparameter *slow-every-ms* 50
+  "TICK's signalling work -- the gateway's step, the DM bot's owner hooks, the login link -- runs
+   at most this often; the viewers' frames (RFBS-TICK) every frame.  Every frame was ~60 passes a
+   second of relay pumps and channel polls with nothing to do: most of an idle desk's garbage.")
+(defvar *slow-at* 0 "GET-INTERNAL-REAL-TIME of the last slow pass.")
 (defun %setting (key) (%call "COMMON-LISP-USER" "T4-SETTING" key))
 (defun %log (fmt &rest args)
   (let ((m (apply #'format nil fmt args)))
@@ -200,14 +218,17 @@
   (incf *ticks*)
   (case *state*
     (:running
-     (handler-case (funcall *step*)
+     (handler-case (funcall (%frame-fn "KILN-ZERO-RFBS" "RFBS-TICK"))
        (error (e) (setf *last-error* (princ-to-string e))))
-     (handler-case (%call "KILN-ZERO-RFBS" "RFBS-TICK")
-       (error (e) (setf *last-error* (princ-to-string e))))
-     (handler-case (%call "GLASS" "RUN-OWNER-HOOKS")
-       (error (e) (setf *last-error* (princ-to-string e))))
-     (handler-case (%link-tick)
-       (error (e) (setf *last-error* (princ-to-string e)))))
+     (let ((now (get-internal-real-time)))
+       (when (>= (- now *slow-at*) (* *slow-every-ms* (floor internal-time-units-per-second 1000)))
+         (setf *slow-at* now)
+         (handler-case (funcall *step*)
+           (error (e) (setf *last-error* (princ-to-string e))))
+         (handler-case (funcall (%frame-fn "GLASS" "RUN-OWNER-HOOKS"))
+           (error (e) (setf *last-error* (princ-to-string e))))
+         (handler-case (%link-tick)
+           (error (e) (setf *last-error* (princ-to-string e)))))))
     (:waiting
      (let ((now (get-internal-real-time)))
        (unless *first-tick-at* (setf *first-tick-at* now))
