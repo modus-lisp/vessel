@@ -1254,18 +1254,42 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
 
 ;;; ---- the loop --------------------------------------------------------------------------------
 
+(defvar *pd-extra-apps* '()
+  "Applications a boot payload adds (PD-APPS appends them): a saved core's libraries bring their own,
+the Signer of vessel tools/palm/signer.  The grid holds 12.")
+
+(defun pd-add-app (name icon open &key event tick close)
+  "An application for the grid, from a boot payload: NAME's earlier one replaced.  (A payload cannot
+call MAKE-PD-APP or PD-APP-NAME itself: the small image inlines a structure's functions and keeps
+none of them by name.)"
+  (setq *pd-extra-apps*
+        (append (remove name *pd-extra-apps* :key #'pd-app-name :test #'string=)
+                (list (make-pd-app name icon open :event event :tick tick :close close))))
+  name)
+
+(defparameter *pd-payload-entry-points*
+  '(pd-add-app pd-go pd-fill pd-text pd-button pd-disc pd-wrap sd-read sd-write sd-open-file %le
+    usb-console-on usb-console-off usb-console-read usb-console-write usb-console-flush)
+  "Named here so MODUS_SHAKE keeps them: nothing in the image calls them, a boot payload does.")
+
+(defvar *pd-usb-owner* nil
+  "An application that has the USB serial port to itself (the Signer's link to its bridge): while it
+is set, the REPL's console neither reads from USB nor writes to it.")
+
 (defun pd-apps ()
-  (list (make-pd-app "Clock" #'pd-icon-clock #'pd-clock-open :tick #'pd-clock-tick :close #'pd-clock-close)
-        (make-pd-app "Date" #'pd-icon-date #'pd-date-open :event #'pd-date-event)
-        (make-pd-app "Memo" #'pd-icon-memo #'pd-memo-open)
-        (make-pd-app "Calc" #'pd-icon-calc #'pd-calc-open)
-        (make-pd-app "Sketch" #'pd-icon-sketch #'pd-sketch-open :event #'pd-sketch-event :close #'pd-sketch-close)
-        (make-pd-app "Lisp" #'pd-icon-lisp #'pd-lisp-open :tick #'pd-lisp-tick)
-        (make-pd-app "Prefs" #'pd-icon-prefs #'pd-prefs-open)
-        (make-pd-app "Info" #'pd-icon-info #'pd-info-open :tick #'pd-info-tick)
-        (make-pd-app "Digitizer" #'pd-icon-digitizer #'pd-cal-open :event #'pd-cal-event)
-        (make-pd-app "USB" #'pd-icon-usb #'pd-usb-open :tick #'pd-usb-tick)
-        (make-pd-app "Bluetooth" #'pd-icon-bt #'pd-bt-open)))
+  (append
+   (list (make-pd-app "Clock" #'pd-icon-clock #'pd-clock-open :tick #'pd-clock-tick :close #'pd-clock-close)
+         (make-pd-app "Date" #'pd-icon-date #'pd-date-open :event #'pd-date-event)
+         (make-pd-app "Memo" #'pd-icon-memo #'pd-memo-open)
+         (make-pd-app "Calc" #'pd-icon-calc #'pd-calc-open)
+         (make-pd-app "Sketch" #'pd-icon-sketch #'pd-sketch-open :event #'pd-sketch-event :close #'pd-sketch-close)
+         (make-pd-app "Lisp" #'pd-icon-lisp #'pd-lisp-open :tick #'pd-lisp-tick)
+         (make-pd-app "Prefs" #'pd-icon-prefs #'pd-prefs-open)
+         (make-pd-app "Info" #'pd-icon-info #'pd-info-open :tick #'pd-info-tick)
+         (make-pd-app "Digitizer" #'pd-icon-digitizer #'pd-cal-open :event #'pd-cal-event)
+         (make-pd-app "USB" #'pd-icon-usb #'pd-usb-open :tick #'pd-usb-tick)
+         (make-pd-app "Bluetooth" #'pd-icon-bt #'pd-bt-open))
+   *pd-extra-apps*))
 
 (defparameter +pd-app-keys+
   '((11 . "Date") (5 . "Memo") (7 . "Calc") (13 . "Lisp") (4 . "Home"))
@@ -1394,7 +1418,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
 (defun %console-write-char (code)
   "The write-char-serial hook: the serial port always, the Lisp application's transcript too."
   (write-char-serial code)
-  (when *usb-console* (usb-console-write code))
+  (when (and *usb-console* (not *pd-usb-owner*)) (usb-console-write code))
   (when (and *pd-on* *pd-app* (string= (pd-app-name *pd-app*) "Lisp"))
     (pd-lisp-add (string (code-char code)))))
 
@@ -1405,7 +1429,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
     (when (logtest (%ip-in32 (+ +ip-uart+ #x14)) 1)
       (let ((c (logand (%ip-in32 +ip-uart+) #xFF)))
         (return (if (= c 13) 10 c))))
-    (when *usb-console*
+    (when (and *usb-console* (not *pd-usb-owner*))
       (let ((c (handler-case (usb-console-read) (t () nil))))
         (when c (return (if (= c 13) 10 c)))))
     (when *pd-on* (handler-case (pd-tick) (t () nil)))))
