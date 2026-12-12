@@ -52,6 +52,10 @@ if a.udc: cmd += ['-chardev', f'socket,id=udc,path={a.udc},server=on,wait=off',
                  '-global', 'pxa25x-udc.chardev=udc']
 if a.record: cmd += ['-qmp', f'unix:{out}/rec.sock,server,nowait']     # QMP takes one client a socket
 p = subprocess.Popen(cmd, stderr=open(f'{out}/qemu.err', 'w'))
+# QEMU goes with this program however it ends: an exception, or SIGTERM from a `timeout'
+import atexit, signal
+atexit.register(lambda: p.poll() is None and p.kill())
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 for _ in range(3000):                                                  # up to five minutes: a busy host
     if (os.path.exists(f'{out}/qmp.sock') and os.path.exists(f'{out}/serial.sock')
             and (not a.record or os.path.exists(f'{out}/rec.sock'))): break
