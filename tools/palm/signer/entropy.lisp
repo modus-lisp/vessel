@@ -14,7 +14,7 @@
 ;;;; tests for H = 1 refused on most boots; H = 0.5 is what that much bunching still carries.  Health
 ;;;; tests on each sample (SP 800-90B 4.4, H = 0.5, alpha = 2^-20): a run of 41 equal values fails
 ;;;; (the Repetition Count Test), as do 410 of a 512-sample window equal to its first (the Adaptive
-;;;; Proportion Test); three failed collections in a row are an error -- natrium then refuses to make
+;;;; Proportion Test); eight failed collections in a row are an error -- natrium then refuses to make
 ;;;; a key or a nonce, rather than make a weak one.  PALM-JITTER-STATS sums a run up, for measuring.
 ;;;;
 ;;;; The stub's variables (modus boot/boot-arm32-cl.lisp, VA #x1000): +16 the semispace's bytes,
@@ -63,10 +63,13 @@ bunched in a few values; 128 gives twice the reads.  The device's number is to b
     ok))
 
 (defun %palm-jitter-block ()
-  "64 conditioned bytes (SHA-512 of 2048 health-tested samples), or NIL after three failed tries."
+  "64 conditioned bytes (SHA-512 of 2048 health-tested samples), or NIL after eight failed tries.
+A failed collection is thrown away whole; what is kept passed every test on its own samples.  (QEMU
+on a loaded host stops the emulated CPU now and then, which reads as a stuck run: three tries
+were not always enough there.  A source that is really stuck fails all eight.)"
   (let ((buf (make-array 4104 :element-type '(unsigned-byte 8) :initial-element 0)) (tries 0) (h nil))
     (loop
-      (when (or h (>= tries 3)) (return h))
+      (when (or h (>= tries 8)) (return h))
       (setq tries (+ tries 1))
       (when (= (%palm-jitter-collect buf 2048) 1)
         ;; natrium loads after this file: its SHA-512 named when called
