@@ -12,6 +12,9 @@ ATAGs saying --mb MB (16), the RTC where Palm OS keeps it -- then driven:
     send:TEXT          TEXT and a return on the serial console (the REPL)
     until:TEXT         wait (up to --wait seconds) for TEXT on the console
     say:TEXT           the caption from here on, for --record (empty: none)
+    file:PATH          wait (up to --wait seconds) for PATH to exist, then delete it (another
+                       program saying when to go on)
+--udc SOCK plugs a USB cable in: the UDC on a socket for tools/palm/udc-host.py SOCK.
 --record DIR keeps the screen from the start (a frame each time it changes, about ten a second) with
 the caption and the pen in DIR/frames.json: tools/palm/desk-video.py makes it a video.
 The desk is up when the console shows "Modus CL REPL"; the run waits for that first."""
@@ -24,6 +27,7 @@ ap.add_argument('--qemu', default=os.environ.get('PALM_QEMU', 'qemu-system-arm')
 ap.add_argument('--loader'); ap.add_argument('--card')
 ap.add_argument('--wait', type=int, default=1800)
 ap.add_argument('--record')
+ap.add_argument('--udc')
 a = ap.parse_intermixed_args()
 here = os.path.dirname(os.path.abspath(__file__))
 out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
@@ -44,6 +48,8 @@ cmd = [a.qemu, '-M', 'palmte2', '-m', str(max(64, a.mb)), '-drive', f'if=sd,form
        '-rtc', 'base=' + time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(palm)),
        '-display', 'none', '-serial', f'unix:{out}/serial.sock,server,nowait',
        '-qmp', f'unix:{out}/qmp.sock,server,nowait', '-no-reboot']
+if a.udc: cmd += ['-chardev', f'socket,id=udc,path={a.udc},server=on,wait=off',
+                 '-global', 'pxa25x-udc.chardev=udc']
 if a.record: cmd += ['-qmp', f'unix:{out}/rec.sock,server,nowait']     # QMP takes one client a socket
 p = subprocess.Popen(cmd, stderr=open(f'{out}/qemu.err', 'w'))
 for _ in range(3000):                                                  # up to five minutes: a busy host
@@ -135,6 +141,11 @@ for step in a.steps:
         qmp('send-key', {'keys': [{'type': 'qcode', 'data': keys[name]}], 'hold-time': ms}); time.sleep(ms / 1000 + 0.5)
     elif kind == 'wait': time.sleep(float(arg))
     elif kind == 'say': state['say'] = arg
+    elif kind == 'file':
+        t2 = time.time()
+        while not os.path.exists(arg) and time.time() - t2 < a.wait: time.sleep(0.2)
+        if os.path.exists(arg): os.remove(arg)
+        else: print('file: no', arg, file=sys.stderr)
     elif kind == 'send':
         # paced by the echo, 16 bytes at a time: the UART model drops what overruns its FIFO, and a
         # long line sent while the desk ticks (a loaded host) lost whole lines
