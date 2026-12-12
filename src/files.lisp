@@ -91,4 +91,7 @@
                           (progn (warren::on-pointer app 1 x0 y0) (warren::on-pointer app 0 x0 y0))))
                     (progn (warren::on-pointer app 1 x0 y0) (warren::on-pointer app 0 x0 y0))))))))
        (lambda () (warren::surface-take-dirty app))
-       nil nil nil))))
+       nil nil
+       ;; RESIZE-FN: the phone turned or the rack widened it (a warren that has SURFACE-RESIZE)
+       (and (fboundp 'warren::surface-resize)
+            (lambda (w h) (funcall 'warren::surface-resize app w h)))))))

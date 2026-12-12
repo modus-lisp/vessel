@@ -51,9 +51,10 @@
   (unless (t4-data-mounted-p) (t4-data-mount))
   (%t4f-seed-fonts)
   (setf (symbol-value (find-symbol "*PREVIEW-FN*" "WARREN")) #'%t4f-preview)
-  (multiple-value-bind (on-key on-pointer dirty-p)
+  ;; RESIZE-FN, the sixth: a warren that answers the whole app contract can be resized
+  (multiple-value-bind (on-key on-pointer dirty-p copy-p close-fn resize-fn)
       (%t4f "WARREN" "DESKTOP-SURFACE" fb :root #p"/")
-    (values on-key on-pointer dirty-p nil nil nil nil)))
+    (values on-key on-pointer dirty-p copy-p close-fn resize-fn nil)))
 
 (defun %t4f-on-desk (desk dw dh)
   "app.lisp's desk-setup hook: Files on the root menu, when warren is installed and the data
