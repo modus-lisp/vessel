@@ -311,13 +311,24 @@
 ;;; ---- Clock -----------------------------------------------------------------------------------
 
 (defvar *pd-clock* nil) (defvar *pd-clock-fb* nil) (defvar *pd-clock-boxes* '())
-(defconstant +pd-clock-size+ 220)
-(defconstant +pd-clock-x+ 50)
-(defconstant +pd-clock-y+ 28)
+(defconstant +pd-clock-size+ 220 "The clock's side when the heap has room for it.")
+(defvar *pd-clock-at* '(50 28) "Where the clock's frame buffer goes on the screen: X Y.")
+
+(defun pd-clock-side ()
+  "The clock's side in pixels: +PD-CLOCK-SIZE+, or less when the heap is small.  The station clock
+keeps two frame buffers of the side squared, 4 bytes a pixel (its own and BASE), and with a payload
+loaded (the Signer's crypto) a semispace is a few hundred KB -- 220 px is 387 KB, which never fit:
+the Clock stopped the Palm with \"heap exhausted\".  Half a semispace at most (the stub's +16)."
+  (let ((semi (+ (* 65536 (mem-ref #x1012 :u16)) (mem-ref #x1010 :u16))))
+    (if (and (integerp semi) (plusp semi))
+        (max 96 (min +pd-clock-size+ (* 2 (floor (isqrt (floor semi 16)) 2))))
+        +pd-clock-size+)))
 
 (defun pd-clock-open ()
   (setq *station-clock-bg* #xF7F5F0)
-  (setq *pd-clock-fb* (psfb-make +pd-clock-size+ +pd-clock-size+ #xF7F5F0) *pd-clock-boxes* '())
+  (let* ((side (pd-clock-side)) (pad (floor (- +pd-clock-size+ side) 2)))
+    (setq *pd-clock-at* (list (+ 50 pad) (+ 28 pad))
+          *pd-clock-fb* (psfb-make side side #xF7F5F0) *pd-clock-boxes* '()))
   (setq *pd-clock*
         (third (multiple-value-list
                 (station-clock-app *pd-clock-fb* :zone 0 :lean t
@@ -329,7 +340,7 @@
   (setq *pd-clock-boxes* '())
   (when (funcall *pd-clock*)
     (dolist (b *pd-clock-boxes*)
-      (iphone-lcd-blit *pd-clock-fb* +pd-clock-x+ +pd-clock-y+ (first b) (second b) (third b) (fourth b))))
+      (iphone-lcd-blit *pd-clock-fb* (first *pd-clock-at*) (second *pd-clock-at*) (first b) (second b) (third b) (fourth b))))
   (let ((ut (get-universal-time)))
     (unless (eql ut *pd-last-ut*)
       (setq *pd-last-ut* ut)
