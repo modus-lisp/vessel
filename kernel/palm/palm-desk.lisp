@@ -216,7 +216,7 @@
   (funcall (pd-app-open app)))
 
 (defun pd-find-app (name)
-  (if (string= name "Home") *pd-home* (find name *pd-apps* :key #'pd-app-name :test #'string=)))
+  (if (member name '("Home" "Modus") :test #'string=) *pd-home* (find name *pd-apps* :key #'pd-app-name :test #'string=)))
 (defun pd-go (name) (pd-open (pd-find-app name)))
 
 ;;; ---- home ------------------------------------------------------------------------------------
@@ -988,7 +988,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
               (pd-clear)
               (pd-text-c 0 +ip-w+ 120 "Done.")
               (pd-text-c 0 +ip-w+ 200 (format nil "~{#x~3,'0X~^ ~}" *pm-cal*) :fg *pd-grey*)
-              (pd-button 110 160 100 30 "Home" (lambda () (pd-go "Home")) :solid)))))
+              (pd-button 110 160 100 30 "Modus" (lambda () (pd-go "Home")) :solid)))))
     t))
 
 ;;; ---- the card: MODUS.DAT (kernel/palm/palm-sd.lisp) -------------------------------------------
@@ -1401,7 +1401,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1
         *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0
         ;; Home is reached by name (PD-FIND-APP), not in its own grid
-        *pd-home* (make-pd-app "Home" #'pd-icon-info #'pd-home-open :event #'pd-home-event))
+        *pd-home* (make-pd-app "Modus" #'pd-icon-info #'pd-home-open :event #'pd-home-event))
   (pd-open *pd-home*)
   (setq *pd-on* t))
 
