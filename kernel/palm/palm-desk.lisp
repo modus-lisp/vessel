@@ -313,16 +313,36 @@
 (defvar *pd-clock* nil) (defvar *pd-clock-fb* nil) (defvar *pd-clock-boxes* '())
 (defconstant +pd-clock-size+ 220 "The clock's side when the heap has room for it.")
 (defvar *pd-clock-at* '(50 28) "Where the clock's frame buffer goes on the screen: X Y.")
+(defvar *pd-clock-free* nil "What PD-HEAP-FREE said when the Clock last opened (for the REPL).")
+(defconstant +pd-clock-reserve+ 32768 "Heap the Clock leaves for its drawing, beyond its buffers.")
+(defvar *pd-heap-sink* nil)
 
 (defun pd-clock-side ()
   "The clock's side in pixels: +PD-CLOCK-SIZE+, or less when the heap is small.  The station clock
 keeps two frame buffers of the side squared, 4 bytes a pixel (its own and BASE), and with a payload
 loaded (the Signer's crypto) a semispace is a few hundred KB -- 220 px is 387 KB, which never fit:
-the Clock stopped the Palm with \"heap exhausted\".  Half a semispace at most (the stub's +16)."
-  (let ((semi (+ (* 65536 (mem-ref #x1012 :u16)) (mem-ref #x1010 :u16))))
-    (if (and (integerp semi) (plusp semi))
-        (max 96 (min +pd-clock-size+ (* 2 (floor (isqrt (floor semi 16)) 2))))
-        +pd-clock-size+)))
+the Clock stopped the Palm with \"heap exhausted\".  So the side is what the heap has free once
+collected (PD-HEAP-FREE), not what the semispace is: what is live differs by card and by app."
+  (let ((free (pd-heap-free)))
+    (setq *pd-clock-free* free)
+    (if (and (integerp free) (plusp free))
+        ;; both buffers (8 bytes a pixel) and +PD-CLOCK-RESERVE+ for the drawing; the semispace
+        ;; alone was not enough to go on: a card's sketch (live from boot) left the Palm 15 KB
+        ;; short of what QEMU's blank card had, and 142 px hung there
+        (max 64 (min +pd-clock-size+
+                     (* 2 (floor (isqrt (floor (max 0 (- free +pd-clock-reserve+)) 8)) 2))))
+        96)))
+
+(defun pd-heap-free ()
+  "Bytes free in the heap just after a collection: small vectors made (at most a semispace's worth)
+   until the collection count moves, then the allocation limit less the pointer.  NIL if no
+   collection came."
+  (let ((g0 (mem-ref #x10000060 :u16)))
+    (dotimes (i 4000 nil)
+      (setq *pd-heap-sink* (make-array 248 :element-type '(unsigned-byte 8)))
+      (unless (= g0 (mem-ref #x10000060 :u16))
+        (setq *pd-heap-sink* nil)
+        (return (- (get-alloc-limit) (get-alloc-ptr)))))))
 
 (defun pd-clock-open ()
   (setq *station-clock-bg* #xF7F5F0)
