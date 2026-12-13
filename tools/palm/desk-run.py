@@ -3,7 +3,8 @@
 machine palmte2 (tools/palm/qemu-palmte2.patch), booted as on the device -- the second stage
 (IMAGE.loader, or --loader) from RAM + 14 MB, IMAGE as MODUS.BIN on an SD card (palm-card.sh), the
 ATAGs saying --mb MB (16), the RTC where Palm OS keeps it -- then driven:
-    tap:X,Y            the pen down and up at screen pixel X Y
+    tap:X,Y[,MS]       the pen down and up at screen pixel X Y (held MS ms, default 400: more on a busy host)
+    tapuntil:X,Y,F,W   tap X Y until the text W appears once more in file F (each try waits 30 s)
     drag:X,Y,X2,Y2     down at X Y, moved in steps to X2 Y2, up
     path:X,Y;X,Y;...   down at the first point, through the rest (a handwritten stroke), up
     key:NAME[:MS]      a button, held MS ms (300): left right up down center contacts calendar tasks notes hotsync power
@@ -129,7 +130,23 @@ print(f'desk-run: desk up in {time.time() - t0:.0f} s')
 for step in a.steps:
     kind, _, arg = step.partition(':')
     if kind == 'tap':
-        x, y = map(int, arg.split(',')); pen(x, y, True); time.sleep(0.4); pen(x, y, False); time.sleep(0.6)
+        v = list(map(int, arg.split(','))); x, y = v[0], v[1]
+        pen(x, y, True); time.sleep(v[2] / 1000 if len(v) > 2 else 0.4); pen(x, y, False); time.sleep(0.6)
+    elif kind == 'tapuntil':
+        # X,Y,FILE,WORD: tap until WORD shows once more in FILE (a log the tap's effect writes) --
+        # on a loaded host the guest can miss a tap; one more tap after a hit would land on the next screen
+        x, y, f, word = arg.split(',', 3); x, y = int(x), int(y)
+        def hits():
+            try: return open(f, errors='replace').read().count(word)
+            except OSError: return 0
+        n0 = hits()
+        for k in range(20):
+            pen(x, y, True); time.sleep(0.6); pen(x, y, False)
+            t2 = time.time()
+            while hits() <= n0 and time.time() - t2 < 30: time.sleep(0.2)
+            if hits() > n0: break
+            print(f'desk-run: tap {x},{y} missed ({word!r} not in {f}); again', flush=True)
+        time.sleep(0.6)
     elif kind == 'drag':
         x, y, x2, y2 = map(int, arg.split(',')); pen(x, y, True); time.sleep(0.3)
         for i in range(1, 13):
