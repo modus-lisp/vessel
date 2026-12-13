@@ -1028,6 +1028,9 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
 ;;; 320 x 298 bits (row-major, MSB first), a bit for an ink pixel of the canvas below the title.
 
 (defvar *pd-sketch-bits* nil) (defvar *pd-saved* nil "When MODUS.DAT was last written (universal time).")
+(defvar *pd-console-at-boot* t
+  "The Lisp console on USB from boot (MODUS.DAT's :CONSOLE; the USB screen turns it off): a soft
+   reset then always comes back to a REPL a computer on the cable can use.")
 (defconstant +pd-sketch-h+ 298)
 
 (defun %pd-zero-p (b) (dotimes (i 512 t) (unless (zerop (aref b i)) (return nil))))
@@ -1051,6 +1054,8 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
                    (let ((pl (read-from-string text)))
                      (setq *pd-memos* (getf pl :memos))
                      (when (getf pl :cal) (setq *pm-cal* (getf pl :cal)))
+                     (let ((c (getf pl :console :absent)))
+                       (unless (eq c :absent) (setq *pd-console-at-boot* (and c t))))
                      (let ((bt (getf pl :bt)))
                        (when bt (setq *bt-paired* (first bt) *pd-bt-kind* (second bt)))))
                    (when sketch
@@ -1068,7 +1073,8 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   "The memos, the calibration and the sketch to MODUS.DAT: true if it was written."
   (when *sd-file*
     (handler-case
-        (let* ((text (prin1-to-string (list :memos *pd-memos* :cal *pm-cal* :bt (list *bt-paired* *pd-bt-kind*))))
+        (let* ((text (prin1-to-string (list :memos *pd-memos* :cal *pm-cal* :bt (list *bt-paired* *pd-bt-kind*)
+                                      :console *pd-console-at-boot*)))
                (n (min (length text) (* 63 512)))
                (b (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
           (dotimes (i 8) (setf (aref b i) (char-code (char "MODUSDAT" i))))
@@ -1106,9 +1112,11 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   (pd-text 8 122 "Console: the Lisp REPL as a")
   (pd-text 8 142 "serial port (Linux: ttyACM0).")
   (pd-text 8 168 (or *pd-usb-result* (format nil "Card: ~A" *sd-why*)) :fg *pd-grey*)
-  (pd-button 8 196 304 34 "Start disk" #'pd-usb-start :solid)
-  (pd-button 8 238 304 34 (if *usb-console* "Lisp console: on" "Lisp console: off") #'pd-usb-console
+  (pd-button 8 190 304 30 "Start disk" #'pd-usb-start :solid)
+  (pd-button 8 226 304 30 (if *usb-console* "Lisp console: on" "Lisp console: off") #'pd-usb-console
              (if *usb-console* :solid nil))
+  (pd-button 8 262 304 26 (if *pd-console-at-boot* "At boot: console on" "At boot: console off")
+             #'pd-usb-console-at-boot nil)
   (setq *pd-usb-shown* nil)
   (pd-usb-tick))
 
@@ -1117,8 +1125,13 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   (let ((now (list *usb-console* *usb-state*)))
     (unless (equal now *pd-usb-shown*)
       (setq *pd-usb-shown* now)
-      (pd-fill 0 280 320 22 *pd-paper*)
-      (when *usb-console* (pd-text 8 280 (format nil "USB: ~A" *usb-state*) :fg *pd-grey*)))))
+      (pd-fill 0 294 320 22 *pd-paper*)
+      (when *usb-console* (pd-text 8 294 (format nil "USB: ~A" *usb-state*) :fg *pd-grey*)))))
+
+(defun pd-usb-console-at-boot ()
+  (setq *pd-console-at-boot* (not *pd-console-at-boot*))
+  (handler-case (pd-store-save) (t () nil))
+  (pd-go "USB"))
 
 (defun pd-usb-console ()
   (if *usb-console* (usb-console-off) (usb-console-on))
@@ -1424,6 +1437,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (handler-case (pm-touch-init)
     (t (e) (setq *pm-touch-ok* nil *pm-touch-why* (format nil "error: ~A" e))))
   (pd-store-load)
+  (when *pd-console-at-boot* (handler-case (usb-console-on) (t () nil)))
   (ink-init)
   (setq *pd-pad* nil *pd-pad-shown* nil *pd-pad-box* nil *pd-pad-pts* '() *pd-pad-shift* nil *pd-silk* nil
         *pd-pad-help* nil *pd-text-redraw* nil)
