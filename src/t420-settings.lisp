@@ -396,3 +396,13 @@
                            :width (min dw 560) :height (min (- dh 60) 400)))
 
 (pushnew '%t4s-on-desk *kiln-desk-setup-hooks*)
+
+(defun %t4s-first-windows (desk dw dh)
+  "app.lisp's desk-setup hook: the desk starts with the Station Clock at the left and Activity at the
+   right -- open from the start, they hold the desk's recent past (the sweep's hitches, the last
+   120 s of frames and memory) for whoever looks, or a webcam's recording, after a freeze."
+  (declare (ignore desk dh))
+  (setq *kiln-desk-first-windows* (list (list "Station Clock" 16 48)
+                                        (list "Activity" (max 16 (- dw 460 16)) 48))))
+
+(pushnew '%t4s-first-windows *kiln-desk-setup-hooks*)

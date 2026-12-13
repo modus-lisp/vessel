@@ -783,6 +783,23 @@
 (defun %kiln-desk-open (desk label)
   (if (%wm-desk-p desk) (%wm-call "WM-OPEN" desk label) (glass.desk:desk-open desk label)))
 
+(defvar *kiln-desk-first-windows* nil
+  "The windows the desk opens at its start, the last on top: each a menu label, or (LABEL X Y) to
+   put its contents' top left at X, Y on the screen (the frame is around them).  NIL: the desk's own
+   choice.  A platform's desk setup hook (*KILN-DESK-SETUP-HOOKS*) sets it; it knows the screen.")
+
+(defun %kiln-desk-open-at (desk spec)
+  "Open SPEC, a label or (LABEL X Y) (*KILN-DESK-FIRST-WINDOWS*).  A label the desk has no app for
+   opens nothing."
+  (let* ((label (if (consp spec) (first spec) spec))
+         (w (%kiln-desk-open desk label)))
+    (when (and w (consp spec) (%wm-desk-p desk))
+      ;; through SETF: a structure's slot writers are SETF expansions on bare Modus, not functions
+      ;; (FDEFINITION of (SETF SURF-X) is a TYPE-ERROR there); once per window, at the start
+      (eval (list 'setf (list (%wm-sym "SURF-X") (list 'quote w)) (second spec)
+                        (list (%wm-sym "SURF-Y") (list 'quote w)) (third spec))))
+    w))
+
 (defun %kiln-desk-key (desk down keysym)
   (if (%wm-desk-p desk) (%wm-call "WM-KEY" desk down keysym) (glass.desk:desk-key desk down keysym)))
 
@@ -1346,9 +1363,12 @@
     ;; when a window that takes text is opened or tapped into, and puts it away when you tap
     ;; elsewhere; what is typed arrives as key events below
     (%kiln-desk-keyboard desk (lambda (on) (%kiln-sys 1006 (if on 1 0) 0 0)))
-    ;; THE FIRST WINDOW: Actions, where the image has it (a phone's first look is what it can do); else the
-    ;; media player, else the Clock.  An autoplay opens the player too, below.
-    (%kiln-desk-open desk (cond ((fboundp '%kiln-actions-app) "Actions") (media "Media") (t "Clock")))
+    ;; THE FIRST WINDOWS: the platform's (*KILN-DESK-FIRST-WINDOWS*), else Actions, where the image has
+    ;; it (a phone's first look is what it can do); else the media player, else the Clock.  An autoplay
+    ;; opens the player too, below.
+    (dolist (spec (or *kiln-desk-first-windows*
+                      (list (cond ((fboundp '%kiln-actions-app) "Actions") (media "Media") (t "Clock")))))
+      (%kiln-desk-open-at desk spec))
     (format t "~&kiln: ~:[no speaker~;speaker at ~D Hz~]~%" speaker +kiln-rate+)
     (when lib (setf *kiln-stats-player* (funcall (find-symbol "LIBRARY-PLAYER" "WARP-MEDIA") lib)))
     (when (%kiln-stats-on-p)
