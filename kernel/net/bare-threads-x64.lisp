@@ -193,7 +193,11 @@
       1
       (progn
         (when (zerop *bt-x64-area*)
-          (let ((a (%mmap-exec-page (%bt-x64-area-bytes))))
+          ;; The JIT's overflow region first (modus mvm-eval %JIT-OVF-PAGE: idle RAM below the
+          ;; stack on a sized-heap T420), which leaves the arena to code; the arena without it.
+          (let ((a (let* ((n (%bt-x64-area-bytes))
+                          (o (if (fboundp '%jit-ovf-page) (funcall '%jit-ovf-page n) 0)))
+                     (if (and (integerp o) (> o 4095)) o (%mmap-exec-page n)))))
             (when (or (not (integerp a)) (< a 4096)) (return-from %bt-init 0))
             (setq *bt-x64-area* a)))
         (let ((tt (%bt-table)) (r0 (%gc-region-0)))
