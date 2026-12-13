@@ -72,7 +72,11 @@ what is native drops its bytecode now, so that the heap holds one system's bytec
         (if (ignore-errors (compile s) t) (incf cl-user::*payload-n*) (incf cl-user::*payload-bad*))
         (setf (gethash s cl-user::*payload-done*) (fdefinition s)))))
   (let ((p (find-symbol \"JIT-PRUNE\" \"MODUS.MVM\")))
-    (when (and p (fboundp p)) (funcall p))))
+    (when (and p (fboundp p)) (funcall p)))
+  ;; the native tier's code end after this file: the differences are each file's native code
+  (let ((np (find-symbol \"*NARM-PTR*\" \"MODUS.MVM\")))
+    (when (and np (boundp np) (integerp (symbol-value np)))
+      (format t \"  native code to #x~~X~~%\" (symbol-value np)))))
 (compile 'cl-user::%payload-step)~%" features))
            (post (format nil "(in-package :cl-user)~%~
 (let ((t1 (get-internal-real-time)))
