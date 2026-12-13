@@ -252,15 +252,19 @@ class Bridge:
     def run(self, port):
         """Until PORT goes: HELLO until the Palm answers, then lines both ways."""
         self.port = port
-        answered, last_hello = False, 0
+        answered, last_hello, repl = False, 0, False
         while True:
-            if not answered and time.time() - last_hello > 2:
+            # the Lisp console holds the port until the Signer opens (the desk turns it on at boot):
+            # a HELLO is then a form the REPL evaluates, the desk deaf to the pen meanwhile (10 s
+            # in QEMU, a minute on the Palm) -- so no more of them.  None is needed: the Signer
+            # says SIGNER itself on opening when the port is open at this end.
+            if not answered and not repl and time.time() - last_hello > 2:
                 self.port.send('HELLO')
                 last_hello = time.time()
             for line in self.port.lines(0.2):
                 tag, _, rest = line.partition(' ')
                 if tag == 'SIGNER':
-                    answered = True
+                    answered, repl = True, False
                     if rest != self.pubkey:
                         log('signer', rest)
                         self.pubkey = rest
@@ -274,7 +278,11 @@ class Bridge:
                 elif tag == 'LOG':
                     log('palm:', rest)
                 elif line.strip():
-                    log('palm said:', line[:120])
+                    if not repl and (line.startswith('ERROR') or line.startswith('> ') or 'WARN' in line):
+                        repl = True
+                        log('the Lisp console has the port: waiting for the Signer to open')
+                    if not repl:
+                        log('palm said:', line[:120])
 
 
 def main():
