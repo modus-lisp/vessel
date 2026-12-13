@@ -295,6 +295,24 @@
     (let ((r (%t4-in))) (when (member r '(#xFA #xFE #xFC)) (return r)))))
 
 (defvar *t4-mouse-ok* nil)
+(defvar *t4-pkt-len* 3 "Bytes a packet: 3 plain PS/2, 4 IntelliMouse (the 4th the wheel).")
+;; middle-button scrolling's state (%T4-MID-SCROLL, below)
+(defvar *t4-mid-down* nil "The middle button is held (its press not yet sent).")
+(defvar *t4-mid-scrolled* nil "...and it has scrolled since it went down.")
+(defvar *t4-mid-acc* 0 "TrackPoint Y counts not yet a wheel step (up positive, as PS/2 sends).")
+(defparameter *t4-scroll-counts* 6 "TrackPoint Y counts to one wheel step.")
+
+(defun %t4-mouse-imps ()
+  "The IntelliMouse knock -- sample rates 200, 100, 80, then Get ID: a device with a wheel
+   answers ID 3 and sends 4-byte packets from then on.  A USB mouse on the controller this desk
+   does not drive is the BIOS's emulated PS/2 mouse on this port, and it knows the knock; a
+   device that does not stays at ID 0 and 3 bytes.  The ID, or NIL."
+  (when (and (eql (%t4-mouse-send #xF3) #xFA) (eql (%t4-mouse-send 200) #xFA)
+             (eql (%t4-mouse-send #xF3) #xFA) (eql (%t4-mouse-send 100) #xFA)
+             (eql (%t4-mouse-send #xF3) #xFA) (eql (%t4-mouse-send 80) #xFA)
+             (eql (%t4-mouse-send #xF2) #xFA)
+             (%t4-wait-read))
+    (%t4-in)))
 
 (defun %t4-mouse-init ()
   "Enable the aux port and its device in plain 3-byte PS/2 mode, polled (no IRQ 12).  On a
@@ -311,7 +329,9 @@
   (let ((ok nil))
     (dotimes (try 3)
       (%t4-drain)
+      (setq *t4-pkt-len* 3)
       (when (and (eql (%t4-mouse-send #xF6) #xFA)                    ; defaults
+                 (progn (when (eql (%t4-mouse-imps) 3) (setq *t4-pkt-len* 4)) t)  ; a wheel?
                  (eql (%t4-mouse-send #xF4) #xFA))                   ; report
         (setq ok t) (return)))
     (setf *t4-mouse-ok* ok))
@@ -368,8 +388,9 @@
                    (t (let* ((*t4-e0* e0) (ks (%t4-key-keysym code)))
                         (and ks (+ (* 4 1099511627776) ks)))))))))
 
-;;; aux: 3-byte packets; byte 0 has bit 3 set (resync on it), X/Y sign in bits 4/5
-(defvar *t4-pkt* (list 0 0 0))
+;;; aux: 3-byte packets (4 after the IntelliMouse knock, the 4th the wheel); byte 0 has bit 3
+;;; set (resync on it), X/Y sign in bits 4/5
+(defvar *t4-pkt* (list 0 0 0 0))
 (defvar *t4-pkt-n* 0)
 (defvar *t4-buttons* 0)
 
@@ -380,7 +401,7 @@
   (when (and (= *t4-pkt-n* 0) (not (logbitp 3 b)))
     (return-from %t4-mouse-byte nil))                                 ; out of step: wait for a header
   (setf (nth *t4-pkt-n* *t4-pkt*) b *t4-pkt-n* (+ *t4-pkt-n* 1))
-  (when (= *t4-pkt-n* 3)
+  (when (>= *t4-pkt-n* *t4-pkt-len*)
     (setf *t4-pkt-n* 0)
     (let* ((h (first *t4-pkt*))
            (dx (if (logbitp 4 h) (- (second *t4-pkt*) 256) (second *t4-pkt*)))
@@ -395,6 +416,15 @@
         (%t4-mid-scroll dy (logand nb 5))
         (setf *t4-buttons* (logand nb 5))
         (return-from %t4-mouse-byte nil))
+      ;; THE WHEEL (4-byte packets): IntelliMouse's Z, negative for a turn away from the user --
+      ;; up, X11's button 4 -- at most five steps a packet
+      (when (= *t4-pkt-len* 4)
+        (let ((z (let ((v (fourth *t4-pkt*))) (if (> v 127) (- v 256) v))))
+          (unless (zerop z)
+            (let ((base (logand nb 5)))
+              (dotimes (i (min 5 (abs z)))
+                (%t4-queue-pointer (logior base (if (minusp z) 8 16)))
+                (%t4-queue-pointer base))))))
       (when *t4-mid-down*                                               ; middle let go
         (setq *t4-mid-down* nil)
         ;; no scroll while it was held: it was a click -- its press now, this packet's release
@@ -415,10 +445,6 @@
 ;;; button held its movement scrolls: X11's wheel buttons 4 (up) and 5 (down), each pressed and
 ;;; let go, as t420-usb.lisp sends a USB wheel.  The middle press is held back meanwhile; a press
 ;;; and release with no scroll between is sent then, as a middle click.
-(defvar *t4-mid-down* nil "The middle button is held (its press not yet sent).")
-(defvar *t4-mid-scrolled* nil "...and it has scrolled since it went down.")
-(defvar *t4-mid-acc* 0 "TrackPoint Y counts not yet a wheel step (up positive, as PS/2 sends).")
-(defparameter *t4-scroll-counts* 6 "TrackPoint Y counts to one wheel step.")
 
 (defun %t4-queue-pointer (mask)
   "Queue a pointer event at the pointer with buttons MASK (X11's)."
