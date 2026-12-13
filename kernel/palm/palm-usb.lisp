@@ -381,10 +381,6 @@
   "How many polls a packet waits for the host to take the one before it, while a terminal has the
 port open, before what waits is dropped.  The REPL's console must never stall the Palm, so a few;
 an application whose every byte matters (the Signer: a signed event) binds it high.")
-(defvar *usb-tx-wait-ms* nil
-  "When a number, a packet waits up to that many milliseconds for the host instead of
-*USB-TX-PATIENCE* polls: a poll count is no time at all on a busy host (QEMU under load, a Pi
-bridge busy elsewhere), and the Signer's lines lost whole packets that way.")
 (defvar *usb-rx* nil)   (defvar *usb-rx-at* 0)   (defvar *usb-rx-n* 0)
 (defvar *usb-tx* nil)   (defvar *usb-tx-n* 0)
 
@@ -406,17 +402,9 @@ bridge busy elsewhere), and the Signer's lines lost whole packets that way.")
   "The bytes waiting to go, as one short packet if the host takes it soon; else dropped."
   (when (plusp *usb-tx-n*)
     (when (and (plusp *usb-config*) *usb-dtr*
-               (let ((end (and *usb-tx-wait-ms*
-                               (+ (get-internal-real-time)
-                                  (max 1 (floor (* *usb-tx-wait-ms* internal-time-units-per-second)
-                                                1000))))))
-                 (loop for i from 0
-                       do (when (logtest (%ud-r #x14) 1) (return t))
-                          (when (zerop (mod i 64))
-                            (%usb-ep0-poll)
-                            (unless *usb-dtr* (return nil))     ; the host closed the port
-                            (when (and end (> (get-internal-real-time) end)) (return nil)))
-                          (when (and (null end) (>= i *usb-tx-patience*)) (return nil)))))
+               (dotimes (i *usb-tx-patience* nil)
+                 (when (logtest (%ud-r #x14) 1) (return t))
+                 (when (zerop (mod i 64)) (%usb-ep0-poll))))
       (%usb-fill *usb-tx* 0 *usb-tx-n*)
       (%ud-w #x14 2) (%ud-w #x14 #x80))          ; TPC, TSP: a short packet
     (setq *usb-tx-n* 0)))

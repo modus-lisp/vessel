@@ -93,16 +93,40 @@
 
 ;;; ---- the link --------------------------------------------------------------------------------
 
+(defvar *sg-out* nil "Bytes for the bridge not yet taken by the host.")
+(defvar *sg-out-at* 0 "How many of *SG-OUT* the host has taken.")
+
 (defun sg-send (tag text)
-  "One line to the bridge: TAG, a space, TEXT -- every byte: the console's sends give up on a slow
-host, which the REPL wants and a signed event cannot have (15 s a packet, while the bridge has the
-port open)."
+  "One line to the bridge: TAG, a space, TEXT, CR LF -- queued, every byte kept, and sent by
+SG-DRAIN as fast as the host takes it.  Never waiting here: a slow host (a busy bridge, QEMU under
+load) would stall the desk -- the pen and the serial REPL -- for as long as it dawdled; the
+console's own sends drop instead, which a signed event cannot have."
   (when *usb-console*
-    (let ((*usb-tx-wait-ms* 15000))
-      (loop for c across tag do (usb-console-write (char-code c)))
-      (usb-console-write 32)
-      (loop for c across text do (usb-console-write (logand (char-code c) #xFF)))
-      (usb-console-write 10))))
+    (unless *sg-out*
+      (setq *sg-out* (make-array 1024 :element-type '(unsigned-byte 8) :fill-pointer 0 :adjustable t)
+            *sg-out-at* 0))
+    (loop for c across tag do (vector-push-extend (char-code c) *sg-out*))
+    (vector-push-extend 32 *sg-out*)
+    (loop for c across text do (vector-push-extend (logand (char-code c) #xFF) *sg-out*))
+    (vector-push-extend 13 *sg-out*)
+    (vector-push-extend 10 *sg-out*)
+    (sg-drain)))
+
+(defun sg-drain ()
+  "As much of *SG-OUT* as the host takes now, a short packet at a time; none of it waits.  With no
+bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) when it comes."
+  (when *sg-out*
+    (cond ((not (and *usb-console* (plusp *usb-config*) *usb-dtr*))
+           (setf (fill-pointer *sg-out*) 0 *sg-out-at* 0))
+          (t
+           (loop while (and (< *sg-out-at* (fill-pointer *sg-out*)) (logtest (%ud-r #x14) 1))
+                 do (let ((n (min 63 (- (fill-pointer *sg-out*) *sg-out-at*))))
+                      (replace *usb-tx* *sg-out* :start2 *sg-out-at* :end2 (+ *sg-out-at* n))
+                      (%usb-fill *usb-tx* 0 n)
+                      (%ud-w #x14 2) (%ud-w #x14 #x80)          ; TPC, TSP: a short packet
+                      (incf *sg-out-at* n)))
+           (when (>= *sg-out-at* (fill-pointer *sg-out*))
+             (setf (fill-pointer *sg-out*) 0 *sg-out-at* 0))))))
 
 (defun sg-note (fmt &rest args)
   (let ((s (apply #'format nil fmt args)))
@@ -258,6 +282,7 @@ port open)."
 
 (defun sg-tick ()
   (sg-poll)
+  (sg-drain)
   (let ((now (list *usb-dtr* *sg-linked*)))
     (unless (or *sg-queue* (equal now *sg-shown*))
       (setq *sg-shown* now)
@@ -273,7 +298,7 @@ port open)."
   (pd-fill (+ x 24) (+ y 21) 22 6 *pd-accent*)
   (pd-fill (+ x 36) (+ y 27) 4 8 *pd-accent*) (pd-fill (+ x 42) (+ y 27) 4 6 *pd-accent*))
 
-(dolist (f '(sg-store-load sg-store-save sg-load-signer sg-send sg-note sg-announce sg-publish
+(dolist (f '(sg-store-load sg-store-save sg-load-signer sg-send sg-drain sg-note sg-announce sg-publish
              sg-event sg-line sg-poll sg-status sg-short sg-approve sg-new-code sg-make-key sg-draw
              sg-open sg-tick sg-close sg-icon))
   (compile f))
