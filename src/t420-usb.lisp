@@ -359,6 +359,43 @@
   (unless (and (= (%t4u-ctl dev #x80 8 0 0 1) 1) (= (%t4u-byte (%t4u-data-buf) 0) cfg))
     (%t4u-ctl dev #x00 9 cfg 0 0)))                      ; SET_CONFIGURATION
 
+;; THE WHEEL: a boot-protocol report is buttons, X, Y -- three bytes, no wheel -- so a mouse kept in
+;; boot protocol never scrolled (the user's Microsoft USB Optical Mouse, 2026-12-13).  Most mice's
+;; own report is that layout with the wheel as a fourth byte, which %T4U-MOUSE-REPORT reads; such a
+;; mouse is put in report protocol.  Any other layout (a report ID, wider X/Y) stays in boot.
+(defun %t4u-wheel-layout-p (dev iface)
+  "Whether DEV's interface IFACE reports, in report protocol, buttons in byte 0 and X, Y and the
+   wheel as one signed byte each after them, with no report ID: its HID report descriptor read."
+  (let ((n (ignore-errors (%t4u-ctl dev #x81 6 #x2200 iface 255))))
+    (when (and (integerp n) (> n 0))
+      (let ((b (%t4u-data-buf)) (pos 0) (bit 0) (page 0) (size 0) (count 0)
+            (usages nil) (umin nil) (umax nil) (fields nil))
+        (loop while (< pos n)
+              do (let* ((p (%t4u-byte b pos)) (len (aref #(0 1 2 4) (logand p 3)))
+                        (type (logand (ash p -2) 3)) (tag (ash p -4)) (v 0))
+                   (when (= p #xFE)                              ; a long item: skip it
+                     (incf pos (+ 3 (if (< (+ pos 1) n) (%t4u-byte b (+ pos 1)) 0)))
+                     (setq len -1))
+                   (when (>= len 0)
+                     (dotimes (i len) (setq v (logior v (ash (%t4u-byte b (+ pos 1 i)) (* 8 i)))))
+                     (case type
+                       (1 (case tag (0 (setq page v)) (7 (setq size v)) (8 (return-from %t4u-wheel-layout-p nil))
+                                (9 (setq count v))))
+                       (2 (case tag (0 (setq usages (append usages (list (logior (ash page 16) v)))))
+                                (1 (setq umin v)) (2 (setq umax v))))
+                       (0 (when (= tag 8)                            ; Input: COUNT fields of SIZE bits
+                            (dotimes (i count)
+                              (let ((u (cond (usages (if (cdr usages) (pop usages) (car usages)))
+                                             ((and umin umax) (logior (ash page 16) (min umax (+ umin i))))
+                                             (t nil))))
+                                (when u (push (list u bit size) fields))
+                                (incf bit size))))
+                         (setq usages nil umin nil umax nil)))
+                     (incf pos (+ 1 len)))))
+        (flet ((at (u) (let ((f (find u fields :key #'first))) (and f (list (second f) (third f))))))
+          (and (equal (at #x90001) '(0 1))                         ; button 1: bit 0
+               (equal (at #x10030) '(8 8)) (equal (at #x10031) '(16 8)) (equal (at #x10038) '(24 8))))))))
+
 (defun %t4u-hid-bind ()
   "Bind the first boot keyboard and boot mouse; build the periodic schedule for them."
   (setf *t4u-hid* (vector nil nil))
@@ -369,11 +406,13 @@
           (let ((k (- proto 1)))
             (unless (aref *t4u-hid* k)
               (%t4u-configure dev cfg)
-              (%t4u-ctl dev #x21 #x0B 0 iface 0)                 ; SET_PROTOCOL: boot
-              (%t4u-ctl dev #x21 #x0A 0 iface 0)                 ; SET_IDLE: report on change
-              (setf (aref *t4u-hid* k) (list dev ep mps iface))
-              (%t4u-say "~[keyboard~;mouse~]: ~A (address ~D, endpoint ~D)" k
-                        (or (getf dev :name) "?") (getf dev :addr) ep)))))))
+              ;; SET_PROTOCOL: boot, or report for a mouse whose own report carries its wheel
+              (let ((wheel (and (= k 1) (%t4u-wheel-layout-p dev iface))))
+                (%t4u-ctl dev #x21 #x0B (if wheel 1 0) iface 0)
+                (%t4u-ctl dev #x21 #x0A 0 iface 0)               ; SET_IDLE: report on change
+                (setf (aref *t4u-hid* k) (list dev ep mps iface))
+                (%t4u-say "~[keyboard~;mouse~]: ~A (address ~D, endpoint ~D~:[~;, its wheel~])" k
+                          (or (getf dev :name) "?") (getf dev :addr) ep wheel))))))))
   ;; the periodic schedule: every frame -> keyboard QH -> mouse QH
   (let ((chain 1))
     (loop for k from 1 downto 0
