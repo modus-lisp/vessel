@@ -200,7 +200,15 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
 (defun sg-approve (yes)
   (let ((r (pop *sg-queue*)))
     (when r
+      ;; the answer is seconds of crypto on the device: show the tap took before starting, the
+      ;; buttons replaced (and unregistered) by a bar saying what is happening
+      (setq *pd-buttons* '())
       (sg-status (if yes "Signing..." "Refusing..."))
+      (pd-fill 8 238 304 34 *pd-paper*)
+      (pd-rrect 8 238 304 34 *pd-grey*)
+      (pd-text-c 8 304 (+ 238 (floor (- 34 (pd-line-h)) 2))
+                 (if yes "Approved -- working..." "Denied -- answering...")
+                 :fg *pd-white* :bg *pd-grey*)
       (handler-case
           (progn
             (sg-publish (cl-nostr.nip46:signer-reply *sg-signer* r yes))
