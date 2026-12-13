@@ -388,7 +388,18 @@
            ;; X11's mask, as app.lisp's type-12 event carries it: PS/2 has left, right, middle
            ;; in bits 0-2; X11 counts 1 left, 2 middle, 4 right (glass.wm's window menu is 4)
            (nb (logior (logand h 1) (if (logbitp 2 h) 2 0) (if (logbitp 1 h) 4 0))))
-      (unless (or (logbitp 6 h) (logbitp 7 h))                         ; overflow: drop it
+      (when (or (logbitp 6 h) (logbitp 7 h))                           ; overflow: drop it
+        (return-from %t4-mouse-byte nil))
+      ;; MIDDLE HELD: the TrackPoint's movement scrolls (%T4-MID-SCROLL), the pointer stays put
+      (when (logbitp 1 nb)
+        (%t4-mid-scroll dy (logand nb 5))
+        (setf *t4-buttons* (logand nb 5))
+        (return-from %t4-mouse-byte nil))
+      (when *t4-mid-down*                                               ; middle let go
+        (setq *t4-mid-down* nil)
+        ;; no scroll while it was held: it was a click -- its press now, this packet's release
+        (unless *t4-mid-scrolled* (%t4-queue-pointer (logior nb 2))))
+      (progn
         (setf *t4-px* (max 0 (min (- *t4-w* 1) (+ *t4-px* dx)))
               *t4-py* (max 0 (min (- *t4-h* 1) (- *t4-py* dy))))      ; PS/2 Y grows upward
         (setf *t4-buttons* nb)
@@ -398,6 +409,33 @@
         (+ (* nb 281474976710656) (%t4-event 12 *t4-px* *t4-py*))))))
 
 (defvar *t4-events* nil)
+
+;;; MIDDLE-BUTTON SCROLLING, the ThinkPad's: the TrackPoint has no wheel (and the aux port is in
+;;; plain 3-byte mode, so no PS/2 mouse's wheel arrives either), so with the middle -- blue --
+;;; button held its movement scrolls: X11's wheel buttons 4 (up) and 5 (down), each pressed and
+;;; let go, as t420-usb.lisp sends a USB wheel.  The middle press is held back meanwhile; a press
+;;; and release with no scroll between is sent then, as a middle click.
+(defvar *t4-mid-down* nil "The middle button is held (its press not yet sent).")
+(defvar *t4-mid-scrolled* nil "...and it has scrolled since it went down.")
+(defvar *t4-mid-acc* 0 "TrackPoint Y counts not yet a wheel step (up positive, as PS/2 sends).")
+(defparameter *t4-scroll-counts* 6 "TrackPoint Y counts to one wheel step.")
+
+(defun %t4-queue-pointer (mask)
+  "Queue a pointer event at the pointer with buttons MASK (X11's)."
+  (setf *t4-events* (nconc *t4-events* (list (+ (* mask 281474976710656) (%t4-event 12 *t4-px* *t4-py*))))))
+
+(defun %t4-mid-scroll (dy base)
+  "A packet with the middle held: DY (PS/2 Y, up positive) to wheel steps; BASE the other buttons."
+  (unless *t4-mid-down* (setq *t4-mid-down* t *t4-mid-scrolled* nil *t4-mid-acc* 0))
+  ;; at most five steps a packet: a hard push should not throw the page
+  (let ((lim (* 5 *t4-scroll-counts*)))
+    (setq *t4-mid-acc* (max (- lim) (min lim (+ *t4-mid-acc* dy)))))
+  (loop while (>= (abs *t4-mid-acc*) *t4-scroll-counts*)
+        do (let ((up (plusp *t4-mid-acc*)))
+             (%t4-queue-pointer (logior base (if up 8 16)))
+             (%t4-queue-pointer base)
+             (setq *t4-mid-scrolled* t
+                   *t4-mid-acc* (if up (- *t4-mid-acc* *t4-scroll-counts*) (+ *t4-mid-acc* *t4-scroll-counts*))))))
 
 ;;; A REMOTE VIEWER (vessel src/zero-rfbs.lisp, in this process): the Zero desk's contract, so the
 ;;; same server serves this desk.  Every blit stamps the rows it showed with a fresh number from
