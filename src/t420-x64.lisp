@@ -41,6 +41,12 @@
 ;;; the x64 JIT makes native, and write-combining installs nothing).  The native copy and
 ;;; write-combining have x64 versions below, and so does the panel fitter switch.
 
+(defun %t4-idle-pause ()
+  "Halt until the next interrupt: the PIT's 1000 Hz tick, which every bare x64 image takes (the
+   thread layer's and bare-perf's ISRs chain on it; the boot masks every other IRQ), so a
+   millisecond at most -- the keyboard and mice are polled each time it ends."
+  (sti-hlt))
+
 (defun %t4-screen-up (&optional max-w max-h)
   "Take the screen UEFI left: GOP's framebuffer, as the stub recorded it (boot-uefi-x64.lisp:
    base at #x1B000, pixels a scanline at #x1B008, width and height at #x1B024 / #x1B028).

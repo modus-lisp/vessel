@@ -541,11 +541,21 @@
   (let ((tick *t4-remote-tick*))
     (when tick (handler-case (funcall tick) (error () nil))))
   (%t4-log-idle)
-  (let ((end (+ (get-internal-real-time) (* ms (floor internal-time-units-per-second 1000))))
-        (threads (%t4-threads-p)))
+  (let* ((unit (floor internal-time-units-per-second 1000))
+         (end (+ (get-internal-real-time) (* ms unit)))
+         (threads (%t4-threads-p)))
     (loop (%t4-poll)
-          (when threads (funcall 'modus-int::bt-yield))
-          (when (or *t4-events* (>= (get-internal-real-time) end)) (return)))))
+          (let ((ran (and threads (funcall 'modus-int::bt-yield))) (now (get-internal-real-time)))
+            (when (or *t4-events* (>= now end)) (return))
+            ;; NOTHING TO DO: no input, no thread that could run, and more than a tick left -- so
+            ;; stop the CPU until the next interrupt (%T4-IDLE-PAUSE) rather than poll again at
+            ;; once.  The spin was 77% of an idle desk's samples (vessel bare-perf, 2026-12-14).
+            (unless (or ran (< (- end now) unit)) (%t4-idle-pause))))))
+
+(defun %t4-idle-pause ()
+  "Wait a little when the desk has nothing to do.  Here, not at all: the i386 desk's interrupts
+   are not known to tick.  t420-x64.lisp's halts until the PIT's next 1 ms tick."
+  nil)
 
 ;;; --- the log on the boot disk --------------------------------------------------------------------
 ;;; A PC like the T420 has no serial port, and a camera cannot read 14-pixel text, so what the
