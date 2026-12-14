@@ -33,13 +33,15 @@
    OIER is left at OSMR1 alone meanwhile, its stale matches cleared, so that Palm OS's old tick
    cannot keep ending idle at once; it is 0 again after (Modus takes no timer interrupt)."
   (%ip-out32 (+ +pm-intc+ #x14) 0)                                   ; ICCR: DIM 0
-  (%ip-out32 (+ +pm-ost+ #x1C) 0)                                    ; OIER: none
-  (%ip-out32 (+ +pm-ost+ #x14) #xF)                                  ; OSSR: M0-M3 cleared
-  (%ip-out32 (+ +pm-ost+ #x04) (logand (+ (%ip-in32 (+ +pm-ost+ #x10)) ticks) #xFFFFFFFF))   ; OSMR1
-  (%ip-out32 (+ +pm-ost+ #x1C) 2)                                    ; OIER: E1
-  (wfi)
-  (%ip-out32 (+ +pm-ost+ #x1C) 0)
-  (%ip-out32 (+ +pm-ost+ #x14) 2)
+  ;; the stub's PC sampler (FIQ on OSMR2, on while its flag at #x10C0 is set) keeps E2 and M2
+  (let ((keep (if (zerop (%ip-in32 #x10C0)) 0 4)))
+    (%ip-out32 (+ +pm-ost+ #x1C) keep)                               ; OIER: none (or the sampler)
+    (%ip-out32 (+ +pm-ost+ #x14) (- #xF keep))                       ; OSSR: M0-M3 cleared
+    (%ip-out32 (+ +pm-ost+ #x04) (logand (+ (%ip-in32 (+ +pm-ost+ #x10)) ticks) #xFFFFFFFF))   ; OSMR1
+    (%ip-out32 (+ +pm-ost+ #x1C) (logior 2 keep))                    ; OIER: E1
+    (wfi)
+    (%ip-out32 (+ +pm-ost+ #x1C) keep)
+    (%ip-out32 (+ +pm-ost+ #x14) 2))
   nil)
 
 (defconstant +pm-key-notes+ 5)    (defconstant +pm-key-tasks+ 7)
