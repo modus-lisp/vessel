@@ -546,8 +546,12 @@
          (threads (%t4-threads-p)))
     (loop (%t4-poll)
           (let ((ran (and threads (funcall 'modus-int::bt-yield))) (now (get-internal-real-time)))
-            (when (or *t4-events* (>= now end)) (return))
-            ;; NOTHING TO DO: no input, no thread that could run, and more than a tick left -- so
+            ;; NOT SOONER FOR INPUT: the app loop draws a frame whenever its queue is empty, so a
+            ;; wait that ended at each event drew a frame per mouse report -- 220 a second while
+            ;; the mouse moved.  What came in waits for the frame's end (16 ms at most; the app
+            ;; merges moves), and the desk draws at most 60 a second.
+            (when (>= now end) (return))
+            ;; NOTHING TO DO until then: no thread that could run, and more than a tick left -- so
             ;; stop the CPU until the next interrupt (%T4-IDLE-PAUSE) rather than poll again at
             ;; once.  The spin was 77% of an idle desk's samples (vessel bare-perf, 2026-12-14).
             (unless (or ran (< (- end now) unit)) (%t4-idle-pause))))))
