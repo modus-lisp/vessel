@@ -19,6 +19,11 @@
    20.8 us a line, so a copy begun above or below the beam finishes before the beam reaches what
    it changed: the screen never shows half of a change.  At most a frame (a full-screen copy
    waits for vertical blank).  Intel display engine only (the native panel)."
+  ;; HOW IT WAITS (measured on the T420, 2026-12-14): a scanline read is 88 ns and the clock 149, so
+  ;; a bare loop read the scanline ~85 times a line -- 16% of an idle desk's samples.  The line says
+  ;; how far the beam has to go: past 52 lines (over a millisecond of scan) the CPU halts until the
+  ;; next tick (%T4-IDLE-PAUSE: the PIT's, a millisecond at most, so never past the region), and
+  ;; nearer it pauses on a port read (1.1 us, ISA timing) between looks.
   (when *t4-native-on*
     (let ((end (+ (get-internal-real-time) (floor internal-time-units-per-second 50))) (waited nil))
       (loop
@@ -26,7 +31,10 @@
           (when (or (< line y) (>= line (+ y rows))
                     (>= (get-internal-real-time) end))
             (return))
-          (setq waited t)))
+          (setq waited t)
+          (if (> (- (+ y rows) line) 52)
+              (%t4-idle-pause)
+              (modus-int::io-in-byte #x80))))
       (when waited (incf *t4-beam-waits*)))))
 
 (defun %kiln-blit-region (big k x0 y0 x y w h)
