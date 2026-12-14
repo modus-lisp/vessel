@@ -271,6 +271,7 @@ class Bridge:
                     if rest != self.pubkey:
                         log('signer', rest)
                         self.pubkey = rest
+                    self.port.send('TIME %d' % int(time.time()))
                     self.port.send('RELAYS ' + ' '.join(self.relays))
                 elif tag == 'URI':
                     if rest != self.uri:

@@ -172,6 +172,13 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
                              (if e (setq start (1+ e)) (return))))
                      (nreverse out)))
              (sg-announce)))
+          ((string= tag "TIME")
+           ;; the bridge's clock, Unix seconds: Palm OS keeps the RTC in local time, which the desk
+           ;; reads as universal -- hours off, and relays drop a reply whose created_at is that old
+           (let ((u (ignore-errors (parse-integer rest))))
+             (when (and u (> u 1700000000))
+               (set-universal-time (+ u 2208988800))
+               (sg-note "clock set from the bridge"))))
           ((string= tag "EVENT") (sg-event rest))
           (t (sg-note "the bridge said ~A" tag)))))
 
