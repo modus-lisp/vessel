@@ -1,4 +1,7 @@
-;;;; net/bare-perf.lisp -- a sampling profiler for bare-metal AArch64 (the Pi images).
+;;;; net/bare-perf.lisp -- a sampling profiler for bare metal: AArch64 here (the Pi images), x86-64
+;;;; in net/bare-perf-x64.lisp (the T420), loaded after this file.  The sampler is each
+;;;; architecture's own; the record, the rings and everything that reads them -- PERF-REPORT,
+;;;; PERF-TOP, the names, CPU-TOP, ALLOC-TOP, GC-REPORT -- are this file's, for both.
 ;;;;
 ;;;; The counting half is lib/a64-pmu.lisp, baked into the same image: (pmu-measure thunk ...).
 ;;;; This is the sampling half, made of a few hundred bytes of native code that this file writes
@@ -327,6 +330,22 @@
     (t (dolist (v chunks (length *perf-image-pending*))
          (loop for i from 0 below (- (length v) 2) by 3
                do (push (list (svref v i) (svref v (+ i 1)) (svref v (+ i 2))) *perf-image-pending*))))))
+
+(defun perf-read-symmap (path base)
+  "Install the kernel's names from the build's MODUS_SYMMAP file at PATH, read here -- for a board
+   that has a file system (the T420 desk, from its share); BARE-PERF-NAMES.PY sends the same to one
+   that has not.  BASE as for PERF-IMAGE-NAMES.  The number of names."
+  (perf-image-names base :begin)
+  (with-open-file (s path)
+    (loop for line = (read-line s nil nil) while line
+          do (let* ((t1 (position #\Tab line)) (t2 (and t1 (position #\Tab line :start (1+ t1))))
+                    (t3 (and t2 (position #\Tab line :start (1+ t2)))))
+               (when (and t3 (plusp t1) (char/= (char line 0) #\#))
+                 (push (list (parse-integer line :end t1 :radix 16)
+                             (parse-integer line :start (1+ t1) :end t2)
+                             (subseq line (1+ t3)))
+                       *perf-image-pending*)))))
+  (perf-image-names base :end))
 
 (defun %perf-image-name (pc)
   (let ((tab *perf-image-names*))
