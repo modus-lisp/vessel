@@ -262,6 +262,9 @@ class Bridge:
                 self.port.send('HELLO')
                 last_hello = time.time()
             for line in self.port.lines(0.2):
+                # the console's last prompt can prefix the Signer's first line ("> SIGNER ...")
+                while line.startswith('> ') and line[2:].split(' ', 1)[0] in ('SIGNER', 'URI', 'PUBLISH', 'LOG'):
+                    line = line[2:]
                 tag, _, rest = line.partition(' ')
                 if tag == 'SIGNER':
                     answered, repl = True, False
