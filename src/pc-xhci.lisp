@@ -5,7 +5,7 @@
 ;;;; driver: every xHCI controller on the PCI bus is taken from the firmware, each root port with
 ;;;; something on it is reset and its device addressed, and the first boot keyboard and boot mouse
 ;;;; are bound -- their reports go to t420-usb.lisp's decoders, so the desk sees the same events.
-;;;; Not yet: hubs (a keyboard behind a hub or a dock is not found), USB disks, hotplug.
+;;;; Hubs are walked, hubs inside hubs.  Not yet: USB disks, hotplug.
 ;;;;
 ;;;; THE CONTROLLER (xHCI 1.2).  Capability registers at BAR0: CAPLENGTH, HCSPARAMS1 (slots,
 ;;;; ports), HCSPARAMS2 (scratchpad pages), HCCPARAMS1 (64-byte contexts, extended capabilities),
@@ -196,6 +196,22 @@
                     (push (list bus dev fn) out)))))))))
     (nreverse out)))
 
+;;; INTEL'S SWITCHABLE PORTS.  On the 7/8/9-series PCH (Panther Point, Lynx Point, Wildcat Point) a
+;;; port is wired to both controllers and the firmware leaves it on EHCI: the keyboard is not on
+;;; xHCI's ports at all until the routing is switched -- as Linux's usb_enable_intel_xhci_ports does,
+;;; for the same device IDs: USB3_PSSEN (#xD8) from USB3PRM (#xDC), the SuperSpeed terminations;
+;;; XUSB2PR (#xD0) from XUSB2PRM (#xD4), the USB 2.0 ports' routing.
+(defparameter *px-intel-switchable* '(#x1E31 #x8C31 #x9C31 #x9CB1 #x8CB1 #x8D31)
+  "Intel xHCI device IDs whose ports the firmware may leave routed to EHCI.")
+(defun %px-intel-switch (bus dev fn)
+  (let ((id (modus-int::pci-config-read bus dev fn 0)))
+    (when (and (= (logand id #xFFFF) #x8086) (member (ash id -16) *px-intel-switchable*))
+      (let ((ss (modus-int::pci-config-read bus dev fn #xDC))
+            (hs (modus-int::pci-config-read bus dev fn #xD4)))
+        (modus-int::pci-config-write bus dev fn #xD8 ss)
+        (modus-int::pci-config-write bus dev fn #xD0 hs)
+        (%px-say "~X:~X.~X: Intel's ports to xHCI (SuperSpeed ~X, USB 2.0 ~X)" bus dev fn ss hs)))))
+
 (defun %px-take (bus dev fn)
   "Take the xHCI controller at BUS:DEV.FN from the firmware, reset it and start it.  The plist
    for *PX*, or NIL."
@@ -236,6 +252,7 @@
       (unless (%px-wait (lambda () (and (not (logbitp 1 (%px-opr 0))) (not (logbitp 11 (%px-opr 4))))) 1000)
         (%px-say "~X:~X.~X: reset did not finish" bus dev fn)
         (return-from %px-take nil))
+      (%px-intel-switch bus dev fn)
       (when (> scratch 128)
         (%px-say "~X:~X.~X wants ~D scratchpad pages; 128 here" bus dev fn scratch)
         (return-from %px-take nil))
@@ -323,30 +340,49 @@
         (%px-w a (logior (neutral sc) (logand sc #x00FE0000)))          ; clear the change bits
         (when (logbitp 1 sc) (logand (ash sc -10) 15))))))
 
-(defun %px-address (p speed)
-  "Enable a slot for the device on root port P and address it.  Its plist, or NIL."
+;;; A device's place on the bus, as its slot context says it (xHCI 6.2.2): the route string (a hub
+;;; port number a tier, 4 bits each, from the root port down), the root port, its speed, and -- for
+;;; a full- or low-speed device below a high-speed hub -- that hub's slot and port, whose
+;;; transaction translator carries its transfers, and whether that hub has one TT a port (MTT).
+(defun %px-slot-ctx (dev &key (entries 1) hub-ports ttt)
+  "Write DEV's slot context into the input context (entry 1)."
+  (let ((a (%px-in-ctx 1)))
+    (%px-clear a (getf *px* :ctx))
+    (%px-w a (logior (or (getf dev :route) 0) (ash (getf dev :speed) 20)
+                     (if (getf dev :mtt) (ash 1 25) 0) (if hub-ports (ash 1 26) 0)
+                     (ash entries 27)))
+    (%px-w (+ a 4) (logior (ash (getf dev :root) 16) (ash (or hub-ports 0) 24)))
+    (%px-w (+ a 8) (logior (or (getf dev :tt-slot) 0) (ash (or (getf dev :tt-port) 0) 8) (ash (or ttt 0) 16)))))
+
+(defun %px-where (dev)
+  "DEV's place, for the log: root port, then a hub port a tier."
+  (format nil "~D~{.~D~}" (getf dev :root)
+          (loop for k below (getf dev :depth 0) collect (logand (ash (getf dev :route 0) (* -4 k)) 15))))
+
+(defun %px-address (dev)
+  "Enable a slot for DEV -- a plist of its place (:root :route :depth :speed :tt-slot :tt-port :mtt)
+   -- and address it.  DEV with :slot :mps0 :id :class :protocol added, or NIL."
   (destructuring-bind (code slot) (%px-command 0 0 0 (ash 9 10))       ; Enable Slot
     (unless (and (= code 1) (< 0 slot (getf *px* :slots)))
-      (%px-say "port ~D: no slot (code ~D)" p code)
+      (%px-say "~A: no slot (code ~D)" (%px-where dev) code)
       (return-from %px-address nil))
-    (let ((mps0 (%px-speed-mps0 speed)) (ctx (getf *px* :ctx)))
+    (let* ((speed (getf dev :speed)) (mps0 (%px-speed-mps0 speed)) (ctx (getf *px* :ctx)))
       (%px-clear (%px-devctx slot) #x800)
       (%px-w64 (+ (%px-dcbaa) (* 8 slot)) (%px-devctx slot))
       (%px-ring-init (%px-ep0-ring slot) 64)
       (%px-clear (%px-input) (* 33 ctx))
       (%px-w (+ (%px-in-ctx 0) 4) 3)                                    ; add slot + EP0
-      (%px-w (%px-in-ctx 1) (logior (ash speed 20) (ash 1 27)))         ; speed, 1 context entry
-      (%px-w (+ (%px-in-ctx 1) 4) (ash p 16))                           ; root hub port
+      (%px-slot-ctx dev)
       (%px-ep-ctx 1 4 mps0 (%px-ep0-ring slot))                         ; control endpoint
       (destructuring-bind (code s) (%px-command (%px-input) 0 0 (logior (ash 11 10) (ash slot 24)))
         (declare (ignore s))
         (unless (= code 1)
-          (%px-say "port ~D: Address Device failed (code ~D)" p code)
+          (%px-say "~A: Address Device failed (code ~D)" (%px-where dev) code)
           (return-from %px-address nil)))
       ;; the device descriptor's first 8 bytes: its EP0 packet size (a full-speed device's may be
       ;; 8, 16, 32 or 64 -- told to the controller with Evaluate Context)
       (when (< (%px-get-descriptor slot 1 0 8) 0)
-        (%px-say "port ~D: no device descriptor" p)
+        (%px-say "~A: no device descriptor" (%px-where dev))
         (return-from %px-address nil))
       (let ((m (%px-byte (%px-data) 7)))
         (when (and (< speed 3) (/= m mps0) (member m '(8 16 32 64)))
@@ -356,12 +392,79 @@
           (%px-ep-ctx 1 4 mps0 (%px-ep0-ring slot))
           (%px-command (%px-input) 0 0 (logior (ash 13 10) (ash slot 24)))))
       (%px-get-descriptor slot 1 0 18)
-      (let ((dev (list :slot slot :port p :speed speed :mps0 mps0
-                       :id (logior (ash (%px-u16 (%px-data) 8) 16) (%px-u16 (%px-data) 10))
-                       :class (%px-byte (%px-data) 4))))
-        (%px-say "port ~D: ~8,'0X class ~D (slot ~D, ~[?~;full~;low~;high~;super~] speed)"
-                 p (getf dev :id) (getf dev :class) slot speed)
+      (let ((dev (append (list :slot slot :mps0 mps0
+                               :id (logior (ash (%px-u16 (%px-data) 8) 16) (%px-u16 (%px-data) 10))
+                               :class (%px-byte (%px-data) 4) :protocol (%px-byte (%px-data) 6))
+                         dev)))
+        (%px-say "~A: ~8,'0X class ~D (slot ~D, ~[?~;full~;low~;high~;super~] speed)"
+                 (%px-where dev) (getf dev :id) (getf dev :class) slot speed)
         dev))))
+
+;;; ---- hubs ---------------------------------------------------------------------------------------
+;;; A hub is addressed like any device, then told to the controller as one (Configure Endpoint with
+;;; the slot context's Hub flag, port count, TT think time and MTT), its ports powered, and each
+;;; port with something on it reset and walked in turn, depth first: route strings reach 5 tiers.
+;;; Its status endpoint is not used -- the ports are read once, at start (no hotplug yet).
+(defun %px-hub-req (slot rtype req value index len) (%px-control slot rtype req value index len))
+(defun %px-hub-port-status (slot p)
+  "(status . change) of hub port P, or NIL."
+  (when (= (%px-hub-req slot #xA3 0 0 p 4) 4)
+    (cons (%px-u16 (%px-data) 0) (%px-u16 (%px-data) 2))))
+
+(defun %px-hub (hub)
+  "Configure HUB (an addressed device of class 9) and walk its ports."
+  (let* ((slot (getf hub :slot)) (ss (= (getf hub :speed) 4)) (depth (getf hub :depth 0)))
+    (when (>= depth 5) (%px-say "~A: a hub past tier 5" (%px-where hub)) (return-from %px-hub nil))
+    (%px-get-descriptor slot 2 0 9)
+    (%px-control slot #x00 9 (%px-byte (%px-data) 5) 0 0)            ; SET_CONFIGURATION
+    (when ss (%px-hub-req slot #x20 12 depth 0 0))                    ; SET_HUB_DEPTH
+    (unless (> (%px-hub-req slot #xA0 6 (if ss #x2A00 #x2900) 0 12) 0)
+      (%px-say "~A: no hub descriptor" (%px-where hub)) (return-from %px-hub nil))
+    (let* ((ports (%px-byte (%px-data) 2))
+           (chars (%px-u16 (%px-data) 3))
+           (good (* 2 (%px-byte (%px-data) 5)))
+           (mtt (and (= (getf hub :speed) 3) (= (getf hub :protocol) 2)))
+           (ctx (getf *px* :ctx)))
+      ;; the controller is told it is a hub
+      (%px-clear (%px-input) (* 3 ctx))
+      (%px-w (+ (%px-in-ctx 0) 4) 1)
+      (%px-slot-ctx (if mtt (list* :mtt t hub) hub) :hub-ports ports
+                    :ttt (if (= (getf hub :speed) 3) (logand (ash chars -5) 3) 0))
+      (let ((r (%px-command (%px-input) 0 0 (logior (ash 12 10) (ash slot 24)))))
+        (unless (= (first r) 1) (%px-say "~A: the hub's context refused (code ~D)" (%px-where hub) (first r))))
+      (%px-say "~A: a hub, ~D ports~:[~;, a TT a port~]" (%px-where hub) ports mtt)
+      (loop for p from 1 to ports do (%px-hub-req slot #x23 3 8 p 0))   ; PORT_POWER
+      (%px-sleep (+ good 100))
+      (loop for p from 1 to (min ports 15)
+            do (let ((st (%px-hub-port-status slot p)))
+                 (when (and st (logbitp 0 (car st)))                    ; a connection
+                   (%px-hub-req slot #x23 3 4 p 0)                      ; PORT_RESET
+                   (%px-wait (lambda () (let ((s (%px-hub-port-status slot p)))
+                                          (and s (logbitp 4 (cdr s)))))
+                             500)
+                   (%px-sleep 20)
+                   (setq st (%px-hub-port-status slot p))
+                   (dolist (f '(20 16 17)) (%px-hub-req slot #x23 1 f p 0)) ; clear C_RESET C_CONNECTION C_ENABLE
+                   (when (and st (logbitp 1 (car st)))                  ; enabled
+                     (let* ((speed (cond (ss 4) ((logbitp 9 (car st)) 2) ((logbitp 10 (car st)) 3) (t 1)))
+                            ;; below a high-speed hub a full/low-speed device's TT is that hub's;
+                            ;; below a full-speed hub, its parent's
+                            (tt (cond ((>= speed 3) nil)
+                                      ((= (getf hub :speed) 3) (list slot p mtt))
+                                      ((getf hub :tt-slot) (list (getf hub :tt-slot) (getf hub :tt-port) (getf hub :mtt)))))
+                            (child (list :root (getf hub :root) :depth (+ depth 1)
+                                         :route (logior (getf hub :route 0) (ash p (* 4 depth)))
+                                         :speed speed :tt-slot (first tt) :tt-port (second tt) :mtt (third tt))))
+                       (%px-device child)))))))))
+
+(defun %px-device (place)
+  "Address the device at PLACE; walk it if a hub, bind it if a keyboard or mouse."
+  (let ((dev (ignore-errors (%px-address place))))
+    (when dev
+      (push dev *px-devices*)
+      (if (= (getf dev :class) 9)
+          (ignore-errors (%px-hub dev))
+          (ignore-errors (%px-bind dev))))))
 
 ;;; ---- HID -----------------------------------------------------------------------------------------
 (defun %px-hid-scan (slot)
@@ -417,8 +520,7 @@
               (%px-ring-init (%px-int-ring k) 64)
               (%px-clear (%px-input) (* 33 ctx))
               (%px-w (+ (%px-in-ctx 0) 4) (logior 1 (ash 1 dci)))       ; slot + this endpoint
-              (%px-w (%px-in-ctx 1) (logior (ash speed 20) (ash top 27)))
-              (%px-w (+ (%px-in-ctx 1) 4) (ash (getf dev :port) 16))
+              (%px-slot-ctx dev :entries top)
               (%px-ep-ctx dci 7 mps (%px-int-ring k)                    ; interrupt IN
                           :interval (%px-interval speed interval) :esit mps :avg mps))
             (destructuring-bind (code s) (%px-command (%px-input) 0 0 (logior (ash 12 10) (ash slot 24)))
@@ -455,10 +557,7 @@
       (dotimes (p (getf *px* :ports))
         (let ((speed (ignore-errors (%px-port-reset (+ p 1)))))
           (when speed
-            (let ((dev (ignore-errors (%px-address (+ p 1) speed))))
-              (when dev
-                (push dev *px-devices*)
-                (ignore-errors (%px-bind dev)))))))
+            (%px-device (list :root (+ p 1) :route 0 :depth 0 :speed speed)))))
       (when (or (aref *px-hid* 0) (aref *px-hid* 1)) (return))))
   (length *px-devices*))
 
