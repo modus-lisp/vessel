@@ -24,6 +24,7 @@
 ;;;;   +0x40000 control data (4 KB)  +0x41000 + k*64: their reports
 ;;;;   +0x42000..+0x46000 page tables for registers above 4 GB (%PX-MAP-HIGH)
 ;;;;   +0x80000 scratchpad pages (128 at most)
+;;;;   +0xFF000 not this file's: t420-x64.lisp's blit and compare argument blocks
 ;;;; A controller at a time: the second, if any, after the first found nothing.
 
 (in-package :cl-user)

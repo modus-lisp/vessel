@@ -130,10 +130,11 @@
 ;;; t420.lisp's routine is i386 code in i386's code area; without it the copy was the Lisp loop,
 ;;; 1.41 s for a 1280x780 screen under QEMU (1.4 us a pixel).  This is the same routine for x86-64,
 ;;; in a page of the JIT's exec arena (which a saved core carries): ROWS x COLS tagged pixel words
-;;; (8 bytes each, value << 1) to 32-bit pixels, its arguments in the same block at #x58000 --
+;;; (8 bytes each, value << 1) to 32-bit pixels, its arguments in a block at #x0F4FF000 (it was
+;;; #x58000: a page the firmware keeps reserved in ~1200 of 6000 machines' maps, linuxhw dmesg) --
 ;;;   +0 source address  +4 destination  +8 cols  +12 rows  +16 source stride  +20 dest pitch
 ;;; -- saving every register it touches (RBX RSI RDI RCX RDX R8) and answering fixnum 0 in RAX:
-;;;   push rbx,rsi,rdi,rcx,rdx,r8; mov ebx,0x58000; mov esi,[rbx]; mov edi,[rbx+4]; mov r8d,[rbx+12]
+;;;   push rbx,rsi,rdi,rcx,rdx,r8; mov ebx,0x0F4FF000; mov esi,[rbx]; mov edi,[rbx+4]; mov r8d,[rbx+12]
 ;;;   row: test r8,r8; jz done; push rsi; push rdi; mov ecx,[rbx+8]
 ;;;   col: test ecx,ecx; jz rowend; mov rax,[rsi]; shr rax,1; mov [rdi],eax
 ;;;        add rsi,8; add rdi,4; dec ecx; jmp col
@@ -144,7 +145,7 @@
 ;;; vector.  A vector's payload is at its word + 7 on x64 (i386: - 5), 8 bytes a slot.
 ;;; *T4X-BLIT*, not t420.lisp's *T4-BLIT*: a core saved under QEMU may hold :LISP there.
 (defparameter *t4x-blit-code*
-  '(#x53 #x56 #x57 #x51 #x52 #x41 #x50 #xBB #x00 #x80 #x05 #x00 #x8B #x33 #x8B #x7B #x04 #x44
+  '(#x53 #x56 #x57 #x51 #x52 #x41 #x50 #xBB #x00 #xF0 #x4F #x0F #x8B #x33 #x8B #x7B #x04 #x44
     #x8B #x43 #x0C #x4D #x85 #xC0 #x0F #x84 #x30 #x00 #x00 #x00 #x56 #x57 #x8B #x4B #x08 #x85
     #xC9 #x74 #x14 #x48 #x8B #x06 #x48 #xD1 #xE8 #x89 #x07 #x48 #x83 #xC6 #x08 #x48 #x83 #xC7
     #x04 #xFF #xC9 #xEB #xE8 #x5F #x5E #x8B #x43 #x10 #x48 #x01 #xC6 #x8B #x43 #x14 #x48 #x01
@@ -167,12 +168,12 @@
               (setf (mem-ref dst :u32) (aref px src))
               (setq src (+ src 1) dst (+ dst 4)))))
         (progn
-          (setf (mem-ref #x58000 :u32) (+ (modus-int::%val->word px) 7 (* 8 (+ (* sy pw) sx)))
-                (mem-ref #x58004 :u32) (%t4-px-addr dx dy)
-                (mem-ref #x58008 :u32) cols
-                (mem-ref #x5800C :u32) rows
-                (mem-ref #x58010 :u32) (* 8 pw)
-                (mem-ref #x58014 :u32) *t4-pitch*)
+          (setf (mem-ref #x0F4FF000 :u32) (+ (modus-int::%val->word px) 7 (* 8 (+ (* sy pw) sx)))
+                (mem-ref #x0F4FF004 :u32) (%t4-px-addr dx dy)
+                (mem-ref #x0F4FF008 :u32) cols
+                (mem-ref #x0F4FF00C :u32) rows
+                (mem-ref #x0F4FF010 :u32) (* 8 pw)
+                (mem-ref #x0F4FF014 :u32) *t4-pitch*)
           (funcall f)))
     nil))
 
@@ -184,22 +185,22 @@
         (let ((src (* y pw)))
           (dotimes (c cols) (setf (mem-ref (+ dst (* 4 c)) :u32) (aref px (+ src c)))))
         (progn
-          (setf (mem-ref #x58000 :u32) (+ (modus-int::%val->word px) 7 (* 8 y pw))
-                (mem-ref #x58004 :u32) dst
-                (mem-ref #x58008 :u32) cols
-                (mem-ref #x5800C :u32) 1
-                (mem-ref #x58010 :u32) (* 8 pw)
-                (mem-ref #x58014 :u32) (* 4 cols))
+          (setf (mem-ref #x0F4FF000 :u32) (+ (modus-int::%val->word px) 7 (* 8 y pw))
+                (mem-ref #x0F4FF004 :u32) dst
+                (mem-ref #x0F4FF008 :u32) cols
+                (mem-ref #x0F4FF00C :u32) 1
+                (mem-ref #x0F4FF010 :u32) (* 8 pw)
+                (mem-ref #x0F4FF014 :u32) (* 4 cols))
           (funcall f)))
     nil))
 
 ;;; --- the native compare, x64 --------------------------------------------------------------------
 ;;; A viewer's compare of the rows it copied with those it last sent (zero-rfbs.lisp), which was
 ;;; 105 ns a pixel through MEM-REF -- the clock's face, redrawn whole every frame, 6 ms of every
-;;; frame a viewer watched.  Arguments and results in the block at #x58040:
+;;; frame a viewer watched.  Arguments and results in the block at #x0F4FF040:
 ;;;   +0 row A  +4 row B  +8 from  +12 to  ->  +16 first differing pixel  +20 last one + 1
 ;;; (both TO when the rows agree), saving every register it touches (RBX RSI RDI RCX RDX):
-;;;   push rbx,rsi,rdi,rcx,rdx; mov ebx,0x58040; mov esi,[rbx]; mov edi,[rbx+4]; mov ecx,[rbx+8]
+;;;   push rbx,rsi,rdi,rcx,rdx; mov ebx,0x0F4FF040; mov esi,[rbx]; mov edi,[rbx+4]; mov ecx,[rbx+8]
 ;;;   mov edx,[rbx+12]
 ;;;   fwd: cmp ecx,edx; jae same; mov eax,[rsi+rcx*4]; cmp eax,[rdi+rcx*4]; jne found; inc ecx
 ;;;        jmp fwd
@@ -209,7 +210,7 @@
 ;;;   same: mov [rbx+16],edx; mov [rbx+20],edx
 ;;;   done: pop rdx,rcx,rdi,rsi,rbx; xor eax,eax; ret
 (defparameter *t4x-diff-code*
-  '(#x53 #x56 #x57 #x51 #x52 #xBB #x40 #x80 #x05 #x00 #x8B #x33 #x8B #x7B #x04 #x8B #x4B #x08
+  '(#x53 #x56 #x57 #x51 #x52 #xBB #x40 #xF0 #x4F #x0F #x8B #x33 #x8B #x7B #x04 #x8B #x4B #x08
     #x8B #x53 #x0C #x39 #xD1 #x73 #x20 #x8B #x04 #x8E #x3B #x04 #x8F #x75 #x04 #xFF #xC1 #xEB
     #xF0 #x89 #x4B #x10 #xFF #xCA #x8B #x04 #x96 #x3B #x04 #x97 #x74 #xF6 #xFF #xC2 #x89 #x53
     #x14 #xEB #x06 #x89 #x53 #x10 #x89 #x53 #x14 #x5A #x59 #x5F #x5E #x5B #x31 #xC0 #xC3))
@@ -226,11 +227,11 @@
                                                        (mem-ref (+ b (* 4 j)) :u32))
                                              return j))))
         (progn
-          (setf (mem-ref #x58040 :u32) a (mem-ref #x58044 :u32) b
-                (mem-ref #x58048 :u32) from (mem-ref #x5804C :u32) to)
+          (setf (mem-ref #x0F4FF040 :u32) a (mem-ref #x0F4FF044 :u32) b
+                (mem-ref #x0F4FF048 :u32) from (mem-ref #x0F4FF04C :u32) to)
           (funcall f)
-          (let ((lo (mem-ref #x58050 :u32)))
-            (when (< lo to) (values lo (mem-ref #x58054 :u32))))))))
+          (let ((lo (mem-ref #x0F4FF050 :u32)))
+            (when (< lo to) (values lo (mem-ref #x0F4FF054 :u32))))))))
 
 ;;; --- write-combining for the framebuffer, x64 ---------------------------------------------------
 ;;; t420.lisp's is i386's: PAT via i386 code, PTEs in i386's window tables at #x20000.  On x64 the
@@ -286,12 +287,14 @@
 ;;; collides is logged and kept in *PC-MEMMAP-CONFLICTS*: (name lo hi why) each.
 (defparameter *pc-fixed-ranges*
   '(("page tables and boot block" #x10000 #x20000)
-    ("sync cells, blit block" #x50000 #x60000)
+    ("sync cells" #x50000 #x58000)
     ("network rings" #x0C000000 #x0C600000)
     ("USB and network block" #x0F000000 #x0F500000)
     ("handler frames, I/O scratch" #x0FD00000 #x10000000)
     ("stack" #x2E000000 #x30000000)
-    ("JIT arena" #x30000000 #x38000000))
+    ;; the JIT arena (#x30000000..#x38000000) is not here: the stub backs it with pages the
+    ;; firmware gives it and remaps them (boot-uefi-x64).  The core is moved to #x38000000:
+    ("saved core" #x38000000 #x4B000000))
   "The image's fixed physical ranges: (name lo hi), hi exclusive.")
 (defvar *pc-memmap-conflicts* nil)
 
