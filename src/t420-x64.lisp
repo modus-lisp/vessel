@@ -276,3 +276,67 @@
 ;;; log (kiln's --log-lba, 640000) nothing is written, and the rig puts the clip at 600000:
 ;;;   dd if=mandel.h264 of=IMAGE bs=512 seek=600000 conv=notrunc
 (setq *t4v-clip* (cons 600000 693507))
+
+;;; --- the firmware's memory map against the image's fixed addresses ------------------------------
+;;; The image keeps some things at fixed physical addresses (below); the heap and the JIT's overflow
+;;; region go only where the firmware's map says RAM is free (modus %X64-HEAP-LAYOUT, mvm-eval
+;;; %JIT-OVF-SCAN).  On a machine whose firmware keeps something of its own at one of the fixed
+;;; addresses -- runtime services, ACPI NVS, reserved RAM, a hole -- the image would overwrite it or
+;;; write to nothing.  So the map the stub saved (#x70000) is read at the desk's start, and what
+;;; collides is logged and kept in *PC-MEMMAP-CONFLICTS*: (name lo hi why) each.
+(defparameter *pc-fixed-ranges*
+  '(("page tables and boot block" #x10000 #x20000)
+    ("sync cells, blit block" #x50000 #x60000)
+    ("network rings" #x0C000000 #x0C600000)
+    ("USB and network block" #x0F000000 #x0F500000)
+    ("handler frames, I/O scratch" #x0FD00000 #x10000000)
+    ("stack" #x2E000000 #x30000000)
+    ("JIT arena" #x30000000 #x38000000))
+  "The image's fixed physical ranges: (name lo hi), hi exclusive.")
+(defvar *pc-memmap-conflicts* nil)
+
+(defun %pc-memmap (&optional (at #x70000))
+  "The saved UEFI map at AT (the stub's copy: size +0, descriptor size +8, descriptors from
+   +#x20): (type lo hi) each, or NIL when there is none."
+  (let* ((bytes (mem-ref at :u32)) (dsz (mem-ref (+ at 8) :u32)) (out nil))
+    (when (and (>= dsz 40) (<= bytes 65536))
+      (dotimes (i (floor bytes dsz))
+        (let* ((d (+ at #x20 (* i dsz)))
+               (lo (logior (mem-ref (+ d 8) :u32) (ash (mem-ref (+ d 12) :u32) 32)))
+               (n (logior (mem-ref (+ d 24) :u32) (ash (mem-ref (+ d 28) :u32) 32))))
+          (push (list (mem-ref d :u32) lo (+ lo (* 4096 n))) out))))
+    (nreverse out)))
+
+(defun pc-memmap-check (&optional (at #x70000))
+  "The image's fixed ranges the firmware's map does not leave to it: (name lo hi why) each."
+  (let ((map (%pc-memmap at)) (out nil))
+    (when map
+      (dolist (r *pc-fixed-ranges*)
+        (destructuring-bind (name lo hi) r
+          ;; usable: loader code/data (the image's own), boot services (free after the exit),
+          ;; conventional; ACPI reclaimable too (the desk reads no ACPI tables)
+          (dolist (e map)
+            (destructuring-bind (ty elo ehi) e
+              (when (and (< elo hi) (> ehi lo) (not (member ty '(1 2 3 4 7 9))))
+                (push (list name (max lo elo) (min hi ehi)
+                            (case ty (0 "reserved") (5 "runtime code") (6 "runtime data")
+                              (8 "unusable") (10 "ACPI NVS") (11 "MMIO") (12 "MMIO ports")
+                              (t (format nil "type ~D" ty))))
+                      out))))
+          ;; and a hole: bytes of the range in no entry at all
+          (let ((covered 0))
+            (dolist (e map)
+              (let ((a (max lo (second e))) (b (min hi (third e))))
+                (when (> b a) (incf covered (- b a)))))
+            (when (< covered (- hi lo))
+              (push (list name lo hi (format nil "~D KB not in the map" (floor (- (- hi lo) covered) 1024)))
+                    out))))))
+    (setq *pc-memmap-conflicts* (nreverse out))))
+
+(defun pc-memmap-log ()
+  (let ((c (pc-memmap-check)))
+    (if c
+        (dolist (x c)
+          (t4-log "memory map: ~A at #x~X..#x~X: ~A -- this machine's firmware keeps it" (first x) (second x) (third x) (fourth x)))
+        (t4-log "memory map: the image's fixed ranges are all free RAM"))
+    c))

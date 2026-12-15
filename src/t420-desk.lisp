@@ -142,6 +142,7 @@
   (%t4-console-to-log t)                 ; the console ring on: the pipeline's own messages
   (setq *t4-8042* :unknown)              ; asked again on this machine (t420.lisp)
   (%t4-phase "start")
+  (when (fboundp 'pc-memmap-log) (ignore-errors (funcall 'pc-memmap-log)))   ; t420-x64.lisp
   (ignore-errors (t4-cmd-baseline))      ; commands written from now on run (t420.lisp)
   (%t4-phase "command baseline")
   (let ((ip (handler-case
