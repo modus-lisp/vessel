@@ -269,7 +269,15 @@
 ;;; --- the 8042: keyboard and aux (mouse) ------------------------------------------------------
 
 (defun %t4-in () (modus-int::io-in-byte #x60))
-(defun %t4-status () (modus-int::io-in-byte #x64))
+;; A PC without an 8042 (most since about 2015: USB only) reads #xFF at its ports -- a byte waiting,
+;; for ever, and every one the mouse's.  So its absence is asked once a boot (KILN-T420-MAIN resets
+;; this), and the status of a missing one reads empty.
+(defvar *t4-8042* :unknown)
+(defun %t4-8042-p ()
+  (if (eq *t4-8042* :unknown)
+      (setq *t4-8042* (/= (modus-int::io-in-byte #x64) #xFF))
+      *t4-8042*))
+(defun %t4-status () (if (%t4-8042-p) (modus-int::io-in-byte #x64) 0))
 
 (defun %t4-wait-write ()
   "Until the controller's input buffer is empty (bit 1), bounded."
@@ -320,6 +328,7 @@
    (and a USB mouse, by the BIOS's emulation), any of which may be mid-packet or slow to
    answer -- so the controller is drained first and each step is tried three times.  The aux
    port is polled whatever the answers: *T4-MOUSE-OK* only says whether they came."
+  (unless (%t4-8042-p) (return-from %t4-mouse-init (setf *t4-mouse-ok* nil)))
   (%t4-drain)
   (%t4-cmd #xA8)                                                      ; enable the aux port
   (%t4-cmd #x20)                                                      ; read the config byte

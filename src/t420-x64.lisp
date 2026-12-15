@@ -11,7 +11,7 @@
 
 (defun %t4x-key-waiting-p ()
   "A byte waiting on the 8042 (keyboard or aux) or on COM1: somebody wants the REPL."
-  (or (logbitp 0 (modus-int::io-in-byte #x64))
+  (or (logbitp 0 (%t4-status))
       (logbitp 0 (modus-int::io-in-byte #x3FD))))
 
 (defun t420-x64-main ()
