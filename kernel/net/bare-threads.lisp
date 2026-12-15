@@ -1042,17 +1042,33 @@ modus: a thread needed the runtime lock but the lock arena is exhausted; stoppin
 (defun %cond-wait (cv mtx) (%cond-wait-ms cv mtx 0))
 (defun %futex-wake-all (addr) (declare (ignore addr)) 0)
 
+;;; THE FLOOR.  The arena is RAM a saved core does not carry: the boot zeroes it, its count
+;;; included, while the mutexes the core was saved with keep their cells' addresses.  Counted
+;;; from 0 again, the first mutex made after a restore got the first mutex made before the save's
+;;; cell -- and a lock that blocks (this file's) held on one while the other is taken never comes
+;;; back.  It hung the x64 desk under QEMU, where no thread starts and the arena stays the boot's
+;;; (bare-threads-x64.lisp; on the T420 a thread starts and moves it).  So the count handed out is
+;;; also kept in the heap, which the core carries, and a restored image goes on from there.  Made
+;;; on the main thread only: a thread may not store its own objects into shared memory.
+(defvar *bt-sync-floor* nil)
+(defun %bt-sync-floor ()
+  (let ((v (and (boundp '*bt-sync-floor*) *bt-sync-floor*)))
+    (cond ((and (arrayp v) (= (length v) 1)) v)
+          ((%bt-slot-p) nil)
+          (t (setq *bt-sync-floor* (make-array 1 :element-type '(unsigned-byte 32) :initial-element 0))))))
+
 (defun %sync-cell ()
   "A zeroed 64-byte cell in the cacheable sync arena, or 0 when it is full.  Handed out
    under a spinlock (arena header +0x10): threads make mutexes too."
   (multiple-value-bind (start end) (%bare-sync-arena)
-    (let ((lk (+ start #x10)) (r 0))
+    (let ((lk (+ start #x10)) (r 0) (fl (%bt-sync-floor)))
       (loop (when (zerop (xchg-mem lk 1)) (return nil)) (bt-yield))
-      (let* ((n (mem-ref start :u32))
+      (let* ((n (max (mem-ref start :u32) (if fl (aref fl 0) 0)))
              (a (+ start 64 (* n 64))))
         (when (<= (+ a 64) end)
           (dotimes (i 8) (%gc-write64 (+ a (* i 8)) 0))
           (setf (mem-ref start :u32) (+ n 1))
+          (when fl (setf (aref fl 0) (+ n 1)))
           (setq r a)))
       (mfence)
       (xchg-mem lk 0)
