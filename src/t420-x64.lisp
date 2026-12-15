@@ -291,10 +291,11 @@
     ("network rings" #x0C000000 #x0C600000)
     ("USB and network block" #x0F000000 #x0F500000)
     ("handler frames, I/O scratch" #x0FD00000 #x10000000)
-    ("stack" #x2E000000 #x30000000)
-    ;; the JIT arena (#x30000000..#x38000000) is not here: the stub backs it with pages the
-    ;; firmware gives it and remaps them (boot-uefi-x64).  The core is moved to #x38000000:
-    ("saved core" #x38000000 #x4B000000))
+    ("stack" #x2E000000 #x30000000))
+  ;; Not here: the JIT arena (#x30000000..#x38000000) and the saved core (from #x38000000).
+  ;; The stub backs both with pages the firmware gives it and maps them there (boot-uefi-x64:
+  ;; the arena page by page, the core -- when the firmware will not give #x38000000 -- read
+  ;; above 4 GB and mapped), so reserved RAM under them is never written.
   "The image's fixed physical ranges: (name lo hi), hi exclusive.")
 (defvar *pc-memmap-conflicts* nil)
 
