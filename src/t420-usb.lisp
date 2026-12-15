@@ -529,6 +529,7 @@
    controller's, and the boot disk's (t420-usb-disk.lisp T4D-HID-POLL: the rig's Zero)."
   (when *t4-usb* (%t4u-poll-hid))
   (when (fboundp 't4d-hid-poll) (funcall 't4d-hid-poll))
+  (when (fboundp 'px-poll) (funcall 'px-poll))          ; xHCI's (pc-xhci.lisp)
   (%t4u-repeat-tick))
 
 (defun %t4u-poll-hid ()

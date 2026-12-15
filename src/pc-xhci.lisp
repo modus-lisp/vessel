@@ -1,0 +1,467 @@
+;;;; pc-xhci.lisp -- USB keyboards and mice on a PC's xHCI controller: any PC from about 2012 on.
+;;;;
+;;;; The T420's USB is EHCI (t420-usb.lisp).  A newer PC has xHCI only, often no 8042 either, so
+;;;; without this the desk boots to a screen nothing can reach.  The basics, polled like the EHCI
+;;;; driver: every xHCI controller on the PCI bus is taken from the firmware, each root port with
+;;;; something on it is reset and its device addressed, and the first boot keyboard and boot mouse
+;;;; are bound -- their reports go to t420-usb.lisp's decoders, so the desk sees the same events.
+;;;; Not yet: hubs (a keyboard behind a hub or a dock is not found), USB disks, hotplug.
+;;;;
+;;;; THE CONTROLLER (xHCI 1.2).  Capability registers at BAR0: CAPLENGTH, HCSPARAMS1 (slots,
+;;;; ports), HCSPARAMS2 (scratchpad pages), HCCPARAMS1 (64-byte contexts, extended capabilities),
+;;;; DBOFF, RTSOFF.  It is told where its tables are -- the device context base array, the command
+;;;; ring, one event ring -- and works from rings of 16-byte TRBs whose cycle bit says whose turn it
+;;;; is.  Commands (Enable Slot, Address Device, Configure Endpoint, Evaluate Context) and transfers
+;;;; are rung in by doorbell and answered on the event ring, which this file polls.
+;;;;
+;;;; MEMORY.  The controller reads its tables by physical address: 1 MB at #x0F400000, RAM every
+;;;; UEFI map seen leaves conventional (QEMU's, the T420's) and nothing else of the desk's uses --
+;;;; past the net block's EHCI quarters.  x64 only: RAM is identity-mapped there, VA = PA.
+;;;;   +0x00000 DCBAA              +0x01000 command ring (64 TRBs)   +0x02000 event ring (256)
+;;;;   +0x03000 ERST               +0x04000 scratchpad array         +0x08000 input context
+;;;;   +0x10000 + slot*0x1000: the slot's device context (+0), EP0 ring (+0x800)
+;;;;   +0x30000 + k*0x400: the keyboard's (k 0) and mouse's (1) interrupt rings
+;;;;   +0x40000 control data (4 KB)  +0x41000 + k*64: their reports
+;;;;   +0x42000..+0x46000 page tables for registers above 4 GB (%PX-MAP-HIGH)
+;;;;   +0x80000 scratchpad pages (128 at most)
+;;;; A controller at a time: the second, if any, after the first found nothing.
+
+(in-package :cl-user)
+
+(defconstant +px-area+ #x0F400000)
+(defvar *px* nil "The controller in use: a plist (:bdf :base :ops :rt :db :ports :slots :ctx), or NIL.")
+(defvar *px-log* nil "What bring-up said, newest first.")
+(defvar *px-devices* nil "Devices addressed: plists (:slot :port :speed :mps0 :id :name).")
+(defvar *px-hid* (vector nil nil) "Bound keyboard and mouse: (slot dci mps), or NIL.")
+(defvar *px-ctx-entries* nil "Per slot, the highest DCI configured: an alist.")
+(defvar *px-reports* (vector 0 0))
+
+(defun %px-say (fmt &rest args)
+  (let ((s (apply #'format nil fmt args)))
+    (push s *px-log*)
+    (when (fboundp 't4-log) (funcall 't4-log "xhci: ~A" s))
+    s))
+
+;;; ---- words ----------------------------------------------------------------------------------
+;;; Every word the controller reads is written with one 32-bit store (%MMIO-WRITE32).
+(defun %px-w (a v) (modus-int::%mmio-write32 a (logand v #xFFFFFFFF)))
+(defun %px-r (a) (modus-int::%mmio-read32 a))
+(defun %px-w64 (a v) (%px-w a (logand v #xFFFFFFFF)) (%px-w (+ a 4) (ash v -32)))
+(defun %px-clear (a bytes) (loop for o from 0 below bytes by 4 do (%px-w (+ a o) 0)))
+(defun %px-byte (a i) (mem-ref (+ a i) :u8))
+(defun %px-u16 (a i) (logior (%px-byte a i) (ash (%px-byte a (+ i 1)) 8)))
+
+(defun %px-va (off) (+ +px-area+ off))
+(defun %px-dcbaa () (%px-va #x0000))
+(defun %px-cmd-ring () (%px-va #x1000))
+(defun %px-evt-ring () (%px-va #x2000))
+(defun %px-erst () (%px-va #x3000))
+(defun %px-spa () (%px-va #x4000))
+(defun %px-input () (%px-va #x8000))
+(defun %px-devctx (slot) (%px-va (+ #x10000 (* slot #x1000))))
+(defun %px-ep0-ring (slot) (+ (%px-devctx slot) #x800))
+(defun %px-int-ring (k) (%px-va (+ #x30000 (* k #x400))))
+(defun %px-data () (%px-va #x40000))
+(defun %px-report-buf (k) (%px-va (+ #x41000 (* k 64))))
+(defun %px-scratch-page (i) (%px-va (+ #x80000 (* i #x1000))))
+
+(defun %px-op (off) (+ (getf *px* :ops) off))
+(defun %px-opr (off) (%px-r (%px-op off)))
+(defun %px-opw (off v) (%px-w (%px-op off) v))
+(defun %px-portsc (p) (%px-op (+ #x400 (* #x10 (- p 1)))))
+(defun %px-ir (off) (+ (getf *px* :rt) #x20 off))         ; interrupter 0's registers
+(defun %px-ring-db (slot target) (%px-w (+ (getf *px* :db) (* 4 slot)) target))
+
+(defun %px-wait (pred ms)
+  "Poll PRED for up to MS milliseconds by the clock: T when it held."
+  (let ((end (+ (get-internal-real-time) (* ms (floor internal-time-units-per-second 1000)))))
+    (loop (when (funcall pred) (return t))
+          (when (> (get-internal-real-time) end) (return nil)))))
+(defun %px-sleep (ms) (%px-wait (lambda () nil) ms))
+
+;;; ---- rings --------------------------------------------------------------------------------------
+;;; A producer ring: N TRBs, the last a Link back to the first with Toggle Cycle.  Its state is a
+;;; cons (index . cycle) kept per ring in *PX-RINGS*, keyed by the ring's address.
+(defvar *px-rings* nil)
+(defun %px-ring-init (ring n)
+  (%px-clear ring (* 16 n))
+  (let ((link (+ ring (* 16 (- n 1)))))
+    (%px-w64 link ring)
+    (%px-w (+ link 12) (logior (ash 6 10) 2)))               ; Link, Toggle Cycle, cycle 0 (not yet ours)
+  (setf *px-rings* (cons (list ring 0 1 n) (remove ring *px-rings* :key #'first)))
+  ring)
+
+(defun %px-ring-put (ring w0 w1 w2 w3)
+  "Write one TRB (cycle bit set from the ring's state, W3's bit 0 ignored) at the ring's enqueue
+   point.  Its address."
+  (let* ((st (find ring *px-rings* :key #'first))
+         (i (second st)) (c (third st)) (n (fourth st))
+         (trb (+ ring (* 16 i))))
+    (%px-w trb w0) (%px-w (+ trb 4) w1) (%px-w (+ trb 8) w2)
+    (%px-w (+ trb 12) (logior (logand w3 (lognot 1)) c))     ; the cycle word last
+    (setq i (+ i 1))
+    (when (= i (- n 1))                                       ; the link: hand it over, wrap
+      (let ((link (+ ring (* 16 i))))
+        (%px-w (+ link 12) (logior (logand (%px-r (+ link 12)) (lognot 1)) c)))
+      (setq i 0 c (logxor c 1)))
+    (setf (second st) i (third st) c)
+    trb))
+
+;;; ---- the event ring ---------------------------------------------------------------------------
+(defvar *px-evt* (cons 0 1) "(index . cycle) of the event ring's dequeue point.")
+(defvar *px-cmd-done* nil "The last Command Completion: (code slot trb).")
+(defvar *px-xfer-done* nil "The last transfer event on a control endpoint: (code slot residual).")
+
+(defun %px-events ()
+  "Take every event the controller has posted: completions are recorded, reports dispatched."
+  (let ((n 0))
+    (loop
+      (let* ((i (car *px-evt*)) (trb (+ (%px-evt-ring) (* 16 i)))
+             (ctl (%px-r (+ trb 12))))
+        (unless (= (logand ctl 1) (cdr *px-evt*)) (return))
+        (let ((type (logand (ash ctl -10) 63))
+              (code (ash (%px-r (+ trb 8)) -24))
+              (slot (ash ctl -24)))
+          (case type
+            (33 (setq *px-cmd-done* (list code slot (%px-r trb))))
+            (32 (let ((dci (logand (ash ctl -16) 31)) (res (logand (%px-r (+ trb 8)) #xFFFFFF)))
+                  (if (= dci 1)
+                      (setq *px-xfer-done* (list code slot res))
+                      (%px-report slot dci code res))))
+            (t nil)))
+        (setq n (+ n 1))
+        (setf (car *px-evt*) (+ i 1))
+        (when (= (car *px-evt*) 256) (setf (car *px-evt*) 0 (cdr *px-evt*) (logxor (cdr *px-evt*) 1)))))
+    (when (plusp n)
+      ;; ERDP: the dequeue point, Event Handler Busy cleared
+      (%px-w64 (%px-ir #x18) (logior (+ (%px-evt-ring) (* 16 (car *px-evt*))) 8)))
+    n))
+
+(defun %px-command (w0 w1 w2 w3 &optional (ms 500))
+  "Put a command on the ring, ring the host's doorbell, wait for its completion: (code slot)."
+  (setq *px-cmd-done* nil)
+  (%px-ring-put (%px-cmd-ring) w0 w1 w2 w3)
+  (%px-ring-db 0 0)
+  (if (%px-wait (lambda () (%px-events) *px-cmd-done*) ms)
+      (list (first *px-cmd-done*) (second *px-cmd-done*))
+      (list -1 0)))
+
+;;; ---- registers above 4 GB ----------------------------------------------------------------------
+;;; The UEFI stub identity-maps the first 4 GB (PML4 at #x10000, 2 MB pages).  A 64-bit BAR may be
+;;; anywhere: OVMF puts xHCI's at #x7000_0000_0000, and a PC's firmware may too.  So the BAR's 2 MB
+;;; pages are added to the same tables, identity-mapped and uncached (PCD PWT), from four pages of
+;;; this file's area.  A PML4 or PDPT entry that was not present was never cached, so no flush.
+(defvar *px-pt-next* 0 "Page-table pages used from the area's four.")
+(defun %px-pt-page ()
+  (when (< *px-pt-next* 4)
+    (let ((pg (%px-va (+ #x42000 (* #x1000 *px-pt-next*)))))
+      (setq *px-pt-next* (+ *px-pt-next* 1))
+      (%px-clear pg #x1000)
+      pg)))
+
+(defun %px-map-high (pa bytes)
+  "Identity-map [PA, PA+BYTES) uncached.  T, or NIL when it could not."
+  (let ((pml4 #x10000))
+    (loop for a from (logand pa (lognot #x1FFFFF)) below (+ pa bytes) by #x200000
+          do (flet ((next (table index)
+                      ;; the table an entry points to, made when not present
+                      (let* ((e (+ table (* 8 index))) (v (mem-ref e :u32)))
+                        (if (logbitp 0 v)
+                            (if (logbitp 7 v) (return-from %px-map-high nil) ; a large page: leave it
+                                (logand (logior v (ash (mem-ref (+ e 4) :u32) 32)) #xFFFFFFFFFF000))
+                            (let ((pg (%px-pt-page)))
+                              (unless pg (return-from %px-map-high nil))
+                              (%px-w e (logior pg 3)) (%px-w (+ e 4) 0)
+                              pg)))))
+               (let* ((pdpt (next pml4 (logand (ash a -39) 511)))
+                      (pd (next pdpt (logand (ash a -30) 511)))
+                      (e (+ pd (* 8 (logand (ash a -21) 511)))))
+                 (%px-w (+ e 4) (ash a -32))
+                 (%px-w e (logior (logand a #xFFE00000) #x9B)))))       ; P RW PWT PCD PS
+    t))
+
+;;; ---- taking the controller ----------------------------------------------------------------------
+(defun %px-find ()
+  "Every xHCI controller on the PCI bus: (bus dev fn) each."
+  (let ((out nil))
+    (dotimes (bus 256)
+      (dotimes (dev 32)
+        (let ((id0 (modus-int::pci-config-read bus dev 0 0)))
+          (unless (= (logand id0 #xFFFF) #xFFFF)
+            (let ((fns (if (logbitp 23 (modus-int::pci-config-read bus dev 0 #xC)) 8 1)))
+              (dotimes (fn fns)
+                (let ((id (modus-int::pci-config-read bus dev fn 0)))
+                  (when (and (/= (logand id #xFFFF) #xFFFF)
+                             (= (ash (modus-int::pci-config-read bus dev fn 8) -8) #x0C0330))
+                    (push (list bus dev fn) out)))))))))
+    (nreverse out)))
+
+(defun %px-take (bus dev fn)
+  "Take the xHCI controller at BUS:DEV.FN from the firmware, reset it and start it.  The plist
+   for *PX*, or NIL."
+  (modus-int::pci-config-write bus dev fn 4 (logior (modus-int::pci-config-read bus dev fn 4) 6))
+  (let* ((lo (modus-int::pci-config-read bus dev fn #x10))
+         (hi (if (= (logand lo 6) 4) (modus-int::pci-config-read bus dev fn #x14) 0))
+         (base (logand lo (lognot #xF))))
+    (setq base (logior base (ash hi 32)))
+    (unless (or (zerop hi) (%px-map-high base #x10000))
+      (%px-say "~X:~X.~X: registers at ~X could not be mapped" bus dev fn base)
+      (return-from %px-take nil))
+    (let* ((caplen (logand (%px-r base) #xFF))
+           (hcs1 (%px-r (+ base 4))) (hcs2 (%px-r (+ base 8))) (hcc1 (%px-r (+ base #x10)))
+           (slots (min 32 (logand hcs1 #xFF)))
+           (ports (ash hcs1 -24))
+           (scratch (logior (ash (logand (ash hcs2 -21) #x1F) 5) (logand (ash hcs2 -27) #x1F)))
+           (*px* (list :bdf (list bus dev fn) :base base :ops (+ base caplen)
+                       :rt (+ base (logand (%px-r (+ base #x18)) (lognot #x1F)))
+                       :db (+ base (logand (%px-r (+ base #x14)) (lognot 3)))
+                       :ports ports :slots slots :ctx (if (logbitp 2 hcc1) 64 32))))
+      ;; THE FIRMWARE'S HANDOFF: the USB Legacy Support capability (ID 1) among the extended ones
+      (let ((x (* 4 (ash hcc1 -16))))
+        (loop while (> x 0)
+              do (let ((v (%px-r (+ base x))))
+                   (when (= (logand v #xFF) 1)
+                     (%px-w (+ base x) (logior v (ash 1 24)))            ; OS owned
+                     (unless (%px-wait (lambda () (not (logbitp 16 (%px-r (+ base x))))) 1000)
+                       (%px-say "the firmware kept ~X:~X.~X; taking it anyway" bus dev fn))
+                     ;; its SMIs off, their status cleared
+                     (%px-w (+ base x 4) (logand (%px-r (+ base x 4)) #xE0000000))
+                     (return))
+                   (let ((next (logand (ash v -8) #xFF)))
+                     (setq x (if (zerop next) 0 (+ x (* 4 next))))))))
+      ;; stop, reset
+      (%px-opw 0 (logand (%px-opr 0) (lognot 1)))
+      (%px-wait (lambda () (logbitp 0 (%px-opr 4))) 100)
+      (%px-opw 0 2)
+      (unless (%px-wait (lambda () (and (not (logbitp 1 (%px-opr 0))) (not (logbitp 11 (%px-opr 4))))) 1000)
+        (%px-say "~X:~X.~X: reset did not finish" bus dev fn)
+        (return-from %px-take nil))
+      (when (> scratch 128)
+        (%px-say "~X:~X.~X wants ~D scratchpad pages; 128 here" bus dev fn scratch)
+        (return-from %px-take nil))
+      ;; the tables
+      (%px-clear +px-area+ #x10000)
+      (setq *px-rings* nil *px-evt* (cons 0 1) *px-devices* nil *px-hid* (vector nil nil)
+            *px-ctx-entries* nil)
+      (when (plusp scratch)
+        (dotimes (i scratch)
+          (%px-clear (%px-scratch-page i) #x1000)
+          (%px-w64 (+ (%px-spa) (* 8 i)) (%px-scratch-page i)))
+        (%px-w64 (%px-dcbaa) (%px-spa)))
+      (%px-opw #x38 slots)                                             ; CONFIG: slots enabled
+      (%px-opw #x34 0) (%px-opw #x30 (%px-dcbaa))                       ; DCBAAP
+      (%px-ring-init (%px-cmd-ring) 64)
+      (%px-w64 (%px-op #x18) (logior (%px-cmd-ring) 1))                 ; CRCR, cycle 1: low half first
+      (%px-clear (%px-evt-ring) (* 16 256))
+      (%px-w64 (%px-erst) (%px-evt-ring)) (%px-w (+ (%px-erst) 8) 256) (%px-w (+ (%px-erst) 12) 0)
+      (%px-w (%px-ir 8) 1)                                             ; ERSTSZ
+      (%px-w64 (%px-ir #x18) (%px-evt-ring))                           ; ERDP
+      (%px-w64 (%px-ir #x10) (%px-erst))                               ; ERSTBA, last
+      (%px-w (%px-ir 0) 0)                                             ; IMAN: no interrupts, polled
+      (%px-opw 0 1)                                                    ; run
+      (unless (%px-wait (lambda () (not (logbitp 0 (%px-opr 4)))) 100)
+        (%px-say "~X:~X.~X did not start" bus dev fn)
+        (return-from %px-take nil))
+      (%px-say "took ~X:~X.~X (~8,'0X): ~D ports, ~D slots, ~D-byte contexts, ~D scratchpad pages"
+               bus dev fn (modus-int::pci-config-read bus dev fn 0) ports slots (getf *px* :ctx) scratch)
+      *px*)))
+
+;;; ---- contexts -------------------------------------------------------------------------------------
+;;; An input context is the control context then the slot's and its endpoints', CTX bytes each.
+(defun %px-in-ctx (k) (+ (%px-input) (* (getf *px* :ctx) k)))   ; 0 control, 1 slot, 1+DCI endpoint
+
+(defun %px-ep-ctx (k type mps ring &key (interval 0) (esit 0) (avg 8))
+  "Endpoint context K (= DCI) of the input context."
+  (let ((a (%px-in-ctx (+ 1 k))))
+    (%px-clear a (getf *px* :ctx))
+    (%px-w a (ash interval 16))
+    (%px-w (+ a 4) (logior (ash 3 1) (ash type 3) (ash mps 16)))   ; CErr 3
+    (%px-w64 (+ a 8) (logior ring 1))                               ; dequeue pointer, DCS 1
+    (%px-w (+ a 16) (logior avg (ash esit 16)))))
+
+(defun %px-speed-mps0 (speed) (case speed (4 512) (3 64) (t 8)))
+
+;;; ---- control transfers -----------------------------------------------------------------------
+(defun %px-control (slot rtype req value index len)
+  "A control transfer on SLOT's endpoint 0 (IN when RTYPE's bit 7 is set: the data lands at
+   %PX-DATA).  The byte count moved, or -1."
+  (let* ((ring (%px-ep0-ring slot)) (in (logbitp 7 rtype)))
+    (%px-ring-put ring (logior rtype (ash req 8) (ash value 16)) (logior index (ash len 16))
+                  8 (logior (ash 2 10) (ash 1 6) (ash (cond ((zerop len) 0) (in 3) (t 2)) 16)))
+    (when (plusp len)
+      (%px-ring-put ring (%px-data) 0 len (logior (ash 3 10) (if in (ash 1 16) 0))))
+    (%px-ring-put ring 0 0 0 (logior (ash 4 10) (ash 1 5) (if (and in (plusp len)) 0 (ash 1 16))))
+    (setq *px-xfer-done* nil)
+    (%px-ring-db slot 1)
+    (if (%px-wait (lambda () (%px-events) (and *px-xfer-done* (= (second *px-xfer-done*) slot))) 500)
+        (let ((code (first *px-xfer-done*)))
+          (cond ((= code 1) len)
+                ((= code 13) len)              ; short packet on the data stage: the status's event
+                (t -1)))
+        -1)))
+
+;; A short data stage ends with an event for the data TRB (code 13, its residual) and then the
+;; status stage's.  The byte count wanted is the residual's: so IN transfers ask what they can
+;; hold and read the descriptor's own length from the bytes.
+(defun %px-get-descriptor (slot type index len)
+  (%px-control slot #x80 6 (logior (ash type 8) index) 0 len))
+
+;;; ---- a device on a root port ------------------------------------------------------------------
+(defun %px-port-reset (p)
+  "Reset root port P if it has a device: the device's speed (1 full, 2 low, 3 high, 4 super), or NIL."
+  (let* ((a (%px-portsc p)) (sc (%px-r a)))
+    (when (logbitp 0 sc)                                              ; CCS
+      ;; RO and RWS bits only (Linux's xhci_port_state_to_neutral): not PED, which a 1 turns off,
+      ;; nor the change bits, nor LWS
+      (flet ((neutral (v) (logand v #x4E00FFE9)))
+        ;; USB3 ports train themselves and come up enabled; USB2 ports need a reset
+        (unless (logbitp 1 sc)
+          (%px-w a (logior (neutral sc) (ash 1 4)))                    ; PR
+          (%px-wait (lambda () (logbitp 21 (%px-r a))) 500))
+        (%px-sleep 20)
+        (setq sc (%px-r a))
+        (%px-w a (logior (neutral sc) (logand sc #x00FE0000)))          ; clear the change bits
+        (when (logbitp 1 sc) (logand (ash sc -10) 15))))))
+
+(defun %px-address (p speed)
+  "Enable a slot for the device on root port P and address it.  Its plist, or NIL."
+  (destructuring-bind (code slot) (%px-command 0 0 0 (ash 9 10))       ; Enable Slot
+    (unless (and (= code 1) (< 0 slot (getf *px* :slots)))
+      (%px-say "port ~D: no slot (code ~D)" p code)
+      (return-from %px-address nil))
+    (let ((mps0 (%px-speed-mps0 speed)) (ctx (getf *px* :ctx)))
+      (%px-clear (%px-devctx slot) #x800)
+      (%px-w64 (+ (%px-dcbaa) (* 8 slot)) (%px-devctx slot))
+      (%px-ring-init (%px-ep0-ring slot) 64)
+      (%px-clear (%px-input) (* 33 ctx))
+      (%px-w (+ (%px-in-ctx 0) 4) 3)                                    ; add slot + EP0
+      (%px-w (%px-in-ctx 1) (logior (ash speed 20) (ash 1 27)))         ; speed, 1 context entry
+      (%px-w (+ (%px-in-ctx 1) 4) (ash p 16))                           ; root hub port
+      (%px-ep-ctx 1 4 mps0 (%px-ep0-ring slot))                         ; control endpoint
+      (destructuring-bind (code s) (%px-command (%px-input) 0 0 (logior (ash 11 10) (ash slot 24)))
+        (declare (ignore s))
+        (unless (= code 1)
+          (%px-say "port ~D: Address Device failed (code ~D)" p code)
+          (return-from %px-address nil)))
+      ;; the device descriptor's first 8 bytes: its EP0 packet size (a full-speed device's may be
+      ;; 8, 16, 32 or 64 -- told to the controller with Evaluate Context)
+      (when (< (%px-get-descriptor slot 1 0 8) 0)
+        (%px-say "port ~D: no device descriptor" p)
+        (return-from %px-address nil))
+      (let ((m (%px-byte (%px-data) 7)))
+        (when (and (< speed 3) (/= m mps0) (member m '(8 16 32 64)))
+          (setq mps0 m)
+          (%px-clear (%px-input) (* 3 ctx))
+          (%px-w (+ (%px-in-ctx 0) 4) 2)
+          (%px-ep-ctx 1 4 mps0 (%px-ep0-ring slot))
+          (%px-command (%px-input) 0 0 (logior (ash 13 10) (ash slot 24)))))
+      (%px-get-descriptor slot 1 0 18)
+      (let ((dev (list :slot slot :port p :speed speed :mps0 mps0
+                       :id (logior (ash (%px-u16 (%px-data) 8) 16) (%px-u16 (%px-data) 10))
+                       :class (%px-byte (%px-data) 4))))
+        (%px-say "port ~D: ~8,'0X class ~D (slot ~D, ~[?~;full~;low~;high~;super~] speed)"
+                 p (getf dev :id) (getf dev :class) slot speed)
+        dev))))
+
+;;; ---- HID -----------------------------------------------------------------------------------------
+(defun %px-hid-scan (slot)
+  "SLOT's boot keyboard / mouse interfaces: ((proto iface ep mps interval cfg) ...)."
+  (when (>= (%px-get-descriptor slot 2 0 9) 9)
+    (let ((total (min 1024 (%px-u16 (%px-data) 2))))
+      (when (>= (%px-get-descriptor slot 2 0 total) 9)
+        (let ((b (%px-data)) (cfg (%px-byte (%px-data) 5)) (pos 0) (iface nil) (proto 0) (out nil))
+          (loop while (< pos total)
+                do (let ((len (%px-byte b pos)) (typ (%px-byte b (+ pos 1))))
+                     (when (zerop len) (return))
+                     (cond ((= typ 4)
+                            (if (and (= (%px-byte b (+ pos 5)) 3) (= (%px-byte b (+ pos 6)) 1)
+                                     (member (%px-byte b (+ pos 7)) '(1 2)))
+                                (setq iface (%px-byte b (+ pos 2)) proto (%px-byte b (+ pos 7)))
+                                (setq iface nil)))
+                           ((and (= typ 5) iface (logbitp 7 (%px-byte b (+ pos 2)))
+                                 (= (logand (%px-byte b (+ pos 3)) 3) 3))
+                            (push (list proto iface (logand (%px-byte b (+ pos 2)) #xF)
+                                        (logand (%px-u16 b (+ pos 4)) #x7FF) (%px-byte b (+ pos 6)) cfg)
+                                  out)
+                            (setq iface nil)))
+                     (incf pos len)))
+          (nreverse out))))))
+
+(defun %px-interval (speed binterval)
+  "An interrupt endpoint's bInterval as the endpoint context's: 2^n x 125 us."
+  (if (>= speed 3)
+      (max 0 (min 15 (- binterval 1)))
+      (let ((n 3)) (loop while (and (< n 10) (< (ash 1 (+ n 1)) (* 8 (max 1 binterval)))) do (incf n)) n)))
+
+(defun %px-arm (k)
+  "One Normal TRB for a report on interrupt ring K (0 keyboard, 1 mouse), and the doorbell."
+  (let ((h (aref *px-hid* k)))
+    (when h
+      (%px-ring-put (%px-int-ring k) (%px-report-buf k) 0 (third h)
+                    (logior (ash 1 10) (ash 1 5) (ash 1 2)))           ; Normal, IOC, ISP
+      (%px-ring-db (first h) (second h)))))
+
+(defun %px-bind (dev)
+  "Bind DEV's boot keyboard and boot mouse interfaces, where none is bound yet (a receiver for
+   both is one device with two interfaces)."
+  (let ((slot (getf dev :slot)) (speed (getf dev :speed)) (ctx (getf *px* :ctx)) (configured nil))
+    (dolist (i (ignore-errors (%px-hid-scan slot)))
+      (destructuring-bind (proto iface ep mps interval cfg) i
+        (let ((k (- proto 1)) (dci (+ (* 2 ep) 1)))
+          (unless (aref *px-hid* k)
+            (unless configured
+              (%px-control slot #x00 9 cfg 0 0)                         ; SET_CONFIGURATION
+              (setq configured t))
+            (let ((top (max dci (or (cdr (assoc slot *px-ctx-entries*)) 1))))
+              (setq *px-ctx-entries* (acons slot top (remove slot *px-ctx-entries* :key #'car)))
+              (%px-ring-init (%px-int-ring k) 64)
+              (%px-clear (%px-input) (* 33 ctx))
+              (%px-w (+ (%px-in-ctx 0) 4) (logior 1 (ash 1 dci)))       ; slot + this endpoint
+              (%px-w (%px-in-ctx 1) (logior (ash speed 20) (ash top 27)))
+              (%px-w (+ (%px-in-ctx 1) 4) (ash (getf dev :port) 16))
+              (%px-ep-ctx dci 7 mps (%px-int-ring k)                    ; interrupt IN
+                          :interval (%px-interval speed interval) :esit mps :avg mps))
+            (destructuring-bind (code s) (%px-command (%px-input) 0 0 (logior (ash 12 10) (ash slot 24)))
+              (declare (ignore s))
+              (if (/= code 1)
+                  (%px-say "slot ~D: Configure Endpoint failed (code ~D)" slot code)
+                  (progn
+                    (%px-control slot #x21 #x0B 0 iface 0)              ; SET_PROTOCOL: boot
+                    (%px-control slot #x21 #x0A 0 iface 0)              ; SET_IDLE: report on change
+                    (setf (aref *px-hid* k) (list slot dci (min 64 mps)))
+                    (%px-say "~[keyboard~;mouse~]: slot ~D, endpoint ~D" k slot ep)
+                    (%px-arm k))))))))))
+
+(defun %px-report (slot dci code residual)
+  (let ((k (position-if (lambda (h) (and h (= (first h) slot) (= (second h) dci))) *px-hid*)))
+    (when k
+      (when (or (= code 1) (= code 13))
+        (let* ((h (aref *px-hid* k)) (n (- (third h) residual)) (b (%px-report-buf k)))
+          (incf (aref *px-reports* k))
+          (when (plusp n)
+            (if (= k 0)
+                (%t4u-kbd-report b)
+                (when (>= n 3) (%t4u-mouse-report b n))))))
+      (%px-arm k))))
+
+;;; ---- the desk's calls ----------------------------------------------------------------------------
+(defun px-start ()
+  "Take the xHCI controllers, address what is on their root ports, bind a keyboard and a mouse.
+   The number of devices found."
+  (setq *px-log* nil)
+  (dolist (bdf (%px-find))
+    (when (setq *px* (ignore-errors (apply #'%px-take bdf)))
+      (%px-sleep 100)                                   ; ports settle after the reset
+      (dotimes (p (getf *px* :ports))
+        (let ((speed (ignore-errors (%px-port-reset (+ p 1)))))
+          (when speed
+            (let ((dev (ignore-errors (%px-address (+ p 1) speed))))
+              (when dev
+                (push dev *px-devices*)
+                (ignore-errors (%px-bind dev)))))))
+      (when (or (aref *px-hid* 0) (aref *px-hid* 1)) (return))))
+  (length *px-devices*))
+
+(defun px-poll ()
+  "The bound keyboard's and mouse's reports since the last call, as desk events."
+  (when *px* (%px-events)))

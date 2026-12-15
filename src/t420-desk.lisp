@@ -140,6 +140,7 @@
   ;; and no link; run at boot, as the r-t420n image did, it got DHCP.  No cable: the desk comes
   ;; up once DHCP's tries run out.
   (%t4-console-to-log t)                 ; the console ring on: the pipeline's own messages
+  (setq *t4-8042* :unknown)              ; asked again on this machine (t420.lisp)
   (%t4-phase "start")
   (ignore-errors (t4-cmd-baseline))      ; commands written from now on run (t420.lisp)
   (%t4-phase "command baseline")
@@ -175,6 +176,9 @@
   ;; USB keyboards and mice (t420-usb.lisp): the controllers the BIOS does not boot from
   (when (fboundp 't4-usb-start)
     (t4-log "kiln t420: usb ~A" (handler-case (funcall 't4-usb-start) (error (c) (princ-to-string c)))))
+  ;; ... and xHCI's (pc-xhci.lisp): a newer PC's only USB
+  (when (fboundp 'px-start)
+    (t4-log "kiln t420: xhci ~A" (handler-case (funcall 'px-start) (error (c) (princ-to-string c)))))
   (%t4-phase "usb")
   ;; the boot disk, from the BIOS (t420-usb-disk.lisp): its USB code then goes quiet in SMM, as it
   ;; does under Linux, instead of re-arming the other controller's SMIs
