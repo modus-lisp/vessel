@@ -117,7 +117,9 @@
 
 (defun %t4-phase (name)
   "Log NAME with the clock (ms) and the time since the previous phase: the desk's start, profiled."
-  (when (fboundp '%t4-boot-square) (funcall '%t4-boot-square))    ; t420-x64.lisp
+  ;; a boot square (t420-x64.lisp) -- not for the phase logged after the desk's first frame,
+  ;; whose square would stay on the desk
+  (when (and (fboundp '%t4-boot-square) (not (search "desk up" name))) (funcall '%t4-boot-square))
   (let* ((now (get-internal-real-time)) (ms (floor internal-time-units-per-second 1000)))
     (t4-log "phase ~A at ~D ms (+~D)" name (floor now ms) (if *t4-phase-at* (floor (- now *t4-phase-at*) ms) 0))
     (setq *t4-phase-at* now)))
