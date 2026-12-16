@@ -286,6 +286,7 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
               :fg *pd-grey*))))
 
 (defun sg-open ()
+  (setq *sg-stat* nil)
   (unless *sg-line* (setq *sg-line* (make-array 256 :element-type 'character :fill-pointer 0 :adjustable t)))
   (setf (fill-pointer *sg-line*) 0)
   (unless *sg-signer* (sg-load-signer))
@@ -295,7 +296,30 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
   (when *usb-dtr* (sg-announce))           ; a bridge already listening (the port was ours before)
   (sg-draw))
 
+(defvar *sg-stat* nil
+  "Telemetry while the Signer is open, sent as a LOG line every 5 s: (at ticks longest-gap last pen
+gcs).  The desk's ticks are its only look at the pen: a gap longer than a tap loses the tap.")
+
+(defun sg-stat ()
+  (let ((now (get-internal-real-time)) (st *sg-stat*))
+    (if (null st)
+        (setq *sg-stat* (list now 0 0 now 0 (mem-ref #x10000060 :u16)))
+        (progn
+          (incf (second st))
+          (setf (third st) (max (third st) (- now (fourth st))) (fourth st) now)
+          (when *pd-pen* (incf (fifth st)))
+          (when (> (- now (first st)) (* 5 internal-time-units-per-second))
+            (let ((ns (and (fboundp 'narm-status) (ignore-errors (narm-status)))))
+              (sg-send "LOG" (format nil "stat ~D ticks/5s, longest ~D ms, pen ~D, gc ~D, forms ~A, translated ~A"
+                                     (second st)
+                                     (floor (* 1000 (third st)) internal-time-units-per-second)
+                                     (fifth st)
+                                     (logand #xFFFF (- (mem-ref #x10000060 :u16) (sixth st)))
+                                     (getf ns :forms) (getf ns :translated))))
+            (setq *sg-stat* (list now 0 0 now 0 (mem-ref #x10000060 :u16))))))))
+
 (defun sg-tick ()
+  (sg-stat)
   (sg-poll)
   (sg-drain)
   (let ((now (list *usb-dtr* *sg-linked*)))
