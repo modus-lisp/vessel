@@ -352,7 +352,7 @@ static uint64_t data_slice_lo, data_slice_hi;
 static uint64_t jit_split(void *p, uint64_t len) {
     if (len < (64ull << 20)) return len;
     uint64_t lo = (uint64_t)(uintptr_t)p + len - JIT_DATA_SLICE;
-    munmap((void *)(uintptr_t)lo, JIT_DATA_SLICE);
+    // MAP_FIXED replaces it in one step: a hole here is an EXC_GUARD kill for a platform binary.
     void *d = mmap((void *)(uintptr_t)lo, JIT_DATA_SLICE, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
     if (d == MAP_FAILED) {
