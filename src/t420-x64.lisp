@@ -47,6 +47,18 @@
    millisecond at most -- the keyboard and mice are polled each time it ends."
   (sti-hlt))
 
+;;; BOOT SQUARES: the UEFI stub draws white ones along the top of GOP's screen and the restore
+;;; green ones (modus boot-uefi-x64.lisp EMIT-UEFI-SQUARE, build-cl-repl-common's restore); each
+;;; desk phase (%T4-PHASE) adds a blue one after them, until the desk draws over them all.  A
+;;; machine with no console and no serial port (a Mac) shows how far its boot got.
+(defvar *t4-boot-squares* 0)
+(defun %t4-boot-square ()
+  (when (= (mem-ref #x1B020 :u32) 1)
+    (let* ((pitch (* 4 (mem-ref #x1B008 :u32)))
+           (b (+ (mem-ref #x1B000 :u64) (* 8 pitch) (* 4 (+ 8 (* 20 (+ 16 *t4-boot-squares*)))))))
+      (dotimes (y 14) (dotimes (x 14) (setf (mem-ref (+ b (* y pitch) (* 4 x)) :u32) #x3070FF)))))
+  (incf *t4-boot-squares*))
+
 ;;; WHERE THE SCREEN IS, AND HOW FAR APART ITS ROWS ARE.  The stub (modus boot-uefi-x64.lisp,
 ;;; EMIT-UEFI-SCREEN-MARKER) filled column 0 of every row with #x121314 through the firmware's Blt
 ;;; before ExitBootServices; #x1B0B4 = 1 when it did, and under GOP it measured the rows there
