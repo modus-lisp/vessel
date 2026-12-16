@@ -160,8 +160,8 @@
 ;;; ---- buttons ---------------------------------------------------------------------------------
 
 (defun pd-draw-button (b &optional pressed)
-  (destructuring-bind (x y w h label fn &optional style) b
-    (declare (ignore fn))
+  (destructuring-bind (x y w h label fn &optional style kind) b
+    (declare (ignore fn kind))
     (let ((solid (or pressed (eq style :solid))))
       (if (eq style :flat)
           (pd-fill x y w h (if pressed *pd-light* *pd-paper*))
