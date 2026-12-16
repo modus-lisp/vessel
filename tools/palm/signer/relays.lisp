@@ -6,7 +6,8 @@
 ;;;; Which relays is the user's to say, on the Signer's Relays screen: ws:// URLs, kept in the store
 ;;;; with the key.  None is built in.  The bunker URI names them, after the bridge's if it is there.
 ;;;; A relay that a client reaches at wss:// and the Palm at ws:// is one relay with two addresses:
-;;;; the client must be told the one it can use.
+;;;; the client must be told the one it can use.  tools/palm/ws-forward.py on the access point says it
+;;;; in its handshake (WS-PUBLIC), and from then on the URI has that one.
 ;;;;
 ;;;; A response is kept until its relay says OK, and sent again when the connection comes back:
 ;;;; signing takes seconds, in which a connection can go.  The same request from two relays, or
@@ -125,7 +126,12 @@ there): DHCP-CLIENT asks for that once it has the lease, and any question of the
                                  "\"limit\":0"))))
   (dolist (o (reverse *sg-owed*))
     (when (eq (first o) w) (ws-send w (third o))))
-  (sg-note "up: ~A" (ws-host w)))
+  (sg-name-relays)                      ; it may have said its address for clients
+  (sg-note "up: ~A" (or (ws-public w) (ws-host w))))
+
+(defun sg-relay-names ()
+  "The Palm's own relays, as a client reaches them."
+  (or (mapcar (lambda (w) (or (ws-public w) (ws-url w))) *sg-ws*) *sg-direct*))
 
 (defun sg-http-date (s)
   "The universal time of \"Wed, 16 Dec 2026 19:37:39 GMT\", or NIL."
@@ -241,7 +247,7 @@ there): DHCP-CLIENT asks for that once it has the lease, and any question of the
   (sg-draw))
 
 (dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-online-p sg-net-poll
-             sg-relays-set sg-relays-close sg-relays-up sg-relay-opened sg-http-date sg-relay-message
+             sg-relays-set sg-relays-close sg-relays-up sg-relay-opened sg-relay-names sg-http-date sg-relay-message
              sg-relays-publish sg-relays-tick sg-relays-key sg-relays-status sg-words sg-relays-screen sg-relays-draw
              sg-access-point sg-go-online))
   (compile f))

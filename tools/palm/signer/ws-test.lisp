@@ -105,6 +105,12 @@
   (setq *p* (make-peer)) (run-for w 120000 (lambda () (eq (ws-state w) :open))) (check "and comes back by itself" (eq (ws-state w) :open))
   (p-say *p* (sframe 1 (bytes 40000))) (run-for w 60000 (lambda () (eq (ws-state w) :down)))
   (check "a message past the bound: down, not out of memory" (equal (ws-why w) "a message too long for the Palm")))
+(flet ((public (v) (let ((w (fresh :reply (format nil "HTTP/1.1 101 Switching Protocols~C~CX-Relay-URL: ~A~C~CDate: now~C~C~C~C"
+                                            #\Return #\Newline v #\Return #\Newline #\Return #\Newline #\Return #\Newline))))
+                     (run-for w 3000) (list (ws-state w) (ws-public w) (ws-date w)))))
+  (check "a forwarder's word for the relay's own address" (equal (public "wss://r.example/") '(:open "wss://r.example/" "now")))
+  (check "but nothing that would not fit a URI" (equal (public "wss://r\"&<x") '(:open nil "now")))
+  (check "and only wss://" (equal (public "ws://r.example") '(:open nil "now"))))
 (let ((w (fresh :reply (format nil "HTTP/1.1 301 Moved~C~C~C~C" #\Return #\Newline #\Return #\Newline))))
   (run-for w 1500) (check "a redirect is said for what it is" (search "wss" (ws-why w))))
 (let ((w (fresh))) (run-for w 3000) (setf (peer-window *p*) 0) (p-say *p* (sframe 1 (bytes 3))) (run-for w 1000)

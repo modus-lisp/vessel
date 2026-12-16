@@ -2,11 +2,15 @@
 """pan-nap.py: this Linux box as a Bluetooth PAN access point (NAP) for the Palm.
 
   sudo python3 pan-nap.py [--pin 0000] [--net 10.77.0] [--nat IFACE]
+                          [--allow BD_ADDR ...] [--port TCP ...]
 
 A bridge pan0 at NET.1/24, dnsmasq handing out NET.10-NET.50 on it, BlueZ's NetworkServer1
 registered as "nap" on pan0 (each BNEP link becomes a port of the bridge), and a pairing agent
 that answers legacy PIN requests with PIN (the Palm's BCM2035 is Bluetooth 1.2: no SSP) and
-authorises every service.  With --nat IFACE the Palm reaches the world through IFACE.
+authorises every service -- of the --allow devices only, if any is named: a PIN of 0000 keeps
+nobody out.  With --nat IFACE the Palm reaches the world through IFACE.  Without it a device on pan0
+gets an address, ping and this box's --port TCP ports (ws-forward.py's), and nothing else: no other
+service here, no other network.
 Ctrl-C undoes it all.  Needs python3-dbus, python3-gi, dnsmasq(-base), iproute2."""
 import argparse, os, signal, subprocess, sys
 import dbus, dbus.service, dbus.mainloop.glib
@@ -21,23 +25,34 @@ def sh(*a, check=True):
     return subprocess.run(a, check=check)
 
 
+class Rejected(dbus.DBusException):
+    _dbus_error_name = "org.bluez.Error.Rejected"
+
+
 class Agent(dbus.service.Object):
-    def __init__(self, bus, pin):
+    def __init__(self, bus, pin, allow):
         super().__init__(bus, AGENT_PATH)
-        self.pin = pin
+        self.pin, self.allow = pin, [x.upper().replace(":", "_") for x in allow]
+
+    def check(self, what, dev):
+        ok = not self.allow or any(str(dev).upper().endswith("DEV_" + x) for x in self.allow)
+        print(what, dev, "" if ok else "REFUSED", flush=True)
+        if not ok:
+            raise Rejected("not one of --allow")
 
     @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
     def Release(self): pass
 
     @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
-    def AuthorizeService(self, dev, uuid): print("authorise", dev, uuid)
+    def AuthorizeService(self, dev, uuid): self.check("authorise " + uuid, dev)
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
     def RequestPinCode(self, dev):
-        print("PIN for", dev); return self.pin
+        self.check("PIN for", dev); return self.pin
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="u")
-    def RequestPasskey(self, dev): return dbus.UInt32(int(self.pin))
+    def RequestPasskey(self, dev):
+        self.check("passkey for", dev); return dbus.UInt32(int(self.pin))
 
     @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
     def DisplayPasskey(self, dev, passkey, entered): pass
@@ -46,10 +61,10 @@ class Agent(dbus.service.Object):
     def DisplayPinCode(self, dev, pin): pass
 
     @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
-    def RequestConfirmation(self, dev, passkey): print("confirm", dev, passkey)
+    def RequestConfirmation(self, dev, passkey): self.check("confirm", dev)
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
-    def RequestAuthorization(self, dev): print("authorise pairing", dev)
+    def RequestAuthorization(self, dev): self.check("authorise pairing", dev)
 
     @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
     def Cancel(self): pass
@@ -61,6 +76,8 @@ def main():
     ap.add_argument("--net", default="10.77.0")
     ap.add_argument("--nat", default=None, help="share this interface's connection")
     ap.add_argument("--adapter", default="hci0")
+    ap.add_argument("--allow", action="append", default=[], metavar="BD_ADDR", help="only this device (repeatable)")
+    ap.add_argument("--port", action="append", default=[], type=int, help="a TCP port here the network may use")
     a = ap.parse_args()
     if os.geteuid() != 0:
         sys.exit("run as root (sudo)")
@@ -75,9 +92,21 @@ def main():
     # DNS only when there is somewhere to forward it
     dargs += [f"--dhcp-option=option:dns-server,{a.net}.1"] if a.nat else ["--port=0"]
     dns = subprocess.Popen(dargs)
+    undo = []
     if a.nat:
         sh("sysctl", "-q", "net.ipv4.ip_forward=1")
         sh("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{a.net}.0/24", "-o", a.nat, "-j", "MASQUERADE")
+
+    else:                       # the last rule first: each is put before the one above it
+        rules = [["INPUT", "-j", "DROP"], ["INPUT", "-p", "icmp", "-j", "ACCEPT"],
+                 ["INPUT", "-p", "udp", "--dport", "67", "-j", "ACCEPT"],
+                 ["FORWARD", "-j", "DROP"]]
+        rules += [["INPUT", "-p", "tcp", "--dport", str(p), "-j", "ACCEPT"] for p in a.port]
+        for chain, *rest in rules:
+            sh("iptables", "-I", chain, "1", "-i", "pan0", *rest)
+            undo.append(["iptables", "-D", chain, "-i", "pan0", *rest])
+        # and no IPv6 on it, which those rules do not cover
+        sh("sysctl", "-q", "net.ipv6.conf.pan0.disable_ipv6=1", check=False)
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
@@ -88,14 +117,14 @@ def main():
     props.Set("org.bluez.Adapter1", "PairableTimeout", dbus.UInt32(0))
     props.Set("org.bluez.Adapter1", "DiscoverableTimeout", dbus.UInt32(0))
     props.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(True))
-    agent = Agent(bus, a.pin)
+    agent = Agent(bus, a.pin, a.allow)
     am = dbus.Interface(bus.get_object(BUS, "/org/bluez"), "org.bluez.AgentManager1")
     am.RegisterAgent(AGENT_PATH, "KeyboardDisplay")
     am.RequestDefaultAgent(AGENT_PATH)
     ns = dbus.Interface(bus.get_object(BUS, path), "org.bluez.NetworkServer1")
     ns.Register("nap", "pan0")
     print(f"NAP up: {props.Get('org.bluez.Adapter1', 'Address')} "
-          f"'{props.Get('org.bluez.Adapter1', 'Alias')}', pan0 {a.net}.1, PIN {a.pin}")
+          f"'{props.Get('org.bluez.Adapter1', 'Alias')}', pan0 {a.net}.1, PIN {a.pin}", flush=True)
 
     loop = GLib.MainLoop()
 
@@ -114,6 +143,8 @@ def main():
         if a.nat:
             sh("iptables", "-t", "nat", "-D", "POSTROUTING", "-s", f"{a.net}.0/24", "-o", a.nat,
                "-j", "MASQUERADE", check=False)
+        for u in undo:
+            sh(*u, check=False)
         sh("ip", "link", "del", "pan0", check=False)
 
 

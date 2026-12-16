@@ -155,7 +155,8 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
 (defun sg-name-relays ()
   "The bunker URI names the bridge's relays and the Palm's own: announced again if that changes it."
   (when *sg-signer*
-    (let ((all (remove-duplicates (append *sg-bridge-relays* *sg-direct*) :test #'string= :from-end t)))
+    (let ((all (remove-duplicates (append *sg-bridge-relays*
+                                          (if (fboundp 'sg-relay-names) (sg-relay-names) *sg-direct*)) :test #'string= :from-end t)))
       (unless (equal all (cl-nostr.nip46:signer-relays *sg-signer*))
         (setf (cl-nostr.nip46:signer-relays *sg-signer*) all)
         (sg-announce)))))

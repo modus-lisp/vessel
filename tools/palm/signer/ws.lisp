@@ -196,7 +196,8 @@
   (parts '())                           ; a message's fragments, newest first
   (retry-at 0) (wait 2000)
   (heard-at 0) (pinged nil)
-  (why nil) (date nil))                 ; DATE: the handshake's Date header, when the relay sent one
+  (why nil) (date nil)                  ; DATE: the handshake's Date header, when the relay sent one
+  (public nil))                         ; its address for everyone else (X-Relay-URL): ws-forward.py's
 
 (defun ws-parse-url (url)
   "(values host port path) of a ws:// URL, or NIL."
@@ -257,6 +258,12 @@
     (push (char al (ash (logand (aref v 15) 3) 4)) out)
     (concatenate 'string (nreverse out) "==")))
 
+(defun %ws-public-url (s)
+  "S if it can stand in a bunker URI as a relay: a short wss:// URL, no blanks or quotes."
+  (and s (< 8 (length s) 200) (string-equal (subseq s 0 6) "wss://")
+       (every (lambda (ch) (and (char< #\Space ch #\Rubout) (not (find ch "\"\\<>")))) s)
+       s))
+
 (defun %ws-take-http (w)
   "The handshake's answer, once it is whole: :OPEN, or down.  (Sec-WebSocket-Accept is not checked:
 it proves the other end speaks WebSocket, not who it is.)"
@@ -267,10 +274,13 @@ it proves the other end speaks WebSocket, not who it is.)"
     (cond (end
            (let* ((head (map 'string #'code-char (subseq b 0 end))) (sp (position #\Space head))
                   (code (and sp (ignore-errors (parse-integer head :start (1+ sp) :junk-allowed t))))
-                  (d (search "date: " head :test #'char-equal)))
+                  (field (lambda (name)
+                           (let ((d (search (concatenate 'string (coerce (list (code-char 10)) 'string) name ": ")
+                                            head :test #'char-equal)))
+                             (and d (subseq head (+ d (length name) 3) (position (code-char 13) head :start d)))))))
              (if (eql code 101)
                  (setf (ws-state w) :open (ws-wait w) 2000 (ws-buf w) (subseq b (+ end 4)) (ws-why w) nil
-                       (ws-date w) (and d (subseq head (+ d 6) (position (code-char 13) head :start d))))
+                       (ws-date w) (funcall field "date") (ws-public w) (%ws-public-url (funcall field "x-relay-url")))
                  (ws-down w (if (and code (<= 300 code 399)) "redirected: it wants wss://"
                                 (format nil "refused: HTTP ~A" code))))))
           ((> (length b) 4096) (ws-down w "not a WebSocket")))))
@@ -331,5 +341,5 @@ ON-MESSAGE (w octets) for each message."
     (ws-state w)))
 
 (dolist (f '(tcp-sum %tc-emit %tc-transmit tcp-open tcp-write tcp-read tcp-shut tcp-pump tcp-input
-             ws-frame ws-send ws-down ws-connect %ws-take-http %ws-take-frame ws-tick))
+             ws-frame ws-send ws-down ws-connect %ws-public-url %ws-take-http %ws-take-frame ws-tick))
   (compile f))

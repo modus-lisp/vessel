@@ -81,6 +81,10 @@
   (defun set-universal-time (u) (setf (gethash :clock *mem*) u))
   (sg-relay-opened w)
   (check "the clock is set from the first relay" (eql (gethash :clock *mem*) (encode-universal-time 39 37 19 16 12 2026 0)))
+  (setf (ws-public w) "wss://r.example")          ; what ws-forward.py says of itself
+  (sg-relay-opened w)
+  (check "the URI then has a relay's public address"
+         (equal (fake-relays *sg-signer*) '("wss://a.example" "ws://10.0.0.1:7777" "wss://r.example" "ws://relay.example/x")))
   (check "subscribed to the signer's requests" (and (sent-p "\"REQ\"") (sent-p "24133") (sent-p "\"since\":")))
   (says w "[\"EVENT\",\"palm\",{\"id\":\"r1\",\"x\":{\"y\":1}}]")
   (check "a request is opened whole" (equal (first *opened*) "{\"id\":\"r1\",\"x\":{\"y\":1}}"))
