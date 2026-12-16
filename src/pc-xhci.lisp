@@ -23,7 +23,9 @@
 ;;;;   +0x30000 + k*0x400: the keyboard's (k 0) and mouse's (1) interrupt rings
 ;;;;   +0x40000 control data (4 KB)  +0x41000 + k*64: their reports
 ;;;;   +0x42000..+0x46000 page tables for registers above 4 GB (%PX-MAP-HIGH)
-;;;;   +0x80000 scratchpad pages (128 at most)
+;;;;   +0x50000..+0x60000 not this file's: OHCI controllers' schedules (pc-ohci.lisp)
+;;;;   +0x60000..+0x80000 not this file's: UHCI controllers' schedules (pc-uhci.lisp)
+;;;;   +0x80000 scratchpad pages (127 at most: +0xFF000 is t420-x64.lisp's argument blocks)
 ;;;;   +0xFF000 not this file's: t420-x64.lisp's blit and compare argument blocks
 ;;;; A controller at a time: the second, if any, after the first found nothing.
 
@@ -254,8 +256,9 @@
         (%px-say "~X:~X.~X: reset did not finish" bus dev fn)
         (return-from %px-take nil))
       (%px-intel-switch bus dev fn)
-      (when (> scratch 128)
-        (%px-say "~X:~X.~X wants ~D scratchpad pages; 128 here" bus dev fn scratch)
+      ;; 127: the area's last page is t420-x64.lisp's argument blocks (#x0F4FF000)
+      (when (> scratch 127)
+        (%px-say "~X:~X.~X wants ~D scratchpad pages; 127 here" bus dev fn scratch)
         (return-from %px-take nil))
       ;; the tables
       (%px-clear +px-area+ #x10000)
