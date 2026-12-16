@@ -55,6 +55,8 @@
       *t4-usb-controllers*))
 
 (defvar *t4-usb* nil "The controller in use: a plist (:bdf :ops :ports), or NIL.")
+(defparameter *t4u-areas* '(#x0F300000 #x0F310000 #x0F340000 #x0F350000 #x0F360000 #x0F370000)
+  "Each EHCI controller's 64 KB of schedules, in the order taken.")
 (defvar *t4u-more* nil
   "The controllers after the first (a PC can have several with keyboards and mice on them: a
    Mac's internal keyboard is on one, a USB mouse on another), each a plist (:ctl :area :devices
@@ -598,9 +600,10 @@
   (setf *t4-usb* nil *t4-usb-devices* nil *t4u-next-addr* 1 *t4u-more* nil *t4u-hid* (vector nil nil))
   (let ((k 0) (n 0))
     (dolist (bdf (%t4u-controllers))
-      ;; #x0F300000 + 64 KB each, below the boot disk's (#x0F380000)
-      (when (< k 8)
-        (let ((*t4u-area* (+ +t4u-area+ (* k #x10000))) (*t4-usb-devices* nil) (*t4u-next-addr* 1)
+      ;; 64 KB each from #x0F300000, not USB audio's (#x0F320000, t420-usb-audio.lisp) nor the
+      ;; boot disk's (#x0F380000)
+      (when (< k (length *t4u-areas*))
+        (let ((*t4u-area* (nth k *t4u-areas*)) (*t4-usb-devices* nil) (*t4u-next-addr* 1)
               (*t4u-hid* (vector nil nil)) (*t4-usb* nil))
           ;; %T4U-TAKE binds *T4-USB* while it works and answers the plist: it is set here
           (when (setq *t4-usb* (ignore-errors (apply #'%t4u-take bdf)))
