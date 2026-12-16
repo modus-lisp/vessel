@@ -13,7 +13,8 @@ HCI in H4 framing: #x01 command (opcode, length, parameters), #x02 ACL data (han
     legacy pairing with PIN 0000 and encryption before BNEP (PSM #x0F, else "security block"); its
     connection answered "pending" first and an Information Request sent, as Linux does; BNEP setup
     as NAP; behind it a small IP host, 10.77.0.1: ARP, DHCP (the Palm gets 10.77.0.10), ICMP echo,
-    UDP echo (port 7), and HTTP on port 80 (one canned page, connection closed).
+    UDP echo (port 7), and HTTP on port 80 (one canned page, connection closed); with --forward,
+    TCP to any other port of it goes to the same port of this computer's 127.0.0.1.
 
 ACL goes both ways in pieces of the buffer size Read Buffer Size gives (339 bytes), so L2CAP
 reassembly and fragmentation are exercised; Number of Completed Packets follows each host packet.
@@ -22,7 +23,7 @@ QEMU serves the HWUART as its fourth serial port, a socket this connects to:
     -serial null -serial null -chardev socket,id=bt,path=SOCKET,server=on,wait=off -serial chardev:bt
 (after desk-run.py's own -serial, the console).
 """
-import argparse, os, socket, struct, sys, time
+import argparse, os, select, socket, struct, sys, time
 
 LOCAL = bytes([0x01, 0x00, 0x00, 0x2d, 0x0e, 0x00])     # 00:0E:2D:00:00:01, little-endian
 KBD = bytes([0x64, 0x6f, 0x4d, 0x20, 0x1f, 0x00])       # 00:1F:20:4D:6F:64
@@ -34,6 +35,7 @@ PAGE = b'<html><body>hello from the Bluetooth access point</body></html>\n'
 ap = argparse.ArgumentParser()
 ap.add_argument('sock'); ap.add_argument('--type', default=''); ap.add_argument('--peer-name', default='Modus Keyboard')
 ap.add_argument('--log', action='store_true')
+ap.add_argument('--forward', action='store_true')
 ap.add_argument('--delay', type=float, default=0.0, help='seconds from the HID channel open to the typing')
 a = ap.parse_args()
 
@@ -183,6 +185,45 @@ def dhcp_reply(req, kind):
     b += bytes([6, 4]) + NAP_IP + bytes([255])
     return b
 
+# --forward: the host's TCP ended here, its bytes carried on to a socket.  In order only, nothing sent
+# again: the link to the host loses nothing.
+fwd = {}
+
+def fwd_send(k, c, flags, data=b''):
+    eth_out(c['mac'], 0x0800, ipv4(c['ip'], 6, tcp_seg(c['ip'], k[1], k[0], c['seq'], c['rcv'], flags, data)))
+    c['seq'] = (c['seq'] + len(data) + (1 if flags & 3 else 0)) & 0xffffffff
+
+def forward_in(mac, src, sport, dport, seq, ack, flags, data):
+    k = (sport, dport); c = fwd.get(k)
+    if flags & 0x02:
+        try: so = socket.create_connection(('127.0.0.1', dport), 5)
+        except OSError as e:
+            log('forward %d: %s' % (dport, e))
+            fwd_send(k, dict(mac=mac, ip=src, seq=0, rcv=(seq + 1) & 0xffffffff), 0x14); return
+        so.setblocking(False)
+        c = fwd[k] = dict(sock=so, mac=mac, ip=src, seq=5000, una=5001, rcv=(seq + 1) & 0xffffffff, win=0, fin=False)
+        log('forward %d: open' % dport); fwd_send(k, c, 0x12); return
+    if not c: return
+    if flags & 0x04: log('forward %d: reset' % dport); c['sock'].close(); del fwd[k]; return
+    if flags & 0x10: c['una'], c['win'] = ack, struct.unpack('!H', last_win)[0]
+    if data:
+        if seq == c['rcv']:
+            c['rcv'] = (seq + len(data)) & 0xffffffff
+            try: c['sock'].setblocking(True); c['sock'].sendall(data); c['sock'].setblocking(False)
+            except OSError: pass
+        fwd_send(k, c, 0x10)
+
+def forward_out():
+    """What the sockets have for the host, as much as its window takes."""
+    for k, c in list(fwd.items()):
+        room = min(1360, c['win'] - ((c['seq'] - c['una']) & 0xffffffff))
+        if c['fin'] or room <= 0: continue
+        try: d = c['sock'].recv(room)
+        except BlockingIOError: continue
+        except OSError: d = b''
+        if d: fwd_send(k, c, 0x18, d)
+        else: log('forward %d: closed there' % k[1]); c['fin'] = True; fwd_send(k, c, 0x11)
+
 def ip_in(src_mac, p):
     if len(p) < 20: return
     ihl, proto, src, dst = (p[0] & 15) * 4, p[9], p[12:16], p[16:20]
@@ -211,7 +252,10 @@ def ip_in(src_mac, p):
     elif proto == 6 and dst == NAP_IP and len(body) >= 20:
         sport, dport, seq, ack, off, flags = struct.unpack('!HHIIBB', body[:14])
         data = body[(off >> 4) * 4:]
-        if dport != 80: return
+        global last_win; last_win = body[14:16]
+        if dport != 80:
+            if a.forward: forward_in(src_mac, src, sport, dport, seq, ack, flags, data)
+            return
         if flags & 0x02:                                              # SYN
             st['tcp'][sport] = dict(seq=1000, rcv=seq + 1, sent=False)
             eth_out(src_mac, 0x0800, ipv4(src, 6, tcp_seg(src, 80, sport, 1000, seq + 1, 0x12)))
@@ -348,13 +392,13 @@ def command(op, d):
     else: log('unknown command %04x' % op); complete(op, 0x01)
 
 buf = b''
-s.settimeout(0.1)
 while True:
-    try:
-        x = s.recv(4096)
-        if not x: break
-        buf += x
-    except socket.timeout: pass
+    if select.select([s] + [c['sock'] for c in fwd.values() if not c['fin']], [], [], 0.1)[0]:
+        if select.select([s], [], [], 0)[0]:
+            x = s.recv(4096)
+            if not x: break
+            buf += x
+    forward_out()
     while buf:
         t = buf[0]
         if t == 1 and len(buf) >= 4 and len(buf) >= 4 + buf[3]:

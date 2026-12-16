@@ -16,6 +16,7 @@ ATAGs saying --mb MB (16), the RTC where Palm OS keeps it -- then driven:
     file:PATH          wait (up to --wait seconds) for PATH to exist, then delete it (another
                        program saying when to go on)
 --udc SOCK plugs a USB cable in: the UDC on a socket for tools/palm/udc-host.py SOCK.
+--bt SOCK puts a radio on the HWUART: run tools/palm/bt-radio.py SOCK beside this.
 --record DIR keeps the screen from the start (a frame each time it changes, about ten a second) with
 the caption and the pen in DIR/frames.json: tools/palm/desk-video.py makes it a video.
 The desk is up when the console shows "Modus CL REPL"; the run waits for that first."""
@@ -29,6 +30,7 @@ ap.add_argument('--loader'); ap.add_argument('--card')
 ap.add_argument('--wait', type=int, default=1800)
 ap.add_argument('--record')
 ap.add_argument('--udc')
+ap.add_argument('--bt')
 a = ap.parse_intermixed_args()
 here = os.path.dirname(os.path.abspath(__file__))
 out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
@@ -51,6 +53,8 @@ cmd = [a.qemu, '-M', 'palmte2', '-m', str(max(64, a.mb)), '-drive', f'if=sd,form
        '-qmp', f'unix:{out}/qmp.sock,server,nowait', '-no-reboot']
 if a.udc: cmd += ['-chardev', f'socket,id=udc,path={a.udc},server=on,wait=off',
                  '-global', 'pxa25x-udc.chardev=udc']
+if a.bt: cmd += ['-serial', 'null', '-serial', 'null', '-chardev', f'socket,id=bt,path={a.bt},server=on,wait=off',
+                '-serial', 'chardev:bt']
 if a.record: cmd += ['-qmp', f'unix:{out}/rec.sock,server,nowait']     # QMP takes one client a socket
 p = subprocess.Popen(cmd, stderr=open(f'{out}/qemu.err', 'w'))
 # QEMU goes with this program however it ends: an exception, or SIGTERM from a `timeout'
@@ -143,7 +147,7 @@ for step in a.steps:
         for k in range(20):
             pen(x, y, True); time.sleep(0.6); pen(x, y, False)
             t2 = time.time()
-            while hits() <= n0 and time.time() - t2 < 30: time.sleep(0.2)
+            while hits() <= n0 and time.time() - t2 < 30: pump(); time.sleep(0.2)
             if hits() > n0: break
             print(f'desk-run: tap {x},{y} missed ({word!r} not in {f}); again', flush=True)
         time.sleep(0.6)
@@ -160,11 +164,13 @@ for step in a.steps:
     elif kind == 'key':
         name, _, ms = arg.partition(':'); ms = int(ms or 300)
         qmp('send-key', {'keys': [{'type': 'qcode', 'data': keys[name]}], 'hold-time': ms}); time.sleep(ms / 1000 + 0.5)
-    elif kind == 'wait': time.sleep(float(arg))
+    elif kind == 'wait':
+        t2 = time.time()
+        while time.time() - t2 < float(arg): pump(); time.sleep(0.05)
     elif kind == 'say': state['say'] = arg
     elif kind == 'file':
         t2 = time.time()
-        while not os.path.exists(arg) and time.time() - t2 < a.wait: time.sleep(0.2)
+        while not os.path.exists(arg) and time.time() - t2 < a.wait: pump(); time.sleep(0.2)
         if os.path.exists(arg): os.remove(arg)
         else: print('file: no', arg, file=sys.stderr)
     elif kind == 'send':
