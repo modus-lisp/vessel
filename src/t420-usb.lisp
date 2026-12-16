@@ -28,10 +28,37 @@
 
 ;;; ---- configuration ----------------------------------------------------------------------------
 
-(defparameter *t4-usb-controllers* '((0 #x1D 0))
-  "PCI (bus dev fn) of the EHCI controllers to take.  Not the BIOS's boot disk's.")
+(defparameter *t4-usb-controllers* :scan
+  "PCI (bus dev fn) of the EHCI controllers to take, or :SCAN: every EHCI on the bus but the
+   boot disk's (t420-usb-disk.lisp *T4D-CONTROLLER*) -- on the T420, 00:1d.0.")
+
+(defun %t4u-find-ehci ()
+  "Every EHCI controller on the PCI bus: (bus dev fn) each."
+  (let ((out nil))
+    (dotimes (bus 256)
+      (dotimes (dev 32)
+        (let ((id0 (modus-int::pci-config-read bus dev 0 0)))
+          (unless (= (logand id0 #xFFFF) #xFFFF)
+            (let ((fns (if (logbitp 23 (modus-int::pci-config-read bus dev 0 #xC)) 8 1)))
+              (dotimes (fn fns)
+                (let ((id (modus-int::pci-config-read bus dev fn 0)))
+                  (when (and (/= (logand id #xFFFF) #xFFFF)
+                             (= (ash (modus-int::pci-config-read bus dev fn 8) -8) #x0C0320))
+                    (push (list bus dev fn) out)))))))))
+    (nreverse out)))
+
+(defun %t4u-controllers ()
+  "The EHCI controllers the desk takes for keyboards and mice (*T4-USB-CONTROLLERS*)."
+  (if (eq *t4-usb-controllers* :scan)
+      (remove (and (boundp '*t4d-controller*) (symbol-value '*t4d-controller*)) (%t4u-find-ehci)
+              :test #'equal)
+      *t4-usb-controllers*))
 
 (defvar *t4-usb* nil "The controller in use: a plist (:bdf :ops :ports), or NIL.")
+(defvar *t4u-more* nil
+  "The controllers after the first (a PC can have several with keyboards and mice on them: a
+   Mac's internal keyboard is on one, a USB mouse on another), each a plist (:ctl :area :devices
+   :hid :keys :reports :errors) -- the first is *T4-USB* and its globals, as on the T420.")
 (defvar *t4-usb-devices* nil
   "The bus, as enumerated: plists (:addr :parent :port :speed :tthub :ttport :id :class :name
    :mps0 :hub-ports).  Speed 0 full, 1 low, 2 high (EHCI's EPS encoding).")
@@ -524,10 +551,23 @@
       (when m (want (%t4u-int-qh 1) 1))
       (when k (want (%t4u-int-qh 0) (if m (logior (%t4u-pa (%t4u-int-qh 1)) 2) 1))))))
 
+(defmacro with-t4u-ctx ((c) &body body)
+  "BODY with the EHCI code's globals bound to the controller plist C (*T4U-MORE*'s)."
+  `(let ((*t4-usb* (getf ,c :ctl)) (*t4u-area* (getf ,c :area)) (*t4-usb-devices* (getf ,c :devices))
+         (*t4u-hid* (getf ,c :hid)) (*t4u-keys-down* (getf ,c :keys))
+         (*t4u-reports* (getf ,c :reports)) (*t4u-errors* (getf ,c :errors)))
+     ,@body))
+
+(defun %t4u-ctx-now (&optional (hid *t4u-hid*))
+  "The controller being worked, as a plist for *T4U-MORE*."
+  (list :ctl *t4-usb* :area *t4u-area* :devices *t4-usb-devices* :hid hid
+        :keys (make-array 8 :initial-element 0) :reports (vector 0 0) :errors (vector 0 0)))
+
 (defun t4-usb-poll ()
-  "Collect what the bound keyboards and mice reported since the last call, as desk events: this
-   controller's, and the boot disk's (t420-usb-disk.lisp T4D-HID-POLL: the rig's Zero)."
+  "Collect what the bound keyboards and mice reported since the last call, as desk events: the
+   controllers', and the boot disk's (t420-usb-disk.lisp T4D-HID-POLL: the rig's Zero)."
   (when *t4-usb* (%t4u-poll-hid))
+  (dolist (c *t4u-more*) (with-t4u-ctx (c) (%t4u-poll-hid)))
   (when (fboundp 't4d-hid-poll) (funcall 't4d-hid-poll))
   (when (fboundp 'px-poll) (funcall 'px-poll))          ; xHCI's (pc-xhci.lisp)
   (%t4u-repeat-tick))
@@ -552,13 +592,28 @@
 ;;; ---- bring-up -----------------------------------------------------------------------------------
 
 (defun t4-usb-start ()
-  "Take the controllers in *T4-USB-CONTROLLERS*, enumerate their buses, bind a keyboard and a
-   mouse.  The devices found."
-  (setf *t4-usb-devices* nil *t4u-next-addr* 1)
-  (dolist (bdf *t4-usb-controllers*)
-    ;; %T4U-TAKE binds *T4-USB* while it works and answers the plist: it is set here
-    (when (setq *t4-usb* (ignore-errors (apply #'%t4u-take bdf)))
-      (dotimes (p (getf *t4-usb* :ports))
-        (ignore-errors (%t4u-root-port (+ p 1))))))
-  (when *t4-usb* (ignore-errors (%t4u-hid-bind)))
-  (length *t4-usb-devices*))
+  "Take the controllers (%T4U-CONTROLLERS), enumerate each one's bus, bind the first keyboard
+   and mouse on each.  The first is *T4-USB* and its globals; the rest go on *T4U-MORE*, each with
+   its own 64 KB of schedules after the first's.  The devices found."
+  (setf *t4-usb* nil *t4-usb-devices* nil *t4u-next-addr* 1 *t4u-more* nil *t4u-hid* (vector nil nil))
+  (let ((k 0) (n 0))
+    (dolist (bdf (%t4u-controllers))
+      ;; #x0F300000 + 64 KB each, below the boot disk's (#x0F380000)
+      (when (< k 8)
+        (let ((*t4u-area* (+ +t4u-area+ (* k #x10000))) (*t4-usb-devices* nil) (*t4u-next-addr* 1)
+              (*t4u-hid* (vector nil nil)) (*t4-usb* nil))
+          ;; %T4U-TAKE binds *T4-USB* while it works and answers the plist: it is set here
+          (when (setq *t4-usb* (ignore-errors (apply #'%t4u-take bdf)))
+            (dotimes (p (getf *t4-usb* :ports))
+              (ignore-errors (%t4u-root-port (+ p 1))))
+            (ignore-errors (%t4u-hid-bind))
+            (incf n (length *t4-usb-devices*))
+            (push (%t4u-ctx-now) *t4u-more*)
+            (incf k)))))
+    (setq *t4u-more* (nreverse *t4u-more*))
+    ;; the first, into the globals (the settings panel's controller)
+    (let ((c (pop *t4u-more*)))
+      (when c
+        (setf *t4-usb* (getf c :ctl) *t4u-area* (getf c :area) *t4-usb-devices* (getf c :devices)
+              *t4u-hid* (getf c :hid))))
+    n))

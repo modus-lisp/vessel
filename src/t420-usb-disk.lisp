@@ -20,6 +20,7 @@
 
 (defparameter *t4d-controller* '(0 #x1A 0) "PCI (bus dev fn) of the boot disk's EHCI.")
 (defconstant +t4d-area+ #x0F380000)
+(defvar *t4d-walk* nil "The last walk of the boot disk's bus: (controller devices).")
 (defvar *t4d* nil
   "The disk once taken: a plist (:ctl :devices :dev :in :out :mps :tag :blocks :ok :errors).")
 
@@ -231,6 +232,7 @@
           (let ((again (apply #'%t4u-take *t4d-controller*))) (when again (setq *t4-usb* again)))
           (%t4u-sleep 200))
         (dotimes (p (getf *t4-usb* :ports)) (ignore-errors (%t4u-root-port (+ p 1))))
+        (setq *t4d-walk* (list *t4-usb* *t4-usb-devices*))
         (t4-log "disk: walk ~D found ~D device~:P; PORTSC ~{~8,'0X~^ ~}; USBCMD ~8,'0X USBSTS ~8,'0X CONFIGFLAG ~X"
                 try (length *t4-usb-devices*)
                 (loop for p from 1 to (getf *t4-usb* :ports) collect (%t4u-r (%t4u-portsc p)))
@@ -275,6 +277,21 @@
           (progn (setq *t4-disk-own* (cons #'t4d-read #'t4d-write)) (%t4d-mark 5))
           (%t4u-say "disk: ~A is not the boot disk, or unreadable (~D ok, ~D failed)"
                     (getf (getf *t4d* :dev) :name) (getf *t4d* :ok) (getf *t4d* :errors))))
+    ;; no disk here: a keyboard and mouse on this bus are still the desk's (a PC that booted from
+    ;; elsewhere -- a Mac's internal keyboard can be on this controller)
+    (unless *t4d* (ignore-errors (%t4d-adopt-hid)))
     ;; the controller is ours either way now: if the BIOS can still reach its disk it is elsewhere,
     ;; but if nothing was found here the BIOS's own path may be gone too -- say so loudly
     (and *t4-disk-own* *t4d*))))
+
+(defun %t4d-adopt-hid ()
+  "The boot disk's controller with no disk on it (*T4D-WALK*, its last walk): bind its first
+   keyboard and mouse and poll them with the other controllers' (t420-usb.lisp *T4U-MORE*)."
+  (destructuring-bind (&optional ctl devices) *t4d-walk*
+    (when ctl
+      (let ((*t4-usb* ctl) (*t4u-area* +t4d-area+) (*t4-usb-devices* devices) (*t4u-hid* (vector nil nil)))
+        (%t4u-hid-bind)
+        (when (or (aref *t4u-hid* 0) (aref *t4u-hid* 1))
+          (setq *t4u-more* (append *t4u-more* (list (%t4u-ctx-now))))
+          (%t4u-say "~X:~X.~X has no disk: its keyboard and mouse are the desk's"
+                    (first (getf ctl :bdf)) (second (getf ctl :bdf)) (third (getf ctl :bdf))))))))

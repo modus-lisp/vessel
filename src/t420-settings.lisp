@@ -200,7 +200,7 @@
                    (let ((ours (and *t4-usb* (equal (getf *t4-usb* :bdf) (list 0 dev fn)))))
                      (text 24 y (format nil "EHCI 00:~2,'0X.~D  ~4,'0X:~4,'0X  ~A" dev fn
                                         (logand id #xFFFF) (ash id -16)
-                                        (cond (ours "modus") ((member (list 0 dev fn) *t4-usb-controllers* :test #'equal)
+                                        (cond (ours "modus") ((member (list 0 dev fn) (%t4u-controllers) :test #'equal)
                                                               "modus (not started)")
                                               (t "the BIOS (the boot disk)")))
                            :size 12 :color (if ours +t4s-ink+ +t4s-dim+))
