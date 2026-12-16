@@ -356,7 +356,6 @@
   (if (u< len #x4000000)
       len
       (let ((lo (- (+ p len) #x1000000)))
-        (ccall c-munmap lo #x1000000)
         (let ((d (ccall c-mmap lo #x1000000 3 #x1012 -1 0)))     ; RW, PRIVATE|ANON|FIXED
           (if (= d (map-failed))
               (progn (say (addr s-prefix)) (say (addr s-slice)) (say (addr s-nl))
