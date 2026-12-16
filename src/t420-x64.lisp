@@ -47,19 +47,99 @@
    millisecond at most -- the keyboard and mice are polled each time it ends."
   (sti-hlt))
 
+;;; WHERE THE SCREEN IS, AND HOW FAR APART ITS ROWS ARE.  The stub (modus boot-uefi-x64.lisp,
+;;; EMIT-UEFI-SCREEN-MARKER) filled column 0 of every row with #x121314 through the firmware's Blt
+;;; before ExitBootServices; #x1B0B4 = 1 when it did, and under GOP it measured the rows there
+;;; and then (#x1B0D0, pixels a row), since its console writes over the marker after.  The next marked pixel after row 0's is
+;;; row 1's, so the distance is the pitch -- which GOP reports wrongly on the 11" MacBook Air
+;;; (1366 pixels a row where memory has 2048), and which UGA, all a Mac before late 2008 offers,
+;;; does not report at all, nor where the screen is.  There the marker is looked for in each
+;;; display controller's memory BARs, 64 KB steps into the first MB, as GRUB's efi_uga does.
+
+(defun %t4-marker-p (a)
+  "The stub's marker pixel at A, as GOP's blue-green-red or as red-green-blue."
+  (let ((v (logand (mem-ref a :u32) #xFFFFFF)))
+    (or (= v #x121314) (= v #x141312))))
+
+(defun %t4-marker-pitch (base w)
+  "Bytes a row on a screen at BASE whose column 0 is marked, W pixels wide; NIL if unmarked."
+  (when (%t4-marker-p base)
+    (loop for j from (max 1 w) to 8192
+          when (and (%t4-marker-p (+ base (* 4 j))) (%t4-marker-p (+ base (* 8 j))))
+            return (* 4 j))))
+
+(defun %t4-display-bars ()
+  "Each display controller's prefetchable memory BARs below 4 GB -- its framebuffer aperture, not
+   its registers, which are not read blind: ((bdf . base) ...)."
+  (let ((pre nil))
+    (dotimes (bus 256)
+      (dotimes (dev 32)
+        (unless (= (logand (modus-int::pci-config-read bus dev 0 0) #xFFFF) #xFFFF)
+          (dotimes (fn (if (logbitp 23 (modus-int::pci-config-read bus dev 0 #xC)) 8 1))
+            (when (and (/= (logand (modus-int::pci-config-read bus dev fn 0) #xFFFF) #xFFFF)
+                       (= (ash (modus-int::pci-config-read bus dev fn 8) -24) 3))
+              (let ((i 0))
+                (loop while (< i 6)
+                      do (let* ((v (modus-int::pci-config-read bus dev fn (+ #x10 (* 4 i))))
+                                (wide (and (not (logbitp 0 v)) (= (ldb (byte 2 1) v) 2)))
+                                (hi (if wide (modus-int::pci-config-read bus dev fn (+ #x14 (* 4 i))) 0))
+                                (base (logand v #xFFFFFFF0)))
+                           (when (and (not (logbitp 0 v)) (logbitp 3 v) (zerop hi) (plusp base))
+                             (push (cons (list bus dev fn) base) pre))
+                           (setq i (+ i (if wide 2 1)))))))))))
+    (nreverse pre)))
+
+(defun %t4-uga-find (w)
+  "(BASE PITCH) of a UGA screen W pixels wide, from the marker; NIL when no BAR shows it."
+  (dolist (b (%t4-display-bars))
+    (loop for off from 0 below #x100000 by #x10000
+          do (let ((p (%t4-marker-pitch (+ (cdr b) off) w)))
+               (when p
+                 (t4-log "x64: UGA screen at #x~X (~{~D:~D.~D~} BAR #x~X + #x~X), pitch ~D"
+                         (+ (cdr b) off) (car b) (cdr b) off p)
+                 (return-from %t4-uga-find (list (+ (cdr b) off) p))))))
+  (t4-log "x64: UGA ~Dx~D, but no display BAR shows the marker: ~{~A~^ ~}"
+          w (mem-ref #x1B028 :u32)
+          (mapcar (lambda (b) (format nil "~{~D:~D.~D~}=#x~X" (car b) (cdr b))) (%t4-display-bars)))
+  nil)
+
 (defun %t4-screen-up (&optional max-w max-h)
   "Take the screen UEFI left: GOP's framebuffer, as the stub recorded it (boot-uefi-x64.lisp:
-   base at #x1B000, pixels a scanline at #x1B008, width and height at #x1B024 / #x1B028).
-   (W H), or NIL when the firmware had no GOP."
+   base at #x1B000, pixels a scanline at #x1B008, width and height at #x1B024 / #x1B028), its
+   pitch checked against the marker; or UGA's, found by the marker (#x1B0B0 = 2).  (W H), or NIL
+   when the firmware had neither, or UGA's screen was not found."
   (declare (ignore max-w max-h))
-  (when (= (mem-ref #x1B020 :u32) 1)
-    (setf *t4-w* (mem-ref #x1B024 :u32) *t4-h* (mem-ref #x1B028 :u32)
-          *t4-base* (mem-ref #x1B000 :u64)          ; stored pre-tagged: the value is the address
-          *t4-pitch* (* 4 (mem-ref #x1B008 :u32)))
+  (let ((source (mem-ref #x1B0B0 :u32)) (marked (= (mem-ref #x1B0B4 :u32) 1))
+        (w (mem-ref #x1B024 :u32)) (h (mem-ref #x1B028 :u32)))
+    (cond
+      ((= (mem-ref #x1B020 :u32) 1)
+       (setf *t4-w* w *t4-h* h
+             *t4-base* (mem-ref #x1B000 :u64)          ; stored pre-tagged: the value is the address
+             *t4-pitch* (* 4 (mem-ref #x1B008 :u32)))
+       ;; the stub measured GOP's rows itself (#x1B0D0): by now its console has written over
+       ;; the marker
+       (let ((p (* 4 (mem-ref #x1B0D0 :u32))))
+         (cond ((zerop p) (t4-log "x64: GOP pitch ~D (~:[no marker~;the marker not found~])"
+                                  *t4-pitch* marked))
+               ((/= p *t4-pitch*)
+                (t4-log "x64: GOP says ~D bytes a row, the screen has ~D" *t4-pitch* p)
+                (setf *t4-pitch* p)))))
+      ((and (= source 2) marked (plusp w) (plusp h))
+       (let ((found (%t4-uga-find w)))
+         (unless found (t4-log-flush) (return-from %t4-screen-up nil))
+         (setf *t4-w* w *t4-h* h *t4-base* (first found) *t4-pitch* (second found))
+         ;; what the stub's console reads (pc-console.lisp): the screen is valid now
+         (setf (mem-ref #x1B000 :u64) (first found)      ; pre-tagged, as the stub stores it
+               (mem-ref #x1B008 :u32) (floor (second found) 4)
+               (mem-ref #x1B020 :u32) 1)))
+      (t (t4-log "x64: no screen (GOP none, UGA ~:[none~;~Dx~D, ~:[not marked~;marked~]~])"
+                 (= source 2) w h marked)
+         (t4-log-flush)
+         (return-from %t4-screen-up nil)))
     ;; the console off the screen (2: VGA text memory, which nobody sees under GOP)
     (setf (mem-ref #x1B078 :u32) 2)
-    (t4-log "x64: GOP ~Dx~D at #x~X, pitch ~D, pixel format ~D"
-            *t4-w* *t4-h* *t4-base* *t4-pitch* (mem-ref #x1B00C :u32))
+    (t4-log "x64: ~:[UGA~;GOP~] ~Dx~D at #x~X, pitch ~D, pixel format ~D"
+            (/= source 2) *t4-w* *t4-h* *t4-base* *t4-pitch* (mem-ref #x1B00C :u32))
     (list *t4-w* *t4-h*)))
 
 ;;; THE PANEL'S OWN RESOLUTION, UNDER UEFI.  GOP on the T420 offers nothing past 1024x768 (the
