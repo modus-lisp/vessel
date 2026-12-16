@@ -344,7 +344,11 @@
       (if (logbitp 2 (%t4u-r sc))
           (let ((dev (%t4u-identify 0 p 2 0 0)))
             (when (and dev (= (getf dev :class) 9)) (%t4u-hub dev)))
-          (%t4u-say "root port ~D: not high speed (no companion controller)" p)))))
+          ;; full or low speed: the port to the companion controller (an OHCI or UHCI beside
+          ;; this one, pc-ohci.lisp / pc-uhci.lisp), if the chipset has one
+          (progn
+            (%t4u-w sc (logior (logand (%t4u-r sc) (lognot #x2E)) (ash 1 13)))
+            (%t4u-say "root port ~D: not high speed, to the companion controller" p))))))
 
 ;;; ---- HID: the first boot keyboard and mouse ------------------------------------------------------
 
@@ -570,6 +574,8 @@
    controllers', and the boot disk's (t420-usb-disk.lisp T4D-HID-POLL: the rig's Zero)."
   (when *t4-usb* (%t4u-poll-hid))
   (dolist (c *t4u-more*) (with-t4u-ctx (c) (%t4u-poll-hid)))
+  (when (fboundp 'po-poll) (funcall 'po-poll))          ; OHCI's (pc-ohci.lisp)
+  (when (fboundp 'pu-poll) (funcall 'pu-poll))          ; UHCI's (pc-uhci.lisp)
   (when (fboundp 't4d-hid-poll) (funcall 't4d-hid-poll))
   (when (fboundp 'px-poll) (funcall 'px-poll))          ; xHCI's (pc-xhci.lisp)
   (%t4u-repeat-tick))
@@ -619,4 +625,7 @@
       (when c
         (setf *t4-usb* (getf c :ctl) *t4u-area* (getf c :area) *t4-usb-devices* (getf c :devices)
               *t4u-hid* (getf c :hid))))
+    ;; then the companions, which have the ports the EHCI controllers just let go of
+    (dolist (f '(po-start pu-start))
+      (when (fboundp f) (incf n (or (ignore-errors (funcall f)) 0))))
     n))
