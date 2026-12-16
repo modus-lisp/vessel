@@ -164,14 +164,17 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
   (let* ((sp (position #\Space line)) (tag (subseq line 0 sp)) (rest (if sp (subseq line (1+ sp)) "")))
     (cond ((string= tag "HELLO") (setq *sg-linked* t) (sg-announce) (sg-draw))
           ((string= tag "RELAYS")
+           ;; announced again only when they changed: the URI carries them, and a bridge that
+           ;; answers each SIGNER with RELAYS would otherwise go round with this for ever
            (when *sg-signer*
-             (setf (cl-nostr.nip46:signer-relays *sg-signer*)
-                   (let ((out '()) (start 0))
-                     (loop (let ((e (position #\Space rest :start start)))
-                             (when (< start (or e (length rest))) (push (subseq rest start e) out))
-                             (if e (setq start (1+ e)) (return))))
-                     (nreverse out)))
-             (sg-announce)))
+             (let ((new (let ((out '()) (start 0))
+                          (loop (let ((e (position #\Space rest :start start)))
+                                  (when (< start (or e (length rest))) (push (subseq rest start e) out))
+                                  (if e (setq start (1+ e)) (return))))
+                          (nreverse out))))
+               (unless (equal new (cl-nostr.nip46:signer-relays *sg-signer*))
+                 (setf (cl-nostr.nip46:signer-relays *sg-signer*) new)
+                 (sg-announce)))))
           ((string= tag "TIME")
            ;; the bridge's clock, Unix seconds: Palm OS keeps the RTC in local time, which the desk
            ;; reads as universal -- hours off, and relays drop a reply whose created_at is that old

@@ -267,12 +267,16 @@ class Bridge:
                     line = line[2:]
                 tag, _, rest = line.partition(' ')
                 if tag == 'SIGNER':
-                    answered, repl = True, False
+                    repl = False
                     if rest != self.pubkey:
                         log('signer', rest)
                         self.pubkey = rest
-                    self.port.send('TIME %d' % int(time.time()))
-                    self.port.send('RELAYS ' + ' '.join(self.relays))
+                    # once a link: the Signer answers RELAYS by announcing itself again, so a
+                    # RELAYS for every SIGNER was an endless exchange -- on the Palm, the whole desk
+                    if not answered:
+                        self.port.send('TIME %d' % int(time.time()))
+                        self.port.send('RELAYS ' + ' '.join(self.relays))
+                    answered = True
                 elif tag == 'URI':
                     if rest != self.uri:
                         self.uri = rest
