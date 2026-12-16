@@ -1,0 +1,247 @@
+;;;; tools/palm/signer/relays.lisp -- the Signer on relays by itself: ws.lisp's WebSocket client over
+;;;; the Palm's Bluetooth network (kernel/palm/palm-net.lisp).  A boot payload's --extra files, in this
+;;;; order: signer.lisp ws.lisp relays.lisp -- and only on a base built with the network stack
+;;;; (MODUS_NET_BUILD=1).  Without the last two the Signer is as before: USB and the bridge.
+;;;;
+;;;; Which relays is the user's to say, on the Signer's Relays screen: ws:// URLs, kept in the store
+;;;; with the key.  None is built in.  The bunker URI names them, after the bridge's if it is there.
+;;;; A relay that a client reaches at wss:// and the Palm at ws:// is one relay with two addresses:
+;;;; the client must be told the one it can use.
+;;;;
+;;;; A response is kept until its relay says OK, and sent again when the connection comes back:
+;;;; signing takes seconds, in which a connection can go.  The same request from two relays, or
+;;;; again from one, is answered once (SG-EVENT, by its id).
+
+(in-package :modus.mvm)
+
+(defvar *sg-ws* '() "The relays' connections (WS), one for each of *SG-DIRECT*.")
+(defvar *sg-owed* '() "Responses no relay has said OK to, newest first: (WS ID OCTETS).")
+(defvar *sg-random* nil "Random octets not used yet, and where they start: (OCTETS . AT).")
+(defvar *sg-was-online* nil "The network was there at the last look.")
+
+(defconstant +sg-net+ #x0E080000 "The stack's state (palm-net.lisp's E1000-STATE-BASE).")
+
+;;; ---- what ws.lisp needs of the machine -------------------------------------------------------
+
+(defun sg-random (n)
+  "N random octets, drawn 256 at a time: a frame wants 4, and each call of the DRBG costs the same."
+  (when (or (null *sg-random*) (> (+ (cdr *sg-random*) n) 256))
+    (setq *sg-random* (cons (natrium:random-bytes 256) 0)))
+  (let ((at (cdr *sg-random*)))
+    (setf (cdr *sg-random*) (+ at n))
+    (subseq (car *sg-random*) at (+ at n))))
+
+(defun sg-mem32 (at)
+  "Four bytes at AT, the first the highest: an address as ws.lisp and IP-SEND count it."
+  (logior (ash (mem-ref at :u8) 24) (ash (mem-ref (+ at 1) :u8) 16)
+          (ash (mem-ref (+ at 2) :u8) 8) (mem-ref (+ at 3) :u8)))
+
+(defun sg-local-ip () (sg-mem32 (+ +sg-net+ #x18)))
+
+(defun sg-tcp-out (ip segment) (modus-int::ip-send ip 6 segment (length segment)))
+
+(setq *tcp-out* 'sg-tcp-out *tcp-local-ip* 'sg-local-ip *tcp-random* 'sg-random)
+
+(defun sg-dotted (s)
+  "S as an address, if it is four numbers with dots: else NIL."
+  (let ((v 0) (start 0))
+    (dotimes (i 4 v)
+      (let* ((e (if (< i 3) (position #\. s :start start) (length s)))
+             (n (and e (< start e (+ start 4)) (every #'digit-char-p (subseq s start e))
+                     (parse-integer s :start start :end e))))
+        (unless (and n (< n 256)) (return nil))
+        (setq v (+ (* v 256) n) start (1+ e))))))
+
+(defun sg-resolve (host)
+  "HOST's address or NIL.  A name asks the DNS server DHCP named, and waits for it."
+  (or (sg-dotted host)
+      (unless (zerop (mem-ref (+ +sg-net+ #x58) :u32))
+        (let ((ip (modus-int::dns-resolve (map 'vector #'char-code host) (length host))))
+          (if (eql ip 0) nil ip)))))
+
+(defun sg-online-p ()
+  "The link is up, with an address, and the gateway's own address on it known (all frames go
+there): DHCP-CLIENT asks for that once it has the lease, and any question of the gateway's tells it."
+  (and *bt-net-fns* (eq *bt-bnep-state* :up) (not (zerop (mem-ref (+ +sg-net+ #x18) :u8)))
+       (not (zerop (logior (mem-ref (+ +sg-net+ #x28) :u16) (mem-ref (+ +sg-net+ #x2A) :u16)
+                           (mem-ref (+ +sg-net+ #x2C) :u16))))))
+
+(defun sg-net-poll ()
+  "The frames that have come: TCP to the connections, a question for our address answered."
+  (loop repeat 16
+        do (let ((n (modus.net:nic-receive)))
+             (when (or (null n) (zerop n)) (return))
+             (let ((b (modus.net:nic-rx-buf)))
+               (when (and (>= n 42) (= (mem-ref (+ b 12) :u8) 8))
+                 (if (= (mem-ref (+ b 13) :u8) 6)
+                     (modus-int::arp-answer b)
+                     (let* ((h (* 4 (logand (mem-ref (+ b 14) :u8) 15)))
+                            (len (+ (* 256 (mem-ref (+ b 16) :u8)) (mem-ref (+ b 17) :u8)))
+                            (k (- len h)))
+                       ;; TCP, whole (not a fragment), and all there
+                       (when (and (= (mem-ref (+ b 13) :u8) 0) (= (mem-ref (+ b 23) :u8) 6)
+                                  (zerop (logand (mem-ref (+ b 20) :u8) #x3F)) (zerop (mem-ref (+ b 21) :u8))
+                                  (= (sg-mem32 (+ b 30)) (sg-local-ip))
+                                  (>= k 20) (<= (+ 14 len) n))
+                         (let ((seg (%octets k)) (from (+ b 14 h)))
+                           (dotimes (i k) (setf (aref seg i) (mem-ref (+ from i) :u8)))
+                           (tcp-input (sg-mem32 (+ b 26)) seg))))))))))
+
+;;; ---- the relays ------------------------------------------------------------------------------
+
+(defun sg-relays-set (urls)
+  "URLS (strings) are the relays to reach: the ws:// ones of them; the rest are noted and left out."
+  (sg-relays-close)
+  (setq *sg-direct* '() *sg-ws* '())
+  (dolist (u urls)
+    (let ((w (ws-for u)))
+      (cond ((null w) (sg-note "not a ws:// relay: ~A" u))
+            ((member u *sg-direct* :test #'string=))
+            (t (setq *sg-direct* (append *sg-direct* (list u)) *sg-ws* (append *sg-ws* (list w)))))))
+  (sg-store-save)
+  (sg-name-relays))
+
+(defun sg-relays-close ()
+  "The connections dropped, to be opened at the next look."
+  (dolist (w *sg-ws*)
+    (unless (eq (ws-state w) :down) (ws-down w "closed here"))
+    (setf (ws-retry-at w) 0 (ws-wait w) 2000))
+  (setq *sg-was-online* nil))
+
+(defun sg-relays-up () (count :open *sg-ws* :key #'ws-state))
+
+(defun sg-relay-opened (w)
+  "W is up: the clock from it if the bridge has not set it, the subscription, and what it is owed."
+  (let ((u (and (not *sg-clock*) (ws-date w) (sg-http-date (ws-date w)))))
+    (when u
+      (set-universal-time u)
+      (setq *sg-clock* t)
+      (sg-note "clock set from the relay")))
+  ;; what was sent in the last minute, if we know when that is; else only what comes from now on
+  (ws-send w (%ascii (format nil "[\"REQ\",\"palm\",{\"kinds\":[24133],\"#p\":[\"~A\"],~A}]"
+                             (cl-nostr.nip46:signer-pubkey *sg-signer*)
+                             (if *sg-clock*
+                                 (format nil "\"since\":~D" (- (get-universal-time) 2208988800 60))
+                                 "\"limit\":0"))))
+  (dolist (o (reverse *sg-owed*))
+    (when (eq (first o) w) (ws-send w (third o))))
+  (sg-note "up: ~A" (ws-host w)))
+
+(defun sg-http-date (s)
+  "The universal time of \"Wed, 16 Dec 2026 19:37:39 GMT\", or NIL."
+  (handler-case
+      (let* ((c (1+ (position #\Space s))) (n (lambda (a b) (parse-integer s :start (+ c a) :end (+ c b))))
+             (m (search (subseq s (+ c 3) (+ c 6)) "JanFebMarAprMayJunJulAugSepOctNovDec"))
+             (y (funcall n 7 11)))
+        (when (and m (>= y 2026))
+          (encode-universal-time (funcall n 18 20) (funcall n 15 17) (funcall n 12 14)
+                                 (funcall n 0 2) (1+ (floor m 3)) y 0)))
+    (error () nil)))
+
+(defun sg-relay-message (w octets)
+  "One message from W: an event is the Signer's, an OK settles what was owed, a refusal is shown."
+  (let* ((s (map 'string #'code-char octets)) (n (length s)) (tag (subseq s 0 (min n 12))))
+    (cond ((search "\"EVENT\"" tag)
+           (let ((a (position #\{ s)) (b (position #\} s :from-end t)))
+             (when (and a b (< a b)) (sg-event (subseq s a (1+ b))))))
+          ((search "\"OK\"" tag)
+           (let ((o (find-if (lambda (o) (and (eq (first o) w) (search (second o) s))) *sg-owed*)))
+             (when o (setq *sg-owed* (remove o *sg-owed*)))
+             (when (search "false" s) (sg-note "~A: ~A" (ws-host w) (subseq s (min n (or (search "false" s) 0)))))))
+          ((or (search "\"CLOSED\"" tag) (search "\"AUTH\"" tag) (search "\"NOTICE\"" tag))
+           (sg-note "~A: ~A" (ws-host w) (subseq s 0 (min n 200)))))))
+
+(defun sg-relays-publish (event json)
+  "A response to every relay: now, or when its connection comes back."
+  (when *sg-ws*
+    (let ((octets (%ascii (concatenate 'string "[\"EVENT\"," json "]"))))
+      (dolist (w *sg-ws*)
+        (push (list w (cl-nostr.event:event-id event) octets) *sg-owed*)
+        (ws-send w octets))
+      (when (> (length *sg-owed*) 8) (setq *sg-owed* (subseq *sg-owed* 0 8)))
+      ;; out before the next request's seconds of arithmetic, not after them
+      (sg-net-poll))))
+
+(defun sg-relays-tick ()
+  "One look at the network and each relay; never waits, but for a name's address."
+  (when *sg-signer*
+    (unless (= (length *sg-ws*) (length *sg-direct*))     ; the store's, or a new key's
+      (setq *sg-ws* (remove nil (mapcar #'ws-for *sg-direct*))))
+    (cond ((null *sg-ws*))
+          ((not (sg-online-p))
+           (when *sg-was-online* (sg-relays-close)))
+          (t
+           (setq *sg-was-online* t)
+           (sg-net-poll)
+           (dolist (w *sg-ws*)
+             (let ((was (ws-state w)))
+               (handler-case (ws-tick w #'sg-resolve #'sg-relay-opened #'sg-relay-message)
+                 (error (e) (sg-note "~A: ~A" (ws-host w) e) (ws-down w "an error here")))
+               (when (and (eq (ws-state w) :down) (not (eq was :down)))
+                 (sg-note "~A: ~A" (ws-host w) (ws-why w)))))))))
+
+(defun sg-relays-key ()
+  "What SG-RELAYS-STATUS depends on, as a number: looked at every tick, so it makes no garbage."
+  (cond ((null *sg-direct*) 0) ((not (sg-online-p)) 1) (t (+ 2 (sg-relays-up)))))
+
+(defun sg-relays-status ()
+  "The relays in a few words for the screen, or NIL when there are none."
+  (when *sg-direct*
+    (cond ((not (sg-online-p)) "Relays: no network")
+          ((plusp (sg-relays-up)) (format nil "~D of ~D relays up, ~D answered" (sg-relays-up) (length *sg-ws*) *sg-handled*))
+          (t "Relays: connecting..."))))
+
+;;; ---- the screen ------------------------------------------------------------------------------
+
+(defvar *sg-text* "")
+
+(defun sg-words (s)
+  (let ((out '()) (cur '()))
+    (flet ((end () (when cur (push (coerce (nreverse cur) 'string) out) (setq cur '()))))
+      (loop for c across s do (if (char<= c #\Space) (end) (push c cur)))
+      (end))
+    (nreverse out)))
+
+(defun sg-relays-screen ()
+  (setq *sg-editing* t *pd-buttons* '() *pd-kbd-layer* 0
+        *sg-text* (if *sg-direct* (format nil "~{~A~^ ~}" *sg-direct*) "ws://"))
+  (pd-clear)
+  (pd-text 4 30 "Relays, ws:// only:" :fg *pd-grey*)
+  (pd-button 250 26 66 26 "Done" (lambda ()
+                                   (setq *sg-editing* nil *pd-kbd-sink* nil *pd-text-redraw* nil)
+                                   (sg-relays-set (remove "ws://" (sg-words *sg-text*) :test #'string=))
+                                   (sg-draw))
+             :solid)
+  (setq *pd-kbd-sink*
+        (lambda (k)
+          (setq *sg-text* (cond ((eq k :delete) (subseq *sg-text* 0 (max 0 (1- (length *sg-text*)))))
+                                ((eq k :enter) (concatenate 'string *sg-text* " "))
+                                ((characterp k) (concatenate 'string *sg-text* (string k)))
+                                (t *sg-text*)))
+          (sg-relays-draw)))
+  (setq *pd-text-redraw* #'sg-relays-draw)
+  (sg-relays-draw)
+  (pd-input-draw))
+
+(defun sg-relays-draw () (pd-text-area 4 56 38 6 *sg-text* :cursor t))
+
+(defun sg-access-point ()
+  "The paired access point to go online by, when we are not."
+  (and *sg-direct* *bt-net-fns* (not (sg-online-p))
+       (find-if (lambda (r) (and (fourth r) (eq (third r) :net))) (pd-bt-rows))))
+
+(defun sg-go-online ()
+  (let ((r (sg-access-point)))
+    (when r
+      (sg-status (format nil "Connecting to ~A..." (second r)))
+      (let ((ip (and (pd-bt-radio)
+                     (handler-case (funcall (first *bt-net-fns*) (first r) (second r)) (error () nil)))))
+        (when ip (setq *pd-bt-link* (list (second r) :net) *pd-bt-status* "Online."))
+        (sg-note (if ip "online: ~A" "no network: ~A") (or ip (first *bt-log*) "no answer")))))
+  (sg-draw))
+
+(dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-online-p sg-net-poll
+             sg-relays-set sg-relays-close sg-relays-up sg-relay-opened sg-http-date sg-relay-message
+             sg-relays-publish sg-relays-tick sg-relays-key sg-relays-status sg-words sg-relays-screen sg-relays-draw
+             sg-access-point sg-go-online))
+  (compile f))

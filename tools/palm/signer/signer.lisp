@@ -16,9 +16,11 @@
 ;;;;                    LOG <text>             what happened, for the bridge's terminal
 ;;;; The app has the port to itself while it is open (palm-desk *PD-USB-OWNER*: the REPL's console
 ;;;; leaves it alone); the bridge opens it as a terminal would (DTR), as the Lisp console's is.
+;;;; With relays.lisp loaded after this, and a network, the Signer also reaches relays by itself.
 ;;;;
 ;;;; THE STORE: MODUS.DAT's sectors 96..103 (the desk's own end at 87): "MODUSSIG", the text's
-;;;; length (u32 at +8), then the text from sector 97 -- (:key HEX :clients (HEX ...) :secret S).
+;;;; length (u32 at +8), then the text from sector 97 -- (:key HEX :clients (HEX ...) :secret S
+;;;; :relays (URL ...)).
 ;;;; THE KEY IS IN THE CLEAR ON THE CARD: whoever has the card has the key.  Nor is it in fixed
 ;;;; memory (below): a collection can leave copies of it in RAM.
 
@@ -40,6 +42,13 @@
 (defvar *sg-console-was* nil "The Lisp console's state before the app took the port.")
 (defvar *sg-shown* nil)
 (defvar *sg-handled* 0)
+
+(defvar *sg-direct* '() "The ws:// relays the Palm reaches itself (relays.lisp).")
+(defvar *sg-bridge-relays* '() "The relays the bridge listens on.")
+(defvar *sg-clock* nil "The clock has been set since boot, from the bridge or a relay.")
+(defvar *sg-seen* '() "The ids of the last events taken, newest first: relays repeat them.")
+(defvar *sg-editing* nil "The Relays screen is up: nothing else draws.")
+(defvar *sg-echo* nil "True: the lines for the bridge go to the Lisp console too (the test reads them).")
 
 (defconstant +sg-sector+ 96)
 
@@ -65,7 +74,8 @@
         (let* ((s *sg-signer*)
                (text (prin1-to-string (list :key (cl-nostr.keys:secret-hex (cl-nostr.nip46:signer-keypair s))
                                             :clients (cl-nostr.nip46:signer-clients s)
-                                            :secret (cl-nostr.nip46:signer-secret s))))
+                                            :secret (cl-nostr.nip46:signer-secret s)
+                                            :relays *sg-direct*)))
                (n (min (length text) (* 7 512)))
                (b (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
           (dotimes (i 8) (setf (aref b i) (char-code (char "MODUSSIG" i))))
@@ -88,6 +98,8 @@
             (cl-nostr.nip46:make-signer (cl-nostr.keys:keypair-from-secret (getf pl :key))
                                         :clients (getf pl :clients)))
       (setf (cl-nostr.nip46:signer-secret *sg-signer*) (getf pl :secret))
+      (setq *sg-direct* (getf pl :relays))
+      (sg-name-relays)
       (setf (getf pl :key) nil))
     *sg-signer*))
 
@@ -101,6 +113,7 @@
 SG-DRAIN as fast as the host takes it.  Never waiting here: a slow host (a busy bridge, QEMU under
 load) would stall the desk -- the pen and the serial REPL -- for as long as it dawdled; the
 console's own sends drop instead, which a signed event cannot have."
+  (when *sg-echo* (format t "~&~A ~A~%" tag text))
   (when *usb-console*
     (unless *sg-out*
       (setq *sg-out* (make-array 1024 :element-type '(unsigned-byte 8) :fill-pointer 0 :adjustable t)
@@ -139,12 +152,33 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
     (sg-send "SIGNER" (cl-nostr.nip46:signer-pubkey *sg-signer*))
     (sg-send "URI" (cl-nostr.nip46:bunker-uri *sg-signer*))))
 
+(defun sg-name-relays ()
+  "The bunker URI names the bridge's relays and the Palm's own: announced again if that changes it."
+  (when *sg-signer*
+    (let ((all (remove-duplicates (append *sg-bridge-relays* *sg-direct*) :test #'string= :from-end t)))
+      (unless (equal all (cl-nostr.nip46:signer-relays *sg-signer*))
+        (setf (cl-nostr.nip46:signer-relays *sg-signer*) all)
+        (sg-announce)))))
+
 (defun sg-publish (event)
-  (sg-send "PUBLISH" (cl-nostr.event:event->json event)))
+  (let ((json (cl-nostr.event:event->json event)))
+    (sg-seen-p json)                    ; a relay may send it back to us
+    (sg-send "PUBLISH" json)
+    (when (fboundp 'sg-relays-publish) (sg-relays-publish event json))))
+
+(defun sg-seen-p (json)
+  "True if the event in JSON has come before (by its id): else it is remembered."
+  (let* ((k (search "\"id\"" json)) (a (and k (position #\" json :start (+ k 4))))
+         (b (and a (position #\" json :start (1+ a)))) (id (and b (subseq json (1+ a) b))))
+    (cond ((null id) nil)
+          ((member id *sg-seen* :test #'string=) t)
+          (t (push id *sg-seen*)
+             (when (> (length *sg-seen*) 32) (setq *sg-seen* (subseq *sg-seen* 0 32)))
+             nil))))
 
 (defun sg-event (json)
   "A kind-24133 event from the bridge: answered now, refused now, or queued for the user."
-  (unless *sg-signer* (return-from sg-event nil))
+  (when (or (null *sg-signer*) (sg-seen-p json)) (return-from sg-event nil))
   (sg-status "Working...")
   (let ((r (cl-nostr.nip46:signer-open *sg-signer* json)))
     (if (null r)
@@ -166,21 +200,20 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
           ((string= tag "RELAYS")
            ;; announced again only when they changed: the URI carries them, and a bridge that
            ;; answers each SIGNER with RELAYS would otherwise go round with this for ever
-           (when *sg-signer*
-             (let ((new (let ((out '()) (start 0))
-                          (loop (let ((e (position #\Space rest :start start)))
-                                  (when (< start (or e (length rest))) (push (subseq rest start e) out))
-                                  (if e (setq start (1+ e)) (return))))
-                          (nreverse out))))
-               (unless (equal new (cl-nostr.nip46:signer-relays *sg-signer*))
-                 (setf (cl-nostr.nip46:signer-relays *sg-signer*) new)
-                 (sg-announce)))))
+           (setq *sg-bridge-relays*
+                 (let ((out '()) (start 0))
+                   (loop (let ((e (position #\Space rest :start start)))
+                           (when (< start (or e (length rest))) (push (subseq rest start e) out))
+                           (if e (setq start (1+ e)) (return))))
+                   (nreverse out)))
+           (sg-name-relays))
           ((string= tag "TIME")
            ;; the bridge's clock, Unix seconds: Palm OS keeps the RTC in local time, which the desk
            ;; reads as universal -- hours off, and relays drop a reply whose created_at is that old
            (let ((u (ignore-errors (parse-integer rest))))
              (when (and u (> u 1700000000))
                (set-universal-time (+ u 2208988800))
+               (setq *sg-clock* t)
                (sg-note "clock set from the bridge"))))
           ((string= tag "EVENT") (sg-event rest))
           (t (sg-note "the bridge said ~A" tag)))))
@@ -202,8 +235,9 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
 ;;; ---- the screen ------------------------------------------------------------------------------
 
 (defun sg-status (text)
-  (pd-fill 0 56 320 20 *pd-paper*)
-  (pd-text 8 56 text :fg *pd-accent*))
+  (unless *sg-editing*
+    (pd-fill 0 56 320 20 *pd-paper*)
+    (pd-text 8 56 text :fg *pd-accent*)))
 
 (defun sg-short (hex) (format nil "~A...~A" (subseq hex 0 10) (subseq hex (- (length hex) 6))))
 
@@ -242,6 +276,7 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
   (handler-case
       (progn
         (setq *sg-signer* (cl-nostr.nip46:make-signer (cl-nostr.keys:generate-keypair)))
+        (sg-name-relays)
         (cl-nostr.nip46:signer-new-secret *sg-signer*)
         (if (sg-store-save)
             (sg-note "a new key, saved to MODUS.DAT")
@@ -253,6 +288,7 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
   (sg-draw))
 
 (defun sg-draw ()
+  (when *sg-editing* (return-from sg-draw nil))
   (setq *pd-buttons* '())
   (pd-fill 0 22 320 298 *pd-paper*)
   (cond
@@ -267,6 +303,7 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
      (pd-text 8 28 (sg-short (cl-nostr.nip46:signer-pubkey *sg-signer*)))
      (pd-fill 8 50 304 1 *pd-grey*)
      (sg-status (cond (*sg-queue* (format nil "~D waiting for you" (length *sg-queue*)))
+                      ((and (not *sg-linked*) (fboundp 'sg-relays-status) (sg-relays-status)))
                       (*sg-linked* (format nil "Bridge up, ~D answered" *sg-handled*))
                       (*usb-dtr* "Cable up, waiting for the bridge")
                       (t "Waiting for the bridge (USB)")))
@@ -286,10 +323,13 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
                                          "New connect code")
                         #'sg-new-code))))
      (pd-text 8 284 (format nil "~D app~:P connected" (length (cl-nostr.nip46:signer-clients *sg-signer*)))
-              :fg *pd-grey*))))
+              :fg *pd-grey*)
+     (when (fboundp 'sg-relays-screen)
+       (when (sg-access-point) (pd-button 144 282 94 30 "Go online" #'sg-go-online))
+       (pd-button 244 282 68 30 "Relays" #'sg-relays-screen)))))
 
 (defun sg-open ()
-  (setq *sg-stat* nil)
+  (setq *sg-stat* nil *sg-editing* nil)
   (unless *sg-line* (setq *sg-line* (make-array 256 :element-type 'character :fill-pointer 0 :adjustable t)))
   (setf (fill-pointer *sg-line*) 0)
   (unless *sg-signer* (sg-load-signer))
@@ -325,13 +365,15 @@ gcs).  The desk's ticks are its only look at the pen: a gap longer than a tap lo
   (sg-stat)
   (sg-poll)
   (sg-drain)
-  (let ((now (list *usb-dtr* *sg-linked*)))
+  (when (fboundp 'sg-relays-tick) (sg-relays-tick))
+  (let ((now (list *usb-dtr* *sg-linked* (if (fboundp 'sg-relays-key) (sg-relays-key) 0))))
     (unless (or *sg-queue* (equal now *sg-shown*))
       (setq *sg-shown* now)
       (sg-draw))))
 
 (defun sg-close ()
   (setq *pd-usb-owner* nil)
+  (when (fboundp 'sg-relays-close) (sg-relays-close))
   (unless *sg-console-was* (usb-console-off)))
 
 (defun sg-icon (x y)
@@ -340,8 +382,8 @@ gcs).  The desk's ticks are its only look at the pen: a gap longer than a tap lo
   (pd-fill (+ x 24) (+ y 21) 22 6 *pd-accent*)
   (pd-fill (+ x 36) (+ y 27) 4 8 *pd-accent*) (pd-fill (+ x 42) (+ y 27) 4 6 *pd-accent*))
 
-(dolist (f '(sg-store-load sg-store-save sg-load-signer sg-send sg-drain sg-note sg-announce sg-publish
-             sg-event sg-line sg-poll sg-status sg-short sg-approve sg-new-code sg-make-key sg-draw
+(dolist (f '(sg-store-load sg-store-save sg-load-signer sg-send sg-drain sg-note sg-announce sg-name-relays
+             sg-publish sg-seen-p sg-event sg-line sg-poll sg-status sg-short sg-approve sg-new-code sg-make-key sg-draw
              sg-open sg-tick sg-close sg-icon))
   (compile f))
 
