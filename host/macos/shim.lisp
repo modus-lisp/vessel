@@ -388,7 +388,7 @@
         (when (= (ld64 (addr said-rwx)) 0)
           (st64 (addr said-rwx) 1)
           (say (addr s-prefix)) (say (addr s-rwx)) (say (addr s-nl)))
-        (setq p (ccall c-mmap 0 len (logand prot 3) f fd off)))
+        (setq p (ccall c-mmap 0 len (logand prot 3) (logand f (lognot #x800)) fd off)))   ; data: not MAP_JIT
       (when (= p (map-failed)) (return (neg-errno)))
       (when (and noreplace (/= p addr)) (ccall c-munmap p len) (return -17))
       p)))

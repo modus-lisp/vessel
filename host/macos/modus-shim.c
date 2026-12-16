@@ -449,7 +449,7 @@ static lw dx_mmap_1(lw addr, lw len, lw prot, lw flags, lw fd, lw off) {
         // pthread_jit_write_protect_np — M3.
         static int said;
         if (!said) { said = 1; fprintf(stderr, "modus-shim: RWX mmap refused by macOS; mapping RW (no JIT)\n"); }
-        p = mmap(NULL, (size_t)len, (int)(prot & ~PROT_EXEC), f, (int)fd, (off_t)off);
+        p = mmap(NULL, (size_t)len, (int)(prot & ~PROT_EXEC), f & ~MAP_JIT, (int)fd, (off_t)off);
     }
     if (p == MAP_FAILED) return -lx_errno(errno);
     if (noreplace && (lw)(uintptr_t)p != addr) { munmap(p, (size_t)len); return -17; }   // EEXIST

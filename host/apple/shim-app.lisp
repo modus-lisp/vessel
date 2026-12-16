@@ -837,7 +837,7 @@
           (jit-wp 1)
           (return p)))
       (when (and (= p (map-failed)) (logtest prot 4) (logtest prot 2) (= addr 0))
-        (setq p (ccall c-mmap 0 len (logand prot 3) f fd off)))
+        (setq p (ccall c-mmap 0 len (logand prot 3) (logand f (lognot #x800)) fd off)))   ; data: not MAP_JIT
       (when (= p (map-failed)) (return (neg-errno)))
       (when (and noreplace (/= p addr)) (ccall c-munmap p len) (return -17))
       p)))
