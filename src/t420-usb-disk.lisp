@@ -204,10 +204,9 @@
 ;;; ---- taking it ---------------------------------------------------------------------------------
 
 (defun %t4d-ours-p ()
-  "Whether the disk read by T4D-READ has kiln's seed sector (t420-entropy.lisp): \"T4SEED\" 0 0."
-  (and (t4d-read (%t4e-seed-lba) 1)
-       (loop for c in '(84 52 83 69 69 68 0 0) for i from 0
-             always (= (mem-ref (+ #x30000 i) :u8) c))))
+  "Whether the disk T4D-READ reads is the desk's own: its partition has the files a desk writes
+   (pc-files.lisp PC-CARD-FIND, which also says where they are)."
+  (and (fboundp 'pc-card-find) (funcall 'pc-card-find)))
 
 (defun t4d-take ()
   "Take the boot disk's controller from the BIOS, walk its bus, open the first mass storage
@@ -282,7 +281,9 @@
                (if (eq mbr :no-bios)
                    (%t4d-ours-p)
                    (dotimes (i 512 t) (unless (= (mem-ref (+ #x30000 i) :u8) (aref mbr i)) (return nil)))))
-          (progn (setq *t4-disk-own* (cons #'t4d-read #'t4d-write)) (%t4d-mark 5))
+          (progn (setq *t4-disk-own* (cons #'t4d-read
+                                           ;; no BIOS: only into the desk's own files
+                                           (if (eq mbr :no-bios) (symbol-function 'pc-card-write) #'t4d-write))) (%t4d-mark 5))
           (%t4u-say "disk: ~A is not the boot disk, or unreadable (~D ok, ~D failed)"
                     (getf (getf *t4d* :dev) :name) (getf *t4d* :ok) (getf *t4d* :errors))))
     ;; no disk here: a keyboard and mouse on this bus are still the desk's (a PC that booted from

@@ -638,8 +638,17 @@
   (and (funcall 'modus-int::%pcbios-int #x13 #x4300 0 0 (logand (mem-ref #x58C :u32) #xFF) #xC000 0 0)
        (zerop (logand (funcall 'modus-int::%pcbios-out 40) 1))))   ; carry clear
 
+(defvar *t4-log-text* nil
+  "T: the log is LOG.TXT on the disk's partition (pc-files.lisp), so it reads as text: the header is
+   a line of it, the file is blanked at a start's first flush, and what is unwritten is newlines.")
+
+(defun %t4-log-blank ()
+  (dotimes (i (* 64 512)) (setf (mem-ref (+ #x30000 i) :u8) 10))
+  (dotimes (k 40) (%t4-disk-write (+ *t4-log-lba* (* 64 k)) 64)))
+
 (defun t4-log-flush ()
   "Write what is new in the log (whole sectors from the first unwritten one), then the header."
+  (when (and *t4-log-text* (zerop *t4-log-flushed*) (%t4-disk-p)) (%t4-log-blank))
   (%t4-ring-drain)
   (when (and (> *t4-log-n* *t4-log-flushed*) (%t4-disk-p))
     (let* ((first (floor *t4-log-flushed* 512)) (last (ceiling *t4-log-n* 512)) (s first))
@@ -647,10 +656,18 @@
             do (let ((n (min 64 (- last s))))
                  (dotimes (i (* n 512))
                    (let ((k (+ (* s 512) i)))
-                     (setf (mem-ref (+ #x30000 i) :u8) (if (< k *t4-log-n*) (aref *t4-log* k) 0))))
+                     (setf (mem-ref (+ #x30000 i) :u8) (if (< k *t4-log-n*) (aref *t4-log* k) (if *t4-log-text* 10 0)))))
                  (%t4-disk-write (+ *t4-log-lba* 1 s) n)
                  (setq s (+ s n))))
       (setq *t4-log-flushes* (+ *t4-log-flushes* 1))
+      (when *t4-log-text*
+        (let ((h (format nil "T4LOG ~10,'0D bytes, ~D writes: the desk's log, from its last start" *t4-log-n* *t4-log-flushes*)))
+          (dotimes (i 512)
+            (setf (mem-ref (+ #x30000 i) :u8)
+                  (cond ((< i (length h)) (char-code (char h i))) ((= i 511) 10) (t 32)))))
+        (%t4-disk-write *t4-log-lba* 1)
+        (setq *t4-log-flushed* *t4-log-n* *t4-log-at* (get-internal-real-time))
+        (return-from t4-log-flush *t4-log-n*))
       (dotimes (i 512) (setf (mem-ref (+ #x30000 i) :u8) 0))
       (let ((m "T4LOG")) (dotimes (i 5) (setf (mem-ref (+ #x30000 i) :u8) (char-code (char m i)))))
       (setf (mem-ref #x30008 :u32) *t4-log-n* (mem-ref #x3000C :u32) *t4-log-flushes*)

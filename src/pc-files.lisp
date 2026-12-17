@@ -9,7 +9,13 @@
 ;;;;
 ;;;; The first stage (modus boot/efi-first/first.c) reads them through the firmware before the
 ;;;; kernel starts, so this works where the desk has no driver for the disk it booted from; the
-;;;; desk finds them in memory by the table at #x1D288.  Nothing here writes to the card.
+;;;; desk finds them in memory by the table at #x1D288.
+;;;;
+;;;; Where the desk does drive its boot disk (the T420's), it also writes there: LOG.TXT, what this
+;;;; start logged, and SEED.BIN, the next start's randomness (t420-entropy.lisp).  IT NEVER CHANGES
+;;;; THE FILESYSTEM: kiln makes those files at their full size, PC-CARD-FIND looks up where they lie,
+;;;; and PC-CARD-WRITE writes inside them or not at all.  A disk without them is somebody else's.
+;;;; (COMMAND.BIN is the rig's command channel, t420.lisp %T4-CMD-POLL; WIFI.BIN the 6205's firmware.)
 ;;;;
 ;;;; A PEA ON THE CARD IS TRUSTED as the kernel and the core beside it are: whoever can put one
 ;;;; there could replace those.  Its compiled layer is used unsigned.  One that does not install is
@@ -162,3 +168,85 @@
           (append (remove "Startup" *kiln-desk-first-windows* :test #'equalp) (list "Startup")))))
 ;; last, after the desk's own first windows are chosen (t420-settings.lisp)
 (setq *kiln-desk-setup-hooks* (append (remove '%pcf-on-desk *kiln-desk-setup-hooks*) (list '%pcf-on-desk)))
+
+;;; ---- the files the desk writes, on the disk it booted from ------------------------------------
+(defvar *pcf-extents* nil "((NAME LBA SECTORS BYTES) ...): the root directory's files PC-CARD-FIND knows.")
+
+(defun %pcf-sector (lba)
+  "Sector LBA of the disk as octets, or an error."
+  (unless (t4d-read lba 1) (error "sector ~D unreadable" lba))
+  (let ((v (make-array 512 :element-type '(unsigned-byte 8))))
+    (dotimes (i 512 v) (setf (aref v i) (mem-ref (+ #x30000 i) :u8)))))
+(defun %pcf-u16 (v i) (+ (aref v i) (* 256 (aref v (+ i 1)))))
+(defun %pcf-u32 (v i) (+ (%pcf-u16 v i) (* 65536 (%pcf-u16 v (+ i 2)))))
+
+(defun %pcf-partition ()
+  "(values FIRST END) of the EFI System Partition, from the GPT; NIL without one."
+  (let ((h (%pcf-sector 1)))
+    (when (loop for c across "EFI PART" for i from 0 always (= (aref h i) (char-code c)))
+      (let ((v (%pcf-sector (%pcf-u32 h 72))))
+        (dotimes (k 4)
+          (let ((e (* k 128)))
+            (when (loop for b in '(#x28 #x73 #x2A #xC1 #x1F #xF8 #xD2 #x11) for i from 0 always (= (aref v (+ e i)) b))
+              (return (values (%pcf-u32 v (+ e 32)) (+ 1 (%pcf-u32 v (+ e 40))))))))))))
+
+(defparameter *pcf-names* '(("LOG     TXT" . :log) ("SEED    BIN" . :seed) ("COMMAND BIN" . :command)
+                            ("WIFI    BIN" . :wifi) ("CLIP    264" . :clip)))
+
+(defun %pcf-find ()
+  "*PCF-EXTENTS* from the partition's root directory: each known file that is one run of sectors."
+  (multiple-value-bind (p0 p1) (%pcf-partition)
+    (unless p0 (return-from %pcf-find nil))
+    (let* ((b (%pcf-sector p0)) (spc (aref b 13)) (fat (+ p0 (%pcf-u16 b 14)))
+           (data (+ fat (* (aref b 16) (%pcf-u32 b 36)))) (out nil) (cached nil) (cv nil))
+      (unless (and (= (%pcf-u16 b 11) 512) (plusp spc) (plusp (%pcf-u32 b 36)) (= (%pcf-u16 b 510) #xAA55))
+        (return-from %pcf-find nil))
+      (labels ((lba (c) (+ data (* spc (- c 2))))
+               (next (c) (let ((s (+ fat (floor c 128))))
+                           (unless (eql s cached) (setq cv (%pcf-sector s) cached s))
+                           (logand (%pcf-u32 cv (* 4 (mod c 128))) #x0FFFFFFF)))
+               (one-run-p (c clusters)          ; CLUSTERS of them from C, each the one after
+                 (dotimes (k (- clusters 1) t)
+                   (unless (= (next (+ c k)) (+ c k 1)) (return nil)))))
+        (let ((c (%pcf-u32 b 44)) (steps 0))
+          (loop
+            (when (or (< c 2) (>= c #x0FFFFFF8) (> (incf steps) 64)) (return))
+            (dotimes (s spc)
+              (let ((v (%pcf-sector (+ (lba c) s))))
+                (dotimes (k 16)
+                  (let ((e (* 32 k)))
+                    (unless (or (member (aref v e) '(0 #xE5)) (logtest (aref v (+ e 11)) #x18))
+                      (let* ((name (map 'string #'code-char (subseq v e (+ e 11))))
+                             (kind (cdr (assoc name *pcf-names* :test #'string=)))
+                             (c0 (+ (* 65536 (%pcf-u16 v (+ e 20))) (%pcf-u16 v (+ e 26)))) (size (%pcf-u32 v (+ e 28))))
+                        (when (and kind (plusp size) (>= c0 2))
+                          (let ((sectors (ceiling size 512)))
+                            (if (and (<= (+ (lba c0) sectors) p1) (one-run-p c0 (ceiling sectors spc)))
+                                (push (list kind (lba c0) sectors size) out)
+                                (t4-log "card: ~A is in pieces: not used" name))))))))))
+            (setq c (next c)))))
+      out)))
+
+(defun pc-card-find ()
+  "Where the desk's files are on the disk T4D-READ reads, the LBAs the rest of the desk uses set from
+   them.  T when it is the desk's own disk: LOG.TXT and SEED.BIN there, and the seed kiln's."
+  (setq *pcf-extents* (handler-case (%pcf-find) (error (e) (t4-log "card: ~A" e) nil)))
+  (flet ((at (kind) (cdr (assoc kind *pcf-extents*))))
+    (when (and (at :log) (= (second (at :log)) 2560) (at :seed)
+               (let ((v (ignore-errors (%pcf-sector (first (at :seed))))))
+                 (and v (loop for c in '(84 52 83 69 69 68 0 0) for i from 0 always (= (aref v i) c)))))
+      (setq *t4-log-lba* (first (at :log)) *t4-log-text* t *t4-seed-lba* (first (at :seed)))
+      ;; no COMMAND.BIN, no command channel
+      (if (at :command) (setq *t4-cmd-lba* (first (at :command))) (setq *t4-remote-control* nil))
+      (when (at :wifi) (setq *t4i-fw-lba* (first (at :wifi)) *t4i-fw-bytes* (third (at :wifi))))
+      (when (at :clip) (setq *t4v-clip* (cons (first (at :clip)) (third (at :clip)))))
+      t)))
+
+(defvar *pcf-refused* 0 "Writes PC-CARD-WRITE refused.")
+(defun pc-card-write (lba nsec)
+  "T4D-WRITE, inside LOG.TXT or SEED.BIN; anything else is refused, NIL."
+  (if (some (lambda (x) (and (member (first x) '(:log :seed)) (<= (second x) lba)
+                             (<= (+ lba nsec) (+ (second x) (third x)))))
+            *pcf-extents*)
+      (t4d-write lba nsec)
+      (progn (setq *pcf-refused* (+ 1 *pcf-refused*)) nil)))
