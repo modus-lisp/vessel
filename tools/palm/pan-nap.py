@@ -101,10 +101,13 @@ def main():
         rules = [["INPUT", "-j", "DROP"], ["INPUT", "-p", "icmp", "-j", "ACCEPT"],
                  ["INPUT", "-p", "udp", "--dport", "67", "-j", "ACCEPT"],
                  ["FORWARD", "-j", "DROP"]]
+        # nor this box's multicast (its mDNS names): each wakes the Palm for nothing
+        rules += [["OUTPUT", "-d", "224.0.0.0/4", "-j", "DROP"]]
         rules += [["INPUT", "-p", "tcp", "--dport", str(p), "-j", "ACCEPT"] for p in a.port]
         for chain, *rest in rules:
-            sh("iptables", "-I", chain, "1", "-i", "pan0", *rest)
-            undo.append(["iptables", "-D", chain, "-i", "pan0", *rest])
+            way = "-o" if chain == "OUTPUT" else "-i"
+            sh("iptables", "-I", chain, "1", way, "pan0", *rest)
+            undo.append(["iptables", "-D", chain, way, "pan0", *rest])
         # and no IPv6 on it, which those rules do not cover
         sh("sysctl", "-q", "net.ipv6.conf.pan0.disable_ipv6=1", check=False)
 
