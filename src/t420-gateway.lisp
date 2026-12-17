@@ -141,6 +141,33 @@
     (values (lambda (bytes) (%call "KILN-ZERO-RFBS" "RFBS-INPUT" c bytes))
             (lambda () (%call "KILN-ZERO-RFBS" "RFBS-DETACH" c)))))
 
+;;; What cl-transport came with, kept from before this file changes it.
+(defvar *stun-default* nil)
+
+(defun apply-turn (&optional (turn (%setting :turn)))
+  "Use TURN, \"turn:host:port user password\", or no TURN server if NIL: for every offer answered and
+   every link made from here on.  Both are read then, so a running gateway needs no new start.
+
+   The desk learns its own public address from the same server.  With none named, an image for
+   anybody's machine asks nobody (cl-transport would ask two public servers); the rig's asks those."
+  (let* ((p1 (and turn (position #\Space turn))) (p2 (and p1 (position #\Space turn :start (1+ p1))))
+         (url (and p2 (subseq turn 0 p1))) (user (and p2 (subseq turn (1+ p1) p2)))
+         (pass (and p2 (subseq turn (1+ p2))))
+         (srv (and url (if (and (> (length url) 5) (string-equal "turn:" url :end2 5)) (subseq url 5) url)))
+         (colon (and srv (position #\: srv)))
+         (stun (find-symbol "*STUN-SERVERS*" "CL-TRANSPORT.ICE")))
+    (loop for (k v) in (list (list "TURN_ICE" (and p2 turn)) (list "TURN_SERVER" srv)
+                             (list "TURN_USER" user) (list "TURN_PASS" pass))
+          do (zero-gateway:setenv k v))
+    (zero-gateway::%set-by-name "GLASS" "*TURN-ICE*" (and p2 (list url user pass)))
+    (when stun
+      (unless *stun-default* (setf *stun-default* (list (symbol-value stun))))
+      (setf (symbol-value stun)
+            (cond (srv (list (cons (subseq srv 0 colon)
+                                   (or (and colon (parse-integer srv :start (1+ colon) :junk-allowed t)) 3478))))
+                  ((symbol-value (find-symbol "*T4-REMOTE-DEFAULT*" "COMMON-LISP-USER")) (first *stun-default*)))))
+    (and p2 t)))
+
 (defun start (&key (owner (%setting :owner)) (relays (%setting :relays)) (turn (%setting :turn))
                    (login-ttl 3600)
                    (login-url-base (or (%setting :page) (format nil "https://~a.~a/" zero-gateway::*client-npub*
@@ -154,19 +181,7 @@
     (funcall setenv "GLASS_NOSTR_SEC" secret)
     (funcall setenv "GLASS_NOSTR_ALLOW" owner)
     (when relays (funcall setenv "NOSTR_RELAYS" (format nil "~{~a~^,~}" relays)))
-    (when turn
-      ;; "turn:host:port user pass", as zero-gateway:start takes it
-      (let* ((p1 (position #\Space turn)) (p2 (and p1 (position #\Space turn :start (1+ p1)))))
-        (when p2
-          (funcall setenv "TURN_ICE" turn)
-          (funcall setenv "TURN_SERVER" (let ((srv (subseq turn 0 p1)))
-                                          (if (and (> (length srv) 5) (string-equal "turn:" srv :end2 5))
-                                              (subseq srv 5) srv)))
-          (funcall setenv "TURN_USER" (subseq turn (1+ p1) p2))
-          (funcall setenv "TURN_PASS" (subseq turn (1+ p2)))
-          (zero-gateway::%set-by-name "GLASS" "*TURN-ICE*"
-                                      (list (subseq turn 0 p1) (subseq turn (1+ p1) p2)
-                                            (subseq turn (1+ p2)))))))
+    (apply-turn turn)
     (unless (zero-gateway::%install-ca-bundle)
       (error "t420-gateway: no CA bundle, so no relay's TLS certificate can be checked"))
     (%pin-trust-store)
@@ -193,6 +208,7 @@
       ;; was dropped at rfb=connecting with the data channel open.
       (set "KILN-ZERO-RFBS" "*SCREEN*" (cl-user::t4-rfb-screen))
       (%admission-here)
+      (set "GLASS" "*SESSION-COMMANDS*" (%call "COMMON-LISP-USER" "T4-REMOTE-COMMANDS"))
       ;; the DM bot: its owner work on this (the desk's) thread through the owner hooks
       (%call "GLASS" "START-NOSTR-BOT" :service :hook)
       ;; THE LINK, once a relay has it.  The gateway is ready before the bot's relays have all
@@ -238,6 +254,9 @@
          (handler-case (funcall (%frame-fn "GLASS" "RUN-OWNER-HOOKS"))
            (error (e) (setf *last-error* (princ-to-string e))))
          (handler-case (%link-tick)
+           (error (e) (setf *last-error* (princ-to-string e))))
+         ;; last: what the owner's message asked for that ends the bot answering it, or this gateway
+         (handler-case (funcall (%frame-fn "COMMON-LISP-USER" "T4-REMOTE-LATER"))
            (error (e) (setf *last-error* (princ-to-string e)))))))
     (:waiting
      (let ((now (get-internal-real-time)))

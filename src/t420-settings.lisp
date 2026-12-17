@@ -226,14 +226,22 @@
              (field (y key label)
                ;; a setting: what it is, or what is being typed (an nsec shown only as dots)
                (let* ((on (eq editing key)) (v (if on nil (t4-remote-setting key)))
-                      (s (cond (on (coerce typed 'simple-string)) ((consp v) (format nil "~{~A~^ ~}" v)) (v))))
+                      (s (cond (on (coerce typed 'simple-string)) ((null v) nil)
+                               ((eq key :turn) (t4-remote-turn-shown v)) ((consp v) (format nil "~{~A~^ ~}" v)) (v))))
                  (text 12 (+ y 5) label :size 13 :bold t)
                  (glass:fb-rect fb 90 y 360 24 (if on #x0b0f14 #x161c24))
                  (when on (glass:fb-rect fb 90 (+ y 23) 360 1 +t4s-accent+))
                  (text 96 (+ y 5)
                        (cond ((and on (> (length s) 3) (string-equal "nsec" s :end2 4))
                               (format nil "nsec~A_" (make-string (min 44 (- (length s) 4)) :initial-element #\*)))
-                             (on (format nil "~A_" (subseq s (max 0 (- (length s) 48)))))
+                             ;; the third word of a TURN setting, its password, as dots too
+                             (on (let* ((a (and (eq key :turn) (position #\Space s)))
+                                        (b (and a (position #\Space s :start (+ a 1))))
+                                        (s (if b (concatenate 'string (subseq s 0 (+ b 1))
+                                                              (make-string (- (length s) b 1) :initial-element #\*))
+                                               s)))
+                                   (format nil "~A_" (subseq s (max 0 (- (length s) 48))))))
+                             ((and (null s) (eq key :turn)) "none (optional)")
                              ((null s) "click to type it")
                              ((> (length s) 49) (format nil "~A..." (subseq s 0 46)))
                              (t s))
@@ -252,12 +260,15 @@
                  (setq y (field y :owner "Owner"))
                  (setq y (field y :relays "Relays"))
                  (setq y (field y :page "Page"))
+                 (setq y (field y :turn "TURN"))
                  (dolist (s (case editing
                               (:owner '("Who may connect, and is sent the link: an npub, a hex key or a"
                                         "name@domain. An nsec is kept only as its npub."))
                               (:relays '("The servers the two ends find each other through: wss://..."
                                          "with a space between two. They learn that this desk exists."))
                               (:page '("The web page the link opens: https://..."))
+                              (:turn '("Carries the traffic when the two ends cannot reach each other, as"
+                                       "from a phone: turn:host:port user password. It goes in the link."))
                               (t '("While this is on, the owner can see and use this desk from a"
                                    "browser, and so can anybody the owner's link reaches."))))
                    (text 90 y s :size 11 :color +t4s-dim+) (incf y 15))
@@ -268,7 +279,7 @@
                  (unless (t4-data-kept-p)
                    (text 12 (+ y 34) "Kept until this machine restarts. To keep it, write it in CONFIG.TXT on the card:"
                          :size 11 :color +t4s-dim+)
-                   (text 12 (+ y 49) "remote-access, remote-owner, remote-relays, remote-page." :size 11 :color +t4s-dim+))))
+                   (text 12 (+ y 49) "remote-access, remote-owner, remote-relays, remote-page, remote-turn." :size 11 :color +t4s-dim+))))
              (redraw ()
                (setf hits '())
                (glass:fb-fill fb +t4s-bg+)

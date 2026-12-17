@@ -12,6 +12,12 @@
 ;;;;                  exists and when it is on, not what is said
 ;;;;   a page         the web client the link opens
 ;;;;   randomness     for the desk's own key (t420-entropy.lisp T4-ENTROPY-READY)
+;;;; and can have
+;;;;   a TURN server  which carries the traffic (it stays encrypted end to end) where the two ends
+;;;;                  cannot reach each other: a phone on a mobile network, mostly.  Its user and
+;;;;                  password go in the link, so whoever the link reaches can use the server.  It
+;;;;                  also tells the desk its own public address; with none named, an image for
+;;;;                  anybody's machine asks nobody
 ;;;;
 ;;;; WHERE THE SETTINGS ARE.  What the Settings window's Remote tab was told counts first.  It is
 ;;;; written to the data volume (t420-data.lisp) where there is one, and lasts until the next start
@@ -21,20 +27,22 @@
 ;;;;   remote-owner = name@domain    an npub, a hex key or a NIP-05 name
 ;;;;   remote-relays = wss://... wss://...
 ;;;;   remote-page = https://...
+;;;;   remote-turn = turn:host:port user password
 
 (in-package :cl-user)
 
 (defvar *t4-remote-default* t
   "Whether access is on where nothing says: the rig's desk has an owner only because somebody put
    one on its data volume.  NIL in an image for other people's machines.")
+(defvar *t4r-later* nil "(internal-real-time . function) the gateway is to call then, or NIL.")
 (defvar *t4r-told* nil "What the Remote tab was told since the start, a plist.")
 
-(defun %t4r-words (s)
+(defun %t4r-words (s &optional (between '(#\Space #\Tab #\Newline #\Return #\,)))
   "S's words, which spaces or commas part."
   (let ((out nil) (a 0) (n (length s)))
     (loop
-      (let* ((b (or (position-if-not (lambda (c) (find c '(#\Space #\Tab #\,))) s :start (min a n)) n))
-             (e (or (position-if (lambda (c) (find c '(#\Space #\Tab #\,))) s :start b) n)))
+      (let* ((b (or (position-if-not (lambda (c) (find c between)) s :start (min a n)) n))
+             (e (or (position-if (lambda (c) (find c between)) s :start b) n)))
         (when (= b n) (return (nreverse out)))
         (push (subseq s b e) out)
         (setq a e)))))
@@ -54,10 +62,32 @@
     (:page (if (and (%t4r-starts "https://" text) (null (position #\Space text)) (null (position #\# text)))
                (if (char= (char text (- (length text) 1)) #\/) text (concatenate 'string text "/"))
                (values nil "a page begins with https://")))
+    (:turn (%t4r-parse-turn text))
     (t (if (plusp (length text)) text (values nil "nothing typed")))))
 
+(defun %t4r-parse-turn (text)
+  "TEXT as \"turn:host:port user password\", :NONE for nothing or \"none\", or (values NIL why)."
+  (let* ((w (%t4r-words text '(#\Space #\Tab #\Newline #\Return))) (n (length w)) ; a password can have a comma
+         (s (cond ((zerop n) nil) ((%t4r-starts "turn:" (first w)) (subseq (first w) 5)) (t (first w))))
+         (c (and s (position #\: s))) (off (and (= n 1) (member s '("none" "off" "no") :test #'string-equal))))
+    (cond ((or (zerop n) off) :none)
+          ((/= n 3) (values nil "a server, a user and a password, with spaces between"))
+          ((or (%t4r-starts "turns:" s) (find #\? s)) (values nil "only plain turn:host:port, over UDP"))
+          ;; (a sentence of four words is no server)
+          ((not (find-if (lambda (ch) (find ch ".:")) s)) (values nil "the server is host:port"))
+          ((and c (not (let ((p (ignore-errors (parse-integer s :start (+ c 1)))))
+                         (and p (< 0 p 65536)))))
+           (values nil "the server is host:port"))
+          (t (format nil "turn:~A~:[:3478~;~] ~A ~A" s c (second w) (third w))))))
+
+(defun t4-remote-turn-shown (turn)
+  "The setting TURN with its password as dots: for a screen."
+  (let ((w (%t4r-words turn '(#\Space))))
+    (if (third w) (format nil "~A ~A ~A" (first w) (second w) (make-string 8 :initial-element #\*)) turn)))
+
 (defparameter *t4r-names* '((:remote . "remote-access") (:owner . "remote-owner")
-                            (:relays . "remote-relays") (:page . "remote-page"))
+                            (:relays . "remote-relays") (:page . "remote-page")
+                            (:turn . "remote-turn"))
   "The settings' names in CONFIG.TXT.")
 
 (defun %t4r-config (key)
@@ -67,7 +97,8 @@
 
 (defun t4-remote-setting (key)
   "Setting KEY -- :REMOTE (:YES, :NO), :OWNER, :RELAYS (a list), :PAGE, :TURN -- or NIL."
-  (or (getf *t4r-told* key) (%t4r-config key) (t4-setting key)))
+  (let ((v (or (getf *t4r-told* key) (%t4r-config key) (t4-setting key))))
+    (if (eq v :none) nil v)))
 
 (defun t4-remote-wanted-p ()
   (let ((v (t4-remote-setting :remote))) (if v (eq v :yes) *t4-remote-default*)))
@@ -134,6 +165,14 @@
                            "not an npub, a hex key or a NIP-05 name")))
           (t owner))))
 
+(defun %t4r-apply (key)
+  "Make the gateway follow setting KEY, just changed.  A TURN server is used from the next connection
+   and link on, with nobody dropped -- and it can be set by a message to the bot, which a restart
+   would stop in the middle of answering."
+  (let ((turn (%t4r-gateway-var "APPLY-TURN")))
+    (cond ((not (eq key :turn)) (%t4r-restart))
+          ((and turn (fboundp turn)) (funcall turn)))))
+
 (defun t4-remote-set (key text)
   "Setting KEY from what a person typed.  (values T kept-as where), or (values NIL why)."
   (let ((text (string-trim '(#\Space #\Tab #\Newline #\Return) text)))
@@ -141,14 +180,14 @@
       ;; V can be TEXT itself, and its typist wipes it, as it may have been a secret; so a copy is
       ;; kept, and a secret's trimmed copy is wiped here
       (when (stringp v) (setq v (copy-seq v)))
-      (when (%t4r-starts "nsec" text) (fill text #\Nul))
+      (when (or (eq key :turn) (%t4r-starts "nsec" text)) (fill text #\Nul))
       (if (null v)
           (values nil why)
           (let ((before (t4-remote-setting key)) (where (%t4r-keep key v)))
             ;; another owner: the browsers the last one let in are not this one's
             (when (and (eq key :owner) before (not (equal before v)))
               (ignore-errors (%t4r-forget-browsers)))
-            (unless (equal before v) (%t4r-restart))
+            (unless (equal before v) (%t4r-apply key))
             (values t v where))))))
 
 (defun %t4r-forget-browsers ()
@@ -160,6 +199,7 @@
 
 (defun t4-remote-switch (on)
   "Turn remote access ON or off.  Off ends every connection there is.  Where it was kept."
+  (setq *t4r-later* nil)
   (prog1 (%t4r-keep :remote (if on :yes :no))
     (t4-log "kiln t420: remote access turned ~:[off~;on~] at the desk" on)
     (%t4r-restart)))
@@ -190,3 +230,54 @@
           ((t4-remote-needs) (values (format nil "waiting for ~{~A~^, ~}" (t4-remote-needs)) :waiting))
           ((eq state :off) (values "waiting for the network" :waiting))
           (t (values "starting" :waiting)))))
+
+;;; ---- by message ---------------------------------------------------------------------------
+;;;
+;;; What the owner can send the desk's bot besides glass's own commands (glass *SESSION-COMMANDS*,
+;;; which lets nobody but the owner).  They run inside the bot's own work, on the desk's thread, so
+;;; what would stop the bot is put off until its reply has gone: *T4R-LATER*.
+
+(defun t4-remote-later ()
+  "Called once a frame by the gateway's TICK."
+  (let ((l *t4r-later*))
+    (when (and l (>= (get-internal-real-time) (car l)))
+      (setq *t4r-later* nil)
+      (funcall (cdr l)))))
+
+(defun %t4r-kept-line (where)
+  (if (eq where :volume) "Kept." "Kept until this machine restarts; to keep it, write it in CONFIG.TXT on the card."))
+
+(defun %t4r-cmd-turn (arg)
+  (if (null arg)
+      (let ((turn (t4-remote-setting :turn)))
+        (format nil "TURN server: ~A~%~%To set one: turn <host:port> <user> <password>~%To use none: turn off"
+                (if turn (t4-remote-turn-shown turn) "none")))
+      (multiple-value-bind (ok v where) (t4-remote-set :turn arg)
+        (cond ((not ok) (format nil "Not changed: ~A.~%~%turn <host:port> <user> <password>" v))
+              ((eq v :none) (format nil "No TURN server now. ~A" (%t4r-kept-line where)))
+              (t (values (format nil "TURN server set: ~A. ~A" (first (%t4r-words v)) (%t4r-kept-line where))
+                         t))))))
+
+(defun %t4r-cmd-off (arg)
+  (declare (ignore arg))
+  (setq *t4r-later* (cons (+ (get-internal-real-time) (* 5 internal-time-units-per-second))
+                          (lambda () (t4-remote-switch nil))))
+  "Remote access goes off in a few seconds, and everybody connected is dropped. I will not hear messages after that: it is turned on again at the machine, in Settings, Remote.")
+
+(defun %t4r-cmd-status (arg)
+  (declare (ignore arg))
+  (let* ((up (floor (get-internal-real-time) internal-time-units-per-second))
+         (ip (and (boundp '*t4-ip*) (symbol-value '*t4-ip*))) (turn (t4-remote-setting :turn))
+         (bot (%t4s-call "GLASS" "BOT-RELAYS-LINE")))
+    (format nil "Remote access: ~A~%Running for: ~D h ~2,'0D min~%Address: ~A~%TURN server: ~A~@[~%Relays: ~A~]"
+            (t4-remote-line) (floor up 3600) (mod (floor up 60) 60)
+            (if (and (consp ip) (integerp (first ip))) (format nil "~{~D~^.~}" ip) "none")
+            (if turn (first (%t4r-words turn)) "none") (and (stringp bot) bot))))
+
+(defun t4-remote-commands ()
+  "For glass *SESSION-COMMANDS*."
+  (list (list :status "status" "who is connected, and how this desk is doing" '%t4r-cmd-status)
+        (list :turn "turn <host:port> <user> <password>"
+              "use this TURN server when you and the desk cannot reach each other directly (turn: what it is now, turn off: none)"
+              '%t4r-cmd-turn)
+        (list :off "off" "turn remote access off; only somebody at the machine can turn it on again" '%t4r-cmd-off)))

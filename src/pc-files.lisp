@@ -5,7 +5,8 @@
 ;;;;
 ;;;;   PEAS/*.PEA    libraries and apps (modus lib/pea.lisp), installed at the desk's start, in the
 ;;;;                 order their dependencies ask for.  Copy one there and it is in the desk.
-;;;;   CONFIG.TXT    settings, "name = value" a line, # to the end of a line a comment.
+;;;;   CONFIG.TXT    settings, "name = value" a line.  A # at the start of a line or after a space
+;;;;                 begins a comment; inside a word (a password) it is a # like any other.
 ;;;;
 ;;;; The first stage (modus boot/efi-first/first.c) reads them through the firmware before the
 ;;;; kernel starts, so this works where the desk has no driver for the disk it booted from; the
@@ -48,13 +49,18 @@
 
 (defun %pcf-trim (s) (string-trim '(#\Space #\Tab #\Return) s))
 
+(defun %pcf-comment (s)
+  (loop for i = (position #\# s) then (position #\# s :start (+ i 1))
+        while i
+        do (when (or (zerop i) (find (char s (- i 1)) '(#\Space #\Tab))) (return i))))
+
 (defun %pcf-parse (text)
   "CONFIG.TXT's settings, the names in lower case.  A line that is not one is reported."
   (let ((out nil) (line 0) (start 0) (n (length text)))
     (loop
       (when (> start n) (return (nreverse out)))
       (let* ((end (or (position #\Newline text :start start) n)) (raw (subseq text start end))
-             (s (%pcf-trim (subseq raw 0 (or (position #\# raw) (length raw)))))
+             (s (%pcf-trim (subseq raw 0 (or (%pcf-comment raw) (length raw)))))
              (eq (position #\= s)))
         (incf line)
         (cond ((zerop (length s)))
@@ -100,7 +106,11 @@
       (setq *pcf-config* (%pcf-parse (map 'string #'code-char (%pcf-octets f))))
       (dolist (c *pcf-config*)
         (let ((r (handler-case (%pcf-apply (car c) (cdr c)) (error () nil))))
-          (cond ((null r) (%pcf-say :fail (car c) (format nil "cannot use ~S" (cdr c))))
+          (cond ((null r) (%pcf-say :fail (car c)
+                                    ;; never a TURN server's password in the log or on the screen
+                                    (if (string= (car c) "remote-turn")
+                                        "needs turn:host:port, a user and a password, with spaces between"
+                                        (format nil "cannot use ~S" (cdr c)))))
                 ((eq r :unknown) (%pcf-say :skip (car c) "not a setting this desk knows"))
                 (t (%pcf-say :ok (car c) r))))))))
 
