@@ -548,7 +548,7 @@
    never retried a relay.  Each pass now gives the ready threads their turn (BT-YIELD: one runs
    until it blocks or its 10 ms slice ends), at least once a frame, even one with no time left."
   (let ((tick *t4-remote-tick*))
-    (when tick (handler-case (funcall tick) (error () nil))))
+    (when (and *t4-remote-control* tick) (handler-case (funcall tick) (error () nil))))
   (%t4-log-idle)
   (let* ((unit (floor internal-time-units-per-second 1000))
          (end (+ (get-internal-real-time) (* ms unit)))
@@ -594,8 +594,13 @@
   "(ip . port): every log line also goes there as a UDP datagram, once the network is up -- a log
    that does not need the disk (the rig's Pi, the gateway, listens: nc -u -l -k 7778).  NIL: off.")
 
+(defvar *t4-remote-control* t
+  "NIL: nothing outside the machine drives this desk or hears from it -- no command sectors
+   (%T4-CMD-POLL), no log over UDP, no gateway.  An image for other people's machines is built
+   so (kiln t420 --public).")
+
 (defun %t4-log-udp (s)
-  (when (and *t4-log-udp* (boundp '*t4-ip*) (consp (symbol-value '*t4-ip*))
+  (when (and *t4-remote-control* *t4-log-udp* (boundp '*t4-ip*) (consp (symbol-value '*t4-ip*))
              (integerp (first (symbol-value '*t4-ip*))) (fboundp 'modus-int::udp-send))
     (ignore-errors
       (let* ((n (min 1400 (+ 1 (length s)))) (b (make-array n :initial-element 10)))
@@ -678,6 +683,7 @@
   "Take the command channel's current sequence number as already done, at the desk's start: a
    command written after this is new.  (Taken at the first idle poll instead, a command sent
    while the desk was still starting was taken for the baseline and never run.)"
+  (unless *t4-remote-control* (return-from t4-cmd-baseline nil))
   (when (and (%t4-disk-p) (%t4-disk-read *t4-cmd-lba* 1)
              (= (mem-ref #x30000 :u8) 84) (= (mem-ref #x30004 :u8) 68))
     (setq *t4-cmd-seq* (mem-ref #x30008 :u32)))
@@ -693,7 +699,7 @@
   "Run the idle hooks, then the command in the command sectors if it is new (at most once a
    second)."
   (dolist (h *t4-idle-hooks*) (ignore-errors (funcall h)))
-  (when (and (%t4-disk-p)
+  (when (and *t4-remote-control* (%t4-disk-p)
              (> (- (get-internal-real-time) *t4-cmd-at*) internal-time-units-per-second))
     (setq *t4-cmd-at* (get-internal-real-time))
     (when (and (%t4-disk-read *t4-cmd-lba* 16)
@@ -809,7 +815,8 @@
     (when (and (<= 2020 yr 2099) (<= 1 mon 12) (<= 1 day 31) (< hr 24) (< min 60) (< sec 60))
       (encode-universal-time sec min hr day mon yr *t4-rtc-zone*))))
 
-(defun t4-sntp (&key (server "pool.ntp.org") (tries 3))
+(defvar *t4-ntp-server* "pool.ntp.org" "The time server asked at the desk's start; NIL: none, the CMOS clock.")
+(defun t4-sntp (&key (server *t4-ntp-server*) (tries 3))
   "Universal time from SNTP (RFC 4330) over modus's own UDP (net/ip.lisp), or NIL.  Needs the
    network up (KILN-T420-MAIN brings it up first)."
   (let ((dns (%t4-kfn "DNS-RESOLVE")) (send (%t4-kfn "UDP-SEND")) (recv (%t4-kfn "UDP-RECEIVE"))
@@ -850,7 +857,7 @@
   "Set the date: SNTP when the network is up, else the CMOS clock.  The source, or NIL."
   (let ((set (%t4-kfn "SET-UNIVERSAL-TIME"))
         (ut nil) (src nil))
-    (when network-up (setq ut (ignore-errors (t4-sntp)) src :sntp))
+    (when (and network-up *t4-ntp-server*) (setq ut (ignore-errors (t4-sntp)) src :sntp))
     (unless ut (setq ut (ignore-errors (t4-rtc-time)) src :rtc))
     (cond ((null ut) (t4-log "clock: neither SNTP nor the RTC answered") nil)
           (t (if set (funcall set ut) (%t4-set-ut ut))

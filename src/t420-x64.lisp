@@ -203,7 +203,8 @@
 ;;; is the first time's answer (a second take would reset a controller in use).
 (defvar *t4x-take* (symbol-function 't4d-take))
 (defun t4d-take ()
-  (if (and *t4-disk-own* *t4d*) *t4d* (funcall *t4x-take*)))
+  ;; (a disk found and not ours is an answer too: NIL, and its bus keeps its keyboard)
+  (if *t4d* (and *t4-disk-own* *t4d*) (funcall *t4x-take*)))
 (defvar *t4x-baseline* (symbol-function 't4-cmd-baseline))
 (defun t4-cmd-baseline ()
   (unless *t4-disk-own* (handler-case (t4d-take) (error (c) (t4-log "disk: ~A" c))))

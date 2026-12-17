@@ -203,13 +203,21 @@
 
 ;;; ---- taking it ---------------------------------------------------------------------------------
 
+(defun %t4d-ours-p ()
+  "Whether the disk read by T4D-READ has kiln's seed sector (t420-entropy.lisp): \"T4SEED\" 0 0."
+  (and (t4d-read (%t4e-seed-lba) 1)
+       (loop for c in '(84 52 83 69 69 68 0 0) for i from 0
+             always (= (mem-ref (+ #x30000 i) :u8) c))))
+
 (defun t4d-take ()
   "Take the boot disk's controller from the BIOS, walk its bus, open the first mass storage
    device.  From here INT 13h on that disk is gone: the desk's disk is this.  The plist, or NIL."
   ;; the boot disk's first sector, as the BIOS reads it: the disk found below must be the same
   ;; one (on another PC the boot disk can be elsewhere, and this one somebody's stick).  With no
   ;; BIOS (the x64 image boots through UEFI and exits its boot services) there is nobody to ask:
-  ;; :NO-BIOS, and the first disk on *T4D-CONTROLLER* with a partition table is taken.
+  ;; :NO-BIOS, and the first disk on *T4D-CONTROLLER* is taken if it is one `kiln t420' made
+  ;; (%T4D-OURS-P).  The log is written to raw sectors: a partition table alone, which any
+  ;; stick has, let a desk write its log into whatever disk was plugged in there.
   (let ((mbr (if (%t4-bios-p)
                  (and (%t4-disk-read 0 1)
                       (let ((v (make-array 512 :element-type '(unsigned-byte 8))))
@@ -272,7 +280,7 @@
       (%t4d-mark 4)
       (if (and (dotimes (k 10 nil) (when (t4d-read 0 1) (return t)) (%t4u-sleep 100))
                (if (eq mbr :no-bios)
-                   (and (= (mem-ref #x301FE :u8) #x55) (= (mem-ref #x301FF :u8) #xAA))
+                   (%t4d-ours-p)
                    (dotimes (i 512 t) (unless (= (mem-ref (+ #x30000 i) :u8) (aref mbr i)) (return nil)))))
           (progn (setq *t4-disk-own* (cons #'t4d-read #'t4d-write)) (%t4d-mark 5))
           (%t4u-say "disk: ~A is not the boot disk, or unreadable (~D ok, ~D failed)"
