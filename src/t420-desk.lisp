@@ -196,7 +196,10 @@
   ;; the data volume beside it (t420-data.lisp): test files and settings that are in no build,
   ;; mounted as the desk's file system -- "/" for OPEN, LOAD, DIRECTORY and Files
   (when (fboundp 't4-data-mount)
-    (let ((mounted (ignore-errors (funcall 't4-data-mount))))
+    (let ((mounted (or (ignore-errors (funcall 't4-data-mount))
+                       ;; none: an empty one in memory (t420-data.lisp)
+                       (handler-case (progn (funcall 't4-data-open-ram) (funcall 't4-data-mount))
+                         (error (e) (t4-log "kiln t420: no volume in memory: ~A" e) nil)))))
       (t4-log "kiln t420: data volume ~A~:[~;, mounted at /~]" (ignore-errors (funcall 't4-data-status))
               mounted)))
   (when (fboundp 't4-remote-boot) (ignore-errors (funcall 't4-remote-boot)))   ; on or off: t420-remote.lisp

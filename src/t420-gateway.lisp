@@ -89,14 +89,15 @@
                                                        (%call "CL-NOSTR.KEYS" "KEYPAIR-FROM-SECRET" h))
                                                 t)
                              (return h))))))
-          ;; nothing to write it on (a desk with no data volume): this start's identity, and the
-          ;; owner is sent a link to the next one's
+          ;; on a desk with no data volume it lasts until the restart (the volume in memory), and the
+          ;; owner is sent a link to the next start's
           (if (ignore-errors
                (with-open-file (s *box-secret-file* :direction :output :if-exists :supersede
                                                     :if-does-not-exist :create)
                  (write-line hex s))
                t)
-              (%log "gateway: a new box identity, kept in ~A" *box-secret-file*)
+              (%log "gateway: a new box identity, ~:[until this machine restarts~;kept in ~:*~A~]"
+                    (and (%call "COMMON-LISP-USER" "T4-DATA-KEPT-P") *box-secret-file*))
               (%log "gateway: a new box identity, until this machine restarts"))
           (setf *box-secret* hex)))))
 

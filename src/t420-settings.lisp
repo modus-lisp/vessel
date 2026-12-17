@@ -265,7 +265,7 @@
                  (when said (text 12 y said :size 12 :color (if (eql (char said 0) #\!) #xff7b72 +t4s-accent+)))
                  (incf y 22)
                  (when (eq kind :on) (button 12 y 100 24 "Send link" (list :send-link) :size 12))
-                 (unless (and (boundp '*t4-data*) *t4-data*)
+                 (unless (t4-data-kept-p)
                    (text 12 (+ y 34) "Kept until this machine restarts. To keep it, write it in CONFIG.TXT on the card:"
                          :size 11 :color +t4s-dim+)
                    (text 12 (+ y 49) "remote-access, remote-owner, remote-relays, remote-page." :size 11 :color +t4s-dim+))))

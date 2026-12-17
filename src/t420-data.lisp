@@ -86,6 +86,40 @@
         (setq *t4-data* (list :volume vol :device dev :offset offset :sectors sectors
                               :type type :label label))))))
 
+;;; NO DATA VOLUME: A VOLUME IN MEMORY, empty at every start.  Without one the machine had no files
+;;; at all, and what expects some -- the gateway's certificates and its list of browsers, Web's
+;;; downloads, (with-open-file ...) in the Terminal -- failed.  The smallest FAT32 there can be, kept
+;;; as 4 KB pages that exist once something is written in them.
+(defparameter *t4-ram-sectors* 70000)
+(defun t4-data-open-ram ()
+  "An empty volume in memory as the data volume.  The plist (also *T4-DATA*), its :RAM T."
+  (let* ((bytes (* 512 *t4-ram-sectors*)) (pages (make-array (ceiling bytes 4096) :initial-element nil))
+         (dev (%t4fs-fs "MAKE-FAT32-BLOCK-DEVICE" bytes
+                        (lambda (off n)
+                          (let ((out (make-array n :element-type '(unsigned-byte 8) :initial-element 0)) (done 0))
+                            (loop while (< done n)
+                                  do (multiple-value-bind (k skip) (floor (+ off done) 4096)
+                                       (let ((p (svref pages k)) (take (min (- n done) (- 4096 skip))))
+                                         (when p (replace out p :start1 done :start2 skip :end2 (+ skip take)))
+                                         (incf done take))))
+                            out))
+                        (lambda (off b)          ; within one sector, so within one page
+                          (multiple-value-bind (k skip) (floor off 4096)
+                            (when (or (svref pages k) (find-if #'plusp b))
+                              (unless (svref pages k)
+                                (setf (svref pages k)
+                                      (make-array 4096 :element-type '(unsigned-byte 8) :initial-element 0)))
+                              (replace (svref pages k) b :start1 skip)))
+                          (length b))
+                        (lambda () t)))
+         (vol (%t4fs-fs "FAT32-FORMAT" dev :label "MEMORY")))
+    (setq *t4-data* (list :volume vol :device dev :offset 0 :sectors *t4-ram-sectors*
+                          :type 32 :label "MEMORY" :ram t))))
+
+(defun t4-data-kept-p ()
+  "Whether there is a data volume, and what is written on it outlasts this start."
+  (and *t4-data* (not (getf *t4-data* :ram))))
+
 (declaim (ftype function %t4fs-flush-all))
 (defun %t4fs-volume ()
   "The volume, with anything CL's file functions buffered for it written first."
@@ -128,11 +162,12 @@
 
 (defun t4-data-status ()
   "One line about the data volume, for the log and Settings."
-  (if *t4-data*
-      (format nil "~A, FAT~D, ~D MB~:[~;, partitioned~]" (let ((l (getf *t4-data* :label)))
+  (cond
+    ((null *t4-data*) (format nil "none (~A)" (or *t4-data-why* "not opened")))
+    ((getf *t4-data* :ram) (format nil "in memory, until a restart (~A)" (or *t4-data-why* "no disk")))
+    (t (format nil "~A, FAT~D, ~D MB~:[~;, partitioned~]" (let ((l (getf *t4-data* :label)))
                                                           (if (plusp (length l)) l "(no label)"))
-              (getf *t4-data* :type) (floor (getf *t4-data* :sectors) 2048) (plusp (getf *t4-data* :offset)))
-      (format nil "none (~A)" (or *t4-data-why* "not opened"))))
+              (getf *t4-data* :type) (floor (getf *t4-data* :sectors) 2048) (plusp (getf *t4-data* :offset))))))
 
 ;;; ---- the data volume as the desk's file system ----------------------------------------------
 ;;;

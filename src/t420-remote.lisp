@@ -101,7 +101,7 @@
 (defun %t4r-keep (key value)
   "Remember KEY as VALUE.  :VOLUME when the data volume has it, :UNTIL-RESTART when nothing could."
   (setf (getf *t4r-told* key) value)
-  (if (and (boundp '*t4-data*) *t4-data*
+  (if (and (t4-data-kept-p)
            (ignore-errors
             (let ((settings (copy-list (t4-settings))))
               (setf (getf settings key) value)
