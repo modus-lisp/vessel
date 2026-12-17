@@ -146,6 +146,9 @@
   (setq *t4-8042* :unknown)              ; asked again on this machine (t420.lisp)
   (%t4-phase "start")
   (when (fboundp 'pc-memmap-log) (ignore-errors (funcall 'pc-memmap-log)))   ; t420-x64.lisp
+  ;; the boot card's CONFIG.TXT (pc-files.lisp): before the clock, which it can set the zone of
+  (when (fboundp 'pc-files-config)
+    (handler-case (funcall 'pc-files-config) (error (e) (t4-log "card: ~A" e))))
   (ignore-errors (t4-cmd-baseline))      ; commands written from now on run (t420.lisp)
   (%t4-phase "command baseline")
   (let ((ip (handler-case
@@ -210,6 +213,10 @@
                (t4-log "kiln t420: blitter ring running; window moves on the GPU"))
         (t4-log "kiln t420: no blitter")))
   (%t4-phase "cursor and blitter")
+  ;; ... and its PEAS: installed before the tenure below, so what they bring is old space too
+  (when (and (fboundp 'pc-files-peas) (fboundp 'pea-install-in-memory))
+    (handler-case (funcall 'pc-files-peas) (serious-condition (e) (t4-log "card: peas: ~A" e))))
+  (%t4-phase "card")
   ;; GENERATIONAL GC (modus docs/generational-gc.md), where the image was built with it
   ;; (MODUS_X64_GEN=1): the restored core -- fonts, glyph caches, the desk's code and tables,
   ;; most of the heap -- becomes the OLD space, so a collection copies only what is young

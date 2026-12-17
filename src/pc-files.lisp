@@ -1,0 +1,163 @@
+;;;; pc-files.lisp -- the boot card's own files: CONFIG.TXT and PEAS/.
+;;;;
+;;;; The card (or stick, or disk) is one FAT32 partition anybody's computer opens.  Beside the
+;;;; kernel and the desk's core it can hold
+;;;;
+;;;;   PEAS/*.PEA    libraries and apps (modus lib/pea.lisp), installed at the desk's start, in the
+;;;;                 order their dependencies ask for.  Copy one there and it is in the desk.
+;;;;   CONFIG.TXT    settings, "name = value" a line, # to the end of a line a comment.
+;;;;
+;;;; The first stage (modus boot/efi-first/first.c) reads them through the firmware before the
+;;;; kernel starts, so this works where the desk has no driver for the disk it booted from; the
+;;;; desk finds them in memory by the table at #x1D288.  Nothing here writes to the card.
+;;;;
+;;;; A PEA ON THE CARD IS TRUSTED as the kernel and the core beside it are: whoever can put one
+;;;; there could replace those.  Its compiled layer is used unsigned.  One that does not install is
+;;;; left out, said in the log and in the Startup window, and the desk comes up without it.
+
+(defvar *pcf-files* nil "((PATH ADDRESS BYTES) ...): what the first stage read.")
+(defvar *pcf-config* nil "((NAME . VALUE) ...), strings, from CONFIG.TXT.")
+(defvar *pcf-report* nil "((KIND WHAT NOTE) ...) for the Startup window; KIND :OK, :SKIP or :FAIL.")
+
+(defun %pcf-say (kind what note)
+  (setq *pcf-report* (append *pcf-report* (list (list kind what note))))
+  (t4-log "card: ~A: ~A" what note))
+
+(defun %pcf-table ()
+  "The first stage's table, or NIL (another loader, or no files)."
+  (when (and (= (mem-ref #x1D280 :u32) #x454C4946) (zerop (mem-ref #x1D28C :u32)))
+    (let ((at (mem-ref #x1D288 :u32)) (out nil))
+      (when (and (> at #x100000) (= (mem-ref at :u32) #x55444F4D) (= (mem-ref (+ at 4) :u32) #x4C494653))
+        (dotimes (i (min 63 (mem-ref (+ at 8) :u32)) (nreverse out))
+          (let ((e (+ at (* 128 (+ i 1)))))
+            (push (list (with-output-to-string (s)
+                          (dotimes (k 111) (let ((c (mem-ref (+ e 16 k) :u8)))
+                                             (if (zerop c) (return) (write-char (code-char c) s)))))
+                        (mem-ref e :u32) (mem-ref (+ e 8) :u32))
+                  out)))))))
+
+(defun %pcf-octets (file)
+  (let* ((n (third file)) (a (second file)) (v (make-array n :element-type '(unsigned-byte 8))))
+    (dotimes (i n v) (setf (aref v i) (mem-ref (+ a i) :u8)))))
+
+(defun %pcf-trim (s) (string-trim '(#\Space #\Tab #\Return) s))
+
+(defun %pcf-parse (text)
+  "CONFIG.TXT's settings, the names in lower case.  A line that is not one is reported."
+  (let ((out nil) (line 0) (start 0) (n (length text)))
+    (loop
+      (when (> start n) (return (nreverse out)))
+      (let* ((end (or (position #\Newline text :start start) n)) (raw (subseq text start end))
+             (s (%pcf-trim (subseq raw 0 (or (position #\# raw) (length raw)))))
+             (eq (position #\= s)))
+        (incf line)
+        (cond ((zerop (length s)))
+              ((null eq) (%pcf-say :fail "CONFIG.TXT" (format nil "line ~D is not \"name = value\"" line)))
+              (t (push (cons (string-downcase (%pcf-trim (subseq s 0 eq))) (%pcf-trim (subseq s (+ eq 1)))) out)))
+        (setq start (+ end 1))))))
+
+(defun pc-config (name) "CONFIG.TXT's value of NAME, a string, or NIL."
+  (cdr (assoc name *pcf-config* :test #'string=)))
+
+(defun %pcf-number (s)
+  "S as an integer or a decimal fraction in quarters (time zones: 5.5, -3.5, 5.75), or NIL."
+  (let* ((neg (and (plusp (length s)) (char= (char s 0) #\-)))
+         (b (if (and (plusp (length s)) (find (char s 0) "+-")) 1 0))
+         (dot (or (position #\. s) (length s)))
+         (w (ignore-errors (parse-integer s :start b :end dot)))
+         (f (if (>= (+ dot 1) (length s)) 0
+                (cdr (assoc (subseq s (+ dot 1)) '(("0" . 0) ("25" . 1/4) ("5" . 1/2) ("50" . 1/2) ("75" . 3/4)) :test #'string=)))))
+    (when (and w f (<= 0 w)) (if neg (- (+ w f)) (+ w f)))))
+
+(defun %pcf-apply (name v)
+  "Act on one setting.  What was done, or NIL when the value is no good, or :UNKNOWN."
+  (cond ((string= name "time-zone")             ; hours from UTC, east positive; CL counts west
+         (let ((z (%pcf-number v)))
+           (when (and z (<= -12 z 14)) (setq *kiln-time-zone* (- z)) (format nil "UTC~:[~;+~]~A" (>= z 0) v))))
+        ((string= name "time-server")
+         (cond ((member v '("" "none") :test #'string-equal) (setq *t4-ntp-server* nil) "none: the machine's clock")
+               ((every (lambda (c) (or (alphanumericp c) (find c ".-"))) v) (setq *t4-ntp-server* v) v)))
+        ((string= name "windows")               ; applied by %PCF-ON-DESK
+         "the first windows")
+        ((string= name "peas")
+         (cond ((string-equal v "yes") "installed") ((string-equal v "no") "left alone")))
+        (t :unknown)))
+
+(defun pc-files-config ()
+  "Read the table and CONFIG.TXT, and act on it: early in the desk's start, before the clock."
+  (setq *pcf-report* nil *pcf-config* nil *pcf-files* (%pcf-table))
+  (let ((f (find "CONFIG.TXT" *pcf-files* :key #'first :test #'string-equal)))
+    (when f
+      (setq *pcf-config* (%pcf-parse (map 'string #'code-char (%pcf-octets f))))
+      (dolist (c *pcf-config*)
+        (let ((r (handler-case (%pcf-apply (car c) (cdr c)) (error () nil))))
+          (cond ((null r) (%pcf-say :fail (car c) (format nil "cannot use ~S" (cdr c))))
+                ((eq r :unknown) (%pcf-say :skip (car c) "not a setting this desk knows"))
+                (t (%pcf-say :ok (car c) r))))))))
+
+(defun %pcf-install (pea file)
+  (let ((t0 (get-internal-real-time)) (r nil))
+    (pea-vouch (pea-id pea))
+    (setq r (pea-install-in-memory pea))
+    (pea-preload-clear)
+    (%pcf-say :ok file (format nil "~A installed in ~D ms, ~:[from source~;~:*~D compiled file~:P~]" (pea-name pea)
+                               (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second)
+                               (let ((k (getf r :layer-files))) (and k (plusp k) k))))))
+
+(defun pc-files-peas ()
+  "Install PEAS/*.PEA: each once what it depends on is here, so their names need no order."
+  (if (and (pc-config "peas") (string-equal (pc-config "peas") "no"))
+      (dolist (f *pcf-files*) (when (search "PEAS/" (string-upcase (first f))) (%pcf-say :skip (first f) "CONFIG.TXT: peas = no")))
+      (let ((todo nil))
+        (dolist (f *pcf-files*)
+          (when (eql 0 (search "PEAS/" (string-upcase (first f))))
+            (handler-case
+                (let ((p (pea-from-octets (%pcf-octets f))))
+                  (if (equal (getf (pea-installed (pea-name p)) :source-id) (pea-source-id p))
+                      (%pcf-say :skip (first f) (format nil "~A is in the desk already" (pea-name p)))
+                      (push (cons p (first f)) todo)))
+              (serious-condition (c) (%pcf-say :fail (first f) (format nil "not a pea: ~A" c))))))
+        (setq todo (nreverse todo))
+        (loop
+          (let ((x (find-if (lambda (x) (every #'pea-installed (pea-depends-on (car x)))) todo)))
+            (unless x (return))
+            (setq todo (remove x todo))
+            (handler-case (%pcf-install (car x) (cdr x))
+              (serious-condition (c) (%pcf-say :fail (cdr x) (format nil "~A" c))))))
+        (dolist (x todo)
+          (%pcf-say :fail (cdr x) (format nil "needs ~{~A~^, ~}" (remove-if #'pea-installed (pea-depends-on (car x)))))))))
+
+;;; STARTUP: what was on the card and what became of it, on the desk where its owner looks.
+(defun %pcf-app (fb)
+  (let ((shown nil))
+    (values nil nil
+            (lambda ()
+              (unless (eq shown *pcf-report*)
+                (setq shown *pcf-report*)
+                (glass:fb-fill fb #x10141a)
+                (glass:fb-text fb 14 14 "On the card" :size 16 :color #xe6ebf2)
+                (let ((y 42))
+                  (unless *pcf-report*
+                    (glass:fb-text fb 14 y "No CONFIG.TXT and nothing in PEAS" :size 12 :color #x8a94a3))
+                  (dolist (r *pcf-report*)
+                    (when (< y (- (glass:fb-height fb) 34))
+                      (glass:fb-text fb 14 y (second r) :size 13
+                                     :color (ecase (first r) (:ok #x5fd38a) (:skip #x8a94a3) (:fail #xff7a90)))
+                      (glass:fb-text fb 14 (+ y 16) (let ((s (substitute #\Space #\Newline (third r)))) (subseq s 0 (min 90 (length s))))
+                                     :size 12 :color #xb8c0cc)
+                      (incf y 38))))
+                t)))))
+
+(defun %pcf-split (s)
+  (let ((out nil) (a 0))
+    (loop (let ((c (position #\, s :start a)))
+            (push (%pcf-trim (subseq s a (or c (length s)))) out)
+            (if c (setq a (+ c 1)) (return (remove "" (nreverse out) :test #'string=)))))))
+
+(defun %pcf-on-desk (desk dw dh)
+  (%kiln-desk-register-app desk "Startup" #'%pcf-app :width (min dw 520) :height (min dh 360))
+  (when (pc-config "windows") (setq *kiln-desk-first-windows* (%pcf-split (pc-config "windows"))))
+  (when (find :fail *pcf-report* :key #'first)
+    (setq *kiln-desk-first-windows* (append *kiln-desk-first-windows* (list "Startup")))))
+;; last, after the desk's own first windows are chosen (t420-settings.lisp)
+(setq *kiln-desk-setup-hooks* (append (remove '%pcf-on-desk *kiln-desk-setup-hooks*) (list '%pcf-on-desk)))
