@@ -99,12 +99,22 @@
                           :if-exists :supersede :if-does-not-exist :create)
     (write-sequence bytes s)))
 
+(defun %put-if-changed (path bytes)
+  "BYTES in the file at PATH, written only when it does not hold them already: a data volume keeps
+   the payload from start to start, and writing it held a T420's desk for seconds each time."
+  (unless (ignore-errors
+           (with-open-file (s path :element-type '(unsigned-byte 8))
+             (and (= (file-length s) (length bytes))
+                  (let ((old (make-array (length bytes) :element-type '(unsigned-byte 8))))
+                    (and (= (read-sequence old s) (length bytes)) (not (mismatch old bytes)))))))
+    (%write-bytes path bytes)))
+
 (defun %install-payload ()
   "T when the client payload is on the cabinet and the gateway will serve it."
   (when *payload-js-b64*
     (flet ((bytes (b64) (%call "CL-BASE64" "BASE64-STRING-TO-USB8-ARRAY" b64)))
-      (%write-bytes "/glass/payload.js" (bytes *payload-js-b64*))
-      (when *payload-gz-b64* (%write-bytes "/glass/payload.js.gz" (bytes *payload-gz-b64*))))
+      (%put-if-changed "/glass/payload.js" (bytes *payload-js-b64*))
+      (when *payload-gz-b64* (%put-if-changed "/glass/payload.js.gz" (bytes *payload-gz-b64*))))
     ;; On the cabinet now; the base64 (~660 KB) only crowded region 0 from here on.
     (setf *payload-js-b64* nil *payload-gz-b64* nil *payload-installed* t))
   (when *payload-installed*                      ; written by this call or an earlier START
