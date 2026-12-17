@@ -158,6 +158,7 @@
   (%kiln-desk-register-app desk "Startup" #'%pcf-app :width (min dw 520) :height (min dh 360))
   (when (pc-config "windows") (setq *kiln-desk-first-windows* (%pcf-split (pc-config "windows"))))
   (when (find :fail *pcf-report* :key #'first)
-    (setq *kiln-desk-first-windows* (append *kiln-desk-first-windows* (list "Startup")))))
+    (setq *kiln-desk-first-windows*             ; once, on top, also when "windows" names it
+          (append (remove "Startup" *kiln-desk-first-windows* :test #'equalp) (list "Startup")))))
 ;; last, after the desk's own first windows are chosen (t420-settings.lisp)
 (setq *kiln-desk-setup-hooks* (append (remove '%pcf-on-desk *kiln-desk-setup-hooks*) (list '%pcf-on-desk)))
