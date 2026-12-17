@@ -60,12 +60,29 @@
         (let ((ip (modus-int::dns-resolve (map 'vector #'char-code host) (length host))))
           (if (eql ip 0) nil ip)))))
 
+(defun sg-link-p () "The link is up, with an address."
+  (and *bt-net-fns* (eq *bt-bnep-state* :up) (not (zerop (mem-ref (+ +sg-net+ #x18) :u8)))))
+
 (defun sg-online-p ()
-  "The link is up, with an address, and the gateway's own address on it known (all frames go
-there): DHCP-CLIENT asks for that once it has the lease, and any question of the gateway's tells it."
-  (and *bt-net-fns* (eq *bt-bnep-state* :up) (not (zerop (mem-ref (+ +sg-net+ #x18) :u8)))
+  "The link is up, and the gateway's own address on it known: all frames go there."
+  (and (sg-link-p)
        (not (zerop (logior (mem-ref (+ +sg-net+ #x28) :u16) (mem-ref (+ +sg-net+ #x2A) :u16)
                            (mem-ref (+ +sg-net+ #x2C) :u16))))))
+
+(defvar *sg-arp-at* 0 "When the gateway was last asked for its address (WS-NOW).")
+
+(defun sg-ask-gateway ()
+  "Ask the gateway for its address on the link, once a second.  DHCP-CLIENT asks too, but a radio's
+answer can come after it stopped waiting."
+  (when (> (abs (- (ws-now) *sg-arp-at*)) 1000)
+    (setq *sg-arp-at* (ws-now))
+    (modus-int::arp-request (mem-ref (+ +sg-net+ #x1C) :u32))))
+
+(defun sg-arp-in (b)
+  "An ARP frame: a question for our address answered, the gateway's answer kept."
+  (if (and (= (mem-ref (+ b 21) :u8) 2) (= (sg-mem32 (+ b 28)) (mem-ref (+ +sg-net+ #x1C) :u32)))
+      (dotimes (i 6) (setf (mem-ref (+ +sg-net+ #x28 i) :u8) (mem-ref (+ b 22 i) :u8)))
+      (modus-int::arp-answer b)))
 
 (defun sg-net-poll ()
   "The frames that have come: TCP to the connections, a question for our address answered."
@@ -75,7 +92,7 @@ there): DHCP-CLIENT asks for that once it has the lease, and any question of the
              (let ((b (modus.net:nic-rx-buf)))
                (when (and (>= n 42) (= (mem-ref (+ b 12) :u8) 8))
                  (if (= (mem-ref (+ b 13) :u8) 6)
-                     (modus-int::arp-answer b)
+                     (sg-arp-in b)
                      (let* ((h (* 4 (logand (mem-ref (+ b 14) :u8) 15)))
                             (len (+ (* 256 (mem-ref (+ b 16) :u8)) (mem-ref (+ b 17) :u8)))
                             (k (- len h)))
@@ -175,7 +192,8 @@ there): DHCP-CLIENT asks for that once it has the lease, and any question of the
       (setq *sg-ws* (remove nil (mapcar #'ws-for *sg-direct*))))
     (cond ((null *sg-ws*))
           ((not (sg-online-p))
-           (when *sg-was-online* (sg-relays-close)))
+           (when *sg-was-online* (sg-relays-close))
+           (when (sg-link-p) (sg-net-poll) (sg-ask-gateway)))
           (t
            (setq *sg-was-online* t)
            (sg-net-poll)
@@ -246,7 +264,7 @@ there): DHCP-CLIENT asks for that once it has the lease, and any question of the
         (sg-note (if ip "online: ~A" "no network: ~A") (or ip (first *bt-log*) "no answer")))))
   (sg-draw))
 
-(dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-online-p sg-net-poll
+(dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-link-p sg-online-p sg-ask-gateway sg-arp-in sg-net-poll
              sg-relays-set sg-relays-close sg-relays-up sg-relay-opened sg-relay-names sg-http-date sg-relay-message
              sg-relays-publish sg-relays-tick sg-relays-key sg-relays-status sg-words sg-relays-screen sg-relays-draw
              sg-access-point sg-go-online))

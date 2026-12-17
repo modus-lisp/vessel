@@ -2,7 +2,7 @@
 ;;;; relays.lisp's bookkeeping on SBCL, the machine and the cryptography stubbed: what a relay sends
 ;;;; is taken once, what it is owed is sent again when it comes back, and what the screen says.
 
-(defpackage :modus-int (:use) (:export #:ip-send #:arp-answer #:dns-resolve))
+(defpackage :modus-int (:use) (:export #:ip-send #:arp-answer #:arp-request #:dns-resolve))
 (defpackage :modus.net (:use) (:export #:nic-receive #:nic-rx-buf))
 (defpackage :natrium (:use) (:export #:random-bytes))
 (defpackage :gossamer (:use) (:export #:fixed-backend #:*allow-unfixed*))
@@ -21,7 +21,8 @@
 (defun gossamer:fixed-backend () :none) (defvar gossamer:*allow-unfixed* nil)
 (defun natrium:random-bytes (n) (map-into (make-array n :element-type '(unsigned-byte 8)) (lambda () (random 256))))
 (defun modus-int:ip-send (ip proto seg n) (declare (ignore ip proto seg n)) 1)
-(defun modus-int:arp-answer (b) b)
+(defvar *arp* '()) (defun modus-int:arp-answer (b) (push :answered *arp*) b)
+(defun modus-int:arp-request (ip) (push ip *arp*))
 (defun modus-int:dns-resolve (v n) (declare (ignore v n)) #x01020304)
 (defun modus.net:nic-receive () 0) (defun modus.net:nic-rx-buf () 0)
 (defvar *usb-console* nil) (defvar *usb-dtr* nil) (defvar *usb-config* 0) (defvar *usb-tx* nil) (defvar *sd-file* nil)
@@ -115,6 +116,25 @@
 (check "Go online is offered, with Relays"
        (and (assoc "Go online" *pd-buttons* :test #'string=) (assoc "Relays" *pd-buttons* :test #'string=)))
 (setq *bt-bnep-state* :up)
+;; the gateway's own address comes late: DHCP-CLIENT has stopped waiting for it
+(flet ((arp (op &rest ip)                                ; an ARP frame at 5000, from IP at 2:3:4:5:6:7
+         (setf (gethash 5021 *mem*) op)
+         (dotimes (i 6) (setf (gethash (+ 5022 i) *mem*) (+ i 2)))
+         (loop for b in ip for i from 5028 do (setf (gethash i *mem*) b))
+         (sg-arp-in 5000))
+       (mac () (loop for i below 6 collect (gethash (+ +sg-net+ #x28 i) *mem* 0))))
+  (setf (gethash (+ +sg-net+ #x1C) *mem*) (progn (arp 1 10 77 0 1) (sg-mem32 5028)))
+  (dotimes (i 6) (setf (gethash (+ +sg-net+ #x28 i) *mem*) 0))
+  (setq *arp* '() *sg-arp-at* -5000 *sg-was-online* nil)
+  (check "a link without the gateway's address is not online" (and (sg-link-p) (not (sg-online-p))))
+  (sg-relays-tick) (sg-relays-tick)
+  (check "the gateway is asked, once a second" (equal *arp* (list (sg-mem32 5028))))
+  (arp 1 10 77 0 1)
+  (check "its question is answered, not taken for an answer" (and (eq (first *arp*) :answered) (not (sg-online-p))))
+  (arp 2 10 77 0 9)
+  (check "nor is another's answer" (not (sg-online-p)))
+  (arp 2 10 77 0 1)
+  (check "its answer, however late, brings us online" (and (equal (mac) '(2 3 4 5 6 7)) (sg-online-p))))
 (check "a link: the relays up are counted" (search "2 of 2" (sg-relays-status)))
 (sg-relays-screen)
 (check "the Relays screen starts from what is set" (search "ws://10.0.0.1:7777 ws://relay.example/x" *sg-text*))
