@@ -24,6 +24,7 @@
 
 (defvar *pcf-files* nil "((PATH ADDRESS BYTES) ...): what the first stage read.")
 (defvar *pcf-config* nil "((NAME . VALUE) ...), strings, from CONFIG.TXT.")
+(defvar *pcf-peas* nil "The names of the peas installed from the card.")
 (defvar *pcf-report* nil "((KIND WHAT NOTE) ...) for the Startup window; KIND :OK, :SKIP or :FAIL.")
 
 (defun %pcf-say (kind what note)
@@ -100,7 +101,7 @@
 
 (defun pc-files-config ()
   "Read the table and CONFIG.TXT, and act on it: early in the desk's start, before the clock."
-  (setq *pcf-report* nil *pcf-config* nil *pcf-files* (%pcf-table))
+  (setq *pcf-report* nil *pcf-peas* nil *pcf-config* nil *pcf-files* (%pcf-table))
   (let ((f (find "CONFIG.TXT" *pcf-files* :key #'first :test #'string-equal)))
     (when f
       (setq *pcf-config* (%pcf-parse (map 'string #'code-char (%pcf-octets f))))
@@ -119,6 +120,7 @@
     (pea-vouch (pea-id pea))
     (setq r (pea-install-in-memory pea))
     (pea-preload-clear)
+    (pushnew (pea-name pea) *pcf-peas* :test #'equal)
     (%pcf-say :ok file (format nil "~A installed in ~D ms, ~:[from source~;~:*~D compiled file~:P~]" (pea-name pea)
                                (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second)
                                (let ((k (getf r :layer-files))) (and k (plusp k) k))))))
@@ -146,26 +148,74 @@
         (dolist (x todo)
           (%pcf-say :fail (cdr x) (format nil "needs ~{~A~^, ~}" (remove-if #'pea-installed (pea-depends-on (car x)))))))))
 
-;;; STARTUP: what was on the card and what became of it, on the desk where its owner looks.
+;;; STARTUP: what was on the card and what became of it, and every pea this desk is made of, on the
+;;; desk where its owner looks.
+(defun %pcf-rows (columns)
+  "What the window says, top to bottom: (HEIGHT KIND . DATA)."
+  (let ((out (list (list 28 :head "On the card"))) (peas nil))
+    (unless *pcf-report* (push (list 24 :note "No CONFIG.TXT and nothing in PEAS") out))
+    (dolist (r *pcf-report*) (push (list* 38 :report r) out))
+    (when *pea-installed*
+      (maphash (lambda (name i) (push (list name (getf i :source-id) (and (member name *pcf-peas* :test #'equal) t)) peas))
+               *pea-installed*))
+    (setq peas (sort peas #'string< :key #'first))
+    (push (list 34 :head (format nil "Peas loaded: ~D" (length peas))) out)
+    (push (list 22 :note (format nil "each with the start of its source's hash~:[~;; green: from the card~]" (find-if #'third peas))) out)
+    (loop while peas
+          do (push (list* 17 :peas (loop repeat columns while peas collect (pop peas))) out))
+    (nreverse out)))
+
 (defun %pcf-app (fb)
-  (let ((shown nil))
-    (values nil nil
-            (lambda ()
-              (unless (eq shown *pcf-report*)
-                (setq shown *pcf-report*)
-                (glass:fb-fill fb #x10141a)
-                (glass:fb-text fb 14 14 "On the card" :size 16 :color #xe6ebf2)
-                (let ((y 42))
-                  (unless *pcf-report*
-                    (glass:fb-text fb 14 y "No CONFIG.TXT and nothing in PEAS" :size 12 :color #x8a94a3))
-                  (dolist (r *pcf-report*)
-                    (when (< y (- (glass:fb-height fb) 34))
-                      (glass:fb-text fb 14 y (second r) :size 13
-                                     :color (ecase (first r) (:ok #x5fd38a) (:skip #x8a94a3) (:fail #xff7a90)))
-                      (glass:fb-text fb 14 (+ y 16) (let ((s (substitute #\Space #\Newline (third r)))) (subseq s 0 (min 90 (length s))))
-                                     :size 12 :color #xb8c0cc)
-                      (incf y 38))))
-                t)))))
+  (let ((shown nil) (count -1) (rows nil) (top 0) (dirty t) (column 168))
+    (labels ((last-top ()               ; the first row to show when the last one is at the bottom
+               (let ((room (- (glass:fb-height fb) 18)) (n (length rows)))
+                 (dolist (r (reverse rows) n)
+                   (when (minusp (decf room (first r))) (return n))
+                   (decf n))))
+             (scroll-by (d)
+               (let ((new (max 0 (min (last-top) (+ top d)))))
+                 (unless (= new top) (setq top new dirty t))))
+             (text (x y s size color) (glass:fb-text fb x y s :size size :color color))
+             (draw (r y)
+               (destructuring-bind (height kind . data) r
+                 (ecase kind
+                   (:head (text 14 (+ y (- height 28) 2) (first data) 16 #xe6ebf2))
+                   (:note (text 14 y (first data) 12 #x8a94a3))
+                   (:report
+                    (text 14 y (second data) 13 (ecase (first data) (:ok #x5fd38a) (:skip #x8a94a3) (:fail #xff7a90)))
+                    (let ((s (substitute #\Space #\Newline (third data))))
+                      (text 14 (+ y 16) (subseq s 0 (min 90 (length s))) 12 #xb8c0cc)))
+                   (:peas
+                    (let ((x 14))
+                      (dolist (p data)
+                        (destructuring-bind (name id card) p
+                          (let ((e (text x y name 12 (if card #x5fd38a #xe6ebf2))))
+                            (when id (text (+ (max (round e) (+ x 4)) 6) (+ y 1) (subseq id 0 (min 6 (length id))) 10 #x6b7482))))
+                        (incf x column))))))))
+      (values (lambda (down ks)
+                (when down
+                  (case ks (#xff54 (scroll-by 1)) (#xff52 (scroll-by -1)) (#xff56 (scroll-by 10)) (#xff55 (scroll-by -10)))))
+              (lambda (mask x y)
+                (declare (ignore x y))
+                (cond ((logbitp 3 mask) (scroll-by -2)) ((logbitp 4 mask) (scroll-by 2))))
+              (lambda ()
+                (let ((n (if *pea-installed* (hash-table-count *pea-installed*) 0)))
+                  (unless (and (eq shown *pcf-report*) (= n count) rows)
+                    (setq shown *pcf-report* count n dirty t
+                          rows (%pcf-rows (max 1 (floor (- (glass:fb-width fb) 14) column)))
+                          top (min top (last-top)))))
+                (when dirty
+                  (setq dirty nil)
+                  (glass:fb-fill fb #x10141a)
+                  (let ((y 12) (end (- (glass:fb-height fb) 4)))
+                    (dolist (r (nthcdr top rows))
+                      (when (> (+ y (first r)) end) (return))
+                      (draw r y)
+                      (incf y (first r))))
+                  t))
+              nil nil
+              (lambda (w h) (glass:fb-resize fb w h #x10141a) (setq rows nil dirty t))
+              t))))
 
 (defun %pcf-split (s)
   (let ((out nil) (a 0))
@@ -174,7 +224,7 @@
             (if c (setq a (+ c 1)) (return (remove "" (nreverse out) :test #'string=)))))))
 
 (defun %pcf-on-desk (desk dw dh)
-  (%kiln-desk-register-app desk "Startup" #'%pcf-app :width (min dw 520) :height (min dh 360))
+  (%kiln-desk-register-app desk "Startup" #'%pcf-app :width (min dw 530) :height (min (- dh 60) 540))
   (when (pc-config "windows") (setq *kiln-desk-first-windows* (%pcf-split (pc-config "windows"))))
   (when (find :fail *pcf-report* :key #'first)
     (setq *kiln-desk-first-windows*             ; once, on top, also when "windows" names it
