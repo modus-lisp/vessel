@@ -138,6 +138,10 @@
   "Setting KEY from what a person typed.  (values T kept-as where), or (values NIL why)."
   (let ((text (string-trim '(#\Space #\Tab #\Newline #\Return) text)))
     (multiple-value-bind (v why) (if (eq key :owner) (%t4r-check-owner text) (%t4r-parse key text))
+      ;; V can be TEXT itself, and its typist wipes it, as it may have been a secret; so a copy is
+      ;; kept, and a secret's trimmed copy is wiped here
+      (when (stringp v) (setq v (copy-seq v)))
+      (when (%t4r-starts "nsec" text) (fill text #\Nul))
       (if (null v)
           (values nil why)
           (let ((before (t4-remote-setting key)) (where (%t4r-keep key v)))
