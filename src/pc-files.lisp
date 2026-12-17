@@ -87,6 +87,9 @@
          "the first windows")
         ((string= name "peas")
          (cond ((string-equal v "yes") "installed") ((string-equal v "no") "left alone")))
+        ((rassoc name *t4r-names* :test #'string=)      ; t420-remote.lisp reads them
+         (let ((k (car (rassoc name *t4r-names* :test #'string=))))
+           (when (%t4r-parse k v) (if (eq k :remote) (if (string-equal v "yes") "on" "off") "for remote access"))))
         (t :unknown)))
 
 (defun pc-files-config ()

@@ -512,10 +512,16 @@
                            unless (eql (mem-ref (+ a (* 4 k)) :u32) (mem-ref (+ b (* 4 k)) :u32))
                              return k))))))
 
+(defun %t4-noticed (e)
+  (when (fboundp 't4-entropy-event) (funcall 't4-entropy-event e)))
+
 (defun %t4-poll ()
   "Everything the 8042 holds, and what the USB keyboard and mouse reported (t420-usb.lisp), as
    queued events -- and what a remote viewer sent.  Bounded per call."
-  (when (fboundp 't4-usb-poll) (funcall 't4-usb-poll))
+  (when (fboundp 't4-usb-poll)
+    (funcall 't4-usb-poll)
+    ;; this machine's own events only, before a viewer's join them (t420-entropy.lisp)
+    (when *t4-events* (%t4-noticed (car (last *t4-events*)))))
   (let ((src *kz-event-source*))
     (when src
       (let ((es (funcall src)))
@@ -524,12 +530,16 @@
     (let ((s (%t4-status)))
       (unless (logbitp 0 s) (return))
       (let* ((b (%t4-in)) (e (if (logbitp 5 s) (%t4-mouse-byte b) (%t4-key-byte b))))
-        (when e (setf *t4-events* (nconc *t4-events* (list e))))))))
+        (when e
+          (%t4-noticed e)
+          (setf *t4-events* (nconc *t4-events* (list e))))))))
 
 (defun %t4-next-event ()
   (unless *t4-events* (%t4-poll))
   (if *t4-events* (pop *t4-events*) 0))
 
+(defvar *t4-remote-on* t
+  "Whether remote access is on (t420-remote.lisp): while NIL, *T4-REMOTE-TICK* is not called.")
 (defvar *t4-remote-tick* nil
   "A function the desk calls once a frame, or NIL: a remote viewer's sender (zero-rfbs.lisp
    RFBS-TICK, set by whoever attached one), so it sends what the frame drew.")
@@ -548,7 +558,7 @@
    never retried a relay.  Each pass now gives the ready threads their turn (BT-YIELD: one runs
    until it blocks or its 10 ms slice ends), at least once a frame, even one with no time left."
   (let ((tick *t4-remote-tick*))
-    (when (and *t4-remote-control* tick) (handler-case (funcall tick) (error () nil))))
+    (when (and *t4-remote-on* tick) (handler-case (funcall tick) (error () nil))))
   (%t4-log-idle)
   (let* ((unit (floor internal-time-units-per-second 1000))
          (end (+ (get-internal-real-time) (* ms unit)))
@@ -596,7 +606,8 @@
 
 (defvar *t4-remote-control* t
   "NIL: nothing outside the machine drives this desk or hears from it -- no command sectors
-   (%T4-CMD-POLL), no log over UDP, no gateway.  An image for other people's machines is built
+   (%T4-CMD-POLL), no log over UDP.  (The gateway, which the person at the desk turns on and
+   off, is *T4-REMOTE-ON*.)  An image for other people's machines is built
    so (kiln t420 --public).")
 
 (defun %t4-log-udp (s)

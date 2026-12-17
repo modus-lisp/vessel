@@ -21,11 +21,12 @@
 ;;;;                       :relays ("wss://..." ...)  optional
 ;;;;                       :turn   "turn:host:port user pass"  optional
 ;;;;   /glass/box.sec      the box's nostr secret, 64 hex; made here on first start when absent
-;;;; With no :OWNER the desk is the plain desk and nothing here runs.
+;;;; With no :OWNER the desk is the plain desk and nothing here runs.  The settings can also come
+;;;; from the Settings window and the card's CONFIG.TXT, and can turn this off: t420-remote.lisp.
 
 (defpackage #:t420-gateway
   (:use #:cl)
-  (:export #:tick #:start #:status #:*state* #:*box-secret-file*))
+  (:export #:tick #:start #:stop #:status #:*state* #:*box-secret-file*))
 (in-package #:t420-gateway)
 
 (defparameter *box-secret-file* "/glass/box.sec"
@@ -61,7 +62,7 @@
    at most this often; the viewers' frames (RFBS-TICK) every frame.  Every frame was ~60 passes a
    second of relay pumps and channel polls with nothing to do: most of an idle desk's garbage.")
 (defvar *slow-at* 0 "GET-INTERNAL-REAL-TIME of the last slow pass.")
-(defun %setting (key) (%call "COMMON-LISP-USER" "T4-SETTING" key))
+(defun %setting (key) (%call "COMMON-LISP-USER" "T4-REMOTE-SETTING" key))
 (defun %log (fmt &rest args)
   (let ((m (apply #'format nil fmt args)))
     (ignore-errors (%call "COMMON-LISP-USER" "T4-LOG" "~A" m))
@@ -70,11 +71,12 @@
 (defun %hex (bytes)
   (with-output-to-string (s) (loop for b across bytes do (format s "~(~2,'0x~)" b))))
 
+(defvar *box-secret* nil "The identity this start made and may have had nowhere to write.")
 (defun %box-secret ()
   "The box's 64-hex secret from the data volume, made and written there the first time."
-  (let ((old (ignore-errors
+  (let ((old (or *box-secret* (ignore-errors
               (with-open-file (s *box-secret-file*) (string-trim '(#\Space #\Tab #\Newline #\Return)
-                                                                  (read-line s nil ""))))))
+                                                                  (read-line s nil "")))))))
     (if (and old (= (length old) 64) (every (lambda (c) (digit-char-p c 16)) old))
         old
         ;; A FRESH IDENTITY: 32 bytes from natrium (t420-entropy.lisp seeded it at boot), checked
@@ -87,11 +89,16 @@
                                                        (%call "CL-NOSTR.KEYS" "KEYPAIR-FROM-SECRET" h))
                                                 t)
                              (return h))))))
-          (with-open-file (s *box-secret-file* :direction :output :if-exists :supersede
-                                               :if-does-not-exist :create)
-            (write-line hex s))
-          (%log "gateway: a new box identity, kept in ~A" *box-secret-file*)
-          hex))))
+          ;; nothing to write it on (a desk with no data volume): this start's identity, and the
+          ;; owner is sent a link to the next one's
+          (if (ignore-errors
+               (with-open-file (s *box-secret-file* :direction :output :if-exists :supersede
+                                                    :if-does-not-exist :create)
+                 (write-line hex s))
+               t)
+              (%log "gateway: a new box identity, kept in ~A" *box-secret-file*)
+              (%log "gateway: a new box identity, until this machine restarts"))
+          (setf *box-secret* hex)))))
 
 (defun %network-up-p ()
   (let ((s (find-symbol "*T4-IP*" "COMMON-LISP-USER")))
@@ -135,11 +142,12 @@
 
 (defun start (&key (owner (%setting :owner)) (relays (%setting :relays)) (turn (%setting :turn))
                    (login-ttl 3600)
-                   (login-url-base (format nil "https://~a.~a/" zero-gateway::*client-npub*
-                                           zero-gateway::*client-nsite*)))
+                   (login-url-base (or (%setting :page) (format nil "https://~a.~a/" zero-gateway::*client-npub*
+                                           zero-gateway::*client-nsite*))))
   "Start the gateway for OWNER (the data volume's :OWNER): identity, admission, the DM bot, and the
    gateway's step function in *STEP*.  OWNER is sent the login link once the gateway is ready."
   (unless owner (error "t420-gateway: no :owner in the data volume's settings"))
+  (%call "COMMON-LISP-USER" "T4-ENTROPY-RENEW")         ; before the box's key and any relay's TLS
   (let ((secret (%box-secret)) (setenv #'zero-gateway:setenv))
     (funcall setenv "NOSTR_SEC" secret)
     (funcall setenv "GLASS_NOSTR_SEC" secret)
@@ -238,12 +246,29 @@
                 (setf *state* :off) (%log "gateway: off (no :owner in /settings.lisp)"))
                ((not (%network-up-p))
                 (setf *state* :off) (%log "gateway: off (no network)"))
+               ;; something missing (t420-remote.lisp), which the Remote tab says: asked again
+               ((%call "COMMON-LISP-USER" "T4-REMOTE-NEEDS") (setf *first-tick-at* now))
                (t
                 (%log "gateway: starting")
                 (handler-case (progn (start) (%log "gateway: running"))
                   (error (e)
                     (setf *state* (list :failed (princ-to-string e)))
                     (%log "gateway: not started: ~A" e))))))))))
+
+(defun stop ()
+  "Remote access off: every viewer dropped, the relays and the DM bot closed.  START, or *STATE*
+   :WAITING, begins again with the settings of that moment."
+  (when (eq *state* :running)
+    (flet ((try (pkg name &rest args)
+             (handler-case (apply #'%call pkg name args)
+               (error (e) (%log "gateway: stopping: ~A: ~A" name e)))))
+      (dolist (c (symbol-value (find-symbol "*CLIENTS*" "KILN-ZERO-RFBS"))) (try "KILN-ZERO-RFBS" "RFBS-DETACH" c))
+      (try "WEBRTC-DATA" "STOP-NOSTR-GATEWAY")
+      (try "GLASS" "STOP-NOSTR-BOT")
+      (setf (symbol-value (%glass-sym "*SESSION-ADMISSION-SERVICE*")) nil))
+    (%log "gateway: stopped"))
+  (setf *step* nil *link-due* nil *link-result* nil *state* :off)
+  t)
 
 (defun status ()
   (list :state *state* :ticks *ticks* :last-error *last-error*

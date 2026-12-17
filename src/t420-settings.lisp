@@ -84,81 +84,13 @@
                           :key (lambda (b) (or (getf b :rssi) -200)))
           :said (first *t4i-log*))))
 
-;;; ---- the owner: who the gateway serves and sends the login link -----------------------------
+;;; ---- remote access (t420-remote.lisp) -----------------------------------------------------------
 
 (defun %t4s-call (pkg name &rest args)
   "PKG::NAME applied to ARGS when the package and function exist (the gateway is a separate
    system, in a build only with glass-webrtc/nostr-lean), else NIL."
   (let* ((p (find-package pkg)) (f (and p (find-symbol name p))))
     (when (and f (fboundp f)) (apply f args))))
-
-(defun %t4s-owner-from-nsec (text)
-  "The npub of the nsec TEXT.  The secret's bytes are zeroed before this returns; only the public
-   key leaves.  An owner is a public key, and a box holding someone's secret would be a box that
-   could sign as them."
-  (let ((sk (funcall (find-symbol "NSEC-DECODE" "CL-NOSTR.BECH32") text)))
-    (unwind-protect
-         (funcall (find-symbol "NPUB-ENCODE" "CL-NOSTR.BECH32")
-                  (funcall (find-symbol "PUBLIC-KEY-OF-SECRET" "CL-NOSTR.KEYS") sk))
-      (when (vectorp sk) (fill sk 0)))))
-
-(defun t4-set-owner (text)
-  "Make TEXT -- an npub, 64 hex, a NIP-05 name, or an nsec (kept only as its npub) -- the desk's
-   owner: checked (a NIP-05 name is resolved, which needs the network), written to the data
-   volume's settings as :OWNER, and given to the gateway: a running one allows the new owner and
-   sends them a login link, one that was off starts.  (values T what-was-saved) or (values NIL
-   why).  Every other setting is kept."
-  (let* ((text (string-trim '(#\Space #\Tab #\Newline #\Return) text))
-         (owner (cond ((zerop (length text)) nil)
-                      ((and (> (length text) 4) (string-equal "nsec" text :end2 4))
-                       (ignore-errors (%t4s-owner-from-nsec text)))
-                      (t text))))
-    (cond
-      ((null owner) (values nil (if (zerop (length text)) "nothing typed" "not a valid nsec")))
-      ((not (find-package "GLASS")) (values nil "this desk has no glass/nostr to check it with"))
-      ((null (%t4s-call "GLASS" "NORMALIZE-PUBKEY" owner))
-       (values nil (if (find #\@ owner)
-                       "that NIP-05 name did not resolve (is the network up?)"
-                       "not an npub, a hex key or a NIP-05 name")))
-      ((not (and (boundp '*t4-data*) *t4-data*)) (values nil "no data volume to keep it on"))
-      (t
-       (let ((settings (copy-list (t4-settings))))
-         (setf (getf settings :owner) owner)
-         (t4-data-write *t4-data-settings*
-                        (let ((*package* (find-package :keyword))) (prin1-to-string settings))))
-       (let ((gw (find-package "T420-GATEWAY")))
-         (when gw
-           (let ((state (symbol-value (find-symbol "*STATE*" gw))))
-             (cond ((eq state :running)
-                    (%t4s-call "ZERO-GATEWAY" "SETENV" "GLASS_NOSTR_ALLOW" owner)
-                    (%t4s-call "GLASS" "REFRESH-NOSTR-ALLOW")
-                    (t4-send-owner-link owner))
-                   ((eq state :waiting))
-                   (t (setf (symbol-value (find-symbol "*FIRST-TICK-AT*" gw)) nil
-                            (symbol-value (find-symbol "*STATE*" gw)) :waiting))))))
-       (values t owner)))))
-
-(defun t4-send-owner-link (&optional (owner (t4-setting :owner)))
-  "Have the running gateway send OWNER a login link (its tries, every few seconds, until a relay
-   takes it).  NIL when there is no gateway running."
-  (let ((gw (find-package "T420-GATEWAY")))
-    (when (and gw owner (eq (symbol-value (find-symbol "*STATE*" gw)) :running))
-      (flet ((set (name v) (setf (symbol-value (find-symbol name gw)) v)))
-        (set "*LINK-OWNER*" owner) (set "*LINK-TRIES*" 0) (set "*LINK-AT*" 0)
-        (set "*LINK-RESULT*" nil) (set "*LINK-DUE*" t))
-      t)))
-
-(defun %t4s-gateway-line ()
-  "The gateway's state in a line, for Remote."
-  (let ((st (%t4s-call "T420-GATEWAY" "STATUS")))
-    (cond ((not (find-package "T420-GATEWAY")) "not in this build (kiln t420 --with glass-webrtc/nostr-lean)")
-          ((null st) "?")
-          (t (let ((state (getf st :state)) (link (getf st :link)) (viewers (getf st :viewers)))
-               (format nil "~(~A~)~@[  -- link ~(~A~)~]~:[~;  -- ~:*~D viewer~:P~]"
-                       (if (consp state) (first state) state)
-                       (cond ((consp link) (format nil "being sent (try ~D)" (getf (rest link) :tries)))
-                             (link link))
-                       (and (listp viewers) viewers (length viewers))))))))
 
 (defun %t4s-keysym-char (ks)
   "The character an X11 KEYSYM types, or NIL."
@@ -169,7 +101,7 @@
 (defun t420-settings-app (fb)
   "The Settings window.  A desk make-fn."
   (let ((tab :usb) (hits '()) (dirty t) (drawn-at 0) (was nil) (busy nil) (ctrls (ignore-errors (%t4s-ehci-controllers)))
-        (typed (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)) (said nil))
+        (editing nil) (typed (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)) (said nil))
     (labels ((text (x y s &key (size 13) (color +t4s-ink+) bold)
                (glass:fb-text fb x y s :size size :color color :font (glass:default-font bold)))
              (button (x y w h label kind &key on (size 13))
@@ -291,31 +223,52 @@
                      (incf y 3))
                    (when (getf w :said)
                      (row y "Driver" (getf w :said) :color +t4s-dim+)))))
+             (field (y key label)
+               ;; a setting: what it is, or what is being typed (an nsec shown only as dots)
+               (let* ((on (eq editing key)) (v (if on nil (t4-remote-setting key)))
+                      (s (cond (on (coerce typed 'simple-string)) ((consp v) (format nil "~{~A~^ ~}" v)) (v))))
+                 (text 12 (+ y 5) label :size 13 :bold t)
+                 (glass:fb-rect fb 90 y 360 24 (if on #x0b0f14 #x161c24))
+                 (when on (glass:fb-rect fb 90 (+ y 23) 360 1 +t4s-accent+))
+                 (text 96 (+ y 5)
+                       (cond ((and on (> (length s) 3) (string-equal "nsec" s :end2 4))
+                              (format nil "nsec~A_" (make-string (min 44 (- (length s) 4)) :initial-element #\*)))
+                             (on (format nil "~A_" (subseq s (max 0 (- (length s) 48)))))
+                             ((null s) "click to type it")
+                             ((> (length s) 49) (format nil "~A..." (subseq s 0 46)))
+                             (t s))
+                       :size 12 :color (if (or on s) +t4s-ink+ +t4s-dim+))
+                 (push (list (list :field key) 90 y 360 24) hits)
+                 (when on (button 458 y 60 24 (if busy "..." "Save") (list :save) :size 12))
+                 (+ y 30)))
              (remote-panel (y)
-               (let ((owner (ignore-errors (t4-setting :owner))))
-                 (setq y (row y "Owner" (or owner "none -- the gateway does not run")
-                              :color (if owner +t4s-ink+ +t4s-dim+)))
-                 (setq y (row y "Gateway" (%t4s-gateway-line)))
-                 (incf y 10)
-                 (text 12 y "New owner" :size 13 :bold t)
-                 (incf y 20)
-                 ;; the field: what is typed, an nsec shown only as dots
-                 (glass:fb-rect fb 12 y 400 24 #x0b0f14)
-                 (text 18 (+ y 5)
-                       (let ((s (coerce typed 'simple-string)))
-                         (format nil "~A_" (if (and (> (length s) 3) (string-equal "nsec" s :end2 4))
-                                               (concatenate 'string "nsec" (make-string (- (length s) 4) :initial-element #\*))
-                                               (if (> (length s) 52) (subseq s (- (length s) 52)) s))))
-                       :size 12)
-                 (push (list (list :field) 12 y 400 24) hits)
-                 (button 420 y 60 24 (if busy "..." "Save") (list :save-owner) :size 12)
-                 (incf y 30)
-                 (text 12 y "an npub, a hex key or a NIP-05 name (name@domain); an nsec is kept only as its npub"
-                       :size 11 :color +t4s-dim+)
-                 (incf y 18)
+               (multiple-value-bind (line kind) (t4-remote-line)
+                 (text 12 (+ y 5) "Access" :size 13 :bold t)
+                 (when (find-package "T420-GATEWAY")
+                   (button 90 y 76 24 (if *t4-remote-on* "Turn off" "Turn on") (list :switch) :size 12 :on *t4-remote-on*))
+                 (text (if (find-package "T420-GATEWAY") 176 90) (+ y 5) (if (> (length line) 58) (subseq line 0 58) line) :size 12
+                       :color (ecase kind (:on +t4s-accent+) (:waiting #xf2c14e) (:failed #xff7b72) (:off +t4s-dim+)))
+                 (incf y 34)
+                 (setq y (field y :owner "Owner"))
+                 (setq y (field y :relays "Relays"))
+                 (setq y (field y :page "Page"))
+                 (dolist (s (case editing
+                              (:owner '("Who may connect, and is sent the link: an npub, a hex key or a"
+                                        "name@domain. An nsec is kept only as its npub."))
+                              (:relays '("The servers the two ends find each other through: wss://..."
+                                         "with a space between two. They learn that this desk exists."))
+                              (:page '("The web page the link opens: https://..."))
+                              (t '("While this is on, the owner can see and use this desk from a"
+                                   "browser, and so can anybody the owner's link reaches."))))
+                   (text 90 y s :size 11 :color +t4s-dim+) (incf y 15))
+                 (incf y 8)
                  (when said (text 12 y said :size 12 :color (if (eql (char said 0) #\!) #xff7b72 +t4s-accent+)))
-                 (incf y 26)
-                 (button 12 y 100 24 "Send link" (list :send-link) :size 12)))
+                 (incf y 22)
+                 (when (eq kind :on) (button 12 y 100 24 "Send link" (list :send-link) :size 12))
+                 (unless (and (boundp '*t4-data*) *t4-data*)
+                   (text 12 (+ y 34) "Kept until this machine restarts. To keep it, write it in CONFIG.TXT on the card:"
+                         :size 11 :color +t4s-dim+)
+                   (text 12 (+ y 49) "remote-access, remote-owner, remote-relays, remote-page." :size 11 :color +t4s-dim+))))
              (redraw ()
                (setf hits '())
                (glass:fb-fill fb +t4s-bg+)
@@ -328,28 +281,29 @@
                  (:network (network-panel 48))
                  (:remote (remote-panel 48))
                  (t (usb-panel 48))))
-             (save-owner ()
+             (wipe () (fill typed #\Nul) (setf (fill-pointer typed) 0))
+             (save ()
                ;; shown as busy for one frame, then the check (a NIP-05 name is a network lookup)
                (setf busy t)
-               (let ((text (coerce typed 'simple-string)))
-                 (fill typed #\Nul) (setf (fill-pointer typed) 0)
+               (let ((text (copy-seq (coerce typed 'simple-string))) (key editing))
+                 (wipe)
                  (push (lambda ()
-                         (multiple-value-bind (ok what) (ignore-errors (t4-set-owner text))
-                           (setf said (cond (ok (format nil "saved: the owner is ~A" what))
-                                            (what (format nil "! ~A" what))
-                                            (t "! could not save it"))))
+                         (multiple-value-bind (ok what)
+                             (handler-case (t4-remote-set key text) (error (e) (values nil (princ-to-string e))))
+                           (setf said (if ok "saved" (format nil "! ~A" what)))
+                           (when ok (setf editing nil)))
                          (fill text #\Nul)
                          (setf busy nil dirty t))
                        *kiln-frame-queue*)))
              (key (down ks)
-               (when (and down (eq tab :remote) (not busy))
-                 (cond ((= ks #xff0d) (save-owner))
+               (when (and down (eq tab :remote) editing (not busy))
+                 (cond ((= ks #xff0d) (save))
                        ((= ks #xff08) (when (plusp (fill-pointer typed))
                                         (setf (char typed (1- (fill-pointer typed))) #\Nul)
                                         (decf (fill-pointer typed))))
-                       ((= ks #xff1b) (fill typed #\Nul) (setf (fill-pointer typed) 0))
+                       ((= ks #xff1b) (wipe) (setf editing nil))
                        (t (let ((c (%t4s-keysym-char ks)))
-                            (when (and c (< (fill-pointer typed) 200)) (vector-push-extend c typed)))))
+                            (when (and c (< (fill-pointer typed) 400)) (vector-push-extend c typed)))))
                  (setf dirty t)))
              (press (x y)
                (let ((h (find-if (lambda (h) (destructuring-bind (k hx hy hw hh) h
@@ -360,7 +314,17 @@
                    (let ((k (first h)))
                      (case (first k)
                        (:tab (setf tab (second k)))
-                       (:save-owner (save-owner))
+                       (:field (unless (or busy (eq editing (second k))) (wipe) (setf editing (second k) said nil)))
+                       (:save (save))
+                       (:switch
+                        ;; turning off says goodbye to whoever is connected: a frame later, shown as busy
+                        (unless busy
+                          (setf busy t said nil)
+                          (push (lambda ()
+                                  (handler-case (t4-remote-switch (not *t4-remote-on*))
+                                    (error (e) (setf said (format nil "! ~A" e))))
+                                  (setf busy nil dirty t))
+                                *kiln-frame-queue*)))
                        (:send-link
                         (setf said (if (t4-send-owner-link) "sending the login link"
                                        "! no gateway running to send it")))

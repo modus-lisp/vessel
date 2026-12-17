@@ -199,6 +199,7 @@
     (let ((mounted (ignore-errors (funcall 't4-data-mount))))
       (t4-log "kiln t420: data volume ~A~:[~;, mounted at /~]" (ignore-errors (funcall 't4-data-status))
               mounted)))
+  (when (fboundp 't4-remote-boot) (ignore-errors (funcall 't4-remote-boot)))   ; on or off: t420-remote.lisp
   (setf *t4-px* (floor *t4-w* 2) *t4-py* (floor *t4-h* 2))
   ;; the hardware cursor (t420-gpu.lisp), where there is an Intel display engine: the pointer
   ;; is then a plane the display blends, not pixels written into the screen and put back
