@@ -680,6 +680,7 @@
 ;;; image (scripts on the Zero: t4cmd.py) and the desk's idle loop picks it up and logs the answer.
 ;;;   LBA *T4-CMD-LBA*: "T4CMD" then a sequence number (u32 at +8) and the text's length (+12);
 ;;;   the text from +16, up to 15 sectors in all.  A new sequence number is a new command.
+;;;   NIL: no channel.
 (defvar *t4-cmd-lba* (+ 262144 2560)) ; inside the log's region, past what a 1 MB log can reach
 (defvar *t4-cmd-seq* nil)       ; the last one seen (NIL: none yet -- the first read only records it)
 (defvar *t4-cmd-at* 0)
@@ -700,7 +701,7 @@
   "Take the command channel's current sequence number as already done, at the desk's start: a
    command written after this is new.  (Taken at the first idle poll instead, a command sent
    while the desk was still starting was taken for the baseline and never run.)"
-  (unless *t4-remote-control* (return-from t4-cmd-baseline nil))
+  (unless (and *t4-remote-control* *t4-cmd-lba*) (return-from t4-cmd-baseline nil))
   (when (and (%t4-disk-p) (%t4-disk-read *t4-cmd-lba* 1)
              (= (mem-ref #x30000 :u8) 84) (= (mem-ref #x30004 :u8) 68))
     (setq *t4-cmd-seq* (mem-ref #x30008 :u32)))
@@ -716,7 +717,7 @@
   "Run the idle hooks, then the command in the command sectors if it is new (at most once a
    second)."
   (dolist (h *t4-idle-hooks*) (ignore-errors (funcall h)))
-  (when (and *t4-remote-control* (%t4-disk-p)
+  (when (and *t4-remote-control* *t4-cmd-lba* (%t4-disk-p)
              (> (- (get-internal-real-time) *t4-cmd-at*) internal-time-units-per-second))
     (setq *t4-cmd-at* (get-internal-real-time))
     (when (and (%t4-disk-read *t4-cmd-lba* 16)

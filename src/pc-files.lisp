@@ -236,8 +236,7 @@
                (let ((v (ignore-errors (%pcf-sector (first (at :seed))))))
                  (and v (loop for c in '(84 52 83 69 69 68 0 0) for i from 0 always (= (aref v i) c)))))
       (setq *t4-log-lba* (first (at :log)) *t4-log-text* t *t4-seed-lba* (first (at :seed)))
-      ;; no COMMAND.BIN, no command channel
-      (if (at :command) (setq *t4-cmd-lba* (first (at :command))) (setq *t4-remote-control* nil))
+      (setq *t4-cmd-lba* (first (at :command))) ; no COMMAND.BIN: NIL, no command channel
       (when (at :wifi) (setq *t4i-fw-lba* (first (at :wifi)) *t4i-fw-bytes* (third (at :wifi))))
       (when (at :clip) (setq *t4v-clip* (cons (first (at :clip)) (third (at :clip)))))
       t)))
