@@ -1057,7 +1057,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
                      (let ((c (getf pl :console :absent)))
                        (unless (eq c :absent) (setq *pd-console-at-boot* (and c t))))
                      (let ((bt (getf pl :bt)))
-                       (when bt (setq *bt-paired* (first bt) *pd-bt-kind* (second bt)))))
+                       (when bt (setq *bt-paired* (first bt) *pd-bt-kind* (second bt) *bt-own-addr* (third bt)))))
                    (when sketch
                      (setq *pd-sketch-bits* (make-array (* 40 +pd-sketch-h+) :element-type '(unsigned-byte 8)))
                      (let ((at 0))
@@ -1073,7 +1073,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   "The memos, the calibration and the sketch to MODUS.DAT: true if it was written."
   (when *sd-file*
     (handler-case
-        (let* ((text (prin1-to-string (list :memos *pd-memos* :cal *pm-cal* :bt (list *bt-paired* *pd-bt-kind*)
+        (let* ((text (prin1-to-string (list :memos *pd-memos* :cal *pm-cal* :bt (list *bt-paired* *pd-bt-kind* *bt-own-addr*)
                                       :console *pd-console-at-boot*)))
                (n (min (length text) (* 63 512)))
                (b (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
@@ -1226,7 +1226,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   (pd-bt-say "Looking (5 seconds)...")
   (let ((addr (pd-bt-radio)))
     (setq *pd-bt-found* (and addr (handler-case (bt-inquiry 4) (t () nil)))
-          *pd-bt-status* (cond ((null addr) "No radio: Bluetooth on in Palm OS?")
+          *pd-bt-status* (cond ((null addr) "The radio does not answer.")
                                (*pd-bt-found* (format nil "Found ~D." (length *pd-bt-found*)))
                                (t "Nothing found."))))
   (pd-go "Bluetooth"))
@@ -1235,7 +1235,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   "Connect to row R's device: a keyboard types into the screen's text field, an access point
    brings the network up."
   (let ((addr (first r)) (name (second r)) (kind (third r)) (paired (fourth r)))
-    (cond ((null (pd-bt-radio)) (setq *pd-bt-status* "No radio: Bluetooth on in Palm OS?"))
+    (cond ((null (pd-bt-radio)) (setq *pd-bt-status* "The radio does not answer."))
           (*bt-handle* (setq *pd-bt-status* "Disconnect first."))
           (t
            (pd-bt-say (format nil "~A ~A..." (if paired "Connecting to" "Pairing with") name))

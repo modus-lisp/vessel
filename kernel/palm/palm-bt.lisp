@@ -16,7 +16,7 @@
 ;;;; #x13).  A keyboard in boot protocol sends A1 01 <boot report>; its new keys go to *BT-KEY-HOOK*
 ;;;; (the desk's keyboard sink: a character, :ENTER or :DELETE).  BT-INIT, BT-INQUIRY and
 ;;;; BT-CONNECT-KEYBOARD are what a user calls.  Not yet: pairing (a real keyboard asks for a PIN),
-;;;; the radio's power and its Broadcom set-up (Palm OS's, for now), SDP.  Under QEMU,
+;;;; SDP, the mini-driver Palm OS downloads into the radio (its ROM does all we ask).  Under QEMU,
 ;;;; tools/palm/bt-radio.py is the radio, with a keyboard in range.
 
 (defconstant +pm-hwuart+ #x0EA00000)
@@ -64,6 +64,43 @@
     (and (bt-send (list* 1 (logand op #xFF) (ash op -8) (length params) params))
          (bt-recv))))
 
+
+;;; ---- the radio's power --------------------------------------------------------------------------
+;;; Three GPIOs, found in the Palm's own Serial and BtTransport drivers (no Linux port names them):
+;;; 80 the radio's reset (low holds it), 32 its power, 33 its wake (low: awake).  The order and the
+;;; waits are theirs.  Our RTS must be OFF while it starts: on, the radio comes up deaf.
+
+(defun bt-power (on)
+  "The radio off; then, if ON, started, at 115200 baud, ready for a command."
+  (%pm-gpio-out 80 nil) (%pm-gpio-out 32 nil) (%pm-gpio-out 33 nil)
+  (%hw-w #x10 8)                                         ; RTS off, no flow control
+  (when on
+    (%bt-sleep 300)                                      ; long enough to forget
+    (%hw-w #xC #x83) (%hw-w 0 8) (%hw-w 4 0) (%hw-w #xC 3)   ; 921600 / 8, 8N1
+    (%hw-w 4 #x40) (%hw-w 8 #xC7)                        ; the unit on; FIFOs emptied, RTS off at 32 bytes
+    (%pm-gpio-out 80 t) (%pm-gpio-out 32 t)
+    (%bt-sleep 100)
+    (%hw-w #x10 #x0A)))                                  ; RTS on
+
+(defun %bt-sleep (ms)
+  (let ((end (+ (get-internal-real-time) (%bt-wait ms))))
+    (loop while (< (get-internal-real-time) end))))
+
+(defvar *bt-own-addr* nil
+  "The address the radio is given when it has none (a list, least significant first), the same from
+then on: the desk keeps it in its store.  Palm OS writes the Palm's own one at every start; ours is
+random, marked locally administered.")
+
+(defun bt-own-addr ()
+  (or *bt-own-addr*
+      (let ((x (logxor (get-universal-time) (%ip-in32 #x0E800010))))   ; the date and the 3.7 MHz counter
+        (setq *bt-own-addr*
+              (append (loop repeat 5
+                            do (%bt-sleep 1)
+                               (setq x (logand #xFFFFFFFF (logxor (+ (* 69069 (logand x #xFFFF)) (ash x -11) 12345)
+                                                                  (%ip-in32 #x0E800010))))
+                            collect (logand (ash x -5) #xFF))
+                      (list 2))))))
 
 ;;; ---- state -----------------------------------------------------------------------------------------
 
@@ -114,7 +151,7 @@
 
 (defun bt-poll ()
   "The bytes waiting in the UART, through the parser: events answered or queued, ACL handled."
-  (unless *bt-rx* (setq *bt-rx* (make-array 2100 :initial-element 0) *bt-rx-n* 0))
+  (unless *bt-rx* (setq *bt-rx* (make-array 2100 :element-type '(unsigned-byte 8) :initial-element 0) *bt-rx-n* 0))
   (loop while (logtest (%hw-r #x14) 1)
         do (when (>= *bt-rx-n* 2100) (setq *bt-rx-n* 0))           ; nothing is that long: lost sync
            (setf (aref *bt-rx* *bt-rx-n*) (logand (%hw-r 0) #xFF))
@@ -248,7 +285,7 @@
    continuation; a whole frame goes on."
   (let ((d (subseq p 4)))
     (if (= (logand (ash (aref p 1) -4) 3) 1)
-        (when *bt-frag* (setq *bt-frag* (concatenate 'vector *bt-frag* d)))
+        (when *bt-frag* (setq *bt-frag* (concatenate '(vector (unsigned-byte 8)) *bt-frag* d)))
         (setq *bt-frag* d))
     (let ((f *bt-frag*))
       (when (and f (>= (length f) 4) (>= (length f) (+ 4 (%bt-u16 f 0))))
@@ -372,7 +409,9 @@
   at)
 
 (defun bt-bnep-in (d)
-  "A BNEP packet: control answered; Ethernet (whole or with addresses left out) queued as a frame."
+  "A BNEP packet: control answered; Ethernet (whole or with addresses left out) queued as a frame,
+   if it is for us: to our address, or ARP or IPv4 to everyone.  (An access point multicasts its
+   services' names, and on a screen that reads no network sixteen of those filled the heap.)"
   (when (plusp (length d))
     (let* ((type (logand (aref d 0) #x7F)) (ext (logtest (aref d 0) #x80))
            (me (bt-mac *bt-local*)) (them (bt-mac *bt-peer*)) dst src at)
@@ -383,10 +422,15 @@
         (3 (setq dst me src (coerce (subseq d 1 7) 'list) at 7))
         (4 (setq dst (coerce (subseq d 1 7) 'list) src them at 7))
         (t (return-from bt-bnep-in)))
-      (let* ((proto (subseq d at (+ at 2))) (pay (%bt-skip-ext d (+ at 2) ext))
-             (f (concatenate 'vector dst src proto (subseq d pay))))
-        (setq *bt-net-rx* (append *bt-net-rx* (list f)))
-        (when (> (length *bt-net-rx*) 16) (pop *bt-net-rx*))))))
+      (when (or (equal dst me)
+                (and (every (lambda (b) (= b 255)) dst) (member (%bt-be16 d at) '(#x0800 #x0806))))
+        (let* ((pay (%bt-skip-ext d (+ at 2) ext))
+               (f (make-array (+ 14 (- (length d) pay)) :element-type '(unsigned-byte 8))))
+          (replace f dst) (replace f src :start1 6)
+          (replace f d :start1 12 :start2 at :end2 (+ at 2))
+          (replace f d :start1 14 :start2 pay)
+          (setq *bt-net-rx* (append *bt-net-rx* (list f)))
+          (when (> (length *bt-net-rx*) 16) (pop *bt-net-rx*)))))))
 
 (defun bt-net-send (frame)
   "An Ethernet frame (destination, source, type, payload: a vector or list) out over BNEP."
@@ -404,14 +448,19 @@
   (format nil "~{~2,'0X~^:~}" (loop for i from 5 downto 0 collect (aref v (+ start i)))))
 
 (defun bt-init (&optional (name "Tungsten E2 (Modus)"))
-  "Reset the radio, its buffers read, events on, named, a PDA on a network, scans on: its address,
-   or NIL when it does not answer.  The UART's flow control on (AFE, RTS)."
+  "Start the radio, its buffers read, its address given if it has none, events on, named, a PDA on
+   a network, scans on: its address, or NIL when it does not answer.  Then the UART's flow control
+   on (AFE, RTS)."
   (setq *bt-events* '() *bt-handle* nil *bt-chans* '() *bt-report* '() *bt-on* nil *bt-frag* nil
         *bt-bnep* nil *bt-bnep-state* nil *bt-net-rx* '())
-  (%hw-w #x10 (logior (%hw-r #x10) #x22))
+  (bt-power t)
   (bt-recv 20)
   (setq *bt-rx-n* 0)
-  (when (bt-command 3 3)                                       ; Reset
+  (when (or (bt-command 3 3) (bt-command 3 3))                 ; Reset
+    (%hw-w #x10 (logior (%hw-r #x10) #x22))
+    (let ((a (bt-command 4 9)))                                ; no address of its own: ours (Broadcom's
+      (when (and a (zerop (aref a 0)) (every #'zerop (subseq a 1 7)))   ; command), lost at each Reset
+        (apply #'bt-command #x3F 1 (bt-own-addr))))
     (let ((b (bt-command 4 5)))                                ; Read Buffer Size
       (when (and b (zerop (aref b 0)))
         (setq *bt-acl-mtu* (min 1021 (%bt-u16 b 1)) *bt-acl-credits* (%bt-u16 b 4))))
@@ -506,6 +555,6 @@
           (loop while (and (eq *bt-bnep-state* :waiting) (< (get-internal-real-time) end)) do (bt-poll)))
         (eq *bt-bnep-state* :up)))))
 
-(defvar *palm-bt* '(bt-uart-state bt-hci bt-send bt-recv bt-init bt-inquiry bt-connect-keyboard
+(defvar *palm-bt* '(bt-power bt-own-addr bt-uart-state bt-hci bt-send bt-recv bt-init bt-inquiry bt-connect-keyboard
                     bt-connect-network bt-net-send bt-net-receive bt-disconnect bt-forget bt-log)
   "Named at top level: kept through MODUS_SHAKE for the REPL.")

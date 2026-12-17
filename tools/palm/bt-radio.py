@@ -22,10 +22,13 @@ reassembly and fragmentation are exercised; Number of Completed Packets follows 
 QEMU serves the HWUART as its fourth serial port, a socket this connects to:
     -serial null -serial null -chardev socket,id=bt,path=SOCKET,server=on,wait=off -serial chardev:bt
 (after desk-run.py's own -serial, the console).
+
+As on the real E2 the radio has no address of its own: it is zeros until Broadcom's Write BD_ADDR,
+and again after each HCI Reset.
 """
 import argparse, os, select, socket, struct, sys, time
 
-LOCAL = bytes([0x01, 0x00, 0x00, 0x2d, 0x0e, 0x00])     # 00:0E:2D:00:00:01, little-endian
+ARP_LATE = 4                                            # seconds before the NAP answers who-has
 KBD = bytes([0x64, 0x6f, 0x4d, 0x20, 0x1f, 0x00])       # 00:1F:20:4D:6F:64
 NAP = bytes([0x13, 0x71, 0xda, 0x7d, 0x1a, 0x00])       # 00:1A:7D:DA:71:13
 ACL_MTU, ACL_BUFS = 339, 8
@@ -52,7 +55,8 @@ log('connected')
 PEERS = {KBD: dict(name=a.peer_name.encode(), cls=(0x40, 0x25, 0x00), kind='kbd', pin=None, handle=1),
          NAP: dict(name=b'modulator', cls=(0x00, 0x03, 0x02), kind='nap', pin=b'0000', handle=2)}
 st = {'name': b'Tungsten E2', 'peer': None, 'ident': 0, 'chans': {}, 'typed': False, 'auth': False, 'enc': False,
-      'keys': {}, 'pairing': None, 'frag': b'', 'tcp': {}}
+      'keys': {}, 'pairing': None, 'frag': b'', 'tcp': {},
+      'local': bytes(6), 'late': [], 'loud_at': 0}
 
 def out(b): s.sendall(b)
 def event(code, params): log('event %02x %s' % (code, params.hex()[:80])); out(bytes([4, code, len(params)]) + params)
@@ -282,14 +286,14 @@ def eth_in(dst, src, etype, payload):
     if etype == 0x0806 and len(payload) >= 28 and payload[24:28] == NAP_IP and payload[6:8] == b'\x00\x01':
         log('ARP who-has 10.77.0.1')
         r = struct.pack('!HHBBH', 1, 0x0800, 6, 4, 2) + NAP_MAC + NAP_IP + payload[8:14] + payload[14:18]
-        eth_out(src, 0x0806, r)
+        st['late'].append((time.time() + ARP_LATE, src, 0x0806, r))
     elif etype == 0x0800:
         ip_in(src, payload)
 
 def bnep_in(d):
     if not d: return
     t, ext = d[0] & 0x7f, d[0] & 0x80
-    host = st.get('host_mac') or LOCAL[::-1]
+    host = st.get('host_mac') or st['local'][::-1]
     if t == 1:
         ctl = d[1]
         if ctl == 1:                                                  # setup request
@@ -297,7 +301,7 @@ def bnep_in(d):
             log('BNEP setup %s from %s' % (dst.hex(), src.hex()))
             ok = dst[-2:] == b'\x11\x16' and src[-2:] == b'\x11\x15'
             l2cap(chan(0x0f)['remote'], bytes([1, 2]) + (b'\x00\x00' if ok else b'\x00\x02'))
-            st['host_mac'] = LOCAL[::-1]
+            st['host_mac'] = st['local'][::-1]
         elif ctl in (3, 5): l2cap(chan(0x0f)['remote'], bytes([1, ctl + 1, 0, 0]))
         return
     if t == 0: dst, src, at = d[1:7], d[7:13], 13
@@ -384,12 +388,23 @@ def command(op, d):
     elif op == 0x1001: complete(op, 0, struct.pack('<BHBHH', 2, 0, 2, 0x000f, 0))   # 1.2, Broadcom
     elif op == 0x1003: complete(op, 0, bytes([0xff, 0xff, 0x8d, 0xfe, 0x9b, 0xf9, 0x00, 0x80]))
     elif op == 0x1005: complete(op, 0, struct.pack('<HBHH', ACL_MTU, 64, ACL_BUFS, 0))
-    elif op == 0x1009: complete(op, 0, LOCAL)
+    elif op == 0x1009: complete(op, 0, st['local'])
     elif op == 0x0c14: complete(op, 0, st['name'][:248].ljust(248, b'\0'))
     elif op == 0x0c13: st['name'] = d.split(b'\0')[0]; complete(op, 0)
-    elif op == 0x0c03: st.update(peer=None, chans={}, auth=False, enc=False); complete(op, 0)
+    elif op == 0xfc01: st['local'] = d[:6]; complete(op, 0)   # Broadcom's Write BD_ADDR
+    elif op == 0x0c03: st.update(local=bytes(6), peer=None, chans={}, auth=False, enc=False); complete(op, 0)
     elif op >> 10 == 3: complete(op, 0)
     else: log('unknown command %04x' % op); complete(op, 0x01)
+
+def late_and_loud():
+    """What a real access point does and a simulated one need not: the Palm's E2 heard its gateway's
+    ARP answer after DHCP-CLIENT had gone, and its multicast names until the heap was full."""
+    now = time.time()
+    for x in [x for x in st['late'] if x[0] <= now]:
+        st['late'].remove(x); eth_out(*x[1:])
+    if st.get('host_mac') and chan(0x0f) and now >= st['loud_at']:
+        st['loud_at'] = now + 1
+        eth_out(bytes.fromhex('01005e0000fb'), 0x0800, ipv4(bytes([224, 0, 0, 251]), 17, bytes(1200)))
 
 buf = b''
 while True:
@@ -399,6 +414,7 @@ while True:
             if not x: break
             buf += x
     forward_out()
+    late_and_loud()
     while buf:
         t = buf[0]
         if t == 1 and len(buf) >= 4 and len(buf) >= 4 + buf[3]:
