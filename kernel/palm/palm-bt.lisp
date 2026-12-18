@@ -38,12 +38,30 @@
   "Internal-time units in MS milliseconds."
   (max 1 (floor (* ms internal-time-units-per-second) 1000)))
 
+(defvar *bt-held* nil "Bytes read from the radio while sending, not yet parsed: BT-POLL takes them first.")
+(defvar *bt-held-n* 0)
+(defvar *bt-held-at* 0 "How many of *BT-HELD* BT-POLL has taken.")
+
+(defun %bt-hold ()
+  "What the radio has sent, read into *BT-HELD*: while we wait to send, our FIFO filling would stop
+   the radio (flow control), and a radio that cannot send stops taking what we send."
+  (unless *bt-held* (setq *bt-held* (make-array 4096 :element-type '(unsigned-byte 8))))
+  (loop while (and (logtest (%hw-r #x14) 1) (< *bt-held-n* 4096))
+        do (setf (aref *bt-held* *bt-held-n*) (logand (%hw-r 0) #xFF))
+           (incf *bt-held-n*)))
+
 (defun bt-send (bytes)
-  "BYTES (a list) out of THR, each when the FIFO has room (TDRQ); NIL if it never had in 0.2 s."
+  "BYTES (a list) out of THR, each when the FIFO has room (TDRQ), what comes meanwhile held.  NIL
+   if the radio took nothing for 2 s: it is then taken to be lost (half a packet leaves it out of
+   step, and the E2's Broadcom radio answers that with a Hardware Error)."
   (dolist (b bytes t)
-    (let ((end (+ (get-internal-real-time) (%bt-wait 200))))
+    (let ((end (+ (get-internal-real-time) (%bt-wait 2000))))
       (loop until (logtest (%hw-r #x14) #x20)
-            do (when (> (get-internal-real-time) end) (return-from bt-send nil))))
+            do (%bt-hold)
+               (when (> (get-internal-real-time) end)
+                 (bt-log "the radio takes nothing")
+                 (%bt-lost)
+                 (return-from bt-send nil))))
     (%hw-w 0 b)))
 
 (defun bt-recv (&optional (ms 300))
@@ -129,6 +147,10 @@ random, marked locally administered.")
   "A network build's (UP IP PING-GATEWAY) functions (kernel/palm/palm-net.lisp), set at boot; else NIL.")
 (defvar *bt-on* nil "True once BT-INIT found the radio: the desk then polls it.")
 
+(defun %bt-lost ()
+  "The radio is no longer to be trusted: no link; BT-INIT starts it again."
+  (setq *bt-handle* nil *bt-chans* '() *bt-bnep* nil *bt-bnep-state* nil *bt-frag* nil))
+
 (defun bt-log (fmt &rest args)
   (push (apply #'format nil fmt args) *bt-log*)
   (when (> (length *bt-log*) 40) (setq *bt-log* (subseq *bt-log* 0 40))))
@@ -152,9 +174,13 @@ random, marked locally administered.")
 (defun bt-poll ()
   "The bytes waiting in the UART, through the parser: events answered or queued, ACL handled."
   (unless *bt-rx* (setq *bt-rx* (make-array 2100 :element-type '(unsigned-byte 8) :initial-element 0) *bt-rx-n* 0))
-  (loop while (logtest (%hw-r #x14) 1)
+  (loop while (or (< *bt-held-at* *bt-held-n*) (logtest (%hw-r #x14) 1))
         do (when (>= *bt-rx-n* 2100) (setq *bt-rx-n* 0))           ; nothing is that long: lost sync
-           (setf (aref *bt-rx* *bt-rx-n*) (logand (%hw-r 0) #xFF))
+           (setf (aref *bt-rx* *bt-rx-n*)                          ; what was held first: it came first
+                 (if (< *bt-held-at* *bt-held-n*)
+                     (prog1 (aref *bt-held* *bt-held-at*)
+                       (when (= (incf *bt-held-at*) *bt-held-n*) (setq *bt-held-at* 0 *bt-held-n* 0)))
+                     (logand (%hw-r 0) #xFF)))
            (incf *bt-rx-n*)
            (let ((n (%bt-whole)))
              (when n
@@ -187,6 +213,10 @@ random, marked locally administered.")
 (defun bt-event (e)
   "An event's effect on the host's state; T when it is answered here and not queued."
   (case (aref e 0)
+    (#x10                                                  ; Hardware Error: the radio must be started again
+     (bt-log "the radio failed (~D)" (aref e 2))
+     (%bt-lost)
+     nil)
     (#x13                                                  ; Number of Completed Packets
      (let ((n (aref e 2)))
        (dotimes (k n) (incf *bt-acl-credits* (%bt-u16 e (+ 3 (* 2 n) (* 2 k))))))
@@ -248,11 +278,14 @@ random, marked locally administered.")
             (t (list :status (aref e 2)))))))
 
 (defun %bt-credit ()
-  "Wait for room in the radio's ACL buffers (2 s at most: then take it there is)."
+  "Wait for room in the radio's ACL buffers, 2 s at most: T and the room taken, or NIL.  (Sending
+   without room overruns the radio.)"
   (let ((end (+ (get-internal-real-time) (%bt-wait 2000))))
-    (loop until (or (plusp *bt-acl-credits*) (> (get-internal-real-time) end)) do (bt-poll))
-    (when (< *bt-acl-credits* 1) (setq *bt-acl-credits* 1))
-    (decf *bt-acl-credits*)))
+    (loop until (or (plusp *bt-acl-credits*) (> (get-internal-real-time) end) (null *bt-handle*))
+          do (bt-poll))
+    (when (and *bt-handle* (plusp *bt-acl-credits*))
+      (decf *bt-acl-credits*)
+      t)))
 
 ;;; ---- L2CAP ----------------------------------------------------------------------------------------
 
@@ -265,7 +298,8 @@ random, marked locally administered.")
     (let ((frame (append (%bt-le16 (length payload)) (%bt-le16 cid) (coerce payload 'list))) (pb 2))
       (loop while frame
             do (let* ((k (min (length frame) *bt-acl-mtu*)))
-                 (%bt-credit)
+                 (unless (%bt-credit)                       ; the frame dropped: TCP sends it again
+                   (bt-log "no room in the radio") (return-from bt-l2-send nil))
                  (bt-send (append (list 2) (%bt-le16 (logior *bt-handle* (ash pb 12))) (%bt-le16 k)
                                   (subseq frame 0 k)))
                  (setq pb 1 frame (nthcdr k frame))))
@@ -451,7 +485,7 @@ random, marked locally administered.")
   "Start the radio, its buffers read, its address given if it has none, events on, named, a PDA on
    a network, scans on: its address, or NIL when it does not answer.  Then the UART's flow control
    on (AFE, RTS)."
-  (setq *bt-events* '() *bt-handle* nil *bt-chans* '() *bt-report* '() *bt-on* nil *bt-frag* nil
+  (setq *bt-events* '() *bt-handle* nil *bt-chans* '() *bt-report* '() *bt-on* nil *bt-frag* nil *bt-held-n* 0 *bt-held-at* 0
         *bt-bnep* nil *bt-bnep-state* nil *bt-net-rx* '())
   (bt-power t)
   (bt-recv 20)
