@@ -73,7 +73,7 @@
                     (funcall mk :capacity 262144 :name "session 2")
                     (funcall mk :capacity 262144 :name "session 3"))))
     (setq *iso-threads* (make-array 4 :initial-element nil))
-    (setq *iso-slot-conn* (make-array 16 :initial-element -1))
+    (setq *iso-slot-conn* (make-array 128 :initial-element -1))   ; bare x64: up to 128 records
     (setq *iso-up* t)
     (write-string-serial "ISOLATED: net domain on core 0, sessions on worker threads")
     (write-char-serial 10)))

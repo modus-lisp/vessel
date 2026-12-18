@@ -84,6 +84,7 @@
 (declaim (overridable %bt-ncores))
 (defun %bt-ncores () 4)
 (defun %bt-first-slot () 4)
+(declaim (overridable %bt-nrecs))   ; bare x64 adds records (bare-threads-x64.lisp)
 (defun %bt-nrecs () 16)
 
 (defvar *bt-region-size* nil)

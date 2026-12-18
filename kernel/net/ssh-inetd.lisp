@@ -19,7 +19,8 @@
 
 (defvar *sd-up* nil)
 (defvar *sd-conn-slot* (make-array 4 :initial-element -1) "SSH block K -> service slot, or -1.")
-(defvar *sd-threads* (make-array 16 :initial-element -1) "Thread record -> SSH block, or -1.")
+(defvar *sd-threads* (make-array 128 :initial-element -1)
+  "Thread record -> SSH block, or -1.  128: bare x64 adds records up to that many.")
 
 (defun %sd-slot-addr (ssh) (+ ssh #x3FD0))
 (defun %sd-k (ssh) (ash (- ssh #x20 (ssh-conn-base)) -14))
@@ -34,7 +35,7 @@
 
 (defun %sd-session-p ()
   "This thread is one of ours: a session started by %SD-SPAWN."
-  (let ((me (%sd-me))) (and (> me 0) (< me 16) (>= (svref *sd-threads* me) 0))))
+  (let ((me (%sd-me))) (and (> me 0) (< me (length *sd-threads*)) (>= (svref *sd-threads* me) 0))))
 
 (defun %sd-bytes (data len)
   (let ((v (make-array len :element-type '(unsigned-byte 8))))

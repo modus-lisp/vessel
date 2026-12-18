@@ -39,17 +39,74 @@
 ;;;;   A + 0x5E0000 + i*0x4000   record i's dynamic-binding stack (16 KB)
 ;;;;   A + 0x620000 + (i-4)*0x10000  slot i's result buffer
 ;;;;   A + 0x700000 + (i-4)*0x100000 slot i's stack (1 MB)
-;;;; Records: 0 main, 1..3 unused (phase 2: the second core), 4..15 slots.
+;;;; Records: 0 main, 1..3 unused (phase 2: the second core), 4..15 slots in A.
+;;;;
+;;;; MORE RECORDS AS THREADS START.  When 4..15 are all in use, MAKE-NATIVE-THREAD adds
+;;;; record 16, 17, ... up to %BT-MAX-RECS, each with a BLOCK of its own taken then
+;;;; (%BT-GROW) and kept for the record's next thread -- memory follows the most
+;;;; threads ever alive at once, not a fixed table.  A block, B:
+;;;;   B + 0x000000           handler frames (32 KB used; FS:#x0FD00000 = W - 0x300000)
+;;;;   B + 0x010000           per-CPU block (GS), 16 KB
+;;;;   B + 0x014000           dynamic-binding stack, 16 KB
+;;;;   B + 0x018000           result buffer, 64 KB
+;;;;   B + 0x028000..0x2F0000 stack, about 2.8 MB (the room the window's distance from
+;;;;                          its frames leaves anyway)
+;;;;   B + 0x300000           window W (0x11000 used)
+;;;; The records themselves are in the thread page after record 15; the collector walks
+;;;; as many as the table's +0xF8 word says (translate-x64 EMIT-STW-LOAD-NRECS).
 
 (defvar *bt-x64-area* 0)
 (defun %bt-x64-area-bytes () #x1300000)
+(defun %bt-max-recs () 128)
+(defun %bt-block-bytes () #x312000)
+(defvar *bt-nrecs* 16)
+(defun %bt-nrecs () *bt-nrecs*)
+(defvar *bt-blocks* nil "Record -> its block's address (records 16 and up), or 0.")
+(defun %bt-blk (i) (svref *bt-blocks* i))
+(defvar *bt-arena-blocks* 0 "Blocks %BT-GROW took from the JIT arena.")
+(defun %bt-arena-blocks-max () 8)
 
 (defun %bt-page () (+ *bt-x64-area* #x540000))
-(defun %bt-window (i) (+ *bt-x64-area* #x300000 (* i #x20000)))
-(defun %bt-percpu (i) (+ *bt-x64-area* #x500000 (* i #x4000)))
-(defun %bt-stack-top (i) (+ *bt-x64-area* #x700000 (* (- i 3) #x100000)))
-(defun %bt-dynb-stack (i) (+ *bt-x64-area* #x5E0000 (* i #x4000)))
-(defun %bt-result-buf (i) (+ *bt-x64-area* #x620000 (* (- i 4) #x10000)))
+(defun %bt-window (i)
+  (if (< i 16) (+ *bt-x64-area* #x300000 (* i #x20000)) (+ (%bt-blk i) #x300000)))
+(defun %bt-percpu (i)
+  (if (< i 16) (+ *bt-x64-area* #x500000 (* i #x4000)) (+ (%bt-blk i) #x10000)))
+(defun %bt-stack-top (i)
+  (if (< i 16) (+ *bt-x64-area* #x700000 (* (- i 3) #x100000)) (+ (%bt-blk i) #x2F0000)))
+(defun %bt-dynb-stack (i)
+  (if (< i 16) (+ *bt-x64-area* #x5E0000 (* i #x4000)) (+ (%bt-blk i) #x14000)))
+(defun %bt-result-buf (i)
+  (if (< i 16) (+ *bt-x64-area* #x620000 (* (- i 4) #x10000)) (+ (%bt-blk i) #x18000)))
+
+(defun %bt-grow ()
+  "Add a record with a block of its own: its number, or -1 at %BT-MAX-RECS or when no
+   memory can be had.  Called with the spawn lock held."
+  (let ((i *bt-nrecs*))
+    (if (>= i (%bt-max-recs))
+        -1
+        ;; The JIT's overflow region first (idle RAM below the stack on a sized heap);
+        ;; else the JIT arena, but only for %BT-ARENA-BLOCKS-MAX blocks: that is where
+        ;; native code goes, and a full arena leaves new code interpreted.  Measured in
+        ;; QEMU (no overflow region) before the cap: 35 blocks, ~105 MB of arena.
+        (let ((b (let* ((n (%bt-block-bytes))
+                        (o (if (fboundp '%jit-ovf-page) (funcall '%jit-ovf-page n) 0)))
+                   (cond ((and (integerp o) (> o 4095)) o)
+                         ((< *bt-arena-blocks* (%bt-arena-blocks-max))
+                          (let ((a (%mmap-exec-page n)))
+                            (when (and (integerp a) (> a 4095))
+                              (setq *bt-arena-blocks* (+ *bt-arena-blocks* 1)))
+                            a))
+                         (t 0)))))
+          (if (or (not (integerp b)) (< b 4096))
+              -1
+              (progn
+                (setf (svref *bt-blocks* i) b)
+                ;; a record the collector will walk is all zero first (not live)
+                (dotimes (k 16) (%gc-write64 (+ (%bt-rec i) (* k 8)) 0))
+                (mfence)
+                (setq *bt-nrecs* (+ i 1))
+                (%gc-write64 (+ (%bt-table) #xF8) *bt-nrecs*)
+                i))))))
 (defun %bare-sync-arena ()
   (if (zerop *bt-x64-area*)
       (values #x50000 #x58000)
@@ -204,8 +261,11 @@
           (dotimes (k 512) (%gc-write64 (+ tt (* k 8)) 0))
           (let ((a (%bare-sync-arena))) (dotimes (k 16) (%gc-write64 (+ a (* k 8)) 0)))
           (dotimes (k 2048) (%gc-write64 (+ (%bt-percpu 0) (* k 8)) 0))
-          (setq *bt-funs* (make-array (%bt-nrecs)))
-          (setq *bt-results* (make-array (%bt-nrecs)))
+          (setq *bt-funs* (make-array (%bt-max-recs)))
+          (setq *bt-results* (make-array (%bt-max-recs)))
+          (setq *bt-blocks* (make-array (%bt-max-recs) :initial-element 0))
+          (setq *bt-nrecs* 16)
+          (%gc-write64 (+ tt #xF8) 16)
           (let ((s (%bt-stub-install)))
             (when (zerop s) (return-from %bt-init 0))
             (%gc-write64 tt s))
@@ -251,8 +311,8 @@
 
 (defun %make-native-thread (fn &rest args)
   "Start FN (no arguments) as a thread on this core, sharing the main thread's heap.
-   Its record number (4..15), -1 when every slot is in use, -2 when the layer could
-   not start."
+   Its record number (4 up), -1 when every slot is in use and no more can be added,
+   -2 when the layer could not start."
   (declare (ignore args))
   (if (zerop (%bt-init))
       -2
@@ -262,7 +322,7 @@
         (let ((lk (%bt-spawn-lock)))
           ;; a slot holding the lock may be switched out: both sides let it run
           (loop (when (zerop (xchg-mem lk 1)) (return nil)) (bt-yield))
-          (let ((i (%bt-free-slot)))
+          (let ((i (let ((f (%bt-free-slot))) (if (< f 0) (%bt-grow) f))))
             (if (< i 0)
                 (progn (%mutex-unlock lk) -1)
                 (progn
@@ -278,7 +338,7 @@
 ;;; (a GC root) until joined.
 (defvar *bt-results* nil)
 (defun %bt-publish-result (i v)
-  (unless *bt-results* (setq *bt-results* (make-array (%bt-nrecs))))
+  (unless *bt-results* (setq *bt-results* (make-array (%bt-max-recs))))
   (setf (svref *bt-results* i) v)
   (%gc-write64 (+ (%bt-rec i) #x28) 4))
 (defun %bt-result (i)
