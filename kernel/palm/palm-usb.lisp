@@ -33,6 +33,7 @@
   "The console's line coding, as the host set it (115200 8N1 until then; it means nothing here).")
 (defvar *usb-dtr* nil "The host's DTR: a terminal has the console open.")
 (defvar *usb-keys0* 0 "The buttons already held when serving began: only another one stops it.")
+(defvar *usb-ejected* nil "The host ejected the disk (START STOP UNIT, LoEj): serving stops.")
 
 (defun %usb-stop-p ()
   "A button pressed since serving began."
@@ -301,7 +302,9 @@
                        (setf (aref d 3) 8) (%put-be d 4 4 *usb-sectors*) (setf (aref d 8) 2)
                        (%put-be d 9 3 512))))
         ((#x1A #x5A) (reply (if (= op #x1A) (%usb-bytes '(3 0 0 0)) (%usb-bytes '(0 6 0 0 0 0 0 0)))))
-        ((#x1E #x1B #x2F #x35) nil)                                              ; prevent, start/stop, verify, sync
+        (#x1B (when (and (logtest (aref cb 4) 2) (not (logtest (aref cb 4) 1)))   ; START STOP UNIT: eject
+                (setq *usb-ejected* t)))
+        ((#x1E #x2F #x35) nil)                                                   ; prevent, verify, sync
         (#x28                                                                    ; READ(10)
          (let ((lba (%be cb 2 4)) (n (%be cb 7 2)))
            (dotimes (i n)
@@ -341,7 +344,8 @@
     end))
 
 (defun palm-usb-serve (&optional (status-fn (lambda () nil)))
-  "The SD card as a USB disk until a button is pressed: STATUS-FN called now and then to show
+  "The SD card as a USB disk until a button is pressed or the host ejects it (*USB-EJECTED*):
+   STATUS-FN called now and then to show
    *USB-STATE*.  The card's volume must be forgotten afterwards (see the file's head)."
   (usb-console-off)                              ; the controller is the disk's now
   (unless (or *sd-ok* (sd-init)) (return-from palm-usb-serve nil))
@@ -349,13 +353,14 @@
   (unless *sd-vol* (return-from palm-usb-serve nil))
   (setq *usb-sectors* (%usb-card-sectors) *usb-sense* 0 *usb-reads* 0 *usb-writes* 0
         *usb-buf* (make-array 512 :element-type '(unsigned-byte 8))
-        *usb-cbw* (make-array 64 :element-type '(unsigned-byte 8)) *usb-keys0* (pm-keys))
+        *usb-cbw* (make-array 64 :element-type '(unsigned-byte 8)) *usb-keys0* (pm-keys) *usb-ejected* nil)
   (usb-on)
   (funcall status-fn)
   (unwind-protect
        (let ((n 0) (shown ""))
          (loop
            (when (%usb-stop-p) (setq *usb-state* (format nil "stopped: buttons #x~X" (pm-keys))) (return))
+           (when *usb-ejected* (setq *usb-state* "ejected by the host") (return))
            (%usb-ep0-poll)
            (when (and (plusp *usb-config*) (logtest (%ud-r #x18) 2))
              (let ((k (%bulk-recv *usb-cbw* 31)))

@@ -1294,7 +1294,21 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
     (handler-case (sd-open-file) (t () (setq *sd-file* nil)))
     (setq *pd-usb-result* (if ok (format nil "Disk: read ~D, wrote ~D sectors" *usb-reads* *usb-writes*)
                               (format nil "No USB disk: ~A" *sd-why*)))
+    ;; ejected after writes: a new MODUS.BIN, most likely (tools/palm cardput.sh ejects when it has
+    ;; read its copy back) -- started at once, with no one at the Palm to press reset
+    (when (and ok *usb-ejected* (plusp *usb-writes*))
+      (pd-fill 0 116 320 204 *pd-paper*)
+      (pd-text-c 0 320 140 "Card written: restarting...")
+      (palm-restart))
     (pd-go "USB")))
+
+(defun palm-restart ()
+  "Reset the Palm by its watchdog, about a second from now; Modus starts again from the card.
+   Does not return.  (OSMR3 = OSCR + 1 s of the 3.6864 MHz count, then OWER: a nearer match can
+   pass before OWER is set, and the count then has to go round, 19 minutes.)"
+  (%ip-out32 #x0E80000C (logand (+ (%ip-in32 #x0E800010) 3686400) #xFFFFFFFF))
+  (%ip-out32 #x0E800018 1)
+  (loop))
 
 ;;; ---- the loop --------------------------------------------------------------------------------
 
