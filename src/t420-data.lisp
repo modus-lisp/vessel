@@ -247,8 +247,84 @@
     (when (> top (cdr cell)) (setf (cdr cell) top))
     (- end start)))
 
+;;; ---- a thread's file operations run on the main thread ---------------------------------------
+;;; The volume is on the boot disk, which only the main thread may drive (t420-usb-disk.lisp
+;;; %T4D-MAIN-ONLY), and its write cache is the main thread's objects, which a thread may not
+;;; store into.  So a thread's operation goes to the main thread as a message: the desk's idle
+;;; hook (%T4FS-SERVE) runs it and sends back the answer, copied into the thread's heap
+;;; (modus:make-channel).  Lem's editor thread was the first to need it: M-x saves its history
+;;; under ~/.lem, and the error "the USB disk is the main thread's" ended every M-x on the T420
+;;; (2026-12-18).
+
+(defvar *t4fs-ask* nil "Channel: (seq op . args) from a thread to the main thread.")
+(defvar *t4fs-answer* nil "Channel: (seq :ok value) or (seq :error text) back.")
+(defvar *t4fs-turn* nil "Channel holding one token: the thread that takes it is the one asking.")
+(defvar *t4fs-asked* 0 "The last sequence number a thread used.")
+(defparameter *t4fs-answer-secs* 60 "How long a thread waits for the main thread's answer.")
+
+(defun %t4fs-thread-p ()
+  "Whether this is a thread, not the main one (whose disk and objects these are)."
+  (and (fboundp 'modus-int::%bt-slot-p) (funcall 'modus-int::%bt-slot-p) t))
+
+(defun %t4fs-chan (name &rest args)
+  "Call MODUS's channel function NAME (a string): the desk is compiled before it is known."
+  (apply (symbol-function (find-symbol name "MODUS")) args))
+
+(defun %t4fs-channels ()
+  "Make the channels once, on the main thread (T4-DATA-MOUNT): whether there are any."
+  (when (and (null *t4fs-ask*) (find-package "MODUS") (find-symbol "MAKE-CHANNEL" "MODUS")
+             (fboundp (find-symbol "MAKE-CHANNEL" "MODUS")))
+    (setq *t4fs-answer* (%t4fs-chan "MAKE-CHANNEL" :name "t4fs answer" :capacity 4194304)
+          *t4fs-turn* (%t4fs-chan "MAKE-CHANNEL" :name "t4fs turn" :capacity 64)
+          *t4fs-ask* (%t4fs-chan "MAKE-CHANNEL" :name "t4fs ask" :capacity 4194304))
+    (%t4fs-chan "CHANNEL-SEND" *t4fs-turn* t))
+  (and *t4fs-ask* t))
+
+(defun %t4fs-serve ()
+  "The desk's idle hook: run what threads asked for, here on the main thread."
+  (when *t4fs-ask*
+    (loop
+      (multiple-value-bind (req ok) (%t4fs-chan "CHANNEL-TRY-RECEIVE" *t4fs-ask*)
+        (unless ok (return))
+        (let ((seq (first req)))
+          (%t4fs-chan "CHANNEL-SEND" *t4fs-answer*
+                      (handler-case (list seq :ok (apply #'%t4fs-cab-here (rest req)))
+                        (error (e) (list seq :error (princ-to-string e))))
+                      :timeout 5))))))
+
+(defun %t4fs-ask-main (op args)
+  "OP on ARGS done by the main thread for this one: its answer, or its error signalled here."
+  (unless *t4fs-ask* (error "data volume: no channel to the main thread (this modus has none)"))
+  (let ((token (%t4fs-chan "CHANNEL-RECEIVE" *t4fs-turn*)))
+    (unwind-protect
+         (let ((seq (incf *t4fs-asked*)))
+           (%t4fs-chan "CHANNEL-SEND" *t4fs-ask* (list* seq op args))
+           (loop
+             (multiple-value-bind (a ok)
+                 (%t4fs-chan "CHANNEL-RECEIVE" *t4fs-answer* :timeout *t4fs-answer-secs*)
+               (unless ok (error "data volume: the main thread did not answer ~S in ~D s"
+                                 op *t4fs-answer-secs*))
+               (when (eql (first a) seq)          ; an older one, given up on: not this answer
+                 (if (eq (second a) :ok)
+                     (return (third a))
+                     (error "data volume: ~A" (third a)))))))
+      (%t4fs-chan "CHANNEL-SEND" *t4fs-turn* token))))
+
 (defun %t4fs-cab (op &rest args)
-  "MODUS-INT::*CAB-CALL* over the data volume: the protocol cl-fileio's %CAB speaks."
+  "MODUS-INT::*CAB-CALL* over the data volume: the protocol cl-fileio's %CAB speaks.  On a thread
+   the main thread does it (%T4FS-ASK-MAIN)."
+  (if (%t4fs-thread-p)
+      (%t4fs-ask-main op (if (eq op :write-bytes)
+                             ;; (path pos seq start end): the slice alone, as a simple byte vector
+                             (destructuring-bind (path pos seq start end) args
+                               (let ((v (make-array (- end start) :element-type '(unsigned-byte 8))))
+                                 (replace v seq :start2 start :end2 end)
+                                 (list path pos v 0 (- end start))))
+                             args))
+      (apply #'%t4fs-cab-here op args)))
+
+(defun %t4fs-cab-here (op &rest args)
+  "%T4FS-CAB's work, on the main thread."
   (let* ((a (and args (stringp (first args)) (%t4fs-norm (first args))))
          (vol (getf *t4-data* :volume)))
     (case op
@@ -309,7 +385,9 @@
       (setq *t4fs-wcache* nil *t4fs-dirty-at* nil) (%t4fs-rdrop)
       (setf (symbol-value (%t4fs-kernel-var "*CAB-FDS*")) nil
             (symbol-value s) #'%t4fs-cab)
-      (when (boundp '*t4-idle-hooks*) (pushnew '%t4fs-idle *t4-idle-hooks*))
+      (when (boundp '*t4-idle-hooks*)
+        (pushnew '%t4fs-idle *t4-idle-hooks*)
+        (when (ignore-errors (%t4fs-channels)) (pushnew '%t4fs-serve *t4-idle-hooks*)))
       t)))
 
 (defun t4-data-unmount ()
