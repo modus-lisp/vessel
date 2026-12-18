@@ -203,6 +203,12 @@
       (t4-log "kiln t420: data volume ~A~:[~;, mounted at /~]" (ignore-errors (funcall 't4-data-status))
               mounted)))
   (when (fboundp 't4-remote-boot) (ignore-errors (funcall 't4-remote-boot)))   ; on or off: t420-remote.lisp
+  ;; THE PS/2 MOUSE AGAIN, now the BIOS's USB code is quiet: the TrackPoint did not answer at the
+  ;; "ps/2 mouse" phase above (17 s of retries) while the BIOS still emulated an 8042 for its USB
+  ;; keyboards from SMM, and its config byte came back as the BIOS's (aux clock off, IRQs on).  The
+  ;; same init after the disk phase answered in 36 ms (2026-12-18).
+  (unless *t4-mouse-ok*
+    (t4-log "kiln t420: ps/2 mouse again: ~:[no answer~;on~]" (ignore-errors (%t4-mouse-init))))
   (setf *t4-px* (floor *t4-w* 2) *t4-py* (floor *t4-h* 2))
   ;; the hardware cursor (t420-gpu.lisp), where there is an Intel display engine: the pointer
   ;; is then a plane the display blends, not pixels written into the screen and put back
