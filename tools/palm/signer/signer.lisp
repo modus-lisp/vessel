@@ -16,7 +16,8 @@
 ;;;;                    LOG <text>             what happened, for the bridge's terminal
 ;;;; The app has the port to itself while it is open (palm-desk *PD-USB-OWNER*: the REPL's console
 ;;;; leaves it alone); the bridge opens it as a terminal would (DTR), as the Lisp console's is.
-;;;; With relays.lisp loaded after this, and a network, the Signer also reaches relays by itself.
+;;;; With relays.lisp loaded after this, and a network, the Signer also reaches relays by itself;
+;;;; with notes.lisp after that, it writes and posts notes of its own (kind 1).
 ;;;;
 ;;;; THE STORE: MODUS.DAT's sectors 96..103 (the desk's own end at 87): "MODUSSIG", the text's
 ;;;; length (u32 at +8), then the text from sector 97 -- (:key HEX :clients (HEX ...) :secret S
@@ -319,10 +320,15 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
            (progn
              (dolist (l (reverse (subseq *sg-log* 0 (min 6 (length *sg-log*)))))
                (pd-text 8 y (if (> (length l) 38) (subseq l 0 38) l) :fg *pd-grey*) (incf y 20))
-             (pd-button 8 238 304 34 (if (cl-nostr.nip46:signer-secret *sg-signer*)
-                                         (format nil "Code ~A..." (subseq (cl-nostr.nip46:signer-secret *sg-signer*) 0 8))
-                                         "New connect code")
-                        #'sg-new-code))))
+             (pd-button 8 238 (if (fboundp 'sg-note-screen) 146 304) 34
+                        (cond ((cl-nostr.nip46:signer-secret *sg-signer*)
+                               (format nil "Code ~A..." (subseq (cl-nostr.nip46:signer-secret *sg-signer*) 0 8)))
+                              ((fboundp 'sg-note-screen) "New code")
+                              (t "New connect code"))
+                        #'sg-new-code)
+             (when (fboundp 'sg-note-screen)
+               (pd-button 166 238 146 34 (if (plusp (length (symbol-value (quote *sg-draft*)))) "Note (draft)" "Write a note")
+                          'sg-note-screen)))))
      (pd-text 8 284 (format nil "~D app~:P connected" (length (cl-nostr.nip46:signer-clients *sg-signer*)))
               :fg *pd-grey*)
      (when (fboundp 'sg-relays-screen)

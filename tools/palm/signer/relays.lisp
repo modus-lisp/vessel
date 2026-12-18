@@ -170,6 +170,7 @@ answer can come after it stopped waiting."
           ((search "\"OK\"" tag)
            (let ((o (find-if (lambda (o) (and (eq (first o) w) (search (second o) s))) *sg-owed*)))
              (when o (setq *sg-owed* (remove o *sg-owed*)))
+             (when (fboundp 'sg-note-ok) (sg-note-ok w s))
              (when (search "false" s) (sg-note "~A: ~A" (ws-host w) (subseq s (min n (or (search "false" s) 0)))))))
           ((or (search "\"CLOSED\"" tag) (search "\"AUTH\"" tag) (search "\"NOTICE\"" tag))
            (sg-note "~A: ~A" (ws-host w) (subseq s 0 (min n 200)))))))
