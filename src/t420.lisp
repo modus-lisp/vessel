@@ -392,7 +392,9 @@
              (setf *t4-e0* nil)
              (cond ((member code '(#x2A #x36)) (unless e0 (setf *t4-shift* (not up))) nil)
                    ((= code #x1D) (setf *t4-ctrl* (not up)) nil)                   ; either Ctrl
-                   ((= code #x38) nil)                                             ; Alt
+                   ;; Alt (E0: the right one): a press alone (8) and a release (9), a Mac's
+                   ;; modifiers' events, so an app sees Meta held (Lem's M-x, a Terminal's ESC)
+                   ((= code #x38) (+ (* (if up 9 8) 1099511627776) (if e0 #xffea #xffe9)))
                    (up nil)
                    (t (let* ((*t4-e0* e0) (ks (%t4-key-keysym code)))
                         (and ks (+ (* 4 1099511627776) ks)))))))))

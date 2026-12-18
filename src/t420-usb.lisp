@@ -503,6 +503,13 @@
 
 (defun %t4u-kbd-report (b)
   (let ((mods (%t4u-byte b 0)) (newest nil))
+    ;; Alt (left #x04, right #x40): a press alone (8) and a release (9) as it changes, a Mac's
+    ;; modifiers' events, so an app sees Meta held (Lem's M-x, a Terminal's ESC)
+    (loop for (bit ks) in '((#x04 #xffe9) (#x40 #xffea))
+          for was = (logtest bit (aref *t4u-keys-down* 0)) for now = (logtest bit mods)
+          unless (eq was now)
+            do (setf *t4-events* (nconc *t4-events*
+                                        (list (+ (* (if now 8 9) 1099511627776) ks)))))
     (loop for i from 2 to 7
           do (let ((u (%t4u-byte b i)))
                (when (and (> u 3) (not (find u *t4u-keys-down*)))
