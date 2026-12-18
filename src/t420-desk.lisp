@@ -134,6 +134,20 @@
                          (floor (- (second r) (first r)) 1048576) (floor (third r) 1048576)))
              (error (e) (format nil "plain (tenure refused: ~A)" e))))))
 
+(defvar *t4-mouse-retry-at* nil
+  "When (internal real times) the idle loop tries the PS/2 mouse again, while it has not answered.")
+
+(defun %t4-mouse-retry ()
+  "An idle hook: the PS/2 mouse's init at the next time in *T4-MOUSE-RETRY-AT*, until it answers.
+   A try that gets no answer holds the desk a few seconds (the 8042's waits), so there are few."
+  (when *t4-mouse-retry-at*
+    (cond (*t4-mouse-ok* (setq *t4-mouse-retry-at* nil))
+          ((>= (get-internal-real-time) (first *t4-mouse-retry-at*))
+           (pop *t4-mouse-retry-at*)
+           (t4-log "kiln t420: ps/2 mouse from the idle loop: ~:[no answer~;on~]"
+                   (ignore-errors (%t4-mouse-init)))
+           (t4-log-flush)))))
+
 (defun kiln-t420-main (&key max-w max-h)
   "The desk on this PC's screen, until Ctrl-Alt-Del.  MAX-W / MAX-H bound the VBE mode.
    Answers :NO-VBE where there is no VBE (QEMU's -kernel boot has no BIOS shim)."
@@ -209,6 +223,13 @@
   ;; same init after the disk phase answered in 36 ms (2026-12-18).
   (unless *t4-mouse-ok*
     (t4-log "kiln t420: ps/2 mouse again: ~:[no answer~;on~]" (ignore-errors (%t4-mouse-init))))
+  ;; ...and again from the idle loop: on 2026-12-18 neither try at boot answered, and the same
+  ;; call from the command channel, 215 s after the start, did at once
+  (unless *t4-mouse-ok*
+    (let ((now (get-internal-real-time)))
+      (setq *t4-mouse-retry-at*
+            (mapcar (lambda (s) (+ now (* s internal-time-units-per-second))) '(15 45 120))))
+    (pushnew '%t4-mouse-retry *t4-idle-hooks*))
   (setf *t4-px* (floor *t4-w* 2) *t4-py* (floor *t4-h* 2))
   ;; the hardware cursor (t420-gpu.lisp), where there is an Intel display engine: the pointer
   ;; is then a plane the display blends, not pixels written into the screen and put back
