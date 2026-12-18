@@ -9,7 +9,7 @@ registered as "nap" on pan0 (each BNEP link becomes a port of the bridge), and a
 that answers legacy PIN requests with PIN (the Palm's BCM2035 is Bluetooth 1.2: no SSP) and
 authorises every service -- of the --allow devices only, if any is named: a PIN of 0000 keeps
 nobody out.  With --nat IFACE the Palm reaches the world through IFACE.  Without it a device on pan0
-gets an address, ping and this box's --port TCP ports (ws-forward.py's), and nothing else: no other
+gets an address, ping and this box's --port TCP ports (Caddy's, relays.Caddyfile), and nothing else: no other
 service here, no other network.
 Ctrl-C undoes it all.  Needs python3-dbus, python3-gi, dnsmasq(-base), iproute2."""
 import argparse, os, signal, subprocess, sys

@@ -1,0 +1,29 @@
+# The Palm Signer's relays: the Palm speaks plain ws:// over Bluetooth PAN to this box (pan0,
+# 10.77.0.1, from pan-nap.py); Caddy carries each path on to a public wss:// relay, checking its
+# certificate and giving it its own name as Host (some relays refuse any other).  X-Relay-URL tells
+# the Palm the relay's public address, which the Signer names in its bunker URI.  Only pan0 is
+# listened on, and pan-nap.py's firewall lets only the paired Palm reach it.
+#
+# One handle_path per relay, named by you; on the Palm the first is ws://10.77.0.1/one.
+#     caddy run --config relays.Caddyfile --adapter caddyfile     (palm-relays.service)
+{
+	admin off
+	auto_https off
+}
+
+http://10.77.0.1:{$PALM_RELAYS_PORT:80} {
+	bind 10.77.0.1
+	handle_path /one {
+		header X-Relay-URL wss://relay.example.com
+		reverse_proxy https://relay.example.com {
+			header_up Host relay.example.com
+		}
+	}
+	handle_path /two {
+		header X-Relay-URL wss://relay.example.net
+		reverse_proxy https://relay.example.net {
+			header_up Host relay.example.net
+		}
+	}
+	respond 404
+}

@@ -85,7 +85,7 @@
   (defun set-universal-time (u) (setf (gethash :clock *mem*) u))
   (sg-relay-opened w)
   (check "the clock is set from the first relay" (eql (gethash :clock *mem*) (encode-universal-time 39 37 19 16 12 2026 0)))
-  (setf (ws-public w) "wss://r.example")          ; what ws-forward.py says of itself
+  (setf (ws-public w) "wss://r.example")          ; what pi/relays.Caddyfile says of it
   (sg-relay-opened w)
   (check "the URI then has a relay's public address"
          (equal (fake-relays *sg-signer*) '("wss://a.example" "ws://10.0.0.1:7777" "wss://r.example" "ws://relay.example/x")))

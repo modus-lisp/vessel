@@ -1,0 +1,17 @@
+# Caddy with relays.Caddyfile, once pan0 has its address; stops with palm-pan.service.
+# Debian's own caddy.service is not needed: systemctl mask caddy.
+[Unit]
+Description=Caddy: the Palm signer's relays, plain ws:// on pan0 to public wss://
+After=palm-pan.service
+BindsTo=palm-pan.service
+
+[Service]
+User=modus
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStartPre=/bin/sh -c "until ip -4 addr show pan0 | grep -q 10.77.0.1; do sleep 1; done"
+ExecStart=/usr/bin/caddy run --config /home/modus/palm/relays.Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

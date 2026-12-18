@@ -197,7 +197,7 @@
   (retry-at 0) (wait 2000)
   (heard-at 0) (pinged nil)
   (why nil) (date nil)                  ; DATE: the handshake's Date header, when the relay sent one
-  (public nil))                         ; its address for everyone else (X-Relay-URL): ws-forward.py's
+  (public nil))                         ; its address for everyone else (X-Relay-URL): pi/relays.Caddyfile's
 
 (defun ws-parse-url (url)
   "(values host port path) of a ws:// URL, or NIL."

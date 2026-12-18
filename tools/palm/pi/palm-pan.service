@@ -1,0 +1,13 @@
+# Bluetooth PAN access point for the Palm.  --allow: the Palm's radio address (Bluetooth panel).
+[Unit]
+Description=Bluetooth PAN access point for the Palm (pan0, DHCP, firewall)
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+ExecStart=/usr/bin/python3 -u /home/modus/palm/pan-nap.py --allow 00:00:00:00:00:00 --port 80
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

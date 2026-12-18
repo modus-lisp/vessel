@@ -6,8 +6,8 @@
 ;;;; Which relays is the user's to say, on the Signer's Relays screen: ws:// URLs, kept in the store
 ;;;; with the key.  None is built in.  The bunker URI names them, after the bridge's if it is there.
 ;;;; A relay that a client reaches at wss:// and the Palm at ws:// is one relay with two addresses:
-;;;; the client must be told the one it can use.  tools/palm/ws-forward.py on the access point says it
-;;;; in its handshake (WS-PUBLIC), and from then on the URI has that one.
+;;;; the client must be told the one it can use.  Caddy on the access point (tools/palm/pi/
+;;;; relays.Caddyfile) says it in its handshake (WS-PUBLIC), and from then on the URI has that one.
 ;;;;
 ;;;; A response is kept until its relay says OK, and sent again when the connection comes back:
 ;;;; signing takes seconds, in which a connection can go.  The same request from two relays, or
