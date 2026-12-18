@@ -198,7 +198,12 @@
     (when (and d (getf d :hid) (or (aref (getf d :hid) 0) (aref (getf d :hid) 1)))
       (with-t4d-bus
         (let ((*t4u-hid* (getf d :hid)) (*t4u-keys-down* (getf d :keys))
-              (*t4u-reports* (getf d :hid-reports)) (*t4u-errors* (getf d :hid-errors)))
+              (*t4u-reports* (getf d :hid-reports)) (*t4u-errors* (getf d :hid-errors))
+              ;; no recovery here (t420-usb.lisp %T4U-RECOVER-DUE): the keyboard and mouse share
+              ;; the device with the disk, and resetting their port re-addressed the Zero under
+              ;; the disk's feet -- the T420 lost its disk 36 s after the desk came up
+              ;; (2026-12-18), and every command poll then waited out its 2 s timeouts
+              (*t4u-watch-due* nil) (*t4u-lost* nil) (*t4u-halt-runs* (vector 0 0)))
           (%t4u-poll-hid))))))
 
 ;;; ---- taking it ---------------------------------------------------------------------------------
