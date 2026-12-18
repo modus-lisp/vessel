@@ -969,21 +969,6 @@
       (when *t4g-cursor* (t4g-cursor-on *t4-px* *t4-py*)))
     (list shown (float (/ (- (get-internal-real-time) t0) hz)) late)))
 
-;; the rig's test clip: the gadget disk holds it past the image (a 12 s 640x360 Mandelbrot zoom,
-;; main profile, B frames); NIL for none
-(defvar *t4v-clip* '(144000 . 693507) "(LBA . BYTES) of the clip the desk's Video action plays.")
-
-(defun %t4v-on-desk (desk dw dh)
-  "app.lisp's desk-setup hook: Video on the root menu."
-  (declare (ignore dw dh))
-  (%kiln-desk-register-action
-   desk "Video"
-   (lambda ()
-     (when *t4v-clip*
-       (let ((r (t4v-play (t4v-disk-bytes (car *t4v-clip*) (cdr *t4v-clip*)))))
-         (t4-log "video: ~D pictures in ~,1F s, ~D late" (first r) (second r) (third r)))))))
-
-(pushnew '%t4v-on-desk *kiln-desk-setup-hooks*)
 
 ;;; ---- checking against the host ------------------------------------------------------------------
 ;;; A test stream sits on the boot disk at some LBA (the rig writes it past the image).  Each

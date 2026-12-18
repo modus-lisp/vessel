@@ -254,7 +254,7 @@
               (return (values (%pcf-u32 v (+ e 32)) (+ 1 (%pcf-u32 v (+ e 40))))))))))))
 
 (defparameter *pcf-names* '(("LOG     TXT" . :log) ("SEED    BIN" . :seed) ("COMMAND BIN" . :command)
-                            ("WIFI    BIN" . :wifi) ("CLIP    264" . :clip)))
+                            ("WIFI    BIN" . :wifi)))
 
 (defun %pcf-find ()
   "*PCF-EXTENTS* from the partition's root directory: each known file that is one run of sectors."
@@ -301,7 +301,6 @@
       (setq *t4-log-lba* (first (at :log)) *t4-log-text* t *t4-seed-lba* (first (at :seed)))
       (setq *t4-cmd-lba* (first (at :command))) ; no COMMAND.BIN: NIL, no command channel
       (when (at :wifi) (setq *t4i-fw-lba* (first (at :wifi)) *t4i-fw-bytes* (third (at :wifi))))
-      (when (at :clip) (setq *t4v-clip* (cons (first (at :clip)) (third (at :clip)))))
       t)))
 
 (defvar *pcf-refused* 0 "Writes PC-CARD-WRITE refused.")

@@ -364,10 +364,6 @@
           (when f (funcall f))))
       n)))
 
-;;; THE VIDEO ACTION'S CLIP ON THE x64 DISK is a file, CLIP.264 (pc-files.lisp PC-CARD-FIND); with none,
-;;; nothing: i386's fixed sectors are inside this disk's partition.
-(setq *t4v-clip* (cons 0 0))
-
 ;;; --- the firmware's memory map against the image's fixed addresses ------------------------------
 ;;; The image keeps some things at fixed physical addresses (below); the heap and the JIT's overflow
 ;;; region go only where the firmware's map says RAM is free (modus %X64-HEAP-LAYOUT, mvm-eval
