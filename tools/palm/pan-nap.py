@@ -126,6 +126,22 @@ def main():
     am.RequestDefaultAgent(AGENT_PATH)
     ns = dbus.Interface(bus.get_object(BUS, path), "org.bluez.NetworkServer1")
     ns.Register("nap", "pan0")
+    # BlueZ holds a known device's service authorisation until it has looked up the device's
+    # services, and starts no lookup for one that connects to us with a stored key (after a
+    # restart of bluetoothd, the Palm's every connection waited for ever).  A Connect starts the
+    # lookup; that it then finds nothing to connect to is fine: a lookup that fails still ends.
+    def changed(iface, ch, _inv, path=None):
+        if iface != "org.bluez.Device1" or not ch.get("Connected"):
+            return
+        if agent.allow and not any(str(path).upper().endswith("DEV_" + x) for x in agent.allow):
+            return
+        dev = bus.get_object(BUS, path)
+        if not dbus.Interface(dev, "org.freedesktop.DBus.Properties").Get("org.bluez.Device1", "ServicesResolved"):
+            print("looking up the services of", path, flush=True)
+            dbus.Interface(dev, "org.bluez.Device1").Connect(
+                reply_handler=lambda: None, error_handler=lambda e: print("lookup:", e.get_dbus_name(), flush=True))
+    bus.add_signal_receiver(changed, "PropertiesChanged", "org.freedesktop.DBus.Properties", BUS,
+                            path_keyword="path")
     print(f"NAP up: {props.Get('org.bluez.Adapter1', 'Address')} "
           f"'{props.Get('org.bluez.Adapter1', 'Alias')}', pan0 {a.net}.1, PIN {a.pin}", flush=True)
 
