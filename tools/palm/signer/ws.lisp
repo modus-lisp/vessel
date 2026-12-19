@@ -345,8 +345,10 @@ ON-MESSAGE (w octets) for each message."
           (cond ((eq (ws-state w) :down))
                 ((eq (%ln-state c) :closed) (ws-down w (%ln-why c)))
                 ((%ln-fin c) (ws-down w "closed by the relay"))
-                ;; a link that went quiet: a ping after a minute, given up 20 s later
-                ((and (not (eq (ws-state w) :open)) (> (- now (ws-heard-at w)) 30000)) (ws-down w "no handshake"))
+                ;; a link that went quiet: a ping after a minute, given up 20 s later.  Opening is
+                ;; given 2 minutes: on the Palm a TLS chain's signatures take half a minute between
+                ;; the server's flight and our answer
+                ((and (not (eq (ws-state w) :open)) (> (- now (ws-heard-at w)) 120000)) (ws-down w "no handshake"))
                 ((and (ws-pinged w) (> (- now (ws-pinged w)) 20000)) (ws-down w "gone quiet"))
                 ((and (eq (ws-state w) :open) (not (ws-pinged w)) (> (- now (ws-heard-at w)) 60000))
                  (setf (ws-pinged w) now)
