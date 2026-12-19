@@ -769,11 +769,18 @@
 (defun %kiln-desk-fb (desk)
   (if (%wm-desk-p desk) (%wm-call "WM-FB" desk) (glass.desk:desk-fb desk)))
 
-(defun %kiln-desk-register-app (desk label make-fn &key (width 400) (height 300) density-aware)
-  "DENSITY-AWARE: MAKE-FN draws in screen pixels (glass.wm's WM-REGISTER-APP); glass.desk has one density."
+(defvar *kiln-media-format* nil
+  "The surface format of Media's window: :I420 where a platform keeps decoded pictures as planes
+   (the PC desk), so video reaches the window without RGB and the compositor converts it once,
+   where it shows; NIL, the desk's own.")
+
+(defun %kiln-desk-register-app (desk label make-fn &key (width 400) (height 300) density-aware format)
+  "DENSITY-AWARE: MAKE-FN draws in screen pixels (glass.wm's WM-REGISTER-APP); glass.desk has one density.
+   FORMAT: the window's surface format (:I420 for video), NIL for the desk's."
   (if (%wm-desk-p desk)
-      (%wm-call "WM-REGISTER-APP" desk label make-fn :width width :height height :density-aware density-aware)
-      (glass.desk:desk-register-app desk label make-fn :width width :height height)))
+      (%wm-call "WM-REGISTER-APP" desk label make-fn :width width :height height :density-aware density-aware
+                :format format)
+      (glass.desk:desk-register-app desk label make-fn :width width :height height :format format)))
 
 (defun %kiln-desk-register-action (desk label thunk)
   (if (%wm-desk-p desk)
@@ -1308,7 +1315,7 @@
                                          ;; turns), DRAG-P (in THEATER a swipe is the rack's) and its tenth,
                                          ;; FULLSCREEN-P (in THEATER it is shown over the whole screen)
                                          (values-list (multiple-value-list (funcall glass-media fb))))
-                                       :width dw :height (min dh 560)))
+                                       :width dw :height (min dh 560) :format *kiln-media-format*))
             (%kiln-desk-register-app desk "Media"
                                      (lambda (fb)
                                        ;; warp's sixth value is its consumer: resizing is the
@@ -1320,7 +1327,7 @@
                                                    (glass:fb-resize fb w h #x0c0e12)
                                                    (let ((resync (find-symbol "RESYNC" "WARP")))
                                                      (when (and resync consumer) (funcall resync consumer)))))))
-                                     :width dw :height 440))))
+                                     :width dw :height 440 :format *kiln-media-format*))))
     (%kiln-desk-register-app desk "Clock" #'%kiln-clock-app :width 260 :height 110)
     (%kiln-desk-register-app desk "Activity" #'%kiln-activity-app :width (min dw 460) :height (min dh 500))
     ;; THE STATION CLOCK (glass desk-apps): its second hand sweeps every frame -- a stutter in this

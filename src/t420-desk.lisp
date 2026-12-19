@@ -57,11 +57,13 @@
 ;;; is converted once, here, a row at a time on its way out (glass FB-I420-ROW-XRGB).  What 4:2:0
 ;;; costs is colour resolution: a coloured 1-pixel line has soft colour edges, its brightness
 ;;; exact (the Zero's desk has lived with it).  CONFIG.TXT "yuv = yes" turns it on.
-(defvar *t4-yuv* t
-  "Make the desk :I420 (Y'CbCr) when it has Media: decoded video, a camera and a remote
-   viewer's video encoder all speak it, so nothing converts in and out.  Every app draws in
-   either format; the screen (X8R8G8B8) converts what changed as it is shown.  CONFIG.TXT
-   yuv = no for the old X8R8G8B8 desk.")
+(defvar *t4-yuv* nil
+  "Make the WHOLE desk :I420 (Y'CbCr), CONFIG.TXT yuv = yes.  Off: a PC's screen is X8R8G8B8, so a
+   Y'CbCr desk converts every changed pixel of text and chrome as it is shown, to spare video one
+   conversion.  Instead each surface keeps its own format -- Media's window is :I420
+   (*KILN-MEDIA-FORMAT*), the rest X8R8G8B8 -- and the compositor converts Media's once, natively
+   (%T4-I420-ROW-HOOK).  Every app still draws in either format, for a desk whose screen or encoder
+   wants Y'CbCr.")
 (defvar *t4-yuv-row* nil "The scratch row an :I420 desk's rows are converted into.")
 
 (defun %t4-yuv-row (n)
@@ -320,12 +322,16 @@
          ;; Documents -- over the data volume, /Media/ when there is one
          (let ((media (%t4-media-p)))
            (when media (unless (t4-data-mounted-p) (ignore-errors (t4-data-mount))))
-           ;; the desk in Y'CbCr where it has Media (above, *T4-YUV*): every framebuffer :I420,
-           ;; and Media's pictures kept as planes
+           ;; Media's pictures kept as planes, into an :I420 window the compositor converts once
+           ;; (natively on x64: t420-x64.lisp's hook); the whole desk in Y'CbCr only with *T4-YUV*
            (let* ((yuv (and media *t4-yuv*))
-                  (glass:*default-fb-format* (if yuv :i420 glass:*default-fb-format*)))
-             (when yuv (setf (symbol-value (find-symbol "*FRAME-FORMAT*" "WARP-MEDIA")) :i420))
-             (t4-log "kiln t420: desk ~:[X8R8G8B8~;Y'CbCr (:I420)~]" yuv)
+                  (glass:*default-fb-format* (if yuv :i420 glass:*default-fb-format*))
+                  (*kiln-media-format* (and media :i420)))
+             (when media
+               (setf (symbol-value (find-symbol "*FRAME-FORMAT*" "WARP-MEDIA")) :i420)
+               (when (fboundp '%t4-i420-row-hook)
+                 (setf glass:*i420-row-xrgb-hook* '%t4-i420-row-hook)))
+             (t4-log "kiln t420: desk ~:[X8R8G8B8, Media's window Y'CbCr~;Y'CbCr (:I420)~]" yuv)
              (kiln-app-main :top 0 :bottom 0 :media media
                             :media-dir (and media (if (ignore-errors (probe-file "/Media/")) "/Media/" "/"))))))
     (%t4-console-to-log nil)
