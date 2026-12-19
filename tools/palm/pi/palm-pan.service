@@ -1,4 +1,5 @@
 # Bluetooth PAN access point for the Palm.  --allow: the Palm's radio address (Bluetooth panel).
+# --nat IFACE (the uplink, e.g. wlan0): the Palm reaches wss:// relays itself; leave it out for Caddy only.
 [Unit]
 Description=Bluetooth PAN access point for the Palm (pan0, DHCP, firewall)
 After=bluetooth.service

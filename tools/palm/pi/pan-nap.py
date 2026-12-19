@@ -8,9 +8,10 @@ A bridge pan0 at NET.1/24, dnsmasq handing out NET.10-NET.50 on it, BlueZ's Netw
 registered as "nap" on pan0 (each BNEP link becomes a port of the bridge), and a pairing agent
 that answers legacy PIN requests with PIN (the Palm's BCM2035 is Bluetooth 1.2: no SSP) and
 authorises every service -- of the --allow devices only, if any is named: a PIN of 0000 keeps
-nobody out.  With --nat IFACE the Palm reaches the world through IFACE.  Without it a device on pan0
-gets an address, ping and this box's --port TCP ports (Caddy's, relays.Caddyfile), and nothing else: no other
-service here, no other network.
+nobody out.  A device on pan0 gets an address, ping and this box's --port TCP ports (Caddy's,
+relays.Caddyfile), and nothing else: no other service here, none of this box's multicast, no IPv6.
+With --nat IFACE it also gets DNS here and its own connections out through IFACE (wss:// relays
+reached directly; IFACE's own network too), and still none of this box's other services.
 Ctrl-C undoes it all.  Needs python3-dbus, python3-gi, dnsmasq(-base), iproute2."""
 import argparse, os, signal, subprocess, sys
 import dbus, dbus.service, dbus.mainloop.glib
@@ -95,21 +96,31 @@ def main():
     undo = []
     if a.nat:
         sh("sysctl", "-q", "net.ipv4.ip_forward=1")
-        sh("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{a.net}.0/24", "-o", a.nat, "-j", "MASQUERADE")
-
-    else:                       # the last rule first: each is put before the one above it
-        rules = [["INPUT", "-j", "DROP"], ["INPUT", "-p", "icmp", "-j", "ACCEPT"],
-                 ["INPUT", "-p", "udp", "--dport", "67", "-j", "ACCEPT"],
-                 ["FORWARD", "-j", "DROP"]]
-        # nor this box's multicast (its mDNS names): each wakes the Palm for nothing
-        rules += [["OUTPUT", "-d", "224.0.0.0/4", "-j", "DROP"]]
-        rules += [["INPUT", "-p", "tcp", "--dport", str(p), "-j", "ACCEPT"] for p in a.port]
-        for chain, *rest in rules:
-            way = "-o" if chain == "OUTPUT" else "-i"
-            sh("iptables", "-I", chain, "1", way, "pan0", *rest)
-            undo.append(["iptables", "-D", chain, way, "pan0", *rest])
-        # and no IPv6 on it, which those rules do not cover
-        sh("sysctl", "-q", "net.ipv6.conf.pan0.disable_ipv6=1", check=False)
+        nat = ["POSTROUTING", "-s", f"{a.net}.0/24", "-o", a.nat, "-j", "MASQUERADE"]
+        sh("iptables", "-t", "nat", "-A", *nat)
+        undo.append(["iptables", "-t", "nat", "-D", *nat])
+    # the last rule first: each is put before the one above it
+    rules = [["INPUT", "-j", "DROP"], ["INPUT", "-p", "icmp", "-j", "ACCEPT"],
+             ["INPUT", "-p", "udp", "--dport", "67", "-j", "ACCEPT"],
+             ["FORWARD", "-j", "DROP"]]
+    if a.nat:                   # the Palm's own connections out through IFACE, and DNS here
+        rules += [["FORWARD", "-o", a.nat, "-j", "ACCEPT"],
+                  ["INPUT", "-p", "udp", "--dport", "53", "-j", "ACCEPT"],
+                  ["INPUT", "-p", "tcp", "--dport", "53", "-j", "ACCEPT"]]
+    # nor this box's multicast (its mDNS names): each wakes the Palm for nothing
+    rules += [["OUTPUT", "-d", "224.0.0.0/4", "-j", "DROP"]]
+    rules += [["INPUT", "-p", "tcp", "--dport", str(p), "-j", "ACCEPT"] for p in a.port]
+    for chain, *rest in rules:
+        way = "-o" if chain == "OUTPUT" else "-i"
+        sh("iptables", "-I", chain, "1", way, "pan0", *rest)
+        undo.append(["iptables", "-D", chain, way, "pan0", *rest])
+    if a.nat:                   # and what answers them
+        back = ["FORWARD", "-i", a.nat, "-o", "pan0", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED",
+                "-j", "ACCEPT"]
+        sh("iptables", "-I", *back[:1], "1", *back[1:])
+        undo.append(["iptables", "-D", *back])
+    # and no IPv6 on it, which those rules do not cover
+    sh("sysctl", "-q", "net.ipv6.conf.pan0.disable_ipv6=1", check=False)
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
