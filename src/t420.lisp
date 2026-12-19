@@ -553,6 +553,10 @@
   (and (fboundp 'modus-int::%bt-up-p) (fboundp 'modus-int::bt-yield)
        (funcall 'modus-int::%bt-up-p)))
 
+(defvar *t4-frame-hook* nil
+  "A function the desk calls once a frame, or NIL: t420-x64.lisp's video plane, to go off once
+   no film shows.")
+
 (defun %kiln-frame-wait (ms)
   "Sleep out the rest of a frame, polling the keyboard and mouse meanwhile; the log goes to
    the disk from here when it has news.
@@ -563,6 +567,8 @@
    until it blocks or its 10 ms slice ends), at least once a frame, even one with no time left."
   (let ((tick *t4-remote-tick*))
     (when (and *t4-remote-on* tick) (handler-case (funcall tick) (error () nil))))
+  (let ((h *t4-frame-hook*))
+    (when h (handler-case (funcall h) (error () nil))))
   (%t4-log-idle)
   (let* ((unit (floor internal-time-units-per-second 1000))
          (end (+ (get-internal-real-time) (* ms unit)))

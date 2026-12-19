@@ -614,6 +614,8 @@
 (defvar *t4p-off* 0 "The byte offset in a buffer of the placed picture's first pixel.")
 (defvar *t4p-placed* nil "The registers last placed (a list), or NIL while the plane is off.")
 (defvar *t4p-frames* 0)
+(defvar *t4p-at* 0 "GET-INTERNAL-REAL-TIME of the last frame.")
+(defvar *t4p-probe* nil "(X Y KEY): the middle of the placed picture on the desk, and the key there.")
 
 (defun %t4p-snb-p ()
   (let ((id (ignore-errors (modus-int::pci-config-read 0 2 0 0))))
@@ -673,7 +675,7 @@
           (let* ((live (t4-gpu-reg #x721AC))
                  (buf (if (and *t4p-placed* (<= b0 live) (< live (+ b0 (* stride *t4p-max-h*)))) b1 b0)))
             (%t4p-convert y u v sw fh ys cs (+ *t4-base* buf) stride)
-            (setq *t4p-buf* buf *t4p-src* (list sw fh))
+            (setq *t4p-buf* buf *t4p-src* (list sw fh) *t4p-at* (get-internal-real-time))
             (incf *t4p-frames*)
             (when *t4p-placed*             ; the next vertical blank shows it
               (t4-gpu-set #x72184 (logand *t4p-off* 4095))
@@ -703,6 +705,7 @@
                        (srcw (max 2 (logandc2 (- fx1 fx0) 1))) (srch (max 1 (- fy1 fy0)))
                        (off (+ (* fy0 stride) (* 2 fx0)))
                        (regs (list sx0 sy0 dw dh srcw srch off stride (logand key #xFFFFFF))))
+                  (setq *t4p-probe* (list (floor (+ vx0 vx1) 2) (floor (+ vy0 vy1) 2) key))
                   (unless (equal regs *t4p-placed*)
                     (setq *t4p-off* off *t4p-placed* regs)
                     (t4-gpu-set #x72188 stride)
@@ -717,11 +720,23 @@
                     (t4-gpu-set #x7219C (+ *t4p-buf* (logandc2 off 4095)))))))))))
   nil)
 
+(defun %t4p-idle ()
+  "*T4-FRAME-HOOK*: the plane off once no frame has come for a second and the desk no longer
+   shows the key where the picture was (the film ended, its window closed or covered) -- a
+   paused film keeps it.  The plane is shown only through the key, so this is the display
+   engine's reads saved, not a picture."
+  (when (and *t4p-placed* (> (- (get-internal-real-time) *t4p-at*) internal-time-units-per-second))
+    (let ((fb (%t4-desk-fb)) (p *t4p-probe*))
+      (unless (and fb p (< (first p) (glass:fb-width fb)) (< (second p) (glass:fb-height fb))
+                   (eql (logand (glass:fb-get fb (first p) (second p)) #xFFFFFF) (logand (third p) #xFFFFFF)))
+        (t4p-off)))))
+
 (defun t4p-install ()
   "Offer Media's video to the plane, where there is one (on the first frame it is tried)."
   (when (%t4p-snb-p)
     (setf glass:*video-plane-hook* '%t4p-frame
-          glass:*video-plane-place-hook* '%t4p-place)
+          glass:*video-plane-place-hook* '%t4p-place
+          *t4-frame-hook* '%t4p-idle)
     t))
 
 ;;; --- the firmware's memory map against the image's fixed addresses ------------------------------
