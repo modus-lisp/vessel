@@ -86,6 +86,22 @@ answer can come after it stopped waiting."
       (dotimes (i 6) (setf (mem-ref (+ +sg-net+ #x28 i) :u8) (mem-ref (+ b 22 i) :u8)))
       (modus-int::arp-answer b)))
 
+(defconstant +sg-held+ 16384 "Radio bytes SG-RADIO-HOLD keeps for BT-POLL: a TLS flight and more.")
+
+(defun sg-radio-hold ()
+  "Through seconds of computation (a TLS handshake's): what the radio sent, read into BT-POLL's
+held bytes.  Left unread, the UART's flow control stops the radio for as long, and the E2's radio
+does not come back from that: the link times out (measured: dropped 30 s after DHCP, twice)."
+  (when *bt-handle*
+    (let ((h *bt-held*))
+      (when (or (null h) (< (length h) +sg-held+))
+        (let ((new (make-array +sg-held+ :element-type '(unsigned-byte 8))))
+          (when h (replace new h :end2 *bt-held-n*))
+          (setq *bt-held* new h new)))
+      (loop while (and (< *bt-held-n* +sg-held+) (logtest (%hw-r #x14) 1))
+            do (setf (aref h *bt-held-n*) (logand (%hw-r 0) #xFF))
+               (incf *bt-held-n*)))))
+
 (defun sg-net-poll ()
   "The frames that have come: TCP to the connections, a question for our address answered."
   (loop repeat 16
@@ -202,10 +218,11 @@ left out."
            (setq *sg-was-online* t)
            (sg-net-poll)
            (dolist (w *sg-ws*)
-             (let ((was (ws-state w)))
+             (let ((was (ws-state w)) (why (ws-why w)))
                (handler-case (ws-tick w #'sg-resolve #'sg-relay-opened #'sg-relay-message)
                  (error (e) (sg-note "~A: ~A" (ws-host w) e) (ws-down w "an error here")))
-               (when (and (eq (ws-state w) :down) (not (eq was :down)))
+               ;; noted as it goes down, and again when it fails another way (its name not found)
+               (when (and (eq (ws-state w) :down) (or (not (eq was :down)) (not (equal why (ws-why w)))))
                  (sg-note "~A: ~A" (ws-host w) (ws-why w)))))))))
 
 (defun sg-relays-key ()
@@ -271,5 +288,5 @@ left out."
 (dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-link-p sg-online-p sg-ask-gateway sg-arp-in sg-net-poll
              sg-relays-set sg-relays-close sg-relays-up sg-relay-opened sg-relay-names sg-http-date sg-relay-message
              sg-relays-publish sg-relays-tick sg-relays-key sg-relays-status sg-words sg-relays-screen sg-relays-draw
-             sg-access-point sg-go-online))
+             sg-access-point sg-go-online sg-radio-hold))
   (compile f))

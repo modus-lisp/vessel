@@ -401,6 +401,9 @@ no key, carries the build time."
              tls-fin tls-shut tls-use-roots %tl-hex make-tl))
   (compile f))
 
-;; the Palm: the build's roots, the payload entry tls-roots.bin (put before this file)
+;; the Palm: the build's roots, the payload entry tls-roots.bin (put before this file); and the
+;; radio read through the handshake's seconds of arithmetic (relays.lisp SG-RADIO-HOLD)
 (when (fboundp (quote iphone-file))
   (tls-use-roots (funcall (quote iphone-file) "tls-roots.bin")))
+(when (fboundp (quote sg-radio-hold))
+  (setq natrium::*work-hook* (function sg-radio-hold) seal::*work-hook* (function sg-radio-hold)))
