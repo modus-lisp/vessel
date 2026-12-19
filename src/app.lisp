@@ -997,6 +997,12 @@
   (declare (ignore k x0 y0 x y w h))
   (%kiln-sys 1007 fb 0 0))
 
+(defun %kiln-big (dw dh k mag)
+  "The magnified copy an X8R8G8B8 desk is shown from at MAG > 1, DW x DH points K times over;
+   NIL at 1x, and for a Y'CbCr desk, which %KILN-SHOW-I420 magnifies as it converts."
+  (and (/= mag 1) (eq glass:*default-fb-format* :xrgb)
+       (glass:make-framebuffer (* dw k) (* dh k) glass:+black+ :xrgb)))
+
 (defun %kiln-blit-region (big k x0 y0 x y w h)
   "Show desk rectangle (X,Y,W,H), already magnified by K into BIG, at screen offset (X0,Y0):
    pseudo-syscall 1005 reads the block in place, BIG's row length as its stride."
@@ -1224,7 +1230,7 @@
          (mag (if hidpi 1 k))             ; screen pixels to a desk pixel
          (lay (%kiln-layout sw sh k top nil bottom))
          (y0 (first lay)) (x0 (second lay)) (dw (third lay)) (dh (fourth lay))
-         (big (if (= mag 1) nil (glass:make-framebuffer (* dw k) (* dh k))))
+         (big (%kiln-big dw dh k mag))
          ;; SOUND: a mixer whose clock is this loop (see %KILN-PUMP-AUDIO), and a
          ;; speaker at its rate.  No speaker, no mixer -- the player then paces the
          ;; picture by the wall clock, as it did before there was sound.
@@ -1484,7 +1490,7 @@
                     (setq full want)
                     (let ((lay (%kiln-layout sw sh k top full bottom)))
                       (setq y0 (first lay) x0 (second lay) dw (third lay) dh (fourth lay)
-                            big (if (= mag 1) nil (glass:make-framebuffer (* dw k) (* dh k))))
+                            big (%kiln-big dw dh k mag))
                       (%wm-call "WM-SET-FULLSCREEN" desk full)
                       (%kiln-apply-desk-size desk sw sh (* dw dens) (* dh dens))))))
               (setf *kiln-phase* :audio)
@@ -1556,7 +1562,7 @@
                  (let ((lay (%kiln-layout x y k top nil bottom)))
                    (setq sw x sh y full nil
                          y0 (first lay) x0 (second lay) dw (third lay) dh (fourth lay)
-                         big (if (= mag 1) nil (glass:make-framebuffer (* dw k) (* dh k))))
+                         big (%kiln-big dw dh k mag))
                    (format t "~&kiln: turned: ~Dx~D screen, desk ~Dx~D~%" sw sh dw dh)
                    (when (and (%wm-desk-p desk) (%wm-sym "WM-SET-FULLSCREEN"))
                      (%wm-call "WM-SET-FULLSCREEN" desk nil))

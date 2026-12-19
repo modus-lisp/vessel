@@ -179,7 +179,7 @@ Tap a link, or the location at the top to type one.</p>
           (let* ((*pending* '())
                  (loom:*progress* (lambda (phase &optional detail) (%log "  ~(~a~) ~@[~a~]" phase detail)))
                  (scribe::*face-opener* (%face-opener out reply))
-                 (fb (glass:make-framebuffer w h))
+                 (fb (glass:make-framebuffer w h glass:+white+ :xrgb))   ; SHARED's pixels
                  (app (loom.glass::attach-browser start fb))
                  (asking (list nil))
                  (owed t)                ; a frame the window has not been sent
@@ -251,6 +251,9 @@ Tap a link, or the location at the top to type one.</p>
          (out (modus:make-channel :name "browser-out"))
          (shared (modus:make-shared-array (* (glass:fb-width fb) (glass:fb-height fb))
                                           :element-type '(unsigned-byte 32)))
+         ;; a Y'CbCr window: the worker's X8R8G8B8 frame lands here and is converted into it
+         (view (unless (eq (glass:fb-format fb) :xrgb)
+                 (glass:make-framebuffer (glass:fb-width fb) (glass:fb-height fb) glass:+white+ :xrgb)))
          (press nil)                     ; (x0 y0 dragged last-y) while a finger is down
          (alive t))
     (sb-thread:make-thread (%page-worker (%start-page) (glass:fb-width fb) (glass:fb-height fb) shared in out reply)
@@ -279,7 +282,10 @@ Tap a link, or the location at the top to type one.</p>
          (let ((changed nil))
            (loop for msg = (%poll out) while msg
                  do (case (first msg)
-                      (:frame (replace (glass:fb-pixels fb) shared)
+                      (:frame (if view
+                                  (progn (replace (glass:fb-pixels view) shared)
+                                         (glass:fb-blit-clipped fb view 0 0))
+                                  (replace (glass:fb-pixels fb) shared))
                               (%send in '(:ack))
                               (setq changed t))
                       (:ask (kiln-operandi:ask-text

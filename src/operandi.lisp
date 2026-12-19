@@ -341,7 +341,7 @@
       (multiple-value-bind (w h px)
           (ignore-errors (funcall f path (max +pic-max-w+ +pic-max-h+) :background +bot-bg+))
         (if w
-            (let ((fb (glass:make-framebuffer w h)))
+            (let ((fb (glass:make-framebuffer w h glass:+black+ :xrgb)))   ; X8R8G8B8 pixels
               (replace (glass:fb-pixels fb) px)
               fb)
             :failed)))))
@@ -362,7 +362,7 @@
                               (let ((v (and (eq (first r) :ok) (second r))))
                                 (if v
                                     (destructuring-bind (w h px) v
-                                      (let ((fb (glass:make-framebuffer w h)))
+                                      (let ((fb (glass:make-framebuffer w h glass:+black+ :xrgb)))   ; X8R8G8B8 pixels
                                         (replace (glass:fb-pixels fb) px)
                                         fb))
                                     :failed)))
