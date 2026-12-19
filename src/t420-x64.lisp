@@ -287,6 +287,170 @@
           (funcall f)))
     nil))
 
+;;; --- an :I420 desk shown natively, x64 ------------------------------------------------------------
+;;; A Y'CbCr desk is converted to the screen's X8R8G8B8 as it is shown, only what changed -- but the
+;;; Lisp converter (GLASS:FB-I420-ROW-XRGB, ~24 ns a pixel) made that most of the desk's time: a
+;;; Station Clock and an Activity window redrawn every frame were 75-100% of a MacBook's CPU.  This
+;;; routine converts a row straight into the screen with SSE2 (0.6 ns a pixel on the build host),
+;;; bit-exact with glass's %YCC-RGB -- pmaddwd keeps every product and sum in 32 bits.  Built from
+;;; native/yuv-row/ (conv.c with SSE2 intrinsics, tramp.S saving every register but RAX and all of
+;;; XMM0-15; build.sh makes the flat blob below, test.c checks it against the formula on 20000 random
+;;; rows).  Its arguments in the block at #x0F4FF0C0 (u32):
+;;;   +0 Y of the first pixel  +4 the chroma row's U  +8 its V  +12 x of the first pixel
+;;;   +16 pixels  +20 destination  +24 K, each pixel K times across
+(defparameter *t4x-yuv-code*
+  '(#x53 #x51 #x52 #x56 #x57 #x55 #x41 #x50 #x41 #x51 #x41 #x52 #x41 #x53 #x41 #x54 #x41 #x55
+    #x41 #x56 #x41 #x57 #x48 #x89 #xE5 #x48 #x83 #xE4 #xF0 #x48 #x81 #xEC #x00 #x01 #x00 #x00
+    #xF3 #x0F #x7F #x04 #x24 #xF3 #x0F #x7F #x4C #x24 #x10 #xF3 #x0F #x7F #x54 #x24 #x20 #xF3
+    #x0F #x7F #x5C #x24 #x30 #xF3 #x0F #x7F #x64 #x24 #x40 #xF3 #x0F #x7F #x6C #x24 #x50 #xF3
+    #x0F #x7F #x74 #x24 #x60 #xF3 #x0F #x7F #x7C #x24 #x70 #xF3 #x44 #x0F #x7F #x84 #x24 #x80
+    #x00 #x00 #x00 #xF3 #x44 #x0F #x7F #x8C #x24 #x90 #x00 #x00 #x00 #xF3 #x44 #x0F #x7F #x94
+    #x24 #xA0 #x00 #x00 #x00 #xF3 #x44 #x0F #x7F #x9C #x24 #xB0 #x00 #x00 #x00 #xF3 #x44 #x0F
+    #x7F #xA4 #x24 #xC0 #x00 #x00 #x00 #xF3 #x44 #x0F #x7F #xAC #x24 #xD0 #x00 #x00 #x00 #xF3
+    #x44 #x0F #x7F #xB4 #x24 #xE0 #x00 #x00 #x00 #xF3 #x44 #x0F #x7F #xBC #x24 #xF0 #x00 #x00
+    #x00 #xE8 #xA8 #x00 #x00 #x00 #xF3 #x0F #x6F #x04 #x24 #xF3 #x0F #x6F #x4C #x24 #x10 #xF3
+    #x0F #x6F #x54 #x24 #x20 #xF3 #x0F #x6F #x5C #x24 #x30 #xF3 #x0F #x6F #x64 #x24 #x40 #xF3
+    #x0F #x6F #x6C #x24 #x50 #xF3 #x0F #x6F #x74 #x24 #x60 #xF3 #x0F #x6F #x7C #x24 #x70 #xF3
+    #x44 #x0F #x6F #x84 #x24 #x80 #x00 #x00 #x00 #xF3 #x44 #x0F #x6F #x8C #x24 #x90 #x00 #x00
+    #x00 #xF3 #x44 #x0F #x6F #x94 #x24 #xA0 #x00 #x00 #x00 #xF3 #x44 #x0F #x6F #x9C #x24 #xB0
+    #x00 #x00 #x00 #xF3 #x44 #x0F #x6F #xA4 #x24 #xC0 #x00 #x00 #x00 #xF3 #x44 #x0F #x6F #xAC
+    #x24 #xD0 #x00 #x00 #x00 #xF3 #x44 #x0F #x6F #xB4 #x24 #xE0 #x00 #x00 #x00 #xF3 #x44 #x0F
+    #x6F #xBC #x24 #xF0 #x00 #x00 #x00 #x48 #x89 #xEC #x41 #x5F #x41 #x5E #x41 #x5D #x41 #x5C
+    #x41 #x5B #x41 #x5A #x41 #x59 #x41 #x58 #x5D #x5F #x5E #x5A #x59 #x5B #x31 #xC0 #xC3 #x66
+    #x2E #x0F #x1F #x84 #x00 #x00 #x00 #x00 #x00 #x0F #x1F #x00 #x41 #x57 #x41 #x56 #x41 #x55
+    #x41 #x54 #x55 #x53 #x44 #x8B #x0C #x25 #xC0 #xF0 #x4F #x0F #x8B #x0C #x25 #xC4 #xF0 #x4F
+    #x0F #x8B #x34 #x25 #xC8 #xF0 #x4F #x0F #x44 #x8B #x04 #x25 #xCC #xF0 #x4F #x0F #x44 #x8B
+    #x1C #x25 #xD0 #xF0 #x4F #x0F #x44 #x8B #x14 #x25 #xD8 #xF0 #x4F #x0F #x8B #x3C #x25 #xD4
+    #xF0 #x4F #x0F #x41 #x83 #xFA #x01 #x0F #x84 #x17 #x01 #x00 #x00 #x45 #x85 #xDB #x0F #x84
+    #xFA #x00 #x00 #x00 #x44 #x89 #xD3 #x41 #x8D #x52 #xFF #x4D #x01 #xCB #x45 #x29 #xC8 #x48
+    #xC1 #xE3 #x02 #x48 #x8D #x2C #x95 #x04 #x00 #x00 #x00 #x0F #x1F #x44 #x00 #x00 #x43 #x8D
+    #x04 #x08 #x45 #x0F #xB6 #x29 #x41 #xBF #xFF #x00 #x00 #x00 #xD1 #xE8 #x44 #x0F #xB6 #x34
+    #x06 #x41 #x83 #xED #x10 #x44 #x0F #xB6 #x24 #x01 #x45 #x69 #xED #x2A #x01 #x00 #x00 #x41
+    #x83 #xC6 #x80 #x41 #x83 #xC4 #x80 #x41 #x69 #xC6 #x99 #x01 #x00 #x00 #x41 #x8D #x94 #x05
+    #x80 #x00 #x00 #x00 #xB8 #xFF #x00 #x00 #x00 #xC1 #xFA #x08 #x39 #xC2 #x0F #x4F #xD0 #x31
+    #xC0 #x85 #xD2 #x0F #x48 #xD0 #x41 #x69 #xC4 #x04 #x02 #x00 #x00 #xC1 #xE2 #x10 #x41 #x8D
+    #x84 #x05 #x80 #x00 #x00 #x00 #xC1 #xF8 #x08 #x44 #x39 #xF8 #x41 #x0F #x4F #xC7 #x45 #x31
+    #xFF #x85 #xC0 #x41 #x0F #x48 #xC7 #x45 #x6B #xE4 #x9C #x45 #x69 #xF6 #x30 #xFF #xFF #xFF
+    #x09 #xC2 #x45 #x01 #xEC #x43 #x8D #x84 #x34 #x80 #x00 #x00 #x00 #x41 #xBC #xFF #x00 #x00
+    #x00 #xC1 #xF8 #x08 #x44 #x39 #xE0 #x41 #x0F #x4F #xC4 #x45 #x31 #xE4 #x85 #xC0 #x41 #x0F
+    #x48 #xC4 #xC1 #xE0 #x08 #x09 #xC2 #x45 #x85 #xD2 #x74 #x1F #x4C #x8D #x24 #x1F #x48 #x89
+    #xF8 #x66 #x0F #x1F #x84 #x00 #x00 #x00 #x00 #x00 #x48 #x83 #xC0 #x04 #x89 #x50 #xFC #x4C
+    #x39 #xE0 #x75 #xF4 #x48 #x01 #xEF #x49 #x83 #xC1 #x01 #x4D #x39 #xD9 #x0F #x85 #x24 #xFF
+    #xFF #xFF #x5B #x5D #x41 #x5C #x41 #x5D #x41 #x5E #x41 #x5F #xC3 #x66 #x0F #x1F #x84 #x00
+    #x00 #x00 #x00 #x00 #x45 #x85 #xDB #x74 #x0A #x41 #xF6 #xC0 #x01 #x0F #x85 #xA3 #x03 #x00
+    #x00 #xBA #x10 #x00 #x00 #x00 #x45 #x31 #xD2 #x41 #x39 #xD3 #x0F #x82 #x4B #x04 #x00 #x00
+    #x66 #x44 #x0F #x6F #x3D #x57 #x04 #x00 #x00 #x66 #x45 #x0F #xEF #xC9 #x66 #x45 #x0F #xEF
+    #xE4 #x66 #x44 #x0F #x6F #x1D #x74 #x04 #x00 #x00 #x66 #x44 #x0F #x6F #x15 #x7B #x04 #x00
+    #x00 #xEB #x0B #x66 #x0F #x1F #x84 #x00 #x00 #x00 #x00 #x00 #x89 #xC2 #x44 #x89 #xC0 #xF3
+    #x43 #x0F #x6F #x04 #x11 #x41 #x83 #xC0 #x10 #x48 #x83 #xC7 #x40 #xD1 #xE8 #x41 #x89 #xD2
+    #xF3 #x0F #x7E #x2C #x01 #xF3 #x0F #x7E #x24 #x06 #x66 #x0F #x6F #xD8 #x8D #x42 #x10 #x66
+    #x41 #x0F #x60 #xD9 #x66 #x0F #xFD #x1D #x0A #x04 #x00 #x00 #x66 #x41 #x0F #x68 #xC1 #x66
+    #x0F #x60 #xED #x66 #x0F #x60 #xE4 #x66 #x0F #xFD #x05 #xF5 #x03 #x00 #x00 #x66 #x0F #x6F
+    #xCD #x66 #x0F #x6F #xD4 #x66 #x44 #x0F #x6F #xF3 #x66 #x41 #x0F #x60 #xC9 #x66 #x41 #x0F
+    #x60 #xD1 #x66 #x0F #x6F #xF3 #x66 #x41 #x0F #xFD #xCF #x66 #x41 #x0F #xFD #xD7 #x66 #x44
+    #x0F #x6F #xEB #x66 #x44 #x0F #x61 #xF1 #x66 #x0F #x69 #xD9 #x66 #x0F #x61 #xF2 #x66 #x44
+    #x0F #x69 #xEA #x66 #x0F #x6F #xFA #x66 #x41 #x0F #x6F #xCE #x66 #x44 #x0F #x6F #xC3 #x66
+    #x41 #x0F #xF5 #xF3 #x66 #x45 #x0F #xF5 #xEB #x66 #x0F #x69 #x15 #xA9 #x03 #x00 #x00 #x66
+    #x0F #x61 #x3D #xA1 #x03 #x00 #x00 #x66 #x41 #x0F #xFE #xF2 #x66 #x44 #x0F #xF5 #x35 #xE3
+    #x03 #x00 #x00 #x66 #x45 #x0F #xFE #xEA #x66 #x0F #x72 #xE6 #x08 #x66 #x41 #x0F #x72 #xE5
+    #x08 #x66 #x41 #x0F #x68 #xE9 #x66 #x41 #x0F #x68 #xE1 #x66 #x0F #xF5 #x3D #xB1 #x03 #x00
+    #x00 #x66 #x0F #xF5 #x0D #x99 #x03 #x00 #x00 #x66 #x41 #x0F #x6B #xF5 #x66 #x44 #x0F #xF5
+    #x05 #x8B #x03 #x00 #x00 #x66 #x41 #x0F #x67 #xF4 #x66 #x41 #x0F #xFE #xFE #x66 #x44 #x0F
+    #x6F #xF2 #x66 #x0F #x6F #xD3 #x66 #x41 #x0F #xFE #xCA #x66 #x45 #x0F #xFE #xC2 #x66 #x0F
+    #x72 #xE7 #x08 #x66 #x0F #x72 #xE1 #x08 #x66 #x41 #x0F #x72 #xE0 #x08 #x66 #x41 #x0F #x60
+    #xF1 #x66 #x44 #x0F #xF5 #x35 #x60 #x03 #x00 #x00 #x66 #x0F #xF5 #x15 #x68 #x03 #x00 #x00
+    #x66 #x41 #x0F #x6B #xC8 #x66 #x41 #x0F #x67 #xCC #x66 #x0F #x6F #xDD #x66 #x0F #x6F #xE8
+    #x66 #x41 #x0F #xFE #xD6 #x66 #x41 #x0F #xFD #xDF #x66 #x0F #x72 #xE2 #x08 #x66 #x0F #x61
+    #xEB #x66 #x0F #x6B #xFA #x66 #x41 #x0F #x67 #xFC #x66 #x0F #x60 #xCF #x66 #x0F #x6F #xD1
+    #x66 #x0F #x69 #xCE #x66 #x0F #x61 #xD6 #x0F #x11 #x4F #xD0 #x66 #x0F #x6F #xCC #x66 #x0F
+    #x6F #xF0 #x66 #x41 #x0F #xFD #xCF #x0F #x11 #x57 #xC0 #x66 #x0F #x6F #xD0 #x66 #x0F #x69
+    #xC3 #x66 #x0F #x61 #xD1 #x66 #x0F #x69 #xF1 #x66 #x0F #x6F #xF9 #x66 #x0F #x6F #xDD #x66
+    #x0F #x69 #x0D #xA5 #x02 #x00 #x00 #x66 #x0F #x6F #xE0 #x66 #x0F #x61 #x3D #x99 #x02 #x00
+    #x00 #x66 #x0F #xF5 #x2D #xE1 #x02 #x00 #x00 #x66 #x41 #x0F #xF5 #xD3 #x66 #x0F #xF5 #x3D
+    #xC4 #x02 #x00 #x00 #x66 #x0F #xF5 #x1D #xAC #x02 #x00 #x00 #x66 #x0F #xF5 #x25 #xA4 #x02
+    #x00 #x00 #x66 #x41 #x0F #xF5 #xF3 #x66 #x0F #xFE #xEF #x66 #x0F #x6F #xF9 #x66 #x0F #x6F
+    #xC8 #x66 #x41 #x0F #xFE #xDA #x66 #x41 #x0F #xFE #xD2 #x66 #x0F #x72 #xE5 #x08 #x66 #x41
+    #x0F #xFE #xF2 #x66 #x0F #x72 #xE3 #x08 #x66 #x41 #x0F #xFE #xE2 #x66 #x0F #x72 #xE2 #x08
+    #x66 #x0F #x72 #xE6 #x08 #x66 #x0F #x6F #xC3 #x66 #x0F #xF5 #x3D #x6F #x02 #x00 #x00 #x66
+    #x0F #xF5 #x0D #x77 #x02 #x00 #x00 #x66 #x0F #x72 #xE4 #x08 #x66 #x0F #x6B #xD6 #x66 #x0F
+    #x6B #xC4 #x66 #x0F #xFE #xCF #x66 #x41 #x0F #x67 #xD4 #x66 #x41 #x0F #x67 #xC4 #x66 #x0F
+    #x72 #xE1 #x08 #x66 #x41 #x0F #x60 #xD1 #x66 #x0F #x6B #xE9 #x66 #x0F #x6F #xCA #x66 #x41
+    #x0F #x67 #xEC #x66 #x0F #x60 #xC5 #x66 #x0F #x6F #xD0 #x66 #x0F #x69 #xC1 #x66 #x0F #x61
+    #xD1 #x0F #x11 #x47 #xF0 #x0F #x11 #x57 #xE0 #x41 #x39 #xC3 #x0F #x83 #x84 #xFD #xFF #xFF
+    #x44 #x39 #xDA #x0F #x83 #x17 #xFD #xFF #xFF #x89 #xD0 #x47 #x8D #x14 #x03 #x49 #x01 #xC1
+    #x41 #x29 #xD2 #x4C #x89 #xC8 #x48 #xF7 #xD8 #x48 #x8D #x3C #x87 #x0F #x1F #x44 #x00 #x00
+    #x44 #x89 #xC0 #x41 #x0F #xB6 #x29 #xBA #xFF #x00 #x00 #x00 #x41 #xBC #xFF #x00 #x00 #x00
+    #xD1 #xE8 #x0F #xB6 #x1C #x06 #x83 #xED #x10 #x44 #x0F #xB6 #x1C #x01 #x69 #xED #x2A #x01
+    #x00 #x00 #x83 #xC3 #x80 #x41 #x83 #xC3 #x80 #x69 #xC3 #x99 #x01 #x00 #x00 #x8D #x84 #x05
+    #x80 #x00 #x00 #x00 #xC1 #xF8 #x08 #x39 #xD0 #x0F #x4F #xC2 #x31 #xD2 #x85 #xC0 #x0F #x48
+    #xC2 #x41 #x69 #xD3 #x04 #x02 #x00 #x00 #xC1 #xE0 #x10 #x8D #x94 #x15 #x80 #x00 #x00 #x00
+    #xC1 #xFA #x08 #x44 #x39 #xE2 #x41 #x0F #x4F #xD4 #x45 #x31 #xE4 #x85 #xD2 #x41 #x0F #x48
+    #xD4 #x45 #x6B #xDB #x9C #x69 #xDB #x30 #xFF #xFF #xFF #x09 #xC2 #x41 #x01 #xEB #x41 #x8D
+    #x84 #x1B #x80 #x00 #x00 #x00 #x41 #xBB #xFF #x00 #x00 #x00 #xC1 #xF8 #x08 #x44 #x39 #xD8
+    #x41 #x0F #x4F #xC3 #x45 #x31 #xDB #x85 #xC0 #x41 #x0F #x48 #xC3 #x41 #x83 #xC0 #x01 #xC1
+    #xE0 #x08 #x09 #xC2 #x42 #x89 #x14 #x8F #x49 #x83 #xC1 #x01 #x45 #x39 #xD0 #x0F #x85 #x49
+    #xFF #xFF #xFF #x5B #x5D #x41 #x5C #x41 #x5D #x41 #x5E #x41 #x5F #xC3 #x44 #x89 #xC3 #x67
+    #x45 #x0F #xB6 #x21 #x41 #xBE #xFF #x00 #x00 #x00 #xBA #x11 #x00 #x00 #x00 #xD1 #xEB #x44
+    #x0F #xB6 #x2C #x1E #x41 #x83 #xEC #x10 #x0F #xB6 #x2C #x19 #xBB #xFF #x00 #x00 #x00 #x45
+    #x69 #xE4 #x2A #x01 #x00 #x00 #x41 #x83 #xC5 #x80 #x83 #xC5 #x80 #x41 #x69 #xC5 #x99 #x01
+    #x00 #x00 #x41 #x8D #x84 #x04 #x80 #x00 #x00 #x00 #xC1 #xF8 #x08 #x39 #xD8 #x0F #x4F #xC3
+    #x31 #xDB #x85 #xC0 #x0F #x48 #xC3 #xC1 #xE0 #x10 #x89 #xC3 #x69 #xC5 #x04 #x02 #x00 #x00
+    #x41 #x8D #x84 #x04 #x80 #x00 #x00 #x00 #xC1 #xF8 #x08 #x44 #x39 #xF0 #x41 #x0F #x4F #xC6
+    #x45 #x31 #xF6 #x85 #xC0 #x41 #x0F #x48 #xC6 #x45 #x69 #xED #x30 #xFF #xFF #xFF #x09 #xC3
+    #x6B #xC5 #x9C #xBD #xFF #x00 #x00 #x00 #x44 #x01 #xE0 #x42 #x8D #x84 #x28 #x80 #x00 #x00
+    #x00 #xC1 #xF8 #x08 #x39 #xE8 #x0F #x4F #xC5 #x31 #xED #x85 #xC0 #x0F #x48 #xC5 #x41 #x83
+    #xC0 #x01 #xC1 #xE0 #x08 #x09 #xC3 #x67 #x89 #x1F #x48 #x83 #xC7 #x04 #xE9 #xAC #xFB #xFF
+    #xFF #x44 #x89 #xD2 #xE9 #x59 #xFE #xFF #xFF #x66 #x2E #x0F #x1F #x84 #x00 #x00 #x00 #x00
+    #x00 #x0F #x1F #x00 #x80 #xFF #x80 #xFF #x80 #xFF #x80 #xFF #x80 #xFF #x80 #xFF #x80 #xFF
+    #x80 #xFF #xF0 #xFF #xF0 #xFF #xF0 #xFF #xF0 #xFF #xF0 #xFF #xF0 #xFF #xF0 #xFF #xF0 #xFF
+    #x01 #x00 #x01 #x00 #x01 #x00 #x01 #x00 #x01 #x00 #x01 #x00 #x01 #x00 #x01 #x00 #x2A #x01
+    #x99 #x01 #x2A #x01 #x99 #x01 #x2A #x01 #x99 #x01 #x2A #x01 #x99 #x01 #x80 #x00 #x00 #x00
+    #x80 #x00 #x00 #x00 #x80 #x00 #x00 #x00 #x80 #x00 #x00 #x00 #x2A #x01 #x04 #x02 #x2A #x01
+    #x04 #x02 #x2A #x01 #x04 #x02 #x2A #x01 #x04 #x02 #x30 #xFF #x80 #x00 #x30 #xFF #x80 #x00
+    #x30 #xFF #x80 #x00 #x30 #xFF #x80 #x00 #x2A #x01 #x9C #xFF #x2A #x01 #x9C #xFF #x2A #x01
+    #x9C #xFF #x2A #x01 #x9C #xFF))
+(defvar *t4x-yuv* nil)
+(defun %t4-yuv-fn ()
+  (or *t4x-yuv*
+      (setf *t4x-yuv*
+            (let ((a (ignore-errors (modus-int::%mmap-exec-page 4096))) (i 0))
+              (if (and (integerp a) (> a 4096))
+                  (progn (dolist (b *t4x-yuv-code*) (setf (mem-ref (+ a i) :u8) b) (setq i (+ i 1)))
+                         (modus-int::%word->val (logior a 3)))
+                  :lisp)))))
+
+(defvar *t4x-copy-i420-lisp* (symbol-function '%t4-copy-i420))
+(defun %t4-copy-i420-native (f fb k sx0 sy0 x y w h)
+  "%T4-COPY-I420 through native routine F."
+  (let* ((fw (glass:fb-width fb)) (fh (glass:fb-height fb)) (cw (glass:fb-chroma-width fb))
+         (w (min w (- fw x))) (h (min h (- fh y)))
+         (n (min w (floor (- *t4-w* sx0) k))))
+    (when (and (> n 0) (> h 0))
+      (dotimes (r h)
+        (let ((yy (+ y r)))
+          (dotimes (j k)
+            (let ((sy (+ sy0 (* r k) j)))
+              (when (< -1 sy *t4-h*)
+                (setf (mem-ref #x0F4FF0C0 :u32) (+ (modus-int::%val->word (glass:fb-y fb)) 7 (* yy fw) x)
+                      (mem-ref #x0F4FF0C4 :u32) (+ (modus-int::%val->word (glass:fb-u fb)) 7 (* (ash yy -1) cw))
+                      (mem-ref #x0F4FF0C8 :u32) (+ (modus-int::%val->word (glass:fb-v fb)) 7 (* (ash yy -1) cw))
+                      (mem-ref #x0F4FF0CC :u32) x
+                      (mem-ref #x0F4FF0D0 :u32) n
+                      (mem-ref #x0F4FF0D4 :u32) (%t4-px-addr sx0 sy)
+                      (mem-ref #x0F4FF0D8 :u32) k)
+                (funcall f))))))))
+  nil)
+
+(defun %t4-copy-i420 (fb k sx0 sy0 x y w h)
+  "t420-desk.lisp's, natively: desk rectangle (X,Y,W,H) of :I420 FB to the screen at (SX0,SY0), each
+   desk pixel K x K, clipped to the screen -- each screen row converted into the screen by
+   *T4X-YUV-CODE*.  Nothing between taking the planes' addresses and the call allocates.  (Two
+   functions: as one, the image's compiler refused it with a PROGRAM-ERROR.)"
+  (let ((f (%t4-yuv-fn)))
+    (if (eq f :lisp)
+        (funcall *t4x-copy-i420-lisp* fb k sx0 sy0 x y w h)
+        (%t4-copy-i420-native f fb k sx0 sy0 x y w h))))
+
 ;;; --- the native compare, x64 --------------------------------------------------------------------
 ;;; A viewer's compare of the rows it copied with those it last sent (zero-rfbs.lisp), which was
 ;;; 105 ns a pixel through MEM-REF -- the clock's face, redrawn whole every frame, 6 ms of every
