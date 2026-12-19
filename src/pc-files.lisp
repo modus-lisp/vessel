@@ -314,3 +314,27 @@
             *pcf-extents*)
       (t4d-write lba nsec)
       (progn (setq *pcf-refused* (+ 1 *pcf-refused*)) nil)))
+
+;;; MEDIA/: Media's folder, read by the first stage like PEAS/ (up to 256 MB in all), because on
+;;; most machines (the Macs) the desk drives no disk and so could not read it itself.  Where the
+;;; desk has no data volume of its own, t420-data.lisp shows these as a read-only /Media/.
+
+(defun %pcf-media-files ()
+  (remove-if-not (lambda (f) (eql 0 (search "MEDIA/" (string-upcase (first f))))) *pcf-files*))
+
+(defun pc-files-media (path)
+  "For PATH (absolute, no trailing slash): :DIR for /Media itself, the first stage's entry
+   (PATH ADDRESS BYTES) for a file in it, NIL for anything else -- or when the card has none."
+  (let ((files (%pcf-media-files)))
+    (when files
+      (cond ((string-equal path "/Media") :dir)
+            ((and (> (length path) 7) (string-equal "/Media/" path :end2 7))
+             (find (subseq path 1) files :key #'first :test #'string-equal))))))
+
+(defun pc-files-media-names ()
+  "The names of the files in MEDIA/, in the order the first stage read them (by name)."
+  (mapcar (lambda (f) (subseq (first f) 6)) (%pcf-media-files)))
+
+(defun pc-files-media-octets (file)
+  "The bytes of FILE, an entry PC-FILES-MEDIA answered."
+  (%pcf-octets file))

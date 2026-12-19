@@ -323,8 +323,31 @@
                              args))
       (apply #'%t4fs-cab-here op args)))
 
+(defun %t4fs-card-media (path)
+  "With no data volume of the desk's own (the one in memory), /Media/ is the boot card's MEDIA
+   folder as the first stage read it (pc-files.lisp): :DIR, a file's entry, or NIL elsewhere."
+  (and (getf *t4-data* :ram) (fboundp 'pc-files-media) (funcall 'pc-files-media path)))
+
+(defun %t4fs-card-op (op m path)
+  "%T4FS-CAB-HERE's work on M, what %T4FS-CARD-MEDIA found for PATH: read only."
+  (case op
+    (:exists (or (eq m :dir) (not (and (plusp (length path)) (char= (char path (1- (length path))) #\/)))))
+    (:dir-p (eq m :dir))
+    (:size (if (eq m :dir) -1 (third m)))
+    (:read (cond ((eq m :dir) (make-array 0 :element-type '(unsigned-byte 8)))
+                 ((equal (first m) *t4fs-rpath*) *t4fs-rbytes*)
+                 (t (let ((b (funcall 'pc-files-media-octets m)))
+                      (setq *t4fs-rpath* (first m) *t4fs-rbytes* b)))))
+    (:readdir (if (eq m :dir)
+                  (funcall 'pc-files-media-names)
+                  (error "the card's Media: ~A is not a directory" path)))
+    (:mtime 0)
+    (t (error "the card's Media folder is read-only (~S ~A)" op path))))
+
 (defun %t4fs-cab-here (op &rest args)
   "%T4FS-CAB's work, on the main thread."
+  (let ((m (and args (stringp (first args)) (%t4fs-card-media (%t4fs-norm (first args))))))
+    (when m (return-from %t4fs-cab-here (%t4fs-card-op op m (first args)))))
   (let* ((a (and args (stringp (first args)) (%t4fs-norm (first args))))
          (vol (getf *t4-data* :volume)))
     (case op
@@ -362,7 +385,12 @@
       (:readdir (%t4fs-flush-all)
        (let ((e (%t4fs-entry a)))
          (unless (and e (second e)) (error "data volume: ~A is not a directory" a))
-         (mapcar #'first (%t4fs-fs "FAT32-DIRECTORY" vol a))))
+         (let ((names (mapcar #'first (%t4fs-fs "FAT32-DIRECTORY" vol a))))
+           ;; the card's Media folder, where it shows (%T4FS-CARD-MEDIA)
+           (if (and (equal a "/") (%t4fs-card-media "/Media")
+                    (not (member "Media" names :test #'string-equal)))
+               (append names (list "Media"))
+               names))))
       ;; fs-fat keeps no times: FILE-WRITE-DATE answers NIL, as for a file with no date
       (:mtime 0)
       (t (error "data volume: no file operation ~S" op)))))
