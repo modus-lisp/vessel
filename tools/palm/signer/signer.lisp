@@ -389,7 +389,7 @@ gcs).  The desk's ticks are its only look at the pen: a gap longer than a tap lo
   (pd-fill (+ x 24) (+ y 21) 22 6 *pd-accent*)
   (pd-fill (+ x 36) (+ y 27) 4 8 *pd-accent*) (pd-fill (+ x 42) (+ y 27) 4 6 *pd-accent*))
 
-(dolist (f '(sg-store-load sg-store-save sg-load-signer sg-send sg-drain sg-note sg-announce sg-name-relays
+(dolist (f '(sg-stat sg-store-load sg-store-save sg-load-signer sg-send sg-drain sg-note sg-announce sg-name-relays
              sg-publish sg-seen-p sg-event sg-line sg-poll sg-status sg-short sg-approve sg-new-code sg-make-key sg-draw
              sg-open sg-tick sg-close sg-icon))
   (compile f))

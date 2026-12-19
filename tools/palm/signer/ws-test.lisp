@@ -78,9 +78,12 @@
   (let ((w (ws-for "ws://relay.example:7777/x?y=1"))) (setf (ws-retry-at w) 0) w))
 (defun bytes (n) (funcall *tcp-random* n))
 
-(check "URL" (equal (multiple-value-list (ws-parse-url "ws://h:7777/x?y")) '("h" 7777 "/x?y")))
-(check "URL, no port or path" (equal (multiple-value-list (ws-parse-url "ws://h.example")) '("h.example" 80 "/")))
-(check "wss, bad port, newline refused" (notany #'ws-parse-url (list "wss://h" "ws://h:x" "ws://h:99999" "ws://" (format nil "ws://h/~%X: y"))))
+(check "URL" (equal (multiple-value-list (ws-parse-url "ws://h:7777/x?y")) '("h" 7777 "/x?y" nil)))
+(check "URL, no port or path" (equal (multiple-value-list (ws-parse-url "ws://h.example")) '("h.example" 80 "/" nil)))
+(check "wss:// is TLS, on 443 unless it says" (and (equal (multiple-value-list (ws-parse-url "wss://h")) '("h" 443 "/" t))
+                                                   (equal (multiple-value-list (ws-parse-url "WSS://h:8443/r")) '("h" 8443 "/r" t))))
+(check "bad port, newline, other schemes refused"
+       (notany #'ws-parse-url (list "ws://h:x" "ws://h:99999" "ws://" "wss://" "https://h" (format nil "wss://h/~%X: y"))))
 (dolist (*loss* '(0 10 20))
   (let ((w (fresh)) (msgs (mapcar #'bytes '(0 5 125 126 1500 5000 20000))))
     (run-for w 120000 (lambda () (eq (ws-state w) :open)))

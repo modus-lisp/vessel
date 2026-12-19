@@ -72,9 +72,9 @@
 (defun sent-p (s) (find-if (lambda (x) (search s x)) *sent*))
 
 (setq *sg-signer* (make-fake))
-(sg-relays-set '("ws://10.0.0.1:7777" "wss://no.example" "ws://10.0.0.1:7777" "ws://relay.example/x"))
-(check "only ws:// relays are taken, each once" (equal *sg-direct* '("ws://10.0.0.1:7777" "ws://relay.example/x")))
-(check "the one left out is noted" (find-if (lambda (l) (search "wss://no.example" l)) *sg-log*))
+(sg-relays-set '("ws://10.0.0.1:7777" "https://no.example" "ws://10.0.0.1:7777" "ws://relay.example/x"))
+(check "only relay URLs are taken, each once" (equal *sg-direct* '("ws://10.0.0.1:7777" "ws://relay.example/x")))
+(check "the one left out is noted" (find-if (lambda (l) (search "https://no.example" l)) *sg-log*))
 (check "the URI names them" (equal (fake-relays *sg-signer*) *sg-direct*))
 (sg-line "RELAYS wss://a.example ws://10.0.0.1:7777")
 (check "with the bridge's first, none twice"
@@ -179,5 +179,9 @@
 (check "the relay's OK is counted" (= (second *sg-posted*) 1))
 (says (first *sg-ws*) "[\"OK\",\"note1\",false,\"blocked\"]")
 (check "a refusal is not" (= (second *sg-posted*) 1))
+(sg-relays-set '("wss://r.example" "ws://10.0.0.1:7777"))
+(check "a wss:// relay is taken, and reached over TLS"
+       (and (equal *sg-direct* '("wss://r.example" "ws://10.0.0.1:7777"))
+            (ws-tls (first *sg-ws*)) (= (ws-port (first *sg-ws*)) 443) (not (ws-tls (second *sg-ws*)))))
 (format t "~D checks, ~D failed~%" *checks* *fails*)
 (sb-ext:exit :code (if (zerop *fails*) 0 1))

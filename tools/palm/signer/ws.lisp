@@ -1,5 +1,5 @@
 ;;;; tools/palm/signer/ws.lisp -- relays without the bridge: a small TCP client and a WebSocket one
-;;;; over it (ws:// only, no TLS), for the Signer.  Nothing here waits: the desk's tick calls
+;;;; over it (ws://, and wss:// through tls.lisp), for the Signer.  Nothing here waits: the desk's tick calls
 ;;;; WS-TICK, which takes what has come, sends what may go, and returns.
 ;;;;
 ;;;; PLAINTEXT.  What goes over it is NIP-46's kind-24133 events: their content is sealed (NIP-44)
@@ -190,6 +190,7 @@
 
 (defstruct ws
   url host port path
+  (tls nil)                             ; a wss:// relay: TLS (tls.lisp) over the TCP connection
   (state :down)                         ; :down :connecting :http :open
   tcp
   (buf (%octets 0))                     ; bytes not parsed yet
@@ -200,18 +201,29 @@
   (public nil))                         ; its address for everyone else (X-Relay-URL): pi/relays.Caddyfile's
 
 (defun ws-parse-url (url)
-  "(values host port path) of a ws:// URL, or NIL."
-  (when (and (> (length url) 5) (string-equal (subseq url 0 5) "ws://"))
-    (let* ((slash (position #\/ url :start 5)) (auth (subseq url 5 slash)) (colon (position #\: auth))
-           (port (if colon (ignore-errors (parse-integer auth :start (1+ colon))) 80))
-           (host (subseq auth 0 colon)))
-      (when (and port (< 0 port 65536) (plusp (length host))
-                 (every (lambda (ch) (char< #\Space ch #\Rubout)) url))
-        (values host port (if slash (subseq url slash) "/"))))))
+  "(values host port path tls) of a ws:// or wss:// URL, or NIL."
+  (let ((tls (and (> (length url) 6) (string-equal (subseq url 0 6) "wss://"))))
+    (when (or tls (and (> (length url) 5) (string-equal (subseq url 0 5) "ws://")))
+      (let* ((at (if tls 6 5)) (slash (position #\/ url :start at)) (auth (subseq url at slash))
+             (colon (position #\: auth))
+             (port (if colon (ignore-errors (parse-integer auth :start (1+ colon))) (if tls 443 80)))
+             (host (subseq auth 0 colon)))
+        (when (and port (< 0 port 65536) (plusp (length host))
+                   (every (lambda (ch) (char< #\Space ch #\Rubout)) url))
+          (values host port (if slash (subseq url slash) "/") tls))))))
 
 (defun ws-for (url)
-  (multiple-value-bind (host port path) (ws-parse-url url)
-    (and host (make-ws :url url :host host :port port :path path))))
+  (multiple-value-bind (host port path tls) (ws-parse-url url)
+    (and host (make-ws :url url :host host :port port :path path :tls tls))))
+
+;;; The connection under a WebSocket: TCP's TC, or tls.lisp's TL over one.
+(defun %ln-pump (c) (if (tc-p c) (tcp-pump c) (tls-pump c)))
+(defun %ln-write (c octets) (if (tc-p c) (tcp-write c octets) (tls-write c octets)))
+(defun %ln-read (c) (if (tc-p c) (tcp-read c) (tls-read c)))
+(defun %ln-state (c) (if (tc-p c) (tc-state c) (tls-state c)))
+(defun %ln-why (c) (if (tc-p c) (tc-why c) (tl-why c)))
+(defun %ln-fin (c) (if (tc-p c) (tc-fin c) (tls-fin c)))
+(defun %ln-shut (c) (if (tc-p c) (tcp-shut c) (tls-shut c)))
 
 (defun %ascii (string) (let ((v (%octets (length string)))) (dotimes (i (length string) v) (setf (aref v i) (logand 255 (char-code (char string i)))))))
 
@@ -226,22 +238,23 @@
 (defun ws-send (w octets)
   "OCTETS (UTF-8 text) as a message, if W is open and it is not past 64 KB: true if queued."
   (when (and (eq (ws-state w) :open) (< (length octets) 65536))
-    (tcp-write (ws-tcp w) (ws-frame 1 octets))
+    (%ln-write (ws-tcp w) (ws-frame 1 octets))
     t))
 
 (defun ws-down (w why)
   "W's connection ended: tried again after a wait that doubles to a minute."
-  (when (ws-tcp w) (tcp-shut (ws-tcp w)))
+  (when (ws-tcp w) (%ln-shut (ws-tcp w)))
   (setf (ws-state w) :down (ws-tcp w) nil (ws-why w) why (ws-buf w) (%octets 0) (ws-parts w) '() (ws-pinged w) nil
         (ws-retry-at w) (+ (ws-now) (ws-wait w)) (ws-wait w) (min 60000 (* 2 (ws-wait w)))))
 
 (defun ws-connect (w ip)
   (let ((r (funcall *tcp-random* 16)))
-    (setf (ws-tcp w) (tcp-open ip (ws-port w)) (ws-state w) :connecting (ws-heard-at w) (ws-now) (ws-date w) nil)
-    (tcp-write (ws-tcp w)
+    (setf (ws-tcp w) (if (ws-tls w) (tls-open ip (ws-port w) (ws-host w)) (tcp-open ip (ws-port w)))
+          (ws-state w) :connecting (ws-heard-at w) (ws-now) (ws-date w) nil)
+    (%ln-write (ws-tcp w)
                (%ascii (let ((crlf (coerce (list (code-char 13) (code-char 10)) 'string)))
                          (concatenate 'string "GET " (ws-path w) " HTTP/1.1" crlf "Host: " (ws-host w)
-                                      (if (= (ws-port w) 80) "" (format nil ":~D" (ws-port w))) crlf
+                                      (if (= (ws-port w) (if (ws-tls w) 443 80)) "" (format nil ":~D" (ws-port w))) crlf
                                       "Upgrade: websocket" crlf "Connection: Upgrade" crlf
                                       "Sec-WebSocket-Key: " (%ws-base64-16 r) crlf "Sec-WebSocket-Version: 13" crlf crlf))))
     w))
@@ -306,7 +319,7 @@ it proves the other end speaks WebSocket, not who it is.)"
              (let* ((l (reverse (ws-parts w))) (m (if (rest l) (apply #'concatenate '(vector (unsigned-byte 8)) l) (first l))))
                (setf (ws-parts w) '())
                (funcall on-message w m))))
-          (9 (tcp-write (ws-tcp w) (ws-frame 10 data)))
+          (9 (%ln-write (ws-tcp w) (ws-frame 10 data)))
           (8 (ws-down w "closed by the relay"))))
       t)))
 
@@ -319,27 +332,32 @@ ON-MESSAGE (w octets) for each message."
           (let ((ip (funcall resolve (ws-host w))))
             (if ip (ws-connect w ip) (ws-down w "no address for its name"))))
         (progn
-          (tcp-pump c)
-          (let ((d (tcp-read c)))
+          (%ln-pump c)
+          (let ((d (%ln-read c)))
             (when d
               (setf (ws-heard-at w) now (ws-pinged w) nil
                     (ws-buf w) (if (zerop (length (ws-buf w))) d (concatenate '(vector (unsigned-byte 8)) (ws-buf w) d)))))
-          (when (and (eq (ws-state w) :connecting) (eq (tc-state c) :open)) (setf (ws-state w) :http))
+          (when (and (eq (ws-state w) :connecting) (eq (%ln-state c) :open)) (setf (ws-state w) :http))
           (when (eq (ws-state w) :http)
             (%ws-take-http w)
             (when (eq (ws-state w) :open) (funcall on-open w)))
           (loop while (and (eq (ws-state w) :open) (%ws-take-frame w on-message)))
           (cond ((eq (ws-state w) :down))
-                ((eq (tc-state c) :closed) (ws-down w (tc-why c)))
-                ((tc-fin c) (ws-down w "closed by the relay"))
+                ((eq (%ln-state c) :closed) (ws-down w (%ln-why c)))
+                ((%ln-fin c) (ws-down w "closed by the relay"))
                 ;; a link that went quiet: a ping after a minute, given up 20 s later
                 ((and (not (eq (ws-state w) :open)) (> (- now (ws-heard-at w)) 30000)) (ws-down w "no handshake"))
                 ((and (ws-pinged w) (> (- now (ws-pinged w)) 20000)) (ws-down w "gone quiet"))
                 ((and (eq (ws-state w) :open) (not (ws-pinged w)) (> (- now (ws-heard-at w)) 60000))
                  (setf (ws-pinged w) now)
-                 (tcp-write c (ws-frame 9 (%octets 0)))))))
+                 (%ln-write c (ws-frame 9 (%octets 0)))))))
     (ws-state w)))
 
 (dolist (f '(tcp-sum %tc-emit %tc-transmit tcp-open tcp-write tcp-read tcp-shut tcp-pump tcp-input
-             ws-frame ws-send ws-down ws-connect %ws-public-url %ws-take-http %ws-take-frame ws-tick))
+             %ln-pump %ln-write %ln-read %ln-state %ln-why %ln-fin %ln-shut
+             ws-frame ws-send ws-down ws-connect %ws-public-url %ws-take-http %ws-take-frame ws-tick
+             ;; the constructors too: translated on the Palm at their first call, a structure's
+             ;; module wants more heap than the Signer leaves (measured: MAKE-WS, 230 KB free)
+             make-tc make-ws %octets %seq+ %seq- %put16 %put32 %get16 %get32 ws-now %tc-drop
+             ws-parse-url ws-for %ascii %ws-base64-16))
   (compile f))

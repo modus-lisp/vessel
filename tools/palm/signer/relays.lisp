@@ -1,11 +1,13 @@
 ;;;; tools/palm/signer/relays.lisp -- the Signer on relays by itself: ws.lisp's WebSocket client over
 ;;;; the Palm's Bluetooth network (kernel/palm/palm-net.lisp).  A boot payload's --extra files, in this
-;;;; order: signer.lisp ws.lisp relays.lisp -- and only on a base built with the network stack
-;;;; (MODUS_NET_BUILD=1).  Without the last two the Signer is as before: USB and the bridge.
+;;;; order: signer.lisp ws.lisp relays.lisp, and for wss:// seal's X.509 files, tls.lisp and the roots
+;;;; tls-roots.lisp makes -- and only on a base built with the network stack (MODUS_NET_BUILD=1).
+;;;; Without them the Signer is as before: USB and the bridge.
 ;;;;
-;;;; Which relays is the user's to say, on the Signer's Relays screen: ws:// URLs, kept in the store
-;;;; with the key.  None is built in.  The bunker URI names them, after the bridge's if it is there.
-;;;; A relay that a client reaches at wss:// and the Palm at ws:// is one relay with two addresses:
+;;;; Which relays is the user's to say, on the Signer's Relays screen: wss:// or ws:// URLs, kept in
+;;;; the store with the key.  None is built in.  The bunker URI names them, after the bridge's if it
+;;;; is there.  A wss:// relay the Palm reaches itself, TLS and all (tls.lisp), at the address clients
+;;;; use.  A relay that a client reaches at wss:// and the Palm at ws:// is one relay with two addresses:
 ;;;; the client must be told the one it can use.  Caddy on the access point (tools/palm/pi/
 ;;;; relays.Caddyfile) says it in its handshake (WS-PUBLIC), and from then on the URI has that one.
 ;;;;
@@ -108,12 +110,13 @@ answer can come after it stopped waiting."
 ;;; ---- the relays ------------------------------------------------------------------------------
 
 (defun sg-relays-set (urls)
-  "URLS (strings) are the relays to reach: the ws:// ones of them; the rest are noted and left out."
+  "URLS (strings) are the relays to reach: the wss:// and ws:// ones of them; the rest are noted and
+left out."
   (sg-relays-close)
   (setq *sg-direct* '() *sg-ws* '())
   (dolist (u urls)
     (let ((w (ws-for u)))
-      (cond ((null w) (sg-note "not a ws:// relay: ~A" u))
+      (cond ((null w) (sg-note "not a wss:// or ws:// relay: ~A" u))
             ((member u *sg-direct* :test #'string=))
             (t (setq *sg-direct* (append *sg-direct* (list u)) *sg-ws* (append *sg-ws* (list w)))))))
   (sg-store-save)
@@ -229,12 +232,12 @@ answer can come after it stopped waiting."
 
 (defun sg-relays-screen ()
   (setq *sg-editing* t *pd-buttons* '() *pd-kbd-layer* 0
-        *sg-text* (if *sg-direct* (format nil "~{~A~^ ~}" *sg-direct*) "ws://"))
+        *sg-text* (if *sg-direct* (format nil "~{~A~^ ~}" *sg-direct*) "wss://"))
   (pd-clear)
-  (pd-text 4 30 "Relays, ws:// only:" :fg *pd-grey*)
+  (pd-text 4 30 "Relays, wss:// or ws://:" :fg *pd-grey*)
   (pd-button 250 26 66 26 "Done" (lambda ()
                                    (setq *sg-editing* nil *pd-kbd-sink* nil *pd-text-redraw* nil)
-                                   (sg-relays-set (remove "ws://" (sg-words *sg-text*) :test #'string=))
+                                   (sg-relays-set (set-difference (sg-words *sg-text*) '("wss://" "ws://") :test #'string=))
                                    (sg-draw))
              :solid)
   (setq *pd-kbd-sink*
