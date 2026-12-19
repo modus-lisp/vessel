@@ -57,10 +57,11 @@
 ;;; is converted once, here, a row at a time on its way out (glass FB-I420-ROW-XRGB).  What 4:2:0
 ;;; costs is colour resolution: a coloured 1-pixel line has soft colour edges, its brightness
 ;;; exact (the Zero's desk has lived with it).  CONFIG.TXT "yuv = yes" turns it on.
-(defvar *t4-yuv* nil
-  "Make the desk :I420 when it has Media (CONFIG.TXT yuv = yes).  Off until every app draws in
-   either format: the Station Clock, the terminal, warp's icons and loom's page still write
-   X8R8G8B8 words into FB-PIXELS.")
+(defvar *t4-yuv* t
+  "Make the desk :I420 (Y'CbCr) when it has Media: decoded video, a camera and a remote
+   viewer's video encoder all speak it, so nothing converts in and out.  Every app draws in
+   either format; the screen (X8R8G8B8) converts what changed as it is shown.  CONFIG.TXT
+   yuv = no for the old X8R8G8B8 desk.")
 (defvar *t4-yuv-row* nil "The scratch row an :I420 desk's rows are converted into.")
 
 (defun %t4-yuv-row (n)
