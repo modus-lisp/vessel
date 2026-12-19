@@ -51,6 +51,51 @@
                  (< (- sx0 11) *t4-under-x* (+ sx0 cols)) (< (- sy0 16) *t4-under-y* (+ sy0 rows)))
         (%t4-pointer-show)))))
 
+;;; A Y'CBCR DESK (glass :I420), where the image has Media.  Decoded video, a camera and the
+;;; remote viewer's video encoder all speak Y'CbCr, so a desk that does too never converts a
+;;; picture on its way in: Media copies planes.  The screen (GOP) is X8R8G8B8 only, so what changed
+;;; is converted once, here, a row at a time on its way out (glass FB-I420-ROW-XRGB).  What 4:2:0
+;;; costs is colour resolution: a coloured 1-pixel line has soft colour edges, its brightness
+;;; exact (the Zero's desk has lived with it).  CONFIG.TXT "yuv = yes" turns it on.
+(defvar *t4-yuv* nil
+  "Make the desk :I420 when it has Media (CONFIG.TXT yuv = yes).  Off until every app draws in
+   either format: the Station Clock, the terminal, warp's icons and loom's page still write
+   X8R8G8B8 words into FB-PIXELS.")
+(defvar *t4-yuv-row* nil "The scratch row an :I420 desk's rows are converted into.")
+
+(defun %t4-yuv-row (n)
+  (let ((r *t4-yuv-row*))
+    (if (and r (>= (length r) n))
+        r
+        (setf *t4-yuv-row* (make-array (max n 2048) :element-type '(unsigned-byte 32))))))
+
+(defun %t4-copy-i420 (fb k sx0 sy0 x y w h)
+  "Desk rectangle (X,Y,W,H) of :I420 framebuffer FB to the screen at (SX0,SY0), each desk pixel
+   K x K screen pixels, clipped to the screen: converted a row at a time, each row copied K times."
+  (let* ((fw (glass:fb-width fb)) (fh (glass:fb-height fb))
+         (w (min w (- fw x))) (h (min h (- fh y)))
+         (cols (min (* w k) (- *t4-w* sx0))))
+    (when (and (> cols 0) (> h 0))
+      (let ((row (%t4-yuv-row (* w k))))
+        (dotimes (r h)
+          (glass:fb-i420-row-xrgb fb (+ y r) x w row k)
+          (dotimes (j k)
+            (let ((sy (+ sy0 (* r k) j)))
+              (when (< -1 sy *t4-h*) (%t4-copy row cols 0 0 cols 1 sx0 sy)))))))))
+
+(defun %kiln-show-i420 (fb k x0 y0 x y w h)
+  "app.lisp's, for this screen: desk rectangle (X,Y,W,H) of :I420 FB shown at screen offset
+   (X0,Y0), magnified K -- as %KILN-BLIT-REGION shows an X8R8G8B8 one."
+  (let* ((sx0 (+ x0 (* x k))) (sy0 (+ y0 (* y k)))
+         (cols (min (* w k) (- *t4-w* sx0))) (rows (min (* h k) (- *t4-h* sy0))))
+    (when (and (> cols 0) (> rows 0))
+      (%t4-beam-clear sy0 rows)
+      (%t4-copy-i420 fb k sx0 sy0 x y w h)
+      (%kz-touch sy0 (+ sy0 rows) sx0 (+ sx0 cols))
+      (when (and *t4-under*
+                 (< (- sx0 11) *t4-under-x* (+ sx0 cols)) (< (- sy0 16) *t4-under-y* (+ sy0 rows)))
+        (%t4-pointer-show)))))
+
 (defvar *t4-phase-at* nil "GET-INTERNAL-REAL-TIME of the last %T4-PHASE.")
 
 (defun %t4-dhcp-wait (ms)
@@ -274,8 +319,14 @@
          ;; Documents -- over the data volume, /Media/ when there is one
          (let ((media (%t4-media-p)))
            (when media (unless (t4-data-mounted-p) (ignore-errors (t4-data-mount))))
-           (kiln-app-main :top 0 :bottom 0 :media media
-                          :media-dir (and media (if (ignore-errors (probe-file "/Media/")) "/Media/" "/")))))
+           ;; the desk in Y'CbCr where it has Media (above, *T4-YUV*): every framebuffer :I420,
+           ;; and Media's pictures kept as planes
+           (let* ((yuv (and media *t4-yuv*))
+                  (glass:*default-fb-format* (if yuv :i420 glass:*default-fb-format*)))
+             (when yuv (setf (symbol-value (find-symbol "*FRAME-FORMAT*" "WARP-MEDIA")) :i420))
+             (t4-log "kiln t420: desk ~:[X8R8G8B8~;Y'CbCr (:I420)~]" yuv)
+             (kiln-app-main :top 0 :bottom 0 :media media
+                            :media-dir (and media (if (ignore-errors (probe-file "/Media/")) "/Media/" "/"))))))
     (%t4-console-to-log nil)
     (%t4-screen-down)))
 
@@ -296,7 +347,12 @@
   "Desk row Y to raw memory at ADDRESS (BYTES long), as 32-bit B,G,R,X."
   (let* ((fb (or *t4-rfb-fb* (setf *t4-rfb-fb* (%t4-desk-fb)))) (w (glass:fb-width fb)))
     (when (< y (glass:fb-height fb))
-      (%t4-row-to (glass:fb-pixels fb) w y (min w (floor bytes 4)) address))))
+      (let ((n (min w (floor bytes 4))))
+        (if (eq (glass:fb-format fb) :i420)
+            (let ((row (%t4-yuv-row n)))
+              (glass:fb-i420-row-xrgb fb y 0 n row)
+              (%t4-row-to row n 0 n address))
+            (%t4-row-to (glass:fb-pixels fb) w y n address))))))
 
 (defun t4-rfb-screen ()
   "This desk, as zero-rfbs.lisp's *SCREEN*."

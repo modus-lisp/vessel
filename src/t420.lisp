@@ -242,7 +242,9 @@
                  (cols (- (min (+ *t4-under-x* 11) fw *t4-w*) x))
                  (rows (- (min (+ *t4-under-y* 16) fh *t4-h*) y)))
             (when (and (> cols 0) (> rows 0))
-              (%t4-copy (glass:fb-pixels fb) fw x y cols rows x y)))
+              (if (eq (glass:fb-format fb) :i420)
+                  (%t4-copy-i420 fb 1 x y x y cols rows)           ; t420-desk.lisp
+                  (%t4-copy (glass:fb-pixels fb) fw x y cols rows x y))))
           (let ((x *t4-under-x*) (y *t4-under-y*))
             (dotimes (r 16)
               (dotimes (c 11)

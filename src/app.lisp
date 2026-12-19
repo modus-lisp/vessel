@@ -989,6 +989,14 @@
   (let ((next (pop *kiln-frame-queue*)))
     (when next (funcall next))))
 
+(defun %kiln-show-i420 (fb k x0 y0 x y w h)
+  "Show what changed of a Y'CbCr desk (glass :I420 framebuffer FB): rectangle (X,Y,W,H), at screen
+   offset (X0,Y0), magnified K.  Here, the Zero's: pseudo-syscall 1007 hands the planes to a
+   display that scans them out as they are (the Pi's HVS), the whole of them.  A platform whose
+   screen is X8R8G8B8 converts (t420-desk.lisp's, loaded after this)."
+  (declare (ignore k x0 y0 x y w h))
+  (%kiln-sys 1007 fb 0 0))
+
 (defun %kiln-blit-region (big k x0 y0 x y w h)
   "Show desk rectangle (X,Y,W,H), already magnified by K into BIG, at screen offset (X0,Y0):
    pseudo-syscall 1005 reads the block in place, BIG's row length as its stride."
@@ -1435,7 +1443,7 @@
                             (glass:fb-blit-scaled-region big (%kiln-desk-fb desk) mag x y w h)
                             (%kiln-blit-region big mag x0 y0 x y w h)))
                       (%kiln-sys 1003 0 0 0))
-                    (%kiln-sys 1007 (%kiln-desk-fb desk) 0 0))))))
+                    (%kiln-show-i420 (%kiln-desk-fb desk) mag x0 y0 x y w h))))))
     ;; A tap or a repaint that signals is logged and dropped: one bad gesture
     ;; must not take the app down (an error out of here ends the process).
     (let ((vsync (and (not (fboundp '%kiln-frame-wait)) (>= (%kiln-sys 1008 34 0 0) 0)))
@@ -1500,9 +1508,10 @@
                               (%kiln-timed (:scale) (glass:fb-blit-scaled-region big (%kiln-desk-fb desk) mag x y w h))
                               (%kiln-timed (:blit) (%kiln-blit-region big mag x0 y0 x y w h))))
                         (%kiln-timed (:blit) (%kiln-sys 1003 0 0 0)))
-                      ;; A Y'CbCr desk (glass :I420) is shown as it is: the platform scans
-                      ;; the planes out (pseudo-syscall 1007, the Zero's HVS)
-                      (%kiln-sys 1007 (%kiln-desk-fb desk) 0 0))))
+                      ;; A Y'CbCr desk (glass :I420): the platform's %KILN-SHOW-I420 -- the Zero
+                      ;; scans the planes out (pseudo-syscall 1007, its HVS), a PC converts
+                      ;; what changed (t420-desk.lisp)
+                      (%kiln-timed (:blit) (%kiln-show-i420 (%kiln-desk-fb desk) mag x0 y0 x y w h)))))
               (setq *kiln-activity-drew* nil)
               (when *kiln-stats*
                 (%kiln-stats-pass (floor (- (get-internal-real-time) t0) 1000)
