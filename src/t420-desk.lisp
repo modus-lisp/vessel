@@ -330,7 +330,10 @@
              (when media
                (setf (symbol-value (find-symbol "*FRAME-FORMAT*" "WARP-MEDIA")) :i420)
                (when (fboundp '%t4-i420-row-hook)
-                 (setf glass:*i420-row-xrgb-hook* '%t4-i420-row-hook)))
+                 (setf glass:*i420-row-xrgb-hook* '%t4-i420-row-hook))
+               ;; the film itself on the GPU's sprite plane, where there is one (t420-x64.lisp)
+               (when (and (fboundp 't4p-install) (funcall 't4p-install))
+                 (t4-log "kiln t420: Media's video on the sprite plane")))
              (t4-log "kiln t420: desk ~:[X8R8G8B8, Media's window Y'CbCr~;Y'CbCr (:I420)~]" yuv)
              (kiln-app-main :top 0 :bottom 0 :media media
                             :media-dir (and media (if (ignore-errors (probe-file "/Media/")) "/Media/" "/"))))))

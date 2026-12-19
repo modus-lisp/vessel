@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#include <time.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -31,6 +33,25 @@ int main(){
     cases++;
   }
   printf("cases %ld, mismatches %ld\n",cases,bad);
+  /* YUYV frames: odd sizes, strides wider than the picture, an overrun guard past each row */
+  { long fb=0; uint8_t *P=mmap(0,1<<22,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_32BIT,-1,0);
+    for(int t=0;t<300;t++){
+      int w=2+2*(rand()%400), h=1+rand()%60, ys=w+rand()%40, cs=(w+1)/2+rand()%20, ds=((w*2+63)&~63)+64*(rand()%3);
+      uint8_t*Yp=P,*Up=P+(1<<20),*Vp=P+(1<<20)+(1<<19),*D=P+(1<<21);
+      for(int i=0;i<ys*h;i++)Yp[i]=rand(); for(int i=0;i<cs*((h+1)/2);i++){Up[i]=rand();Vp[i]=rand();}
+      memset(D,0xCD,ds*h+64);
+      blk[0]=(uint32_t)(uintptr_t)Yp; blk[1]=(uint32_t)(uintptr_t)Up; blk[2]=(uint32_t)(uintptr_t)Vp;
+      blk[3]=w; blk[4]=h; blk[5]=(uint32_t)(uintptr_t)D; blk[6]=ys; blk[7]=2; blk[8]=cs; blk[9]=ds;
+      if(((long(*)(void))code)()!=0){printf("rax\n");return 1;}
+      for(int r=0;r<h;r++){ for(int x=0;x<w;x+=2){ uint8_t*o=D+r*ds+x*2;
+          if(o[0]!=Yp[r*ys+x]||o[1]!=Up[(r/2)*cs+x/2]||o[2]!=Yp[r*ys+x+1]||o[3]!=Vp[(r/2)*cs+x/2]){fb++; if(fb<5)printf("yuyv t%d r%d x%d\n",t,r,x);} }
+        if((ds>w*2||r==h-1)&&D[r*ds+w*2]!=0xCD){fb++; if(fb<5)printf("yuyv overrun t%d r%d\n",t,r);} }
+    }
+    printf("yuyv frames 300, mismatches %ld\n",fb); bad+=fb;
+    struct timespec a,b; clock_gettime(CLOCK_MONOTONIC,&a);
+    for(int r=0;r<200;r++){blk[3]=640;blk[4]=360;blk[6]=640;blk[8]=320;blk[9]=1280;((long(*)(void))code)();}
+    clock_gettime(CLOCK_MONOTONIC,&b);
+    printf("yuyv 640x360: %.3f ms a frame\n",((b.tv_sec-a.tv_sec)*1e3+(b.tv_nsec-a.tv_nsec)/1e6)/200); }
   /* speed: 1280 px rows */
   struct timespec a,b; clock_gettime(CLOCK_MONOTONIC,&a);
   for(int r=0;r<10000;r++){blk[3]=0;blk[4]=1280;blk[6]=1;blk[0]=(uint32_t)(uintptr_t)Y;blk[7]=4;((long(*)(void))code)();}

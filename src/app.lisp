@@ -769,6 +769,10 @@
 (defun %kiln-desk-fb (desk)
   (if (%wm-desk-p desk) (%wm-call "WM-FB" desk) (glass.desk:desk-fb desk)))
 
+(defvar *kiln-desk-place* '(1 0 0)
+  "(MAG X0 Y0): where the running desk is on the screen -- each desk pixel MAG x MAG screen
+   pixels, its corner at screen (X0, Y0).  For what draws on the screen beside it (a video plane).")
+
 (defvar *kiln-media-format* nil
   "The surface format of Media's window: :I420 where a platform keeps decoded pictures as planes
    (the PC desk), so video reaches the window without RGB and the compositor converts it once,
@@ -1237,7 +1241,7 @@
          (mag (if hidpi 1 k))             ; screen pixels to a desk pixel
          (lay (%kiln-layout sw sh k top nil bottom))
          (y0 (first lay)) (x0 (second lay)) (dw (third lay)) (dh (fourth lay))
-         (big (%kiln-big dw dh k mag))
+         (big (progn (setq *kiln-desk-place* (list mag x0 y0)) (%kiln-big dw dh k mag)))
          ;; SOUND: a mixer whose clock is this loop (see %KILN-PUMP-AUDIO), and a
          ;; speaker at its rate.  No speaker, no mixer -- the player then paces the
          ;; picture by the wall clock, as it did before there was sound.

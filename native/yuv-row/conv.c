@@ -4,7 +4,10 @@
    +0 Y of the first pixel  +4 the chroma row's U  +8 its V  +12 x of the first pixel
    +16 pixels  +20 destination  +24 K: each pixel K times across
    +28 bytes a destination pixel: 4, a raw X8R8G8B8 word (the screen); 8, a Modus pixel vector's
-       slot, the word as a fixnum (value << 1). */
+       slot, the word as a fixnum (value << 1); 2, A WHOLE FRAME as packed YUYV (a video plane's
+       4:2:2): +0 Y +4 U +8 V (the frame's planes), +12 width (even) +16 height +20 destination
+       +24 Y's stride +32 U's and V's stride +36 the destination's stride; chroma rows repeat in
+       pairs (4:2:0 to 4:2:2). */
 #include <emmintrin.h>
 #include <stdint.h>
 
@@ -46,8 +49,30 @@ static inline void conv8(__m128i y, __m128i d, __m128i e, uint8_t *out, int wide
   store4(_mm_unpackhi_epi16(bg, r0), out + (wide ? 32 : 16), wide);
 }
 
+static void yuyv_frame(volatile uint32_t *blk) {
+  const uint8_t *Y = (const uint8_t *)(uintptr_t)blk[0];
+  const uint8_t *U = (const uint8_t *)(uintptr_t)blk[1];
+  const uint8_t *V = (const uint8_t *)(uintptr_t)blk[2];
+  uint32_t w = blk[3] & ~1u, h = blk[4], ys = blk[6], cs = blk[8], ds = blk[9];
+  uint8_t *dst = (uint8_t *)(uintptr_t)blk[5];
+  for (uint32_t r = 0; r < h; r++) {
+    const uint8_t *y = Y + (uintptr_t)r * ys, *u = U + (uintptr_t)(r >> 1) * cs, *v = V + (uintptr_t)(r >> 1) * cs;
+    uint8_t *o = dst + (uintptr_t)r * ds;
+    uint32_t i = 0;
+    for (; i + 16 <= w; i += 16, o += 32) {
+      __m128i yy = _mm_loadu_si128((const __m128i *)(y + i));
+      __m128i uv = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(u + (i >> 1))),
+                                     _mm_loadl_epi64((const __m128i *)(v + (i >> 1))));   /* U0 V0 U1 V1 .. */
+      _mm_storeu_si128((__m128i *)o, _mm_unpacklo_epi8(yy, uv));                          /* Y0 U0 Y1 V0 .. */
+      _mm_storeu_si128((__m128i *)o + 1, _mm_unpackhi_epi8(yy, uv));
+    }
+    for (; i < w; i += 2, o += 4) { o[0] = y[i]; o[1] = u[i >> 1]; o[2] = y[i + 1]; o[3] = v[i >> 1]; }
+  }
+}
+
 void yuv_row(void) {
   volatile uint32_t *blk = (volatile uint32_t *)0x0F4FF0C0UL;
+  if (blk[7] == 2) { yuyv_frame(blk); return; }
   const uint8_t *Y = (const uint8_t *)(uintptr_t)blk[0];
   const uint8_t *U = (const uint8_t *)(uintptr_t)blk[1];
   const uint8_t *V = (const uint8_t *)(uintptr_t)blk[2];
