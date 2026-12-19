@@ -142,6 +142,7 @@ random, marked locally administered.")
 (defvar *bt-bnep* nil "The BNEP channel, once set up.")
 (defvar *bt-bnep-state* nil "NIL, :waiting, :up or (:refused CODE).")
 (defvar *bt-net-rx* '() "Ethernet frames from BNEP not yet taken (vectors), oldest first.")
+(defvar *bt-net-dropped* 0 "Frames dropped because *BT-NET-RX* was full.")
 (defvar *bt-log* '())
 (defvar *bt-net-fns* nil
   "A network build's (UP IP PING-GATEWAY) functions (kernel/palm/palm-net.lisp), set at boot; else NIL.")
@@ -464,7 +465,9 @@ random, marked locally administered.")
           (replace f d :start1 12 :start2 at :end2 (+ at 2))
           (replace f d :start1 14 :start2 pay)
           (setq *bt-net-rx* (append *bt-net-rx* (list f)))
-          (when (> (length *bt-net-rx*) 16) (pop *bt-net-rx*)))))))
+          ;; 48: what a few seconds of a busy Palm (a TLS handshake's arithmetic) let pile up --
+          ;; three servers' certificate flights -- and a sender then retransmits nothing
+          (when (> (length *bt-net-rx*) 48) (pop *bt-net-rx*) (incf *bt-net-dropped*)))))))
 
 (defun bt-net-send (frame)
   "An Ethernet frame (destination, source, type, payload: a vector or list) out over BNEP."

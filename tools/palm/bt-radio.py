@@ -191,30 +191,37 @@ def dhcp_reply(req, kind):
     b += bytes([6, 4]) + NAP_IP + bytes([255])
     return b
 
-# --forward: the host's TCP ended here, its bytes carried on to a socket.  In order only, nothing sent
-# again: the link to the host loses nothing.
+# --forward: the host's TCP ended here, its bytes carried on to a socket.  What the host takes in order
+# only; what it has not acknowledged in a second sent again, as a real sender does (the host drops
+# frames it has no room for).
 fwd = {}
 
-def fwd_send(k, c, flags, data=b''):
-    eth_out(c['mac'], 0x0800, ipv4(c['ip'], 6, tcp_seg(c['ip'], k[1], k[0], c['seq'], c['rcv'], flags, data, k[2]), k[2]))
-    c['seq'] = (c['seq'] + len(data) + (1 if flags & 3 else 0)) & 0xffffffff
+def fwd_send(k, c, flags, data=b'', at=None):
+    seq = c['seq'] if at is None else at
+    eth_out(c['mac'], 0x0800, ipv4(c['ip'], 6, tcp_seg(c['ip'], k[1], k[0], seq, c['rcv'], flags, data, k[2]), k[2]))
+    if at is None:
+        c['seq'] = (c['seq'] + len(data) + (1 if flags & 3 else 0)) & 0xffffffff
+        if data: c.setdefault('out', bytearray()).extend(data); c['sent_at'] = time.time()
 
 def forward_in(mac, src, sport, dport, seq, ack, flags, data, dst=NAP_IP):
     k = (sport, dport, dst); c = fwd.get(k)
     if flags & 0x02:
         if c: return                                                  # SYN again: our SYN-ACK is on its way
         there = '127.0.0.1' if dst == NAP_IP else '.'.join(map(str, dst))
-        try: so = socket.create_connection((there, dport), 5)
-        except OSError as e:
-            log('forward %d: %s' % (dport, e))
-            fwd_send(k, dict(mac=mac, ip=src, seq=0, rcv=(seq + 1) & 0xffffffff), 0x14); return
-        log('forward %s:%d: open' % (there, dport))
-        so.setblocking(False)
-        c = fwd[k] = dict(sock=so, mac=mac, ip=src, seq=5000, una=5001, rcv=(seq + 1) & 0xffffffff, win=0, fin=False)
-        fwd_send(k, c, 0x12); return
-    if not c: return
+        # connected in the background (FORWARD_OUT answers the SYN then): a slow far end must not
+        # hold up the link's other traffic
+        so = socket.socket(); so.setblocking(False); so.connect_ex((there, dport))
+        fwd[k] = dict(sock=so, mac=mac, ip=src, seq=5000, una=5001, rcv=(seq + 1) & 0xffffffff, win=0, fin=False,
+                      pending=time.time() + 10, there=there)
+        return
+    if not c or c.get('pending'): return
     if flags & 0x04: log('forward %d: reset' % dport); c['sock'].close(); del fwd[k]; return
-    if flags & 0x10: c['una'], c['win'] = ack, struct.unpack('!H', last_win)[0]
+    if flags & 0x10:
+        done = (ack - c['una']) & 0xffffffff
+        if 0 < done <= len(c.get('out', b'')) + 1:
+            del c['out'][:done]; c['sent_at'] = time.time()
+        if done <= 0x7fffffff: c['una'] = ack
+        c['win'] = struct.unpack('!H', last_win)[0]
     if data:
         if seq == c['rcv']:
             c['rcv'] = (seq + len(data)) & 0xffffffff
@@ -225,6 +232,20 @@ def forward_in(mac, src, sport, dport, seq, ack, flags, data, dst=NAP_IP):
 def forward_out():
     """What the sockets have for the host, as much as its window takes."""
     for k, c in list(fwd.items()):
+        if c.get('pending'):
+            if select.select([], [c['sock']], [], 0)[1]:
+                err = c['sock'].getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            elif time.time() > c['pending']: err = 'timed out'
+            else: continue
+            if err:
+                log('forward %s:%d: %s' % (c['there'], k[1], err))
+                c['seq'] = 0; fwd_send(k, c, 0x14); c['sock'].close(); del fwd[k]
+            else:
+                log('forward %s:%d: open' % (c['there'], k[1]))
+                c['pending'] = None; fwd_send(k, c, 0x12)
+            continue
+        if c.get('out') and time.time() - c['sent_at'] > 1.0:               # not acknowledged: again
+            fwd_send(k, c, 0x18, bytes(c['out'][:1360]), at=c['una']); c['sent_at'] = time.time()
         room = min(1360, c['win'] - ((c['seq'] - c['una']) & 0xffffffff))
         if c['fin'] or room <= 0: continue
         try: d = c['sock'].recv(room)
@@ -431,7 +452,7 @@ def late_and_loud():
 
 buf = b''
 while True:
-    if select.select([s] + [c['sock'] for c in fwd.values() if not c['fin']], [], [], 0.1)[0]:
+    if select.select([s] + [c['sock'] for c in fwd.values() if not c['fin'] and not c.get('pending')], [], [], 0.1)[0]:
         if select.select([s], [], [], 0)[0]:
             x = s.recv(4096)
             if not x: break
