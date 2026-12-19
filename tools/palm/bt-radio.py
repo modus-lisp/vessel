@@ -39,6 +39,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument('sock'); ap.add_argument('--type', default=''); ap.add_argument('--peer-name', default='Modus Keyboard')
 ap.add_argument('--log', action='store_true')
 ap.add_argument('--forward', action='store_true')
+ap.add_argument('--internet', action='store_true',
+                help='also DNS at 10.77.0.1 (this computer\'s resolver) and TCP to any address, carried there')
 ap.add_argument('--delay', type=float, default=0.0, help='seconds from the HID channel open to the typing')
 a = ap.parse_args()
 
@@ -161,8 +163,8 @@ def csum(b):
     while t >> 16: t = (t & 0xffff) + (t >> 16)
     return (~t) & 0xffff
 
-def ipv4(dst, proto, payload):
-    h = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(payload), 0, 0, 64, proto, 0, NAP_IP, dst)
+def ipv4(dst, proto, payload, src=NAP_IP):
+    h = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(payload), 0, 0, 64, proto, 0, src, dst)
     return h[:10] + struct.pack('!H', csum(h)) + h[12:] + payload
 
 def udp(src_ip, dst_ip, sport, dport, data):
@@ -170,9 +172,9 @@ def udp(src_ip, dst_ip, sport, dport, data):
     c = csum(src_ip + dst_ip + struct.pack('!BBH', 0, 17, len(u)) + u) or 0xffff
     return u[:6] + struct.pack('!H', c) + u[8:]
 
-def tcp_seg(dst_ip, sport, dport, seq, ack, flags, data=b''):
+def tcp_seg(dst_ip, sport, dport, seq, ack, flags, data=b'', src=NAP_IP):
     t = struct.pack('!HHIIBBHHH', sport, dport, seq, ack, 5 << 4, flags, 4096, 0, 0) + data
-    c = csum(NAP_IP + dst_ip + struct.pack('!BBH', 0, 6, len(t)) + t)
+    c = csum(src + dst_ip + struct.pack('!BBH', 0, 6, len(t)) + t)
     return t[:16] + struct.pack('!H', c) + t[18:]
 
 def eth_out(dst_mac, etype, payload):
@@ -194,19 +196,22 @@ def dhcp_reply(req, kind):
 fwd = {}
 
 def fwd_send(k, c, flags, data=b''):
-    eth_out(c['mac'], 0x0800, ipv4(c['ip'], 6, tcp_seg(c['ip'], k[1], k[0], c['seq'], c['rcv'], flags, data)))
+    eth_out(c['mac'], 0x0800, ipv4(c['ip'], 6, tcp_seg(c['ip'], k[1], k[0], c['seq'], c['rcv'], flags, data, k[2]), k[2]))
     c['seq'] = (c['seq'] + len(data) + (1 if flags & 3 else 0)) & 0xffffffff
 
-def forward_in(mac, src, sport, dport, seq, ack, flags, data):
-    k = (sport, dport); c = fwd.get(k)
+def forward_in(mac, src, sport, dport, seq, ack, flags, data, dst=NAP_IP):
+    k = (sport, dport, dst); c = fwd.get(k)
     if flags & 0x02:
-        try: so = socket.create_connection(('127.0.0.1', dport), 5)
+        if c: return                                                  # SYN again: our SYN-ACK is on its way
+        there = '127.0.0.1' if dst == NAP_IP else '.'.join(map(str, dst))
+        try: so = socket.create_connection((there, dport), 5)
         except OSError as e:
             log('forward %d: %s' % (dport, e))
             fwd_send(k, dict(mac=mac, ip=src, seq=0, rcv=(seq + 1) & 0xffffffff), 0x14); return
+        log('forward %s:%d: open' % (there, dport))
         so.setblocking(False)
         c = fwd[k] = dict(sock=so, mac=mac, ip=src, seq=5000, una=5001, rcv=(seq + 1) & 0xffffffff, win=0, fin=False)
-        log('forward %d: open' % dport); fwd_send(k, c, 0x12); return
+        fwd_send(k, c, 0x12); return
     if not c: return
     if flags & 0x04: log('forward %d: reset' % dport); c['sock'].close(); del fwd[k]; return
     if flags & 0x10: c['una'], c['win'] = ack, struct.unpack('!H', last_win)[0]
@@ -228,7 +233,19 @@ def forward_out():
         if d: fwd_send(k, c, 0x18, d)
         else: log('forward %d: closed there' % k[1]); c['fin'] = True; fwd_send(k, c, 0x11)
 
+def dns_answer(q):
+    """One A record from this computer's resolver, or name error."""
+    i, labels = 12, []
+    while i < len(q) and q[i]: labels.append(q[i + 1:i + 1 + q[i]].decode('latin-1')); i += 1 + q[i]
+    name, question = '.'.join(labels), q[12:i + 5]
+    try: ip = socket.inet_aton(socket.gethostbyname(name))
+    except OSError: ip = None
+    log('DNS %s -> %s' % (name, ip and socket.inet_ntoa(ip)))
+    head = q[:2] + struct.pack('!HHHHH', 0x8180 if ip else 0x8183, 1, 1 if ip else 0, 0, 0)
+    return head + question + (b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 60, 4) + ip if ip else b'')
+
 def ip_in(src_mac, p):
+    global last_win
     if len(p) < 20: return
     ihl, proto, src, dst = (p[0] & 15) * 4, p[9], p[12:16], p[16:20]
     body = p[ihl:struct.unpack('!H', p[2:4])[0]]
@@ -246,6 +263,8 @@ def ip_in(src_mac, p):
             if reply:
                 d = dhcp_reply(data, reply)
                 eth_out(b'\xff' * 6, 0x0800, ipv4(b'\xff' * 4, 17, udp(NAP_IP, b'\xff' * 4, 67, 68, d)))
+        elif dport == 53 and dst == NAP_IP and a.internet and len(data) > 12:
+            eth_out(src_mac, 0x0800, ipv4(src, 17, udp(NAP_IP, src, 53, sport, dns_answer(data))))
         elif dport == 7 and dst == NAP_IP:
             eth_out(src_mac, 0x0800, ipv4(src, 17, udp(NAP_IP, src, 7, sport, data)))
     elif proto == 1 and dst == NAP_IP and body[:1] == b'\x08':       # echo request
@@ -253,10 +272,14 @@ def ip_in(src_mac, p):
         r = r[:2] + struct.pack('!H', csum(r)) + r[4:]
         log('ping from %s' % '.'.join(map(str, src)))
         eth_out(src_mac, 0x0800, ipv4(src, 1, r))
+    elif proto == 6 and dst != NAP_IP and a.internet and len(body) >= 20:
+        sport, dport, seq, ack, off, flags = struct.unpack('!HHIIBB', body[:14])
+        last_win = body[14:16]
+        forward_in(src_mac, src, sport, dport, seq, ack, flags, body[(off >> 4) * 4:], dst)
     elif proto == 6 and dst == NAP_IP and len(body) >= 20:
         sport, dport, seq, ack, off, flags = struct.unpack('!HHIIBB', body[:14])
         data = body[(off >> 4) * 4:]
-        global last_win; last_win = body[14:16]
+        last_win = body[14:16]
         if dport != 80:
             if a.forward: forward_in(src_mac, src, sport, dport, seq, ack, flags, data)
             return
