@@ -148,6 +148,11 @@
                    (ignore-errors (%t4-mouse-init)))
            (t4-log-flush)))))
 
+(defun %t4-media-p ()
+  "Whether this image has warp's media player (not only t420.lisp's stand-in packages)."
+  (let ((mk (and (find-package "WARP-MEDIA") (find-symbol "MAKE-LIBRARY" "WARP-MEDIA"))))
+    (and mk (fboundp mk) t)))
+
 (defun kiln-t420-main (&key max-w max-h)
   "The desk on this PC's screen, until Ctrl-Alt-Del.  MAX-W / MAX-H bound the VBE mode.
    Answers :NO-VBE where there is no VBE (QEMU's -kernel boot has no BIOS shim)."
@@ -264,7 +269,13 @@
          (setq *kiln-wm-scale* 1)
          (let ((s (and (find-package "GLASS.WM") (find-symbol "*DRAG-ADAPTIVE*" "GLASS.WM"))))
            (when s (setf (symbol-value s) nil)))
-         (kiln-app-main :top 0 :bottom 0 :media nil))
+         ;; MEDIA where the image has warp's player (kiln t420 installs warp-media/glass with the
+         ;; desk; t420.lisp's stand-in packages have no functions): glass's Media -- Music, Pictures,
+         ;; Documents -- over the data volume, /Media/ when there is one
+         (let ((media (%t4-media-p)))
+           (when media (unless (t4-data-mounted-p) (ignore-errors (t4-data-mount))))
+           (kiln-app-main :top 0 :bottom 0 :media media
+                          :media-dir (and media (if (ignore-errors (probe-file "/Media/")) "/Media/" "/")))))
     (%t4-console-to-log nil)
     (%t4-screen-down)))
 

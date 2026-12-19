@@ -783,6 +783,16 @@
 (defun %kiln-desk-open (desk label)
   (if (%wm-desk-p desk) (%wm-call "WM-OPEN" desk label) (glass.desk:desk-open desk label)))
 
+(defun %kiln-desk-front (desk label)
+  "LABEL's window in front: on glass.wm an open one is raised, else a new one is opened (and on
+   glass.desk, which cannot be asked for its windows, one is always opened).  The window."
+  (let ((s (and (%wm-desk-p desk)
+                (find label (%wm-call "WM-SURFACES" desk)
+                      :test (lambda (l w) (equal l (%wm-call "SURF-TITLE" w)))))))
+    (if s
+        (progn (%wm-call "WM-RAISE" desk s) s)
+        (%kiln-desk-open desk label))))
+
 (defvar *kiln-desk-first-windows* nil
   "The windows the desk opens at its start, the last on top: each a menu label, or (LABEL X Y) to
    put its contents' top left at X, Y on the screen (the frame is around them).  NIL: the desk's own
@@ -1073,7 +1083,14 @@
   (let* ((sym (find-symbol "*MEDIA-LIBRARY*" "GLASS.DESK"))
          (lib (and sym (boundp sym) (symbol-value sym))))
     (when (and lib (plusp (length what)) (char= (char what 0) #\/))
-      (when (fboundp '%kiln-actions-app) (%kiln-desk-open desk "Media"))
+      ;; the tab that shows it -- Pictures, Documents, Music -- where glass's Media has MEDIA-SHOW
+      (let ((show (find-symbol "MEDIA-SHOW" "GLASS.DESK")))
+        (when (and show (fboundp show) (not (uiop:directory-exists-p what)))
+          (ignore-errors (funcall show what))))
+      ;; Media in front: the phone's opens it beside Actions; a desk with a window manager (the
+      ;; PC's, where Files opens things here) raises the one it has
+      (cond ((%wm-desk-p desk) (%kiln-desk-front desk "Media"))
+            ((fboundp '%kiln-actions-app) (%kiln-desk-open desk "Media")))
       (let ((dir (uiop:directory-exists-p what)))
         (cond (dir (funcall (find-symbol "LIBRARY-OPEN" "WARP-MEDIA") lib dir))
               ((probe-file what)
@@ -1168,7 +1185,7 @@
   (when *kiln-present-changes* (funcall *kiln-present-changes*))
   (%kiln-sys 1003 0 0 0))
 
-(defun kiln-app-main (&key autoplay (top 60) (bottom 20) (media t))
+(defun kiln-app-main (&key autoplay (top 60) (bottom 20) (media t) media-dir)
   "The app: a glass desk (glass/desk) on the phone's screen -- windows dragged by their title
    bars, a root menu on the background -- with the Actions window open (the media player
    without it).  AUTOPLAY, a file name in
@@ -1177,12 +1194,13 @@
    player and its codecs (warp, reel, reed, cassette) and opens the Clock instead: the
    Zero's bare-metal image has no files to play and installs the desk over the network.
    Pointer events of type 5 move the pointer with no button down -- a mouse hovers, a
-   finger cannot."
+   finger cannot.  MEDIA-DIR: Media's folder, where the platform has one of its own (the PC desk's
+   data volume) rather than the bundle's."
   (let* ((sw (%kiln-sys 1001 0 0 0))
          (sh (%kiln-sys 1001 1 0 0))
          (dir (or (%kiln-bundle-dir) "./"))
          ;; MEDIA'S FOLDER is the phone's Documents (Files: On My iPhone > the app), not the bundle
-         (mdir (if media (%kiln-media-dir dir) (concatenate 'string dir "media/")))
+         (mdir (cond (media-dir) (media (%kiln-media-dir dir)) (t (concatenate 'string dir "media/"))))
          ;; THE SCREEN IS IN DEVICE PIXELS and the desk is laid out in desktop pixels, so glass
          ;; magnifies it, at the screen's own scale (3 on this phone): ONE DESK PIXEL IS ONE
          ;; POINT, and 16-pixel text is iOS's 16-point text.  At 2x it was two-thirds of that

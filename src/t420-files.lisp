@@ -54,6 +54,12 @@
   (unless (t4-data-mounted-p) (t4-data-mount))
   (%t4f-seed-fonts)
   (setf (symbol-value (find-symbol "*PREVIEW-FN*" "WARREN")) #'%t4f-preview)
+  ;; OPENING A FILE (Enter, a double-click) plays or shows it in Media, where warren can hand one
+  ;; over and the desk has Media's library
+  (let ((open (find-symbol "*OPEN-FN*" "WARREN")))
+    (when (and open (%t4-media-p))
+      (setf (symbol-value open)
+            (lambda (path) (%kiln-open-with (namestring path) *kiln-desk*)))))
   ;; PLACES: the data volume under Local, the settings' file shares under Network
   ;; (t420-shares.lisp) -- where warren has places; an older one starts at "/"
   (let ((places (find-symbol "*PLACES*" "WARREN")))
