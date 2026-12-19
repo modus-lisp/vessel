@@ -13,7 +13,7 @@
   "An OK from relay W (its message S): counted if it takes our last note."
   (when (and *sg-posted* (search (first *sg-posted*) s) (search "true" s))
     (incf (second *sg-posted*))
-    (sg-note "note taken by ~A" (ws-host w))
+    (sg-note "note taken by ~A" (or (ws-public w) (ws-host w)))
     t))
 
 (defun sg-note-leave ()
