@@ -132,24 +132,30 @@
   "Install PEAS/*.PEA: each once what it depends on is here, so their names need no order."
   (if (and (pc-config "peas") (string-equal (pc-config "peas") "no"))
       (dolist (f *pcf-files*) (when (search "PEAS/" (string-upcase (first f))) (%pcf-say :skip (first f) "CONFIG.TXT: peas = no")))
-      (let ((todo nil))
-        (dolist (f *pcf-files*)
-          (when (eql 0 (search "PEAS/" (string-upcase (first f))))
-            (handler-case
-                (let ((p (pea-from-octets (%pcf-octets f))))
-                  (if (equal (getf (pea-installed (pea-name p)) :source-id) (pea-source-id p))
-                      (%pcf-say :skip (first f) (format nil "~A is in the desk already" (pea-name p)))
-                      (push (cons p (first f)) todo)))
-              (serious-condition (c) (%pcf-say :fail (first f) (format nil "not a pea: ~A" c))))))
-        (setq todo (nreverse todo))
-        (loop
-          (let ((x (find-if (lambda (x) (every #'pea-installed (pea-depends-on (car x)))) todo)))
-            (unless x (return))
-            (setq todo (remove x todo))
-            (handler-case (%pcf-install (car x) (cdr x))
-              (serious-condition (c) (%pcf-say :fail (cdr x) (format nil "~A" c))))))
-        (dolist (x todo)
-          (%pcf-say :fail (cdr x) (format nil "needs ~{~A~^, ~}" (remove-if #'pea-installed (pea-depends-on (car x)))))))))
+      (pc-install-peas (loop for f in *pcf-files*
+                             when (eql 0 (search "PEAS/" (string-upcase (first f))))
+                               collect (let ((f f)) (cons (first f) (lambda () (%pcf-octets f))))))))
+
+(defun pc-install-peas (files)
+  "Install the peas FILES, each (NAME . THUNK giving its octets), each once what it depends on is
+   here; what became of each goes in the Startup report."
+  (let ((todo nil))
+    (dolist (f files)
+      (handler-case
+          (let ((p (pea-from-octets (funcall (cdr f)))))
+            (if (equal (getf (pea-installed (pea-name p)) :source-id) (pea-source-id p))
+                (%pcf-say :skip (first f) (format nil "~A is in the desk already" (pea-name p)))
+                (push (cons p (first f)) todo)))
+        (serious-condition (c) (%pcf-say :fail (first f) (format nil "not a pea: ~A" c)))))
+    (setq todo (nreverse todo))
+    (loop
+      (let ((x (find-if (lambda (x) (every #'pea-installed (pea-depends-on (car x)))) todo)))
+        (unless x (return))
+        (setq todo (remove x todo))
+        (handler-case (%pcf-install (car x) (cdr x))
+          (serious-condition (c) (%pcf-say :fail (cdr x) (format nil "~A" c))))))
+    (dolist (x todo)
+      (%pcf-say :fail (cdr x) (format nil "needs ~{~A~^, ~}" (remove-if #'pea-installed (pea-depends-on (car x))))))))
 
 ;;; STARTUP: what was on the card and what became of it, and every pea this desk is made of, on the
 ;;; desk where its owner looks.

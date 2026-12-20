@@ -18,6 +18,15 @@
 ;;;; share: (asdf:load-system "spool/desk").  Systems the image installed answer from ASDF's
 ;;;; registry first and are never loaded again from there.
 ;;;;
+;;;; A BLOSSOM SERVER mounts the same way, read-only, from the :BLOSSOM setting:
+;;;;
+;;;;   :blossom ((:name "Blobs" :url "http://10.0.0.1:7777" :pubkeys ("<hex>" ...)))
+;;;;
+;;;; Its root lists the blobs of PUBKEYS as <sha256>.<ext>; any blob reads by its hash, and
+;;;; only bytes that hash to their name (cl-nostr's BLOSSOM-FILESYSTEM).  With :PEAS T, its
+;;;; *.pea install when it is mounted, as a card's PEAS/ do -- trusting the server's word for
+;;;; which blobs PUBKEYS uploaded, so only for a server of one's own.
+;;;;
 ;;;; cl-smb comes with kiln t420's --with libraries, installed after the desk is compiled, and
 ;;;; CAB-MOUNT is a modus function newer images have, so both are called by name.
 
@@ -31,10 +40,24 @@
     (and s (fboundp s) (symbol-function s))))
 
 (defun t4-share-servers ()
-  "The :SMB servers from the settings, each a plist with at least :NAME and :HOST."
-  (let ((v (t4-setting :smb)))
-    (remove-if-not (lambda (p) (and (listp p) (stringp (getf p :name)) (stringp (getf p :host))))
-                   (if (and v (keywordp (first v))) (list v) v))))
+  "The :SMB servers from the settings, each a plist with at least :NAME and :HOST, then the
+   :BLOSSOM ones, each with :NAME and :URL."
+  (flet ((servers (key need)
+           (let ((v (t4-setting key)))
+             (remove-if-not (lambda (p) (and (listp p) (stringp (getf p :name)) (stringp (getf p need))))
+                            (if (and v (keywordp (first v))) (list v) v)))))
+    (append (servers :smb :host) (servers :blossom :url))))
+
+(defun %t4sh-filesystem (server)
+  "(values FS CLOSE) for SERVER: Blossom when it has a :URL, else SMB."
+  (if (getf server :url)
+      (funcall (or (%t4sh-fn "CL-NOSTR.BLOSSOM-FS" "BLOSSOM-FILESYSTEM")
+                   (error "this image has no Blossom filesystem (kiln t420 --with=cl-nostr/blossom-fs)"))
+               (getf server :url) :pubkeys (getf server :pubkeys))
+      (funcall (or (%t4sh-fn "CL-SMB" "SMB-FILESYSTEM") (error "this image has no cl-smb (kiln t420 --with=cl-smb)"))
+               (getf server :host) :share (getf server :share)
+               :user (or (getf server :user) "") :password (or (getf server :password) "")
+               :domain (or (getf server :domain) "") :port (or (getf server :port) 445))))
 
 (defun t4-share-mount-point (name) (concatenate 'string *t4-shares-at* name))
 
@@ -59,19 +82,23 @@
    point."
   (let* ((name (getf server :name))
          (at (t4-share-mount-point name))
-         (smbfs (or (%t4sh-fn "CL-SMB" "SMB-FILESYSTEM") (error "this image has no cl-smb (kiln t420 --with=cl-smb)")))
          (mount (or (%t4sh-fn "MODUS-INT" "CAB-MOUNT") (error "this modus cannot mount a filesystem (no CAB-MOUNT)"))))
     (unless (t4-share-mounted-p name)
       (unless (t4-data-mounted-p) (t4-data-mount))
-      (multiple-value-bind (fs close)
-          (funcall smbfs (getf server :host) :share (getf server :share)
-                   :user (or (getf server :user) "") :password (or (getf server :password) "")
-                   :domain (or (getf server :domain) "") :port (or (getf server :port) 445))
+      (multiple-value-bind (fs close) (%t4sh-filesystem server)
         ;; connect now, so a server that is not there says so here rather than as an empty folder
         (unless (funcall fs :dir-p "/") (funcall close) (error "~A: the share's root is not a folder" name))
         (funcall mount at fs)
         (setq *t4-shares* (cons (cons name (cons at close)) (remove name *t4-shares* :key #'car :test #'string=))))
-      (%t4sh-register-org at))
+      (%t4sh-register-org at)
+      (when (and (getf server :peas) (fboundp 'pc-install-peas))
+        (funcall 'pc-install-peas
+                 (loop for p in (directory (concatenate 'string at "/*.pea"))
+                       collect (let ((p p))
+                                 (cons (file-namestring p)
+                                       (lambda () (with-open-file (s p :element-type '(unsigned-byte 8))
+                                                    (let ((v (make-array (file-length s) :element-type '(unsigned-byte 8))))
+                                                      (read-sequence v s) v)))))))))
     at))
 
 (defun t4-share-unmount (name)
