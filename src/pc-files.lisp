@@ -157,6 +157,60 @@
     (dolist (x todo)
       (%pcf-say :fail (cdr x) (format nil "needs ~{~A~^, ~}" (remove-if #'pea-installed (pea-depends-on (car x))))))))
 
+;;; THE SHELF: peas on the network -- each Blossom server of the settings (t420-shares.lisp),
+;;; mounted at /Volumes/NAME, offers its *.pea.  A pea's name and what it needs are read once per
+;;; file: a Blossom file is named by its hash, so what was read stays true.
+(defvar *pcf-shelf-seen* (make-hash-table :test 'equal) "file name -> (NAME SOURCE-ID DEPENDS-ON).")
+(defvar *pcf-shelf* nil "The last PEA-AVAILABLE, for the Startup window.")
+
+(defun %pcf-read-file (path)
+  (with-open-file (s path :element-type '(unsigned-byte 8))
+    (let ((v (make-array (file-length s) :element-type '(unsigned-byte 8)))) (read-sequence v s) v)))
+
+(defun pea-available ()
+  "The peas the Blossom servers in the settings offer, each a plist: :NAME, :STATE (:INSTALLED,
+   :AVAILABLE, or :NEWER when the desk has another build of it), :NEEDS (names not in the desk),
+   :SERVER and :FILE.  Mounts each server first; one that cannot be reached is left out."
+  (let ((out nil))
+    (dolist (server (remove-if-not (lambda (s) (getf s :url)) (t4-share-servers)))
+      (let ((at (ignore-errors (t4-share-mount server))))
+        (when at
+          (dolist (p (ignore-errors (directory (concatenate 'string at "/*.pea"))))
+            (let* ((file (namestring p)) (key (file-namestring p))
+                   (info (or (gethash key *pcf-shelf-seen*)
+                             (let ((pea (ignore-errors (pea-from-octets (%pcf-read-file p)))))
+                               (when pea
+                                 (setf (gethash key *pcf-shelf-seen*)
+                                       (list (pea-name pea) (pea-source-id pea) (pea-depends-on pea))))))))
+              (when info
+                (destructuring-bind (name id deps) info
+                  (let ((have (pea-installed name)))
+                    (push (list :name name
+                                :state (cond ((null have) :available)
+                                             ((equal (getf have :source-id) id) :installed)
+                                             (t :newer))
+                                :needs (remove-if #'pea-installed deps)
+                                :server (getf server :name) :file file)
+                          out)))))))))
+    (setq *pcf-shelf* (sort out #'string< :key (lambda (x) (getf x :name))))))
+
+(defun pea-get (name)
+  "Install pea NAME from the network, and the peas it needs that the network has.  What became of
+   each, as the Startup window reports it."
+  (let* ((shelf (or *pcf-shelf* (pea-available))) (want nil))
+    (labels ((add (n)
+               (let ((e (find n shelf :key (lambda (x) (getf x :name)) :test #'string-equal)))
+                 (cond ((pea-installed n))
+                       ((null e) (error "no pea ~A on the network" n))
+                       ((member e want))
+                       (t (push e want) (mapc #'add (getf e :needs)))))))
+      (add name))
+    (let ((before *pcf-report*))
+      (pc-install-peas (mapcar (lambda (e) (let ((f (getf e :file))) (cons (file-namestring f) (lambda () (%pcf-read-file f)))))
+                               (reverse want)))
+      (pea-available)
+      (ldiff *pcf-report* before))))
+
 ;;; STARTUP: what was on the card and what became of it, and every pea this desk is made of, on the
 ;;; desk where its owner looks.
 (defun %pcf-rows (columns)
@@ -172,11 +226,20 @@
     (push (list 22 :note (format nil "each with the start of its source's hash~:[~;; green: from the card~]" (find-if #'third peas))) out)
     (loop while peas
           do (push (list* 17 :peas (loop repeat columns while peas collect (pop peas))) out))
+    (when (some (lambda (s) (getf s :url)) (ignore-errors (t4-share-servers)))
+      (push (list 34 :head "On the network") out)
+      (push (list 26 :button (if *pcf-shelf* "Look again" "Look for peas") :look) out)
+      (dolist (e *pcf-shelf*) (push (list 20 :avail e) out)))
     (nreverse out)))
 
 (defun %pcf-app (fb)
-  (let ((shown nil) (count -1) (rows nil) (top 0) (dirty t) (column 168))
-    (labels ((last-top ()               ; the first row to show when the last one is at the bottom
+  (let ((shown nil) (count -1) (rows nil) (top 0) (dirty t) (column 168) (pressed nil))
+    (labels ((row-at (y0)                  ; the row drawn at Y0, as the draw loop lays them out
+               (let ((y 12))
+                 (dolist (r (nthcdr top rows))
+                   (when (< y0 (+ y (first r))) (return (and (>= y0 y) r)))
+                   (incf y (first r)))))
+             (last-top ()               ; the first row to show when the last one is at the bottom
                (let ((room (- (glass:fb-height fb) 18)) (n (length rows)))
                  (dolist (r (reverse rows) n)
                    (when (minusp (decf room (first r))) (return n))
@@ -194,6 +257,18 @@
                     (text 14 y (second data) 13 (ecase (first data) (:ok #x5fd38a) (:skip #x8a94a3) (:fail #xff7a90)))
                     (let ((s (substitute #\Space #\Newline (third data))))
                       (text 14 (+ y 16) (subseq s 0 (min 90 (length s))) 12 #xb8c0cc)))
+                   (:button
+                    (glass:fb-rect fb 14 (+ y 2) 140 20 #x2a3442)
+                    (text 22 (+ y 5) (first data) 12 #xe6ebf2))
+                   (:avail
+                    (let* ((e (first data)) (st (getf e :state)))
+                      (text 14 y (getf e :name) 13 (if (eq st :installed) #x8a94a3 #xe6ebf2))
+                      (text 200 (+ y 1)
+                            (case st
+                              (:installed "installed")
+                              (t (format nil "~:[~;newer build -- ~]click to install~@[, with ~{~A~^, ~}~]"
+                                         (eq st :newer) (getf e :needs))))
+                            12 (if (eq st :installed) #x6b7482 #x5fd38a))))
                    (:peas
                     (let ((x 14))
                       (dolist (p data)
@@ -205,8 +280,19 @@
                 (when down
                   (case ks (#xff54 (scroll-by 1)) (#xff52 (scroll-by -1)) (#xff56 (scroll-by 10)) (#xff55 (scroll-by -10)))))
               (lambda (mask x y)
-                (declare (ignore x y))
-                (cond ((logbitp 3 mask) (scroll-by -2)) ((logbitp 4 mask) (scroll-by 2))))
+                (declare (ignore x))
+                (let ((click (and (logbitp 0 mask) (not pressed))))
+                  (setq pressed (logbitp 0 mask))
+                  (cond ((logbitp 3 mask) (scroll-by -2)) ((logbitp 4 mask) (scroll-by 2))
+                        (click
+                         (let ((r (row-at y)))
+                           (when r
+                             (case (second r)
+                               (:button (ignore-errors (pea-available)) (setq rows nil dirty t))
+                               (:avail (unless (eq (getf (third r) :state) :installed)
+                                         (handler-case (pea-get (getf (third r) :name))
+                                           (error (c) (%pcf-say :fail (getf (third r) :name) (format nil "~A" c))))
+                                         (setq rows nil dirty t))))))))))
               (lambda ()
                 (let ((n (if *pea-installed* (hash-table-count *pea-installed*) 0)))
                   (unless (and (eq shown *pcf-report*) (= n count) rows)
