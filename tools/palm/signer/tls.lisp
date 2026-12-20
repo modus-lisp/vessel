@@ -19,6 +19,15 @@
 ;;;; is (local time, maybe hours off), so before the clock is set a certificate must not have
 ;;;; expired by the later of the RTC and *TLS-BUILT* (the image's build time), and not-before is not
 ;;;; checked.  Once set, both ends are.
+;;;;
+;;;; FINISHED FIRST, THE CHECKS AFTER.  A server waits only so long for the client's Finished
+;;;; (Cloudflare's relay.damus.io and relay.primal.net: 16 s from the ClientHello; nos.lol 61 s),
+;;;; and the Palm's signature checks take longer than that.  So the Finished goes as soon as the keys
+;;;; are known (X25519 and the server's Finished, both quick), and the server is authenticated after
+;;;; it, in state :VERIFY -- before anything of ours is sent under the keys or anything of theirs is
+;;;; read: until then TLS-STATE says :SYN, TLS-WRITE holds, TLS-READ returns nothing, and a failed
+;;;; check resets the connection as before.  The checks wait while another connection is between its
+;;;; ClientHello and Finished (its clock running), for up to 20 s.
 
 (in-package :modus.mvm)
 
@@ -41,7 +50,7 @@ no key, carries the build time."
 
 (defstruct tl
   tcp host
-  (state :hello)                        ; :hello :sh :flight :open :closed
+  (state :hello)                        ; :hello :sh :flight :verify :open :closed
   (why nil)
   (rbuf (%octets 0))                    ; TCP bytes not yet a whole record
   (hs (%octets 0))                      ; handshake bytes not yet a whole message
@@ -50,6 +59,8 @@ no key, carries the build time."
   chs shs cap sap                       ; traffic secrets: handshake, then application
   ckey civ skey siv (cseq 0) (sseq 0)   ; the keys in use each way
   (certs '())                           ; the server's chain, parsed, leaf first
+  (cv nil)                              ; its CertificateVerify, checked in :VERIFY: (code sig signed)
+  (since 0)                             ; when :VERIFY began (WS-NOW)
   (out '())                             ; plaintext written before the handshake ended, oldest first
   (in '())                              ; plaintext received, newest first
   (fin nil))                            ; the server said close_notify
@@ -70,9 +81,12 @@ no key, carries the build time."
   (let ((v (%octets (floor (length s) 2))))
     (dotimes (i (length v) v) (setf (aref v i) (parse-integer s :start (* 2 i) :end (+ 2 (* 2 i)) :radix 16)))))
 
+(defvar *tls-live* '() "The connections not closed: a check in :VERIFY waits for the others' Finished.")
+
 (defun %tl-fail (tl why)
   (unless (eq (tl-state tl) :closed)
-    (setf (tl-state tl) :closed (tl-why tl) (or why "TLS failed") (tl-out tl) '())
+    (setf (tl-state tl) :closed (tl-why tl) (or why "TLS failed") (tl-out tl) '() (tl-in tl) '()
+          *tls-live* (remove tl *tls-live*))
     (tcp-shut (tl-tcp tl))))
 
 ;;; ---- the key schedule (RFC 8446 7.1, SHA-256) -----------------------------------------------------
@@ -215,13 +229,18 @@ no key, carries the build time."
     (setf (tl-certs tl) (nreverse certs))))
 
 (defun %tl-certificate-verify (tl msg)
-  (multiple-value-bind (scheme hash) (%tl-scheme (%get16 msg 4))
-    (let* ((sig (subseq msg 8 (+ 8 (%get16 msg 6))))
-           (signed (%tl-cat (make-array 64 :element-type '(unsigned-byte 8) :initial-element 32)
-                            (%ascii "TLS 1.3, server CertificateVerify") (%tl-bytes 0) (%tl-th tl)))
-           (leaf (first (tl-certs tl))))
-      (unless (and scheme leaf (seal::verify-signature (seal::certificate-spki leaf) scheme hash nil signed sig))
-        (error "the server's CertificateVerify does not verify")))))
+  "Kept for :VERIFY: the signature, and what it must sign (the transcript up to here)."
+  (setf (tl-cv tl)
+        (list (%get16 msg 4) (subseq msg 8 (+ 8 (%get16 msg 6)))
+              (%tl-cat (make-array 64 :element-type '(unsigned-byte 8) :initial-element 32)
+                       (%ascii "TLS 1.3, server CertificateVerify") (%tl-bytes 0) (%tl-th tl)))))
+
+(defun %tl-check-cv (tl)
+  (destructuring-bind (code sig signed) (or (tl-cv tl) (error "the server sent no CertificateVerify"))
+    (multiple-value-bind (scheme hash) (%tl-scheme code)
+      (let ((leaf (first (tl-certs tl))))
+        (unless (and scheme leaf (seal::verify-signature (seal::certificate-spki leaf) scheme hash nil signed sig))
+          (error "the server's CertificateVerify does not verify"))))))
 
 (defun %tl-now ()
   "(values now set): the clock, and whether it has been set since boot."
@@ -273,7 +292,6 @@ no key, carries the build time."
   (unless (equalp (subseq msg 4) (%tl-finished (tl-shs tl) (%tl-th tl)))
     (error "the server's Finished does not verify"))
   (natrium:sha256-update (tl-th tl) msg)
-  (%tl-validate tl)
   ;; our Finished under the handshake keys, after the change_cipher_spec middleboxes expect
   (let* ((th (%tl-th tl)) (master (tl-cap tl))
          (mine (%tl-cat (%tl-bytes 20 0 0 32) (%tl-finished (tl-chs tl) th))))
@@ -283,9 +301,20 @@ no key, carries the build time."
     (%tl-send tl 22 mine)
     (%tl-keys tl (tl-cap tl) t)
     (%tl-keys tl (tl-sap tl) nil)
-    (setf (tl-state tl) :open (tl-chs tl) nil (tl-shs tl) nil (tl-certs tl) '())
-    (dolist (d (tl-out tl)) (%tl-send tl 23 d))
-    (setf (tl-out tl) '())))
+    (setf (tl-state tl) :verify (tl-since tl) (ws-now) (tl-chs tl) nil (tl-shs tl) nil)))
+
+(defun %tl-verify (tl)
+  "The server authenticated (see FINISHED FIRST above), then what was held sent: :OPEN."
+  (%tl-validate tl)
+  (%tl-check-cv tl)
+  (setf (tl-state tl) :open (tl-certs tl) '() (tl-cv tl) nil)
+  (dolist (d (tl-out tl)) (%tl-send tl 23 d))
+  (setf (tl-out tl) '()))
+
+(defun %tl-verify-now-p (tl)
+  "No other connection's Finished is waiting on us, or we have waited 20 s."
+  (or (> (- (ws-now) (tl-since tl)) 20000)
+      (notany (lambda (o) (and (not (eq o tl)) (member (tl-state o) '(:sh :flight)))) *tls-live*)))
 
 (defun %tl-handshake (tl)
   "Act on each whole handshake message in TL's handshake bytes."
@@ -308,7 +337,7 @@ no key, carries the build time."
                (15 (%tl-certificate-verify tl msg) (natrium:sha256-update (tl-th tl) msg))
                (20 (%tl-server-finished tl msg) (return))
                (t (error "an unexpected handshake message (~D)" type))))
-            (:open
+            ((:verify :open)
              (case type
                (24                                  ; KeyUpdate
                 (setf (tl-sap tl) (%tl-label (tl-sap tl) "traffic upd" (%octets 0) 32))
@@ -339,7 +368,7 @@ no key, carries the build time."
                 (case inner
                   ((nil) (error "a record does not authenticate"))
                   (22 (setf (tl-hs tl) (%tl-cat (tl-hs tl) data)) (%tl-handshake tl))
-                  (23 (unless (eq (tl-state tl) :open) (error "application data before the handshake ended"))
+                  (23 (unless (member (tl-state tl) '(:verify :open)) (error "application data before the handshake ended"))
                       (when (plusp (length data)) (push data (tl-in tl))))
                   (21 (if (and (> (length data) 1) (= (aref data 1) 0))
                           (setf (tl-fin tl) t)
@@ -352,7 +381,9 @@ no key, carries the build time."
 
 (defun tls-open (ip port host)
   "A TLS connection to HOST (the name it must prove) at IP and PORT, begun: its handshake follows."
-  (make-tl :tcp (tcp-open ip port) :host host))
+  (let ((tl (make-tl :tcp (tcp-open ip port) :host host)))
+    (push tl *tls-live*)
+    tl))
 
 (defun tls-pump (tl)
   "Send what may go, take what has come, and answer it."
@@ -364,7 +395,8 @@ no key, carries the build time."
         (setf (tl-state tl) :sh))
       (let ((d (tcp-read c)))
         (when d (setf (tl-rbuf tl) (if (zerop (length (tl-rbuf tl))) d (%tl-cat (tl-rbuf tl) d)))))
-      (handler-case (loop while (and (not (eq (tl-state tl) :closed)) (%tl-record tl)))
+      (handler-case (progn (loop while (and (not (eq (tl-state tl) :closed)) (%tl-record tl)))
+                           (when (and (eq (tl-state tl) :verify) (%tl-verify-now-p tl)) (%tl-verify tl)))
         (error (e) (%tl-fail tl (princ-to-string e))))
       (when (and (eq (tc-state c) :closed) (not (eq (tl-state tl) :closed)))
         (%tl-fail tl (tc-why c))))))
@@ -377,8 +409,9 @@ no key, carries the build time."
     (t (setf (tl-out tl) (append (tl-out tl) (list octets))))))
 
 (defun tls-read (tl)
-  "What has come since the last read, as one octet vector, or NIL."
-  (when (tl-in tl)
+  "What has come since the last read, as one octet vector, or NIL (nothing before the server is
+authenticated)."
+  (when (and (tl-in tl) (eq (tl-state tl) :open))
     (let ((l (reverse (tl-in tl))))
       (setf (tl-in tl) '())
       (apply #'%tl-cat l))))
@@ -396,8 +429,8 @@ no key, carries the build time."
 
 (dolist (f '(%tl-bytes %tl-cat %tl-u24 %tl-fail %tl-th %tl-label %tl-extract %tl-derived %tl-finished %tl-keys
              %tl-nonce %tl-seal %tl-open %tl-send %tl-ext %tl-client-hello %tl-server-hello %tl-scheme
-             %tl-certificates %tl-certificate-verify %tl-now %tl-root-key %tl-anchor %tl-validate
-             %tl-server-finished %tl-handshake %tl-record tls-open tls-pump tls-write tls-read tls-state
+             %tl-certificates %tl-certificate-verify %tl-check-cv %tl-now %tl-root-key %tl-anchor %tl-validate
+             %tl-server-finished %tl-verify %tl-verify-now-p %tl-handshake %tl-record tls-open tls-pump tls-write tls-read tls-state
              tls-fin tls-shut tls-use-roots %tl-hex make-tl))
   (compile f))
 
