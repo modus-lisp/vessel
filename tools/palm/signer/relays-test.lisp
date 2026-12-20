@@ -2,7 +2,8 @@
 ;;;; relays.lisp's bookkeeping on SBCL, the machine and the cryptography stubbed: what a relay sends
 ;;;; is taken once, what it is owed is sent again when it comes back, and what the screen says.
 
-(defpackage :modus-int (:use) (:export #:ip-send #:arp-answer #:arp-request #:dns-resolve))
+(defpackage :modus-int (:use) (:export #:ip-send #:arp-answer #:arp-request #:udp-send #:dns-build-query
+                                      #:udp-handle #:dns-parse-response))
 (defpackage :modus.net (:use) (:export #:nic-receive #:nic-rx-buf))
 (defpackage :natrium (:use) (:export #:random-bytes))
 (defpackage :gossamer (:use) (:export #:fixed-backend #:*allow-unfixed*))
@@ -23,8 +24,21 @@
 (defun modus-int:ip-send (ip proto seg n) (declare (ignore ip proto seg n)) 1)
 (defvar *arp* '()) (defun modus-int:arp-answer (b) (push :answered *arp*) b)
 (defun modus-int:arp-request (ip) (push ip *arp*))
-(defun modus-int:dns-resolve (v n) (declare (ignore v n)) #x01020304)
-(defun modus.net:nic-receive () 0) (defun modus.net:nic-rx-buf () 0)
+;; the network: frames queued in *FRAMES* (octet lists) come one at a time at address 4096; a DNS
+;; question queues something else first, then its answer
+(defvar *frames* '()) (defvar *asked* '())
+(defun modus.net:nic-rx-buf () 4096)
+(defun modus.net:nic-receive ()
+  (let ((f (pop *frames*)))
+    (if f (progn (loop for b in f for i from 4096 do (setf (gethash i *mem*) b)) (length f)) 0)))
+(defun dns-frame (dport)
+  (append (make-list 12 :initial-element 0) '(8 0 #x45) (make-list 8 :initial-element 0) '(17)
+          (make-list 10 :initial-element 0) (list 0 53 (ash dport -8) (logand dport 255)) (make-list 20 :initial-element 0)))
+(defun modus-int:dns-build-query (v n q) (declare (ignore q)) (push (coerce (map 'vector #'code-char v) 'string) *asked*) (+ n 18))
+(defun modus-int:udp-send (ip dport sport q n) (declare (ignore ip dport q n))
+  (setq *frames* (list (list 0 0 0 0 0 0 0 0 0 0 0 0 8 6) (dns-frame 999) (dns-frame sport))))
+(defun modus-int:udp-handle (b o) (declare (ignore b o)) 0)
+(defun modus-int:dns-parse-response () #x01020304)
 (defvar *usb-console* nil) (defvar *usb-dtr* nil) (defvar *usb-config* 0) (defvar *usb-tx* nil) (defvar *sd-file* nil)
 (defvar *pd-buttons* '()) (defvar *pd-paper* 0) (defvar *pd-accent* 0) (defvar *pd-grey* 0) (defvar *pd-white* 0)
 (defvar *pd-usb-owner* nil) (defvar *pd-pen* nil) (defvar *pd-kbd-sink* nil) (defvar *pd-kbd-layer* 0)
@@ -183,5 +197,14 @@
 (check "a wss:// relay is taken, and reached over TLS"
        (and (equal *sg-direct* '("wss://r.example" "ws://10.0.0.1:7777"))
             (ws-tls (first *sg-ws*)) (= (ws-port (first *sg-ws*)) 443) (not (ws-tls (second *sg-ws*)))))
+(let ((seen 0) (old #'sg-net-frame))
+  (setf (fdefinition 'sg-net-frame) (lambda (b n) (incf seen) (funcall old b n)))
+  (setf (gethash (+ +sg-net+ #x58) *mem*) #x0A4D0001)
+  (check "a name is asked of the DNS server, and answered" (eql (sg-resolve "r.example") #x01020304))
+  (check "what came meanwhile is taken, not thrown away" (= seen 2))
+  (setq *frames* '())
+  (setf (fdefinition 'modus-int:udp-send) (lambda (&rest r) (declare (ignore r)) nil))
+  (check "no answer in 3 s: no address" (null (sg-resolve "r.example")))
+  (setf (fdefinition 'sg-net-frame) old))
 (format t "~D checks, ~D failed~%" *checks* *fails*)
 (sb-ext:exit :code (if (zerop *fails*) 0 1))

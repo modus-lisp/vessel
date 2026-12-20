@@ -59,8 +59,24 @@
   "HOST's address or NIL.  A name asks the DNS server DHCP named, and waits for it."
   (or (sg-dotted host)
       (unless (zerop (mem-ref (+ +sg-net+ #x58) :u32))
-        (let ((ip (modus-int::dns-resolve (map 'vector #'char-code host) (length host))))
-          (if (eql ip 0) nil ip)))))
+        ;; not DNS-RESOLVE: its wait throws away every frame but UDP, and so the other relays'
+        ;; TCP (a lost SYN-ACK costs a second or more, each time)
+        (let ((q (make-array 512)) (until (+ (ws-now) 3000)))
+          (modus-int::udp-send (mem-ref (+ +sg-net+ #x58) :u32) 53 12345 q
+                               (modus-int::dns-build-query (map 'vector #'char-code host) (length host) q))
+          (loop while (< (ws-now) until)
+                do (let ((n (modus.net:nic-receive)))
+                     (when (and n (plusp n))
+                       (let ((b (modus.net:nic-rx-buf)))
+                         (if (and (>= n 42) (= (mem-ref (+ b 12) :u8) 8) (= (mem-ref (+ b 13) :u8) 0)
+                                  (= (mem-ref (+ b 23) :u8) 17) (= (logand (mem-ref (+ b 14) :u8) 15) 5)
+                                  (= (mem-ref (+ b 34) :u8) 0) (= (mem-ref (+ b 35) :u8) 53)
+                                  (= (mem-ref (+ b 36) :u8) (ash 12345 -8))
+                                  (= (mem-ref (+ b 37) :u8) (logand 12345 #xFF)))
+                             (progn (modus-int::udp-handle b 14)
+                                    (let ((ip (modus-int::dns-parse-response)))
+                                      (return (if (eql ip 0) nil ip))))
+                             (sg-net-frame b n))))))))))
 
 (defun sg-link-p () "The link is up, with an address."
   (and *bt-net-fns* (eq *bt-bnep-state* :up) (not (zerop (mem-ref (+ +sg-net+ #x18) :u8)))))
@@ -102,26 +118,29 @@ does not come back from that: the link times out (measured: dropped 30 s after D
             do (setf (aref h *bt-held-n*) (logand (%hw-r 0) #xFF))
                (incf *bt-held-n*)))))
 
+(defun sg-net-frame (b n)
+  "The frame at B, N bytes: TCP to the connections, a question for our address answered."
+  (when (and (>= n 42) (= (mem-ref (+ b 12) :u8) 8))
+    (if (= (mem-ref (+ b 13) :u8) 6)
+        (sg-arp-in b)
+        (let* ((h (* 4 (logand (mem-ref (+ b 14) :u8) 15)))
+               (len (+ (* 256 (mem-ref (+ b 16) :u8)) (mem-ref (+ b 17) :u8)))
+               (k (- len h)))
+          ;; TCP, whole (not a fragment), and all there
+          (when (and (= (mem-ref (+ b 13) :u8) 0) (= (mem-ref (+ b 23) :u8) 6)
+                     (zerop (logand (mem-ref (+ b 20) :u8) #x3F)) (zerop (mem-ref (+ b 21) :u8))
+                     (= (sg-mem32 (+ b 30)) (sg-local-ip))
+                     (>= k 20) (<= (+ 14 len) n))
+            (let ((seg (%octets k)) (from (+ b 14 h)))
+              (dotimes (i k) (setf (aref seg i) (mem-ref (+ from i) :u8)))
+              (tcp-input (sg-mem32 (+ b 26)) seg)))))))
+
 (defun sg-net-poll ()
-  "The frames that have come: TCP to the connections, a question for our address answered."
+  "The frames that have come, up to 16 of them, to SG-NET-FRAME."
   (loop repeat 16
         do (let ((n (modus.net:nic-receive)))
              (when (or (null n) (zerop n)) (return))
-             (let ((b (modus.net:nic-rx-buf)))
-               (when (and (>= n 42) (= (mem-ref (+ b 12) :u8) 8))
-                 (if (= (mem-ref (+ b 13) :u8) 6)
-                     (sg-arp-in b)
-                     (let* ((h (* 4 (logand (mem-ref (+ b 14) :u8) 15)))
-                            (len (+ (* 256 (mem-ref (+ b 16) :u8)) (mem-ref (+ b 17) :u8)))
-                            (k (- len h)))
-                       ;; TCP, whole (not a fragment), and all there
-                       (when (and (= (mem-ref (+ b 13) :u8) 0) (= (mem-ref (+ b 23) :u8) 6)
-                                  (zerop (logand (mem-ref (+ b 20) :u8) #x3F)) (zerop (mem-ref (+ b 21) :u8))
-                                  (= (sg-mem32 (+ b 30)) (sg-local-ip))
-                                  (>= k 20) (<= (+ 14 len) n))
-                         (let ((seg (%octets k)) (from (+ b 14 h)))
-                           (dotimes (i k) (setf (aref seg i) (mem-ref (+ from i) :u8)))
-                           (tcp-input (sg-mem32 (+ b 26)) seg))))))))))
+             (sg-net-frame (modus.net:nic-rx-buf) n))))
 
 ;;; ---- the relays ------------------------------------------------------------------------------
 
@@ -285,7 +304,7 @@ left out."
         (sg-note (if ip "online: ~A" "no network: ~A") (or ip (first *bt-log*) "no answer")))))
   (sg-draw))
 
-(dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-link-p sg-online-p sg-ask-gateway sg-arp-in sg-net-poll
+(dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-link-p sg-online-p sg-ask-gateway sg-arp-in sg-net-frame sg-net-poll
              sg-relays-set sg-relays-close sg-relays-up sg-relay-opened sg-relay-names sg-http-date sg-relay-message
              sg-relays-publish sg-relays-tick sg-relays-key sg-relays-status sg-words sg-relays-screen sg-relays-draw
              sg-access-point sg-go-online sg-radio-hold))
