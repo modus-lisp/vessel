@@ -96,6 +96,18 @@
     (let ((w (modus-int::pci-config-read bus dev fn #x4C)))
       (modus-int::pci-config-write bus dev fn #x4C
                                    (logior (logand w (lognot #x00FF0000)) (ash #x0F 16) #x0101))))
+  (when (= (logand id #xFFFF) #x8086)
+    ;; Intel: traffic class 0 (TCSEL, #x44 bits 2:0; Linux's hda_intel, "or no sound / pops"); and
+    ;; on the PCHs (not the older ICHs, whose #x78 is something else) DEVC's no-snoop bit (11)
+    ;; cleared: with it set the controller read the ring from RAM while the samples sat in the
+    ;; CPU's cache, and the T420 (Cougar Point, 1C20) played nothing
+    (let ((w (modus-int::pci-config-read bus dev fn #x44)))
+      (modus-int::pci-config-write bus dev fn #x44 (logand w (lognot 7))))
+    (unless (member (ash id -16) '(#x2668 #x269A #x27D8 #x284B #x293E #x293F #x3A3E #x3A6E))
+      (let ((w (modus-int::pci-config-read bus dev fn #x78)))
+        (when (logbitp 11 w)
+          (modus-int::pci-config-write bus dev fn #x78 (logand w (lognot #x800)))
+          (%hda-note "snooping on (DEVC was ~8,'0x)" w)))))
   (let ((lo (modus-int::pci-config-read bus dev fn #x10)))
     (if (= (logand lo 6) 4)
         (logior (logand lo (lognot #xF)) (ash (modus-int::pci-config-read bus dev fn #x14) 32))
@@ -316,6 +328,23 @@
     (%hda-w8 ctl 2)                                       ; RUN
     t))
 
+;;; ThinkPads: the embedded controller's MUTE gate (its register #x30, bit 6), which the mute button
+;;; toggles by itself, with its LED; Linux's thinkpad_acpi.  Read and said, never changed: it is
+;;; the person's switch.
+(defun %hda-ec-wait (bit want)
+  (loop repeat 100000 when (eq (logbitp bit (modus-int::io-in-byte #x66)) want) do (return t)))
+(defun %hda-ec-read (addr)
+  "The EC's byte at ADDR (ACPI's EC protocol on ports #x62/#x66), or NIL when it does not answer."
+  (and (%hda-ec-wait 1 nil) (progn (modus-int::io-out-byte #x66 #x80) (%hda-ec-wait 1 nil))
+       (progn (modus-int::io-out-byte #x62 addr) (%hda-ec-wait 0 t))
+       (modus-int::io-in-byte #x62)))
+(defun %hda-thinkpad-note ()
+  (when (= (logand (or (getf *hda* :ssid) 0) #xFFFF) #x17AA)
+    (let ((a (ignore-errors (%hda-ec-read #x30))))
+      (cond ((null a) (%hda-note "ThinkPad: the EC did not answer"))
+            ((logbitp 6 a) (%hda-note "ThinkPad: MUTED by the mute button (EC #x30 = ~2,'0x) -- press it" a))
+            (t (%hda-note "ThinkPad: not muted (EC #x30 = ~2,'0x)" a))))))
+
 (defun hda-open (&optional (rate 48000) (channels 1))
   "The speaker: the first HD Audio controller, its codecs set up, the stream running.  True when it
    is; once tried, a second call answers what the first found."
@@ -346,6 +375,7 @@
                            (setf (getf *hda* :dacs) dacs)
                            (cond ((null dacs) (%hda-note "no output path") nil)
                                  (t (%hda-stream-start 1)
+                                    (%hda-thinkpad-note)
                                     (setf (getf *hda* :running) t))))))))))))))
 
 ;;; ---- the samples ---------------------------------------------------------------------------------
