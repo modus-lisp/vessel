@@ -206,7 +206,8 @@
                        (t (push e want) (mapc #'add (getf e :needs)))))))
       (add name))
     (let ((before *pcf-report*))
-      (pc-install-peas (mapcar (lambda (e) (let ((f (getf e :file))) (cons (file-namestring f) (lambda () (%pcf-read-file f)))))
+      (pc-install-peas (mapcar (lambda (e) (let ((f (getf e :file))) (cons (format nil "~A: ~A" (getf e :server) (getf e :name))
+                                                                  (lambda () (%pcf-read-file f)))))
                                (reverse want)))
       (pea-available)
       (ldiff *pcf-report* before))))
@@ -215,7 +216,10 @@
 ;;; desk where its owner looks.
 (defun %pcf-rows (columns)
   "What the window says, top to bottom: (HEIGHT KIND . DATA)."
-  (let ((out (list (list 28 :head "On the card"))) (peas nil))
+  (let ((out (list (list 28 :head (if (some (lambda (r) (search ": " (second r))) *pcf-report*)   ; "SERVER: name", from the network
+                                      "On the card and the network"
+                                      "On the card"))))
+        (peas nil))
     (unless *pcf-report* (push (list 24 :note "No CONFIG.TXT and nothing in PEAS") out))
     (dolist (r *pcf-report*) (push (list* 38 :report r) out))
     (when *pea-installed*
@@ -223,7 +227,7 @@
                *pea-installed*))
     (setq peas (sort peas #'string< :key #'first))
     (push (list 34 :head (format nil "Peas loaded: ~D" (length peas))) out)
-    (push (list 22 :note (format nil "each with the start of its source's hash~:[~;; green: from the card~]" (find-if #'third peas))) out)
+    (push (list 22 :note (format nil "each with the start of its source's hash~:[~;; green: not built into the image~]" (find-if #'third peas))) out)
     (loop while peas
           do (push (list* 17 :peas (loop repeat columns while peas collect (pop peas))) out))
     (when (some (lambda (s) (getf s :url)) (ignore-errors (t4-share-servers)))

@@ -95,7 +95,7 @@
         (funcall 'pc-install-peas
                  (loop for p in (directory (concatenate 'string at "/*.pea"))
                        collect (let ((p p))
-                                 (cons (file-namestring p)
+                                 (cons (format nil "~A: ~A" name (file-namestring p))
                                        (lambda () (with-open-file (s p :element-type '(unsigned-byte 8))
                                                     (let ((v (make-array (file-length s) :element-type '(unsigned-byte 8))))
                                                       (read-sequence v s) v)))))))))
