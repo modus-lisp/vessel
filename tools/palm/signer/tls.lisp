@@ -26,8 +26,9 @@
 ;;;; are known (X25519 and the server's Finished, both quick), and the server is authenticated after
 ;;;; it, in state :VERIFY -- before anything of ours is sent under the keys or anything of theirs is
 ;;;; read: until then TLS-STATE says :SYN, TLS-WRITE holds, TLS-READ returns nothing, and a failed
-;;;; check resets the connection as before.  The checks wait while another connection is between its
-;;;; ClientHello and Finished (its clock running), for up to 20 s.
+;;;; check resets the connection as before.  The checks wait while another connection is between
+;;;; connecting and its Finished (its clock running: 15 s from connecting to the ClientHello at
+;;;; Cloudflare), for up to 20 s.
 
 (in-package :modus.mvm)
 
@@ -312,9 +313,10 @@ no key, carries the build time."
   (setf (tl-out tl) '()))
 
 (defun %tl-verify-now-p (tl)
-  "No other connection's Finished is waiting on us, or we have waited 20 s."
+  "No other connection is between connecting and its Finished (a server's clock running: Cloudflare
+also closes a connection with no ClientHello in 15 s), or we have waited 20 s."
   (or (> (- (ws-now) (tl-since tl)) 20000)
-      (notany (lambda (o) (and (not (eq o tl)) (member (tl-state o) '(:sh :flight)))) *tls-live*)))
+      (notany (lambda (o) (and (not (eq o tl)) (member (tl-state o) '(:hello :sh :flight)))) *tls-live*)))
 
 (defun %tl-handshake (tl)
   "Act on each whole handshake message in TL's handshake bytes."
