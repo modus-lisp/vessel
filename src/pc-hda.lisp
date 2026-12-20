@@ -276,6 +276,11 @@
                  (%hda-verb cad nid #x707 (logior #x40 (if (= device 2) #x80 0)))
                  (when (logbitp 16 pcaps) (%hda-verb cad nid #x70C 2))           ; EAPD
                  (pushnew (car (car (last path))) dacs))))))))
+    ;; and every pin's external amplifier on, as Linux's Conexant code does: an older codec's one
+    ;; EAPD can sit on a pin that is not the speaker's
+    (dolist (w widgets)
+      (when (and (= (second w) 4) (logbitp 16 (%hda-param cad (first w) #x0C)))
+        (%hda-verb cad (first w) #x70C 2)))
     (dolist (d dacs)
       (%hda-verb cad d #x706 (ash tag 4))                 ; stream TAG, channel 0 (and 1)
       (%hda-verb cad d 2 #x0011))                          ; 48 kHz, 16 bits, 2 channels
