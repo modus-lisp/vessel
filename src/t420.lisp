@@ -908,11 +908,17 @@
 
 ;;; --- app.lisp's platform calls ---------------------------------------------------------------
 
+(defvar *t4-audio* nil
+  "The speaker, where the image has one: (:open FN :write FN :queued FN) -- pc-hda.lisp's.")
+
 (defun %kiln-sys (n a b c &optional (d 0) (e 8))
   (declare (ignore d e))
   (case n
     (1001 (case a (0 *t4-w*) (1 *t4-h*) (t 1)))
     (1002 (%t4-pointer-hide) (%t4-fill 0 0 (logand b #xFFFF) (floor b 65536) c) (%t4-pointer-show) 0)
     (1004 (%t4-next-event))
-    (1010 1)                                                          ; no speaker
+    ;; the speaker: pc-hda.lisp's HD Audio where the image has it (x64), else none
+    (1010 (let ((f (getf *t4-audio* :open))) (if (and f (ignore-errors (funcall f a b))) 0 1)))
+    (1011 (let ((f (getf *t4-audio* :write))) (if f (funcall f a b) 0)))
+    (1012 (let ((f (getf *t4-audio* :queued))) (if f (funcall f) 0)))
     (t 0)))

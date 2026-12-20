@@ -751,6 +751,7 @@
     ("sync cells" #x50000 #x58000)
     ("network rings" #x0C000000 #x0C600000)
     ("USB and network block" #x0F000000 #x0F500000)
+    ("HD Audio rings and samples" #x0F500000 #x0F540000)
     ("handler frames, I/O scratch" #x0FD00000 #x10000000)
     ("stack" #x2E000000 #x30000000))
   ;; Not here: the JIT arena (#x30000000..#x38000000) and the saved core (from #x38000000).
