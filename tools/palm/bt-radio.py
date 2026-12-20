@@ -195,9 +195,11 @@ def dhcp_reply(req, kind):
 # only; what it has not acknowledged in a second sent again, as a real sender does (the host drops
 # frames it has no room for).
 fwd = {}
+TRACE = bool(os.environ.get('BT_RADIO_TRACE'))                       # every forwarded segment, logged
 
 def fwd_send(k, c, flags, data=b'', at=None):
     seq = c['seq'] if at is None else at
+    if TRACE: log('> %d %s seq %d ack %d len %d' % (k[0], hex(flags), seq - 5000, c['rcv'], len(data)))
     eth_out(c['mac'], 0x0800, ipv4(c['ip'], 6, tcp_seg(c['ip'], k[1], k[0], seq, c['rcv'], flags, data, k[2]), k[2]))
     if at is None:
         c['seq'] = (c['seq'] + len(data) + (1 if flags & 3 else 0)) & 0xffffffff
@@ -205,21 +207,26 @@ def fwd_send(k, c, flags, data=b'', at=None):
 
 def forward_in(mac, src, sport, dport, seq, ack, flags, data, dst=NAP_IP):
     k = (sport, dport, dst); c = fwd.get(k)
+    if TRACE: log('< %d %s seq %d ack %d len %d%s' % (sport, hex(flags), seq, (ack - 5000) & 0xffffffff, len(data),
+                                                      ' pending' if c and c.get('pending') else ''))
     if flags & 0x02:
-        if c: return                                                  # SYN again: our SYN-ACK is on its way
+        if c:                                                         # SYN again: our SYN-ACK was lost
+            if not c.get('pending') and c['una'] == 5001 and not c['out']:
+                fwd_send(k, c, 0x12, at=5000)                         # (as Linux, answered again)
+            return
         there = '127.0.0.1' if dst == NAP_IP else '.'.join(map(str, dst))
         # connected in the background (FORWARD_OUT answers the SYN then): a slow far end must not
         # hold up the link's other traffic
         so = socket.socket(); so.setblocking(False); so.connect_ex((there, dport))
         fwd[k] = dict(sock=so, mac=mac, ip=src, seq=5000, una=5001, rcv=(seq + 1) & 0xffffffff, win=0, fin=False,
-                      pending=time.time() + 10, there=there)
+                      pending=time.time() + 10, there=there, out=bytearray(), sent_at=0)
         return
     if not c or c.get('pending'): return
     if flags & 0x04: log('forward %d: reset' % dport); c['sock'].close(); del fwd[k]; return
     if flags & 0x10:
         done = (ack - c['una']) & 0xffffffff
-        if 0 < done <= len(c.get('out', b'')) + 1:
-            del c['out'][:done]; c['sent_at'] = time.time()
+        if 0 < done <= len(c['out']) + 1:                             # +1: our FIN
+            del c['out'][:done]; c['sent_at'] = time.time(); c['rto'] = 1.0
         if done <= 0x7fffffff: c['una'] = ack
         c['win'] = struct.unpack('!H', last_win)[0]
     if data:
@@ -244,8 +251,9 @@ def forward_out():
                 log('forward %s:%d: open' % (c['there'], k[1]))
                 c['pending'] = None; fwd_send(k, c, 0x12)
             continue
-        if c.get('out') and time.time() - c['sent_at'] > 1.0:               # not acknowledged: again
-            fwd_send(k, c, 0x18, bytes(c['out'][:1360]), at=c['una']); c['sent_at'] = time.time()
+        if c.get('out') and time.time() - c['sent_at'] > c.get('rto', 1.0):  # not acknowledged: again,
+            fwd_send(k, c, 0x18, bytes(c['out'][:1360]), at=c['una'])        # backing off as Linux does
+            c['sent_at'] = time.time(); c['rto'] = min(16.0, 2 * c.get('rto', 1.0))
         room = min(1360, c['win'] - ((c['seq'] - c['una']) & 0xffffffff))
         if c['fin'] or room <= 0: continue
         try: d = c['sock'].recv(room)
