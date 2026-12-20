@@ -275,11 +275,17 @@
 (defun %kiln-pump-audio (mixer sink)
   "Mix and queue until the device holds *KILN-CUSHION* samples; at most a few ticks a call,
    so a long pause costs one cushion's catching-up and not a stall of the picture."
-  (dotimes (i 30)
-    (when (>= (%kiln-sys 1012 0 0 0) *kiln-cushion*) (return))
-    (glass:mixer-tick mixer)
-    (let ((f (glass:sink-next-frame sink)))
-      (when f (%kiln-audio-write f)))))
+  (let ((q 0))
+    (dotimes (i 30)
+      (setq q (%kiln-sys 1012 0 0 0))
+      (when (>= q *kiln-cushion*) (return))
+      (glass:mixer-tick mixer)
+      (let ((f (glass:sink-next-frame sink)))
+        (when f (%kiln-audio-write f))))
+    ;; what the speaker holds is not heard yet: a player timing its picture by the samples it
+    ;; handed the mixer takes this off (glass MIXER-OUTPUT-LATENCY; warp's Media ran 0.4 s early)
+    (when (fboundp 'glass::mixer-output-latency)
+      (setf (glass::mixer-output-latency mixer) q))))
 
 (defun %kiln-clock-app (fb)
   "A second window for the desk: the time, redrawn once a second."
