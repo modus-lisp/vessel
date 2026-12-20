@@ -270,9 +270,9 @@
                       (text 200 (+ y 1)
                             (case st
                               (:installed "installed")
-                              (t (format nil "~:[~;newer build -- ~]click to install~@[, with ~{~A~^, ~}~]"
-                                         (eq st :newer) (getf e :needs))))
-                            12 (if (eq st :installed) #x6b7482 #x5fd38a))))
+                              (:newer "another build is in the desk")
+                              (t (format nil "click to install~@[, with ~{~A~^, ~}~]" (getf e :needs))))
+                            12 (if (eq st :available) #x5fd38a #x6b7482))))
                    (:peas
                     (let ((x 14))
                       (dolist (p data)
@@ -293,7 +293,7 @@
                            (when r
                              (case (second r)
                                (:button (ignore-errors (pea-available)) (setq rows nil dirty t))
-                               (:avail (unless (eq (getf (third r) :state) :installed)
+                               (:avail (when (eq (getf (third r) :state) :available)   ; not over a loaded library
                                          (handler-case (pea-get (getf (third r) :name))
                                            (error (c) (%pcf-say :fail (getf (third r) :name) (format nil "~A" c))))
                                          (setq rows nil dirty t))))))))))
