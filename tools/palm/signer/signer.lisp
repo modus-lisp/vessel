@@ -360,12 +360,13 @@ gcs).  The desk's ticks are its only look at the pen: a gap longer than a tap lo
           (when *pd-pen* (incf (fifth st)))
           (when (> (- now (first st)) (* 5 internal-time-units-per-second))
             (let ((ns (and (fboundp 'narm-status) (ignore-errors (narm-status)))))
-              (sg-send "LOG" (format nil "stat ~D ticks/5s, longest ~D ms, pen ~D, gc ~D, forms ~A, translated ~A"
+              (sg-send "LOG" (format nil "stat ~D ticks/5s, longest ~D ms, pen ~D, gc ~D, forms ~A, translated ~A, dropped ~D"
                                      (second st)
                                      (floor (* 1000 (third st)) internal-time-units-per-second)
                                      (fifth st)
                                      (logand #xFFFF (- (mem-ref #x10000060 :u16) (sixth st)))
-                                     (getf ns :forms) (getf ns :translated))))
+                                     (getf ns :forms) (getf ns :translated)
+                                     (if (boundp '*bt-net-dropped*) (symbol-value '*bt-net-dropped*) 0))))
             (setq *sg-stat* (list now 0 0 now 0 (mem-ref #x10000060 :u16))))))))
 
 (defun sg-tick ()
