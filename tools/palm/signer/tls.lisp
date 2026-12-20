@@ -26,7 +26,11 @@
 ;;;; are known (X25519 and the server's Finished, both quick), and the server is authenticated after
 ;;;; it, in state :VERIFY -- before anything of ours is sent under the keys or anything of theirs is
 ;;;; read: until then TLS-STATE says :SYN, TLS-WRITE holds, TLS-READ returns nothing, and a failed
-;;;; check resets the connection as before.  The checks wait while another connection is between
+;;;; check resets the connection as before.  One thing may go first: what was written before the
+;;;; handshake ended, on a connection opened EARLY -- the WebSocket upgrade, which says only what the
+;;;; ClientHello's server name already did.  Cloudflare closes a connection that has sent no request
+;;;; 15 s after its handshake, too; ws.lisp opens EARLY unless the path has a query (a token, maybe).
+;;;; The checks wait while another connection is between
 ;;;; connecting and its Finished (its clock running: 15 s from connecting to the ClientHello at
 ;;;; Cloudflare), for up to 20 s.
 
@@ -60,6 +64,7 @@ no key, carries the build time."
   chs shs cap sap                       ; traffic secrets: handshake, then application
   ckey civ skey siv (cseq 0) (sseq 0)   ; the keys in use each way
   (certs '())                           ; the server's chain, parsed, leaf first
+  (early nil)                           ; what was written goes at our Finished, not after the checks
   (cv nil)                              ; its CertificateVerify, checked in :VERIFY: (code sig signed)
   (since 0)                             ; when :VERIFY began (WS-NOW)
   (out '())                             ; plaintext written before the handshake ended, oldest first
@@ -302,7 +307,10 @@ no key, carries the build time."
     (%tl-send tl 22 mine)
     (%tl-keys tl (tl-cap tl) t)
     (%tl-keys tl (tl-sap tl) nil)
-    (setf (tl-state tl) :verify (tl-since tl) (ws-now) (tl-chs tl) nil (tl-shs tl) nil)))
+    (setf (tl-state tl) :verify (tl-since tl) (ws-now) (tl-chs tl) nil (tl-shs tl) nil)
+    (when (tl-early tl)
+      (dolist (d (tl-out tl)) (%tl-send tl 23 d))
+      (setf (tl-out tl) '()))))
 
 (defun %tl-verify (tl)
   "The server authenticated (see FINISHED FIRST above), then what was held sent: :OPEN."
@@ -381,9 +389,10 @@ also closes a connection with no ClientHello in 15 s), or we have waited 20 s."
 
 ;;; ---- the connection, as ws.lisp sees it -------------------------------------------------------------
 
-(defun tls-open (ip port host)
-  "A TLS connection to HOST (the name it must prove) at IP and PORT, begun: its handshake follows."
-  (let ((tl (make-tl :tcp (tcp-open ip port) :host host)))
+(defun tls-open (ip port host &optional early)
+  "A TLS connection to HOST (the name it must prove) at IP and PORT, begun: its handshake follows.
+EARLY: what is written before the handshake ends is sent before the server is authenticated."
+  (let ((tl (make-tl :tcp (tcp-open ip port) :host host :early early)))
     (push tl *tls-live*)
     tl))
 

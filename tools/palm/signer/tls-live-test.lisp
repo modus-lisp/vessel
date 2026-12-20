@@ -5,6 +5,8 @@
 ;;;; ROOTS.lisp: tls-roots.lisp's output.  DIRs: natrium, seal and cl-transport, for ASDF.  Each URL
 ;;;; (wss://) is opened through WS-TICK, sent a REQ for one event, and must answer EOSE.  Also: a
 ;;;; chain that does not end at a root (no roots at all) and a name the certificate is not for.
+;;;; TLS_SLOW_MS=N in the environment: each server's checks take N ms more, as on the Palm (a server
+;;;; that closes a slow handshake, or one with no request in time, fails the test).
 (require :asdf) (require :sb-bsd-sockets)
 (defvar *args* (rest sb-ext:*posix-argv*))
 (defvar *urls* (rest (member "--" *args* :test #'string=)))
@@ -21,6 +23,10 @@
   (load (merge-pathnames "tls.lisp" *load-truename*))
   (load (first cl-user::*args*)))
 (setq *tcp-random* (lambda (n) (natrium:random-bytes n)))
+(defvar *slow* (let ((v (sb-ext:posix-getenv "TLS_SLOW_MS"))) (if v (parse-integer v) 0)))
+(when (plusp *slow*)
+  (let ((checks (fdefinition '%tl-verify)))
+    (setf (fdefinition '%tl-verify) (lambda (tl) (sleep (/ *slow* 1000)) (funcall checks tl)))))
 
 ;;; TCP as a socket: the address is the host's name (RESOLVE below gives the name back)
 (defvar *socks* (make-hash-table :test 'eq))
@@ -56,7 +62,7 @@
 (defvar *fails* 0)
 (defun check (what ok) (unless ok (incf *fails*)) (format t "~:[FAIL~;  ok~]  ~A~%" ok what) (finish-output))
 
-(defun run (url &key (secs 30) (req t))
+(defun run (url &key (secs (+ 30 (ceiling *slow* 1000))) (req t))
   "Open URL; with REQ, ask for one event.  (values state why eose-seen ms-to-open)."
   (let* ((w (ws-for url)) (t0 (get-internal-real-time)) (eose nil) (opened nil))
     (loop
@@ -80,7 +86,7 @@
   (when u
     (let ((roots *tls-roots*))
       (setq *tls-roots* nil seal::*verified-signatures* nil)
-      (multiple-value-bind (state why) (run u :req nil :secs 15)
+      (multiple-value-bind (state why) (run u :req nil :secs (+ 15 (ceiling *slow* 1000)))
         (check (format nil "no roots: refused (~A)" why) (and (eq state :down) (search "trusted root" why))))
       (setq *tls-roots* roots))))
 (format t "~&~D failed~%" *fails*)

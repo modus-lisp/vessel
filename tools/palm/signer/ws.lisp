@@ -249,7 +249,7 @@
 
 (defun ws-connect (w ip)
   (let ((r (funcall *tcp-random* 16)))
-    (setf (ws-tcp w) (if (ws-tls w) (tls-open ip (ws-port w) (ws-host w)) (tcp-open ip (ws-port w)))
+    (setf (ws-tcp w) (if (ws-tls w) (tls-open ip (ws-port w) (ws-host w) (not (find #\? (ws-path w)))) (tcp-open ip (ws-port w)))
           (ws-state w) :connecting (ws-heard-at w) (ws-now) (ws-date w) nil)
     (%ln-write (ws-tcp w)
                (%ascii (let ((crlf (coerce (list (code-char 13) (code-char 10)) 'string)))
