@@ -1,0 +1,222 @@
+;;;; pc-usb-net.lisp -- a USB Ethernet adapter as the desk's NIC: CDC-ECM, the class driver.
+;;;;
+;;;; Any device whose configuration has a CDC Ethernet (ECM) function: a communications interface
+;;;; (class 2, subclass 6) with its Ethernet functional descriptor (the MAC as a string), and a
+;;;; data interface (class 10) whose alternate setting with two bulk endpoints carries the frames,
+;;;; one frame a bulk transfer.  The configuration is found by reading every configuration
+;;;; descriptor, so a device that also offers a vendor configuration or RNDIS (QEMU's usb-net, the
+;;;; RTL8153) is put into its ECM one.  Nothing here knows a vendor or a product.
+;;;;
+;;;; The pipes ride the EHCI layer of t420-usb.lisp: two bulk QHs stay in the controller's async
+;;;; ring (*T4U-RING*), so control transfers to the keyboard, mouse and hubs on the same controller
+;;;; pass in front of them.  One IN transfer is always armed; a poll that finds it done copies the
+;;;; frame out and arms it again.
+;;;;
+;;;; The stack sees it through MODUS.NET's NIC-SEND / NIC-RECEIVE / NIC-RX-BUF, bound by
+;;;; PC-USB-NET-UP, as the WiFi card is (t420-wifi.lisp).
+;;;;
+;;;; MEMORY: the controller's 64 KB schedule area (t420-usb.lisp lays out #x0000-#x3FFF); this file
+;;;; takes #x8000-#xBFFF of it.
+
+(defvar *pun* nil
+  "The bound adapter: a plist (:dev :area :usb :cfg :data-if :data-alt :comm-if :in :out :in-mps
+   :out-mps :mac), or NIL.")
+(defvar *pun-net-on* nil "Whether the IP stack runs over the adapter (the idle pass drains it).")
+(defvar *pun-stats* (vector 0 0 0 0) "Frames in, frames out, IN halts, OUT failures.")
+
+(defun %pun-qh (dir) (%t4u-va (if (eq dir :in) #x8000 #x8080)))
+(defun %pun-td (dir) (%t4u-va (if (eq dir :in) #x8100 #x8140)))
+(defun %pun-in-buf () (%t4u-va #x9000))         ; 2 KB, page-aligned
+(defun %pun-out-buf () (%t4u-va #xA000))        ; 2 KB
+(defun %pun-rx-buf () (%t4u-va #xB000))         ; the frame the stack reads (NIC-RX-BUF)
+
+(defmacro %with-pun ((&optional (p '*pun*)) &body body)
+  "BODY with the EHCI layer pointed at the adapter's controller."
+  `(let* ((%p ,p) (*t4u-area* (getf %p :area)) (*t4-usb* (getf %p :usb)))
+     ,@body))
+
+;;; ---- finding the ECM function -----------------------------------------------------------------
+
+(defun %pun-config-bytes (dev index)
+  "Configuration descriptor INDEX of DEV, all of it, as a list of octets, or NIL."
+  (when (= (%t4u-ctl dev #x80 6 (logior #x200 index) 0 9) 9)
+    (let ((total (min 2048 (%t4u-u16 (%t4u-data-buf) 2))))
+      (when (= (%t4u-ctl dev #x80 6 (logior #x200 index) 0 total) total)
+        (loop for i below total collect (%t4u-byte (%t4u-data-buf) i))))))
+
+(defun %pun-parse (bytes)
+  "The ECM function in one configuration's descriptors: a plist (:cfg :comm-if :data-if :data-alt
+   :in :out :in-mps :out-mps :imac), or NIL."
+  (let ((cfg (nth 5 bytes)) comm imac data-if data-alt in out in-mps out-mps
+        cur-if cur-alt cur-class cur-sub eps)
+    (flet ((close-alt ()
+             ;; a data interface's alternate setting with a bulk IN and a bulk OUT: the frames
+             (when (and (eql cur-class 10) (not data-if))
+               (let ((i (find-if (lambda (e) (and (= (second e) 2) (logbitp 7 (first e)))) eps))
+                     (o (find-if (lambda (e) (and (= (second e) 2) (not (logbitp 7 (first e))))) eps)))
+                 (when (and i o)
+                   ;; one variable a SETQ: a multi-variable SETQ here lost DATA-ALT on Modus
+                   (setq data-if cur-if) (setq data-alt cur-alt)
+                   (setq in (logand (first i) 15)) (setq in-mps (third i))
+                   (setq out (logand (first o) 15)) (setq out-mps (third o)))))))
+      (loop with i = 0
+            while (< (+ i 1) (length bytes))
+            do (let ((len (nth i bytes)) (type (nth (+ i 1) bytes)))
+                 (when (< len 2) (return))
+                 (case type
+                   (4 (close-alt)
+                    (setq cur-if (nth (+ i 2) bytes) cur-alt (nth (+ i 3) bytes)
+                          cur-class (nth (+ i 5) bytes) cur-sub (nth (+ i 6) bytes) eps nil)
+                    (when (and (eql cur-class 2) (eql cur-sub 6)) (setq comm cur-if)))
+                   (5 (push (list (nth (+ i 2) bytes) (logand (nth (+ i 3) bytes) 3)
+                                  (logior (nth (+ i 4) bytes) (ash (logand (nth (+ i 5) bytes) 7) 8)))
+                            eps))
+                   (#x24 (when (and (eql cur-class 2) (eql (nth (+ i 2) bytes) #x0F))
+                           (setq imac (nth (+ i 3) bytes)))))
+                 (incf i len)))
+      (close-alt))
+    (when (and comm data-if)
+      (list :cfg cfg :comm-if comm :data-if data-if :data-alt data-alt :in in :out out
+            :in-mps in-mps :out-mps out-mps :imac imac))))
+
+(defun %pun-mac (dev imac)
+  "The MAC from string descriptor IMAC (12 hex digits), as a vector of 6 octets, or NIL."
+  (let ((s (and imac (%t4u-string dev imac))))
+    (when (and s (= (length s) 12) (every (lambda (c) (digit-char-p c 16)) s))
+      (coerce (loop for k below 6 collect (parse-integer s :start (* 2 k) :end (+ 2 (* 2 k)) :radix 16))
+              'vector))))
+
+(defun pc-usb-net-find ()
+  "Every USB device on the desk's controllers with an ECM function: a list of
+   (DEV AREA USB ECM-PLIST)."
+  (let (out)
+    (dolist (c (remove-duplicates
+                (cons (list *t4u-area* *t4-usb* *t4-usb-devices*)
+                      (mapcar (lambda (m) (list (getf m :area) (getf m :ctl) (getf m :devices)))
+                              (remove-if-not #'consp *t4u-more*)))
+                :key #'first :from-end t))
+      (destructuring-bind (area usb devs) c
+        (when (and area usb)
+          (let ((*t4u-area* area) (*t4-usb* usb))
+            (dolist (d devs)
+              (unless (eql (getf d :class) 9)
+                (when (= (%t4u-ctl d #x80 6 #x100 0 18) 18)
+                  (let ((n (%t4u-byte (%t4u-data-buf) 17)))
+                    (dotimes (k n)
+                      (let ((e (%pun-parse (%pun-config-bytes d k))))
+                        (when e (push (list d area usb e) out) (return))))))))))))
+    (nreverse out)))
+
+;;; ---- the pipes ----------------------------------------------------------------------------------
+
+(defun %pun-arm (dir bytes)
+  "Arm DIR's one qTD for BYTES from or into its buffer."
+  (let ((td (%pun-td dir)) (buf (if (eq dir :in) (%pun-in-buf) (%pun-out-buf))))
+    (%t4u-td td nil nil bytes (if (eq dir :in) 1 0) buf)
+    (let ((qh (%pun-qh dir)))
+      (when (logbitp 6 (%t4u-r (+ qh 24))) (%t4u-w (+ qh 24) 0))   ; a halted overlay: clear it
+      (%t4u-w (+ qh 16) (%t4u-pa td)))))
+
+(defun %pun-link (p)
+  "Put the adapter's two QHs in the async ring for good: head -> IN -> OUT -> head."
+  (let* ((dev (getf p :dev)) (in (%pun-qh :in)) (out (%pun-qh :out)) (h (%t4u-head-qh)))
+    (dolist (q (list (list in (getf p :in) (getf p :in-mps)) (list out (getf p :out) (getf p :out-mps))))
+      (destructuring-bind (qh ep mps) q
+        (%t4u-clear qh 128)
+        (%t4u-w (+ qh 4) (%t4u-qh-chars (getf dev :addr) ep mps (getf dev :speed) :rl 4))
+        (%t4u-w (+ qh 8) (%t4u-qh-caps (getf dev :tthub) (getf dev :ttport) 0 0))
+        (%t4u-w (+ qh 16) 1) (%t4u-w (+ qh 20) 1)))
+    (%t4u-w out (logior (%t4u-pa h) 2))
+    (%t4u-w in (logior (%t4u-pa out) 2))
+    (setq *t4u-ring* (cons (cons *t4u-area* (%t4u-pa in)) (remove *t4u-area* *t4u-ring* :key #'car)))
+    (%t4u-w h (logior (%t4u-pa in) 2))
+    (%pun-arm :in 2048)))
+
+(defun %pun-clear-halt (p dir)
+  (%t4u-ctl (getf p :dev) #x02 1 0 (if (eq dir :in) (logior #x80 (getf p :in)) (getf p :out)) 0))
+
+;;; ---- the NIC functions --------------------------------------------------------------------------
+
+(defun pc-usb-net-receive ()
+  "MODUS.NET:NIC-RECEIVE: a frame's length (copied to NIC-RX-BUF), or 0."
+  (let ((p *pun*))
+    (if (null p)
+        0
+        (%with-pun (p)
+          (let ((tok (%t4u-r (+ (%pun-td :in) 8))))
+            (cond ((logbitp 7 tok) 0)                                ; still armed: nothing yet
+                  ((logbitp 6 tok)                                   ; halted: clear, arm again
+                   (incf (aref *pun-stats* 2))
+                   (%pun-clear-halt p :in) (%pun-arm :in 2048) 0)
+                  (t (let ((n (- 2048 (logand (ash tok -16) #x7FFF))))
+                       (when (> n 0)
+                         (let ((src (%pun-in-buf)) (dst (%pun-rx-buf)))
+                           (dotimes (i (min n 1600)) (setf (mem-ref (+ dst i) :u8) (mem-ref (+ src i) :u8)))))
+                       (%pun-arm :in 2048)
+                       (cond ((>= n 14) (incf (aref *pun-stats* 0)) (min n 1600))
+                             (t 0))))))))))
+
+(defun pc-usb-net-rx-buf () (%with-pun () (%pun-rx-buf)))
+
+(defun pc-usb-net-send (pkt len)
+  "MODUS.NET:NIC-SEND: PKT's first LEN octets as one frame.  LEN."
+  (let ((p *pun*))
+    (when (and p (>= len 14))
+      (%with-pun (p)
+        (let ((td (%pun-td :out)))
+          ;; the previous frame first (a frame is one transfer; there is one qTD)
+          (unless (%t4u-wait (lambda () (not (logbitp 7 (%t4u-r (+ td 8))))) 50)
+            (incf (aref *pun-stats* 3)))
+          (when (logbitp 6 (%t4u-r (+ td 8))) (incf (aref *pun-stats* 3)) (%pun-clear-halt p :out))
+          ;; a frame that fills its last packet exactly would need a zero-length packet to end it:
+          ;; one octet more instead (the receiver's IP length ignores it)
+          (let* ((mps (getf p :out-mps)) (n (if (zerop (mod len mps)) (1+ len) len)) (b (%pun-out-buf)))
+            (dotimes (i len) (setf (mem-ref (+ b i) :u8) (aref pkt i)))
+            (when (> n len) (setf (mem-ref (+ b len) :u8) 0))
+            (%pun-arm :out n)
+            (incf (aref *pun-stats* 1))))))
+    len))
+
+;;; ---- bring-up -----------------------------------------------------------------------------------
+
+(defun pc-usb-net-open (&optional (found (first (pc-usb-net-find))))
+  "Put the first ECM adapter (or FOUND, from PC-USB-NET-FIND) in its ECM configuration, frames
+   flowing.  The adapter's plist (also *PUN*), or NIL."
+  (when found
+    (destructuring-bind (dev area usb e) found
+      (let ((*t4u-area* area) (*t4-usb* usb))
+        (%t4u-configure dev (getf e :cfg))
+        (%t4u-ctl dev #x01 11 0 (getf e :data-if) 0)                   ; data: alt 0, then
+        (%t4u-ctl dev #x01 11 (getf e :data-alt) (getf e :data-if) 0)  ; the one with the pipes
+        (%t4u-ctl dev #x21 #x43 #x0C (getf e :comm-if) 0)              ; directed + broadcast
+        (let ((p (append (list :dev dev :area area :usb usb :mac (%pun-mac dev (getf e :imac))) e)))
+          (%pun-link p)
+          (%t4u-say "USB Ethernet: address ~D, config ~D, MAC ~{~2,'0X~^:~}"
+                    (getf dev :addr) (getf e :cfg) (coerce (or (getf p :mac) #()) 'list))
+          (setq *pun* p))))))
+
+(defun %pun-idle ()
+  "The desk's idle pass: frames that arrive go through the stack (ARP, ping answered)."
+  (when (and *pun* *pun-net-on*)
+    (dotimes (i 16) (when (zerop (modus-int::net-receive)) (return)))))
+
+(defun pc-usb-net-up (&key (total-ms 20000) (window-ms 3000))
+  "The desk's IP stack over the first USB Ethernet adapter: opened, MODUS.NET's NIC functions bound
+   to it, its MAC in the stack's state block, then DHCP and the gateway's MAC.  The address (four
+   octets), or NIL."
+  (let ((p (or *pun* (pc-usb-net-open))))
+    (when (and p (getf p :mac))
+      (let ((s (modus-int::e1000-state-base)) (mac (getf p :mac)))
+        (dotimes (i 2048) (setf (mem-ref (+ s (* i 4)) :u32) 0))
+        (dotimes (i 6) (setf (mem-ref (+ s 8 i) :u8) (aref mac i)))
+        (setq *pun-net-on* nil)
+        (setf (fdefinition 'modus.net:nic-send) #'pc-usb-net-send
+              (fdefinition 'modus.net:nic-receive) #'pc-usb-net-receive
+              (fdefinition 'modus.net:nic-rx-buf) #'pc-usb-net-rx-buf)
+        (pushnew '%pun-idle *t4-idle-hooks*)
+        (let ((ip (%t4-dhcp-arp (+ (get-internal-real-time)
+                                   (* total-ms (floor internal-time-units-per-second 1000)))
+                                window-ms)))
+          (%t4u-say "IP over USB Ethernet: ~:[no DHCP answer~;~:*~{~D~^.~}~]" ip)
+          (setq *pun-net-on* (and ip t))
+          ip)))))

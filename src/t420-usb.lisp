@@ -200,10 +200,20 @@
 (defun %t4u-qh-caps (tthub ttport smask cmask)
   (logior (ash 1 30) (ash ttport 23) (ash tthub 16) (ash cmask 8) smask))
 
+(defvar *t4u-ring* nil
+  "((AREA . PA) ...): per controller (its schedule area), the physical address of the first of the
+   QHs that stay in its async ring -- a USB NIC's bulk pipes (pc-usb-net.lisp), chained, the last
+   linking back to the head.  A control transfer goes in front of them and leaves them there.")
+
+(defun %t4u-ring-next ()
+  "What the async head links to when no control transfer is in the ring: physical address."
+  (or (cdr (assoc *t4u-area* *t4u-ring*)) (%t4u-pa (%t4u-head-qh))))
+
 (defun %t4u-unlink-async ()
-  "Take everything but the head out of the async ring, and wait for the controller to let go."
+  "Take everything but the head and the resident QHs (*T4U-RING*) out of the async ring, and wait
+   for the controller to let go."
   (let ((h (%t4u-head-qh)))
-    (%t4u-w h (logior (%t4u-pa h) 2))
+    (%t4u-w h (logior (%t4u-ring-next) 2))
     (%t4u-opw 0 (logior (%t4u-opr 0) (ash 1 6)))     ; interrupt on async advance
     (%t4u-wait (lambda () (logbitp 5 (%t4u-opr 4))) 20)
     (%t4u-opw 4 (ash 1 5))))
@@ -225,7 +235,7 @@
                (%t4u-td t0 t1 nil 8 2 s))
         (progn (%t4u-td t2 nil t 0 1 nil)
                (%t4u-td t0 t2 nil 8 2 s)))
-    (%t4u-w qh (logior (%t4u-pa (%t4u-head-qh)) 2))
+    (%t4u-w qh (logior (%t4u-ring-next) 2))
     (%t4u-w (+ qh 4) (%t4u-qh-chars addr 0 mps0 speed :control t))
     (%t4u-w (+ qh 8) (%t4u-qh-caps (if (= speed 2) 0 tthub) (if (= speed 2) 0 ttport) 0 0))
     (%t4u-w (+ qh 12) 0)
