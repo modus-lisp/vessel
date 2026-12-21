@@ -139,7 +139,7 @@
 (defun pc-install-peas (files)
   "Install the peas FILES, each (NAME . THUNK giving its octets), each once what it depends on is
    here; what became of each goes in the Startup report."
-  (let ((todo nil))
+  (let ((todo nil) (hooks (copy-list *kiln-desk-setup-hooks*)))
     (dolist (f files)
       (handler-case
           (let ((p (pea-from-octets (funcall (cdr f)))))
@@ -155,7 +155,14 @@
         (handler-case (%pcf-install (car x) (cdr x))
           (serious-condition (c) (%pcf-say :fail (cdr x) (format nil "~A" c))))))
     (dolist (x todo)
-      (%pcf-say :fail (cdr x) (format nil "needs ~{~A~^, ~}" (remove-if #'pea-installed (pea-depends-on (car x))))))))
+      (%pcf-say :fail (cdr x) (format nil "needs ~{~A~^, ~}" (remove-if #'pea-installed (pea-depends-on (car x))))))
+    ;; an app installed after the desk is up (Lem's Editor) registers itself through a setup hook,
+    ;; which the desk ran at its start: run the new ones now
+    (when (and *kiln-desk* *kiln-desk-size*)
+      (dolist (f *kiln-desk-setup-hooks*)
+        (unless (member f hooks)
+          (handler-case (funcall f *kiln-desk* (car *kiln-desk-size*) (cdr *kiln-desk-size*))
+            (serious-condition (e) (%pcf-say :fail (format nil "~A" f) (format nil "~A" e)))))))))
 
 ;;; THE SHELF: peas on the network -- each Blossom server of the settings (t420-shares.lisp),
 ;;; mounted at /Volumes/NAME, offers its *.pea.  A pea's name and what it needs are read once per

@@ -752,6 +752,7 @@
   "glass.wm's layout for the desk: NIL, floating windows, or :RACK -- set by a platform whose screen
    is a phone's (ios.lisp) before the desk is made.")
 
+(defvar *kiln-desk-size* nil "(WIDTH . HEIGHT) the desk's setup hooks were given, once it is up.")
 (defvar *kiln-desk-setup-hooks* nil
   "Functions of (DESK DW DH) run once the desk's own apps are registered: a platform's own windows
    go on the desk here (the Zero's Settings).")
@@ -1410,6 +1411,7 @@
       (when (and app (fboundp app))
         (%kiln-desk-register-app desk "Operandi" (symbol-function app) :width dw :height (min dh 640))))
     ;; the platform's own windows
+    (setq *kiln-desk-size* (cons dw dh))
     (dolist (f *kiln-desk-setup-hooks*)
       (handler-case (funcall f desk dw dh)
         (serious-condition (e) (format t "~&desk setup hook ~A: ~A~%" f e))))
