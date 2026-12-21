@@ -91,7 +91,9 @@
    (DEV AREA USB ECM-PLIST)."
   (let (out)
     (dolist (c (remove-duplicates
-                (cons (list *t4u-area* *t4-usb* *t4-usb-devices*)
+                (list* (list *t4u-area* *t4-usb* *t4-usb-devices*)
+                       ;; the boot disk's controller: a gadget there (the Zero) can carry ECM too
+                       (list +t4d-area+ (first *t4d-walk*) (second *t4d-walk*))
                       (mapcar (lambda (m) (list (getf m :area) (getf m :ctl) (getf m :devices)))
                               (remove-if-not #'consp *t4u-more*)))
                 :key #'first :from-end t))
@@ -119,17 +121,14 @@
 
 (defun %pun-link (p)
   "Put the adapter's two QHs in the async ring for good: head -> IN -> OUT -> head."
-  (let* ((dev (getf p :dev)) (in (%pun-qh :in)) (out (%pun-qh :out)) (h (%t4u-head-qh)))
+  (let* ((dev (getf p :dev)) (in (%pun-qh :in)) (out (%pun-qh :out)))
     (dolist (q (list (list in (getf p :in) (getf p :in-mps)) (list out (getf p :out) (getf p :out-mps))))
       (destructuring-bind (qh ep mps) q
         (%t4u-clear qh 128)
         (%t4u-w (+ qh 4) (%t4u-qh-chars (getf dev :addr) ep mps (getf dev :speed) :rl 4))
         (%t4u-w (+ qh 8) (%t4u-qh-caps (getf dev :tthub) (getf dev :ttport) 0 0))
         (%t4u-w (+ qh 16) 1) (%t4u-w (+ qh 20) 1)))
-    (%t4u-w out (logior (%t4u-pa h) 2))
-    (%t4u-w in (logior (%t4u-pa out) 2))
-    (setq *t4u-ring* (cons (cons *t4u-area* (%t4u-pa in)) (remove *t4u-area* *t4u-ring* :key #'car)))
-    (%t4u-w h (logior (%t4u-pa in) 2))
+    (%t4u-ring-add (list in out))
     (%pun-arm :in 2048)))
 
 (defun %pun-clear-halt (p dir)

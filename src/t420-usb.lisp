@@ -201,13 +201,25 @@
   (logior (ash 1 30) (ash ttport 23) (ash tthub 16) (ash cmask 8) smask))
 
 (defvar *t4u-ring* nil
-  "((AREA . PA) ...): per controller (its schedule area), the physical address of the first of the
-   QHs that stay in its async ring -- a USB NIC's bulk pipes (pc-usb-net.lisp), chained, the last
-   linking back to the head.  A control transfer goes in front of them and leaves them there.")
+  "((AREA QH ...) ...): per controller (its schedule area), the QHs that stay in its async ring --
+   the boot disk's bulk pipes, a USB NIC's -- in ring order after the head, the last linking back
+   to it.  A control transfer goes in front of them and leaves them there.")
 
 (defun %t4u-ring-next ()
   "What the async head links to when no control transfer is in the ring: physical address."
-  (or (cdr (assoc *t4u-area* *t4u-ring*)) (%t4u-pa (%t4u-head-qh))))
+  (let ((l (cdr (assoc *t4u-area* *t4u-ring*))))
+    (%t4u-pa (if l (first l) (%t4u-head-qh)))))
+
+(defun %t4u-ring-add (qhs &key front)
+  "Make QHs (virtual addresses) resident in this controller's async ring, FRONT or after those
+   already there, and link the ring: head -> resident ... -> head.  Each link is one store of a
+   valid QH, so the controller never walks off the ring."
+  (let* ((old (remove-if (lambda (q) (member q qhs)) (cdr (assoc *t4u-area* *t4u-ring*))))
+         (l (if front (append qhs old) (append old qhs))) (h (%t4u-head-qh)))
+    (setq *t4u-ring* (cons (cons *t4u-area* l) (remove *t4u-area* *t4u-ring* :key #'car)))
+    (loop for (q next) on l
+          do (%t4u-w q (logior (%t4u-pa (or next h)) 2)))
+    (%t4u-w h (logior (%t4u-ring-next) 2))))
 
 (defun %t4u-unlink-async ()
   "Take everything but the head and the resident QHs (*T4U-RING*) out of the async ring, and wait

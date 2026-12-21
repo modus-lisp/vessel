@@ -84,12 +84,9 @@
     (%t4u-w (+ qh 16) 1) (%t4u-w (+ qh 20) 1)))
 
 (defun %t4d-ring ()
-  "The async ring: head -> bulk IN -> bulk OUT -> head (a control transfer takes the ring over
-   and leaves only the head: this puts the bulk QHs back)."
-  (let ((h (%t4u-head-qh)) (i (%t4d-qh :in)) (o (%t4d-qh :out)))
-    (%t4u-w o (logior (%t4u-pa h) 2))
-    (%t4u-w i (logior (%t4u-pa o) 2))
-    (%t4u-w h (logior (%t4u-pa i) 2))))
+  "The async ring: head -> bulk IN -> bulk OUT -> (other resident QHs, a USB NIC's) -> head.  The
+   pipes stay resident (t420-usb.lisp *T4U-RING*): a control transfer passes in front of them."
+  (%t4u-ring-add (list (%t4d-qh :in) (%t4d-qh :out)) :front t))
 
 ;;; ---- bulk transfers ------------------------------------------------------------------------------
 
