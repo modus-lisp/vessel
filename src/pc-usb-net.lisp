@@ -225,20 +225,27 @@
   (when (and *pun* *pun-net-on*)
     (dotimes (i 16) (when (zerop (modus-int::net-receive)) (return)))))
 
+;; ---- the stack on the adapter ----
+
+(defun %pun-bind-stack (p)
+  "MODUS.NET's NIC functions bound to adapter P, its MAC in the stack's state block (zeroed: no address)."
+  (let ((s (modus-int::e1000-state-base)) (mac (getf p :mac)))
+    (dotimes (i 2048) (setf (mem-ref (+ s (* i 4)) :u32) 0))
+    (dotimes (i 6) (setf (mem-ref (+ s 8 i) :u8) (aref mac i)))
+    (setq *pun-net-on* nil)
+    (setf (fdefinition 'modus.net:nic-send) #'pc-usb-net-send
+          (fdefinition 'modus.net:nic-receive) #'pc-usb-net-receive
+          (fdefinition 'modus.net:nic-rx-buf) #'pc-usb-net-rx-buf)
+    (pushnew '%pun-idle *t4-idle-hooks*)))
+
 (defun pc-usb-net-up (&key (total-ms 20000) (window-ms 3000))
   "The desk's IP stack over the first USB Ethernet adapter: opened, MODUS.NET's NIC functions bound
    to it, its MAC in the stack's state block, then DHCP and the gateway's MAC.  The address (four
    octets), or NIL."
   (let ((p (or *pun* (pc-usb-net-open))))
     (when (and p (getf p :mac))
-      (let ((s (modus-int::e1000-state-base)) (mac (getf p :mac)))
-        (dotimes (i 2048) (setf (mem-ref (+ s (* i 4)) :u32) 0))
-        (dotimes (i 6) (setf (mem-ref (+ s 8 i) :u8) (aref mac i)))
-        (setq *pun-net-on* nil)
-        (setf (fdefinition 'modus.net:nic-send) #'pc-usb-net-send
-              (fdefinition 'modus.net:nic-receive) #'pc-usb-net-receive
-              (fdefinition 'modus.net:nic-rx-buf) #'pc-usb-net-rx-buf)
-        (pushnew '%pun-idle *t4-idle-hooks*)
+      (%pun-bind-stack p)
+      (progn
         (let ((ip (%t4-dhcp-arp (+ (get-internal-real-time)
                                    (* total-ms (floor internal-time-units-per-second 1000)))
                                 window-ms)))
@@ -260,12 +267,64 @@
 (defparameter *pun-keep-ms* 3000 "How often an open adapter is asked whether it is still there.")
 (defparameter *pun-retry-ms* 5000 "The first wait after a look that found nothing; it doubles to 15 s.")
 (defvar *pun-keep-ip* nil
-  "Whether the keeper also runs PC-USB-NET-UP (DHCP; the stack moves to the adapter) once one is open.
+  "Whether the keeper also moves the stack to the adapter and runs DHCP there (in steps: %PUN-DHCP-STEP) once one is open.
    Set at the desk's start when the wired NIC got no address; set by a drop of an adapter that had it.")
 (defvar *pun-keep-next* 0)
 (defvar *pun-keep-wait* 0)
 (defvar *pun-keep-fails* 0)
 (defvar *pun-not* nil "(addr . id) of devices looked at and not adapters: not asked again.")
+(defvar *pun-dhcp* nil
+  "The keeper's DHCP, in steps so the desk never waits on it: (PHASE . DEADLINE-MS), PHASE :START,
+   :OFFER, :ACK or :ARP; NIL when none is running.")
+(defparameter *pun-dhcp-window-ms* 3000 "How long an answer is waited for before DISCOVER again.")
+
+(defun %pun-dhcp-reply ()
+  "The next frame, taken: :NONE when there is none; a DHCP reply's address (nonzero); else NIL."
+  (let ((n (modus.net:nic-receive)))
+    (if (zerop n)
+        :none
+        (let ((buf (modus.net:nic-rx-buf)) (state (modus-int::e1000-state-base)))
+          (when (and (= (mem-ref (+ buf 12) :u8) 8) (= (mem-ref (+ buf 13) :u8) 0)
+                     (= (mem-ref (+ buf 23) :u8) 17)
+                     (= (logior (ash (mem-ref (+ buf 34) :u8) 8) (mem-ref (+ buf 35) :u8)) 67))
+            (modus-int::udp-handle buf 14)
+            (let ((d (mem-ref (+ state #x7C) :u32)))
+              (when (and (= (mem-ref d :u8) 2) (= (mem-ref (+ d 236) :u8) 99))
+                (let ((ip (modus-int::dhcp-parse-offer)))
+                  (unless (zerop ip) ip)))))))))
+
+(defun %pun-dhcp-step ()
+  "One step of DHCP over the adapter (%T4-DHCP-ARP's, t420-desk.lisp), never waiting: T once the
+   address is set and the gateway's MAC asked for."
+  (let* ((s (modus-int::e1000-state-base)) (now (%t4u-now-ms)))
+    (when (and (member (car *pun-dhcp*) '(:start :offer :ack)) (> now (cdr *pun-dhcp*)))
+      (modus-int::dhcp-discover)                          ; the first, or an answer that never came
+      (setq *pun-dhcp* (cons :offer (+ now *pun-dhcp-window-ms*))))
+    (unless (eq (car *pun-dhcp*) :arp)
+      (dotimes (i 16)
+        (let ((r (%pun-dhcp-reply)))
+          (when (eq r :none) (return))
+          (when r
+            (if (eq (car *pun-dhcp*) :offer)
+                (progn (modus-int::dhcp-request (mem-ref (+ s #x68) :u32) (mem-ref (+ s #x6C) :u32))
+                       (setq *pun-dhcp* (cons :ack (+ now *pun-dhcp-window-ms*))))
+                (let ((ip (mem-ref (+ s #x68) :u32)))
+                  (setf (mem-ref (+ s #x18) :u8) (logand (ash ip -24) #xFF)
+                        (mem-ref (+ s #x19) :u8) (logand (ash ip -16) #xFF)
+                        (mem-ref (+ s #x1A) :u8) (logand (ash ip -8) #xFF)
+                        (mem-ref (+ s #x1B) :u8) (logand ip #xFF)
+                        (mem-ref (+ s #x60) :u32) 3)
+                  (modus-int::arp-request (mem-ref (+ s #x1C) :u32))
+                  (setq *pun-dhcp* (cons :arp (+ now 500)))
+                  (return)))))))
+    (when (eq (car *pun-dhcp*) :arp)
+      (dotimes (i 16) (when (zerop (modus-int::net-receive)) (return)))
+      (when (or (plusp (mem-ref (+ s #x28) :u8)) (plusp (mem-ref (+ s #x29) :u8))
+                (> now (cdr *pun-dhcp*)))
+        (setq *pun-dhcp* nil *pun-net-on* t)
+        (%t4u-say "IP over USB Ethernet: ~{~D~^.~}"
+                  (loop for k from #x18 to #x1B collect (mem-ref (+ s k) :u8)))
+        t))))
 
 (defun %pun-each-controller (fn)
   "FN called with each desk EHCI controller's globals bound (what it changes kept), until it
@@ -322,6 +381,7 @@
 
 (defun pc-usb-net-keep ()
   "The desk's idle hook keeping a USB Ethernet adapter open (and, with *PUN-KEEP-IP*, the stack on it)."
+  (when (and *pun* *pun-dhcp*) (%pun-dhcp-step))      ; every pass while it runs: frames waiting
   (let ((now (%t4u-now-ms)))
     (when (>= now *pun-keep-next*)
       (cond (*pun*
@@ -332,11 +392,12 @@
                    (%t4u-say "USB Ethernet: address ~D stopped answering: looking again"
                              (getf (getf *pun* :dev) :addr))
                    (when *pun-net-on* (setq *pun-keep-ip* t))
-                   (setq *pun* nil *pun-net-on* nil *pun-keep-fails* 0 *pun-keep-wait* 0))))
+                   (setq *pun* nil *pun-net-on* nil *pun-dhcp* nil *pun-keep-fails* 0 *pun-keep-wait* 0))))
             (t
              (let ((p (ignore-errors (%pun-attempt))))
                (if p
                    (progn (setq *pun-keep-wait* 0)
-                          (when *pun-keep-ip* (ignore-errors (pc-usb-net-up))))
+                          (when *pun-keep-ip*
+                            (%pun-bind-stack p) (setq *pun-dhcp* (cons :start 0))))
                    (setq *pun-keep-wait* (min 15000 (max *pun-retry-ms* (* 2 *pun-keep-wait*)))))
                (setq *pun-keep-next* (+ (%t4u-now-ms) (if p *pun-keep-ms* *pun-keep-wait*)))))))))
