@@ -150,9 +150,18 @@
                   ((logbitp 6 tok)                                   ; halted: clear, arm again
                    (incf (aref *pun-stats* 2))
                    (%pun-clear-halt p :in) (%pun-arm :in 2048) 0)
-                  (t (let ((n (- 2048 (logand (ash tok -16) #x7FFF))))
+                  (t (let* ((n (- 2048 (logand (ash tok -16) #x7FFF)))
+                            (rtl (eq (getf p :kind) :rtl8153))
+                            (src (if rtl (+ (%pun-in-buf) 24) (%pun-in-buf))))
+                       ;; Realtek: a 24-byte descriptor, its low 15 bits the frame's length with the CRC
+                       (when rtl
+                         (setq n (if (< n 24) 0
+                                     (max 0 (- (logand (logior (mem-ref (%pun-in-buf) :u8)
+                                                               (ash (mem-ref (+ (%pun-in-buf) 1) :u8) 8))
+                                                       #x7FFF)
+                                               4)))))
                        (when (> n 0)
-                         (let ((src (%pun-in-buf)) (dst (%pun-rx-buf)))
+                         (let ((dst (%pun-rx-buf)))
                            (dotimes (i (min n 1600)) (setf (mem-ref (+ dst i) :u8) (mem-ref (+ src i) :u8)))))
                        (%pun-arm :in 2048)
                        (cond ((>= n 14) (incf (aref *pun-stats* 0)) (min n 1600))
@@ -172,9 +181,15 @@
           (when (logbitp 6 (%t4u-r (+ td 8))) (incf (aref *pun-stats* 3)) (%pun-clear-halt p :out))
           ;; a frame that fills its last packet exactly would need a zero-length packet to end it:
           ;; one octet more instead (the receiver's IP length ignores it)
-          (let* ((mps (getf p :out-mps)) (n (if (zerop (mod len mps)) (1+ len) len)) (b (%pun-out-buf)))
-            (dotimes (i len) (setf (mem-ref (+ b i) :u8) (aref pkt i)))
-            (when (> n len) (setf (mem-ref (+ b len) :u8) 0))
+          (let* ((rtl (eq (getf p :kind) :rtl8153)) (h (if rtl 8 0))
+                 (mps (getf p :out-mps)) (n (+ h (if (zerop (mod (+ h len) mps)) (1+ len) len)))
+                 (b (%pun-out-buf)))
+            (when rtl                                   ; Realtek: length | first | last, then 0
+              (let ((o (logior len #xC0000000)))
+                (dotimes (i 4) (setf (mem-ref (+ b i) :u8) (ldb (byte 8 (* 8 i)) o)
+                                     (mem-ref (+ b 4 i) :u8) 0))))
+            (dotimes (i len) (setf (mem-ref (+ b h i) :u8) (aref pkt i)))
+            (when (> n (+ h len)) (setf (mem-ref (+ b h len) :u8) 0))
             (%pun-arm :out n)
             (incf (aref *pun-stats* 1))))))
     len))
@@ -184,6 +199,9 @@
 (defun pc-usb-net-open (&optional (found (first (pc-usb-net-find))))
   "Put the first ECM adapter (or FOUND, from PC-USB-NET-FIND) in its ECM configuration, frames
    flowing.  The adapter's plist (also *PUN*), or NIL."
+  (when (and found (eql (getf (first found) :id) #x0BDA8153) (fboundp 'rtl8153-open))
+    ;; ECM on this chip moves no frames (pc-usb-rtl8153.lisp): its vendor configuration
+    (return-from pc-usb-net-open (funcall 'rtl8153-open found)))
   (when found
     (destructuring-bind (dev area usb e) found
       (let ((*t4u-area* area) (*t4-usb* usb))
