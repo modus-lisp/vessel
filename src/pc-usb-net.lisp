@@ -124,7 +124,10 @@
   (let* ((dev (getf p :dev)) (in (%pun-qh :in)) (out (%pun-qh :out)))
     (dolist (q (list (list in (getf p :in) (getf p :in-mps)) (list out (getf p :out) (getf p :out-mps))))
       (destructuring-bind (qh ep mps) q
-        (%t4u-clear qh 128)
+        ;; all but the link word: a QH already resident (a second open) keeps its place in the
+        ;; ring -- zeroed, the link is a QH at physical 0, and the ring behind it (the boot disk's
+        ;; pipes) was lost: the desk hung on its disk (2026-12-21)
+        (%t4u-clear (+ qh 4) 124)
         (%t4u-w (+ qh 4) (%t4u-qh-chars (getf dev :addr) ep mps (getf dev :speed) :rl 4))
         (%t4u-w (+ qh 8) (%t4u-qh-caps (getf dev :tthub) (getf dev :ttport) 0 0))
         (%t4u-w (+ qh 16) 1) (%t4u-w (+ qh 20) 1)))
@@ -185,8 +188,13 @@
     (destructuring-bind (dev area usb e) found
       (let ((*t4u-area* area) (*t4-usb* usb))
         (%t4u-configure dev (getf e :cfg))
-        (%t4u-ctl dev #x01 11 0 (getf e :data-if) 0)                   ; data: alt 0, then
-        (%t4u-ctl dev #x01 11 (getf e :data-alt) (getf e :data-if) 0)  ; the one with the pipes
+        ;; data interface: the setting with the pipes, none, then the pipes again.  Linux's ECM
+        ;; gadget (u_ether) marks its link suspended when the bus idles -- a host rebooting -- and
+        ;; clears that only on a resume or a disconnect, not a connect: its frames then wait for a
+        ;; wakeup forever (a Pi Zero's, 2026-12-21).  Leaving the setting is a disconnect.
+        (%t4u-ctl dev #x01 11 (getf e :data-alt) (getf e :data-if) 0)
+        (%t4u-ctl dev #x01 11 0 (getf e :data-if) 0)
+        (%t4u-ctl dev #x01 11 (getf e :data-alt) (getf e :data-if) 0)
         (%t4u-ctl dev #x21 #x43 #x0C (getf e :comm-if) 0)              ; directed + broadcast
         (let ((p (append (list :dev dev :area area :usb usb :mac (%pun-mac dev (getf e :imac))) e)))
           (%pun-link p)
