@@ -190,8 +190,16 @@
                                              ((equal (getf have :source-id) id) :installed)
                                              (t :newer))
                                 :needs (remove-if #'pea-installed deps)
-                                :server (getf server :name) :file file)
+                                :server (getf server :name) :file file
+                                :at (or (ignore-errors (file-write-date p)) 0))
                           out)))))))))
+    ;; one build of each name: the newest upload (a server keeps every build it was given)
+    (let ((best (make-hash-table :test 'equal)))
+      (dolist (e out)
+        (let ((b (gethash (getf e :name) best)))
+          (when (or (null b) (> (getf e :at) (getf b :at))) (setf (gethash (getf e :name) best) e))))
+      (setq out nil)
+      (maphash (lambda (k e) (declare (ignore k)) (push e out)) best))
     (setq *pcf-shelf* (sort out #'string< :key (lambda (x) (getf x :name))))))
 
 (defun pea-get (name)
