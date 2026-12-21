@@ -284,12 +284,15 @@
                         :in 1 :out 2 :in-mps 512 :out-mps 512))
       (%rtl-init)
       (%rtl-up)
-      (loop repeat 50 until (rtl8153-link-p) do (%t4u-sleep 100))
-      (%rtl-enable)
+      ;; no wait for the link (no cable: the desk would stall at every look): enabled now if it is
+      ;; up, else by the keeper when it comes (PC-USB-NET-KEEP), as Linux's set_carrier does
+      (if (rtl8153-link-p)
+          (progn (%rtl-enable) (setf (getf *pun* :link) :up))
+          (setf (getf *pun* :link) :down))
       (let ((lo (rtl-r32 +rtl-pla+ +rtl-pla-idr+)) (hi (rtl-r16 +rtl-pla+ (+ +rtl-pla-idr+ 4))))
         (setf (getf *pun* :mac) (vector (ldb (byte 8 0) lo) (ldb (byte 8 8) lo) (ldb (byte 8 16) lo)
                                         (ldb (byte 8 24) lo) (ldb (byte 8 0) hi) (ldb (byte 8 8) hi))))
       (%pun-link *pun*)
-      (%t4u-say "USB Ethernet: RTL8153 (vendor), address ~D, link ~:[down~;up~], MAC ~{~2,'0X~^:~}"
-                (getf dev :addr) (rtl8153-link-p) (coerce (getf *pun* :mac) 'list))
+      (%t4u-say "USB Ethernet: RTL8153 (vendor), address ~D, link ~(~A~), MAC ~{~2,'0X~^:~}"
+                (getf dev :addr) (getf *pun* :link) (coerce (getf *pun* :mac) 'list))
       *pun*)))

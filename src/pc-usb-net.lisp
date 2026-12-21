@@ -379,15 +379,29 @@
 (defun %pun-alive-p ()
   (%with-pun () (>= (%t4u-ctl (getf *pun* :dev) #x80 0 0 0 2) 2)))     ; GET_STATUS
 
+(defun %pun-watch-link ()
+  "A vendor adapter (one with :LINK) enabled when its link comes up, as Linux does; a link that
+   went and came back gets DHCP again when the stack is on it (another network, perhaps)."
+  (let ((was (getf *pun* :link)))
+    (when (and was (eq (getf *pun* :kind) :rtl8153))
+      (let ((now (if (%with-pun () (rtl8153-link-p)) :up :down)))
+        (unless (eq now was)
+          (setf (getf *pun* :link) now)
+          (%t4u-say "USB Ethernet: link ~(~A~)" now)
+          (when (eq now :up)
+            (%with-pun () (%rtl-enable))
+            (when (or *pun-net-on* *pun-dhcp*)
+              (%pun-bind-stack *pun*) (setq *pun-dhcp* (cons :start 0)))))))))
+
 (defun pc-usb-net-keep ()
   "The desk's idle hook keeping a USB Ethernet adapter open (and, with *PUN-KEEP-IP*, the stack on it)."
-  (when (and *pun* *pun-dhcp*) (%pun-dhcp-step))      ; every pass while it runs: frames waiting
+  (when (and *pun* *pun-dhcp* (not (eq (getf *pun* :link) :down))) (%pun-dhcp-step))      ; every pass while it runs: frames waiting
   (let ((now (%t4u-now-ms)))
     (when (>= now *pun-keep-next*)
       (cond (*pun*
              (setq *pun-keep-next* (+ now *pun-keep-ms*))
              (if (%pun-alive-p)
-                 (setq *pun-keep-fails* 0)
+                 (progn (setq *pun-keep-fails* 0) (%pun-watch-link))
                  (when (>= (incf *pun-keep-fails*) 2)
                    (%t4u-say "USB Ethernet: address ~D stopped answering: looking again"
                              (getf (getf *pun* :dev) :addr))
