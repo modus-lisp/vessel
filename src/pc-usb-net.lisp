@@ -199,7 +199,7 @@
 (defun pc-usb-net-open (&optional (found (first (pc-usb-net-find))))
   "Put the first ECM adapter (or FOUND, from PC-USB-NET-FIND) in its ECM configuration, frames
    flowing.  The adapter's plist (also *PUN*), or NIL."
-  (when (and found (eql (getf (first found) :id) #x0BDA8153) (fboundp 'rtl8153-open))
+  (when (and found (member (getf (first found) :id) (quote (#x0BDA8153 #x0BDA8151))) (fboundp 'rtl8153-open))
     ;; ECM on this chip moves no frames (pc-usb-rtl8153.lisp): its vendor configuration
     (return-from pc-usb-net-open (funcall 'rtl8153-open found)))
   (when found
