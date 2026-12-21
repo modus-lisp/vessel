@@ -283,6 +283,11 @@
       (setq *t4-mouse-retry-at*
             (mapcar (lambda (s) (+ now (* s internal-time-units-per-second))) '(15 45 120))))
     (pushnew '%t4-mouse-retry *t4-idle-hooks*))
+  ;; a USB Ethernet adapter, kept open from the idle loop (pc-usb-net.lisp); the stack moves to it
+  ;; only when the wired NIC got no address
+  (when (fboundp 'pc-usb-net-keep)
+    (setf (symbol-value '*pun-keep-ip*) (not (integerp (first *t4-ip*))))
+    (pushnew 'pc-usb-net-keep *t4-idle-hooks*))
   (setf *t4-px* (floor *t4-w* 2) *t4-py* (floor *t4-h* 2))
   ;; the hardware cursor (t420-gpu.lisp), where there is an Intel display engine: the pointer
   ;; is then a plane the display blends, not pixels written into the screen and put back

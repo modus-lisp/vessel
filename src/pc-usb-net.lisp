@@ -245,3 +245,93 @@
           (%t4u-say "IP over USB Ethernet: ~:[no DHCP answer~;~:*~{~D~^.~}~]" ip)
           (setq *pun-net-on* (and ip t))
           ip)))))
+
+;;; ---- keeping an adapter up ------------------------------------------------------------------------
+;;; One rule, run from the desk's idle loop, that converges whatever the adapter did: no adapter open
+;;; -> reset the port of every adapter-looking device (and of every connected port the tree lacks),
+;;; enumerate it again and open it at once; one open -> ask it something every few seconds, and when
+;;; it stops answering forget it and start over.  The T420's dock RTL8153 enumerates as 0BDA:8151 (its
+;;; installer CD-ROM) and leaves the bus seconds later when nothing claims it: it was gone before a
+;;; later command could open it, and opened at once after a port reset it ran (2026-12-21).  Only the
+;;; desk's USB controllers are touched, never the boot disk's.
+
+(defparameter *pun-known-ids* '(#x0BDA8153 #x0BDA8151)
+  "Vendor:product IDs the vendor driver takes (pc-usb-rtl8153.lisp): no ECM needed.")
+(defparameter *pun-keep-ms* 3000 "How often an open adapter is asked whether it is still there.")
+(defparameter *pun-retry-ms* 5000 "The first wait after a look that found nothing; it doubles to a minute.")
+(defvar *pun-keep-ip* nil
+  "Whether the keeper also runs PC-USB-NET-UP (DHCP; the stack moves to the adapter) once one is open.
+   Set at the desk's start when the wired NIC got no address; set by a drop of an adapter that had it.")
+(defvar *pun-keep-next* 0)
+(defvar *pun-keep-wait* 0)
+(defvar *pun-keep-fails* 0)
+(defvar *pun-not* nil "(addr . id) of devices looked at and not adapters: not asked again.")
+
+(defun %pun-each-controller (fn)
+  "FN called with each desk EHCI controller's globals bound (what it changes kept), until it
+   answers non-NIL; that answer."
+  (or (and *t4-usb* (funcall fn))
+      (dolist (c *t4u-more*)
+        (when (consp c)
+          (let ((r (with-t4u-ctx (c)
+                     (prog1 (funcall fn)
+                       (setf (getf c :devices) *t4-usb-devices* (getf c :hid) *t4u-hid*
+                             (getf c :lost) *t4u-lost*)))))
+            (when r (return r)))))))
+
+(defun %pun-candidate (d)
+  "(D AREA USB ECM-PLIST) if D is an adapter this driver takes (ECM-PLIST NIL for a known ID), else NIL."
+  (let ((key (cons (getf d :addr) (getf d :id))))
+    (cond ((member (getf d :id) *pun-known-ids*) (list d *t4u-area* *t4-usb* nil))
+          ((or (eql (getf d :class) 9) (member key *pun-not* :test #'equal)) nil)
+          ((= (%t4u-ctl d #x80 6 #x100 0 18) 18)
+           (let ((n (%t4u-byte (%t4u-data-buf) 17)))
+             (or (dotimes (k n)
+                   (let ((e (%pun-parse (%pun-config-bytes d k))))
+                     (when e (return (list d *t4u-area* *t4-usb* e)))))
+                 (progn (push key *pun-not*) nil)))))))
+
+(defun %pun-at (hub port)
+  (find-if (lambda (d) (and (eql (getf d :parent) hub) (eql (getf d :port) port))) *t4-usb-devices*))
+
+(defun %pun-attempt ()
+  "Every desk controller: ports with something the tree lacks enumerated again; each adapter's port
+   reset, enumerated and the adapter opened at once.  *PUN*, or NIL."
+  (%pun-each-controller
+   (lambda ()
+     (dolist (h (remove-if-not (lambda (d) (getf d :hub-ports)) *t4-usb-devices*))
+       (loop for p from 1 to (getf h :hub-ports)
+             do (unless (%pun-at (getf h :addr) p)
+                  (when (%t4u-port-connected-p (getf h :addr) p)
+                    (%t4u-reenumerate (getf h :addr) p)))))
+     (dolist (d (copy-list *t4-usb-devices*))
+       (when (%pun-candidate d)
+         (let ((hub (getf d :parent)) (port (getf d :port)))
+           (%t4u-reenumerate hub port)
+           (let* ((d2 (%pun-at hub port)) (f (and d2 (%pun-candidate d2))))
+             (when (and f (ignore-errors (pc-usb-net-open f)))
+               (return *pun*)))))))))
+
+(defun %pun-alive-p ()
+  (%with-pun () (>= (%t4u-ctl (getf *pun* :dev) #x80 0 0 0 2) 2)))     ; GET_STATUS
+
+(defun pc-usb-net-keep ()
+  "The desk's idle hook keeping a USB Ethernet adapter open (and, with *PUN-KEEP-IP*, the stack on it)."
+  (let ((now (%t4u-now-ms)))
+    (when (>= now *pun-keep-next*)
+      (cond (*pun*
+             (setq *pun-keep-next* (+ now *pun-keep-ms*))
+             (if (%pun-alive-p)
+                 (setq *pun-keep-fails* 0)
+                 (when (>= (incf *pun-keep-fails*) 2)
+                   (%t4u-say "USB Ethernet: address ~D stopped answering: looking again"
+                             (getf (getf *pun* :dev) :addr))
+                   (when *pun-net-on* (setq *pun-keep-ip* t))
+                   (setq *pun* nil *pun-net-on* nil *pun-keep-fails* 0 *pun-keep-wait* 0))))
+            (t
+             (let ((p (ignore-errors (%pun-attempt))))
+               (if p
+                   (progn (setq *pun-keep-wait* 0)
+                          (when *pun-keep-ip* (ignore-errors (pc-usb-net-up))))
+                   (setq *pun-keep-wait* (min 60000 (max *pun-retry-ms* (* 2 *pun-keep-wait*)))))
+               (setq *pun-keep-next* (+ (%t4u-now-ms) (if p *pun-keep-ms* *pun-keep-wait*)))))))))
