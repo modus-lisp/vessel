@@ -258,7 +258,7 @@
 (defparameter *pun-known-ids* '(#x0BDA8153 #x0BDA8151)
   "Vendor:product IDs the vendor driver takes (pc-usb-rtl8153.lisp): no ECM needed.")
 (defparameter *pun-keep-ms* 3000 "How often an open adapter is asked whether it is still there.")
-(defparameter *pun-retry-ms* 5000 "The first wait after a look that found nothing; it doubles to a minute.")
+(defparameter *pun-retry-ms* 5000 "The first wait after a look that found nothing; it doubles to 15 s.")
 (defvar *pun-keep-ip* nil
   "Whether the keeper also runs PC-USB-NET-UP (DHCP; the stack moves to the adapter) once one is open.
    Set at the desk's start when the wired NIC got no address; set by a drop of an adapter that had it.")
@@ -270,9 +270,9 @@
 (defun %pun-each-controller (fn)
   "FN called with each desk EHCI controller's globals bound (what it changes kept), until it
    answers non-NIL; that answer."
-  (or (and *t4-usb* (funcall fn))
+  (or (and *t4-usb* (not (eql *t4u-area* +t4d-area+)) (funcall fn))
       (dolist (c *t4u-more*)
-        (when (consp c)
+        (when (and (consp c) (not (eql (getf c :area) +t4d-area+)))   ; never the boot disk's
           (let ((r (with-t4u-ctx (c)
                      (prog1 (funcall fn)
                        (setf (getf c :devices) *t4-usb-devices* (getf c :hid) *t4u-hid*
@@ -299,6 +299,11 @@
    reset, enumerated and the adapter opened at once.  *PUN*, or NIL."
   (%pun-each-controller
    (lambda ()
+     ;; root ports (a NIC plugged straight in after the start), but not ones handed to a companion
+     (loop for p from 1 to (or (getf *t4-usb* :ports) 0)
+           do (let ((v (%t4u-r (%t4u-portsc p))))
+                (when (and (logbitp 0 v) (not (logbitp 13 v)) (not (%pun-at 0 p)))
+                  (%t4u-reenumerate 0 p))))
      (dolist (h (remove-if-not (lambda (d) (getf d :hub-ports)) *t4-usb-devices*))
        (loop for p from 1 to (getf h :hub-ports)
              do (unless (%pun-at (getf h :addr) p)
@@ -333,5 +338,5 @@
                (if p
                    (progn (setq *pun-keep-wait* 0)
                           (when *pun-keep-ip* (ignore-errors (pc-usb-net-up))))
-                   (setq *pun-keep-wait* (min 60000 (max *pun-retry-ms* (* 2 *pun-keep-wait*)))))
+                   (setq *pun-keep-wait* (min 15000 (max *pun-retry-ms* (* 2 *pun-keep-wait*)))))
                (setq *pun-keep-next* (+ (%t4u-now-ms) (if p *pun-keep-ms* *pun-keep-wait*)))))))))
