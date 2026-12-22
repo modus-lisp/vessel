@@ -164,7 +164,10 @@ left out."
     (setf (ws-retry-at w) 0 (ws-wait w) 2000))
   (setq *sg-was-online* nil))
 
-(defun sg-relays-up () (count :open *sg-ws* :key #'ws-state))
+(defun sg-relays-up ()
+  "How many are open: a loop, looked at every tick (COUNT with :KEY was keyword checks and a
+funcall a relay)."
+  (let ((n 0)) (dolist (w *sg-ws* n) (when (eq (ws-state w) :open) (incf n)))))
 
 (defun sg-relay-opened (w)
   "W is up: the clock from it if the bridge has not set it, the subscription, and what it is owed."
@@ -263,16 +266,20 @@ left out."
                                 (noted w)))))))
              (sg-spent 2 t0))))))
 
+(defvar *sg-tls-prepare* nil "TLS-PREPARE once tls.lisp is in (it sets this), or NIL.")
+
 (defun sg-net-poll-and-prepare ()
   "Online: the frames taken; then, while every relay is down, the TLS key pairs their ClientHellos
 will need made first, one a tick and before any connection (no server's clock runs yet) -- true
 while that goes on.  Later, refilled when no handshake is under way."
   (sg-net-poll)
-  (when (fboundp 'tls-prepare)
-    (let ((n (count-if #'ws-tls *sg-ws*)))
-      (if (every (lambda (w) (eq (ws-state w) :down)) *sg-ws*)
-          (funcall 'tls-prepare n)
-          (progn (funcall 'tls-prepare n) nil)))))
+  (when *sg-tls-prepare*
+    (let ((n 0) (down t))
+      (dolist (w *sg-ws*)
+        (when (ws-tls w) (incf n))
+        (unless (eq (ws-state w) :down) (setq down nil)))
+      (let ((made (funcall *sg-tls-prepare* n)))
+        (and down made)))))
 
 (defun sg-relays-key ()
   "What SG-RELAYS-STATUS depends on, as a number: looked at every tick, so it makes no garbage."
@@ -339,3 +346,4 @@ while that goes on.  Later, refilled when no handshake is under way."
              sg-relays-publish sg-relays-tick sg-relays-key sg-relays-status sg-words sg-relays-screen sg-relays-draw
              sg-access-point sg-go-online sg-radio-hold))
   (compile f))
+(setq *sg-relays-p* t)

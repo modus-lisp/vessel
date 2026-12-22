@@ -486,3 +486,5 @@ authenticated)."
   (tls-use-roots (funcall (quote iphone-file) "tls-roots.bin")))
 (when (fboundp (quote sg-radio-hold))
   (setq natrium::*work-hook* (function sg-radio-hold) seal::*work-hook* (function sg-radio-hold)))
+;; relays.lisp's tick calls it through this, not by name
+(when (boundp (quote *sg-tls-prepare*)) (setq *sg-tls-prepare* (function tls-prepare)))
