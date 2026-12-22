@@ -29,12 +29,13 @@ ap.add_argument('--qemu', default=os.environ.get('PALM_QEMU', 'qemu-system-arm')
 ap.add_argument('--loader'); ap.add_argument('--card')
 ap.add_argument('--wait', type=int, default=1800)
 ap.add_argument('--record')
+ap.add_argument('--probe', action='store_true', help='OUT/probe.sock: a QMP socket left for another program (a sampler)')
 ap.add_argument('--udc')
 ap.add_argument('--bt')
 a = ap.parse_intermixed_args()
 here = os.path.dirname(os.path.abspath(__file__))
 out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
-for f in ('qmp.sock', 'rec.sock', 'mon.sock', 'console.txt'):
+for f in ('qmp.sock', 'rec.sock', 'probe.sock', 'mon.sock', 'console.txt'):
     try: os.remove(f'{out}/{f}')
     except FileNotFoundError: pass
 loader = a.loader or a.image + '.loader'
@@ -56,6 +57,7 @@ if a.udc: cmd += ['-chardev', f'socket,id=udc,path={a.udc},server=on,wait=off',
 if a.bt: cmd += ['-serial', 'null', '-serial', 'null', '-chardev', f'socket,id=bt,path={a.bt},server=on,wait=off',
                 '-serial', 'chardev:bt']
 if a.record: cmd += ['-qmp', f'unix:{out}/rec.sock,server,nowait']     # QMP takes one client a socket
+if a.probe: cmd += ['-qmp', f'unix:{out}/probe.sock,server,nowait']
 p = subprocess.Popen(cmd, stderr=open(f'{out}/qemu.err', 'w'))
 # QEMU goes with this program however it ends: an exception, or SIGTERM from a `timeout'
 import atexit, signal
