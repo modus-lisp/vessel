@@ -667,7 +667,7 @@
                                               *px-devices*)))
                        (let ((st2 (%px-hub-port-reset hub p)))
                          (when (and st2 (logbitp 1 (car st2)))
-                           (%px-device (%px-child-place hub p (car st2)))))))))))
+                           (%px-device (%px-child-place hub p (car st2))))))))))
       (- (length *px-devices*) n))))
 
 ;;; ---- the desk's calls ----------------------------------------------------------------------------
