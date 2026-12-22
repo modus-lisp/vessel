@@ -438,9 +438,12 @@ EARLY: what is written before the handshake ends is sent before the server is au
         (setf (tl-state tl) :sh))
       (let ((d (tcp-read c)))
         (when d (setf (tl-rbuf tl) (if (zerop (length (tl-rbuf tl))) d (%tl-cat (tl-rbuf tl) d)))))
-      (handler-case (progn (loop while (and (not (eq (tl-state tl) :closed)) (%tl-record tl)))
-                           (when (and (eq (tl-state tl) :verify) (%tl-verify-now-p tl)) (%tl-verify tl)))
-        (error (e) (%tl-fail tl (princ-to-string e))))
+      ;; the handler only when there is work for it: one costs ~400 bytes of garbage on the Palm
+      ;; even when nothing is signalled (measured), and this runs every tick for every relay
+      (when (or (>= (length (tl-rbuf tl)) 5) (eq (tl-state tl) :verify))
+        (handler-case (progn (loop while (and (not (eq (tl-state tl) :closed)) (%tl-record tl)))
+                             (when (and (eq (tl-state tl) :verify) (%tl-verify-now-p tl)) (%tl-verify tl)))
+          (error (e) (%tl-fail tl (princ-to-string e)))))
       (when (and (eq (tc-state c) :closed) (not (eq (tl-state tl) :closed)))
         (%tl-fail tl (tc-why c))))))
 

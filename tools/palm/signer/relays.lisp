@@ -235,19 +235,32 @@ left out."
           ((not (sg-online-p))
            (when *sg-was-online* (sg-relays-close))
            (when (sg-link-p) (sg-net-poll) (sg-ask-gateway)))
-          ((let ((t0 (get-internal-real-time)))
+          ((let ((t0 (sg-ms)))
              (prog1 (sg-net-poll-and-prepare) (sg-spent 1 t0)))
            (setq *sg-was-online* t))                            ; a key made this tick: no relay ticked
           (t
            (setq *sg-was-online* t)
-           (let ((t0 (get-internal-real-time)))
-             (dolist (w *sg-ws*)
-               (let ((was (ws-state w)) (why (ws-why w)))
-                 (handler-case (ws-tick w #'sg-resolve #'sg-relay-opened #'sg-relay-message)
-                   (error (e) (sg-note "~A: ~A" (ws-host w) e) (ws-down w "an error here")))
-                 ;; noted as it goes down, and again when it fails another way (its name not found)
-                 (when (and (eq (ws-state w) :down) (or (not (eq was :down)) (not (equal why (ws-why w)))))
-                   (sg-note "~A: ~A" (ws-host w) (ws-why w)))))
+           (let ((t0 (sg-ms)))
+             ;; one handler for all of them (each one is ~400 bytes of garbage on the Palm, signalled
+             ;; or not): an error takes down the relay it came from, and the rest go on under another
+             (let ((rest *sg-ws*) (was nil) (why nil))
+               (flet ((noted (w)
+                        ;; noted as it goes down, and again when it fails another way (its name not found)
+                        (when (and (eq (ws-state w) :down) (or (not (eq was :down)) (not (equal why (ws-why w)))))
+                          (sg-note "~A: ~A" (ws-host w) (ws-why w)))))
+                 (loop while rest
+                       do (handler-case
+                              (loop while rest
+                                    do (let ((w (first rest)))
+                                         (setq was (ws-state w) why (ws-why w))
+                                         (ws-tick w #'sg-resolve #'sg-relay-opened #'sg-relay-message)
+                                         (noted w)
+                                         (pop rest)))
+                            (error (e)
+                              (let ((w (pop rest)))
+                                (sg-note "~A: ~A" (ws-host w) e)
+                                (ws-down w "an error here")
+                                (noted w)))))))
              (sg-spent 2 t0))))))
 
 (defun sg-net-poll-and-prepare ()

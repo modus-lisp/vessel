@@ -222,17 +222,22 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
 
 (defun sg-poll ()
   "The bytes the bridge sent since the last look; each whole line handled."
-  (loop
-    (let ((c (handler-case (usb-console-read) (t () nil))))
-      (unless c (return))
-      (cond ((or (= c 10) (= c 13))
-             (when (plusp (fill-pointer *sg-line*))
-               (let ((line (coerce *sg-line* 'simple-string)))
-                 (setf (fill-pointer *sg-line*) 0)
-                 (handler-case (sg-line line)
-                   (error (e) (sg-note "error: ~A" e) (sg-draw))))))
-            ((< (fill-pointer *sg-line*) 65536)
-             (vector-push-extend (code-char c) *sg-line*))))))
+  ;; one handler for the reads, entered only with a console to read: a handler costs ~400 bytes of
+  ;; garbage on the Palm even when nothing is signalled (measured), and this runs every tick
+  (when *usb-console*
+    (handler-case
+        (loop
+          (let ((c (usb-console-read)))
+            (unless c (return))
+            (cond ((or (= c 10) (= c 13))
+                   (when (plusp (fill-pointer *sg-line*))
+                     (let ((line (coerce *sg-line* 'simple-string)))
+                       (setf (fill-pointer *sg-line*) 0)
+                       (handler-case (sg-line line)
+                         (error (e) (sg-note "error: ~A" e) (sg-draw))))))
+                  ((< (fill-pointer *sg-line*) 65536)
+                   (vector-push-extend (code-char c) *sg-line*)))))
+      (t () nil))))
 
 ;;; ---- the screen ------------------------------------------------------------------------------
 
@@ -354,10 +359,19 @@ gcs).  The desk's ticks are its only look at the pen: a gap longer than a tap lo
   "The pager's faults since boot (boot-arm32-cl.lisp's vars +88): code pages decoded into the cache."
   (+ (* 65536 (mem-ref #x105A :u16)) (mem-ref #x1058 :u16)))
 
+(defun sg-ms ()
+  "Milliseconds, from any start, as WS-NOW (ws.lisp, loaded after this): on Modus the board's own
+counter, a fixnum -- the microsecond clock is a bignum after nine minutes on the Palm."
+  #+modus (let ((hz (cntfrq)))
+            (if (and (integerp hz) (> hz 0))
+                (let ((k (rdtsc))) (+ (* (floor k hz) 1000) (floor (* (mod k hz) 1000) hz)))
+                (floor (get-internal-real-time) (max 1 (floor internal-time-units-per-second 1000)))))
+  #-modus (floor (get-internal-real-time) (max 1 (floor internal-time-units-per-second 1000))))
+
 (defun sg-stat ()
   "Every 5 s a LOG line: ticks, the longest, pen ticks, collections, the least the heap had free just
 after one (a leak shows as it falling; \"-\" when every tick was long), frames dropped."
-  (let ((now (get-internal-real-time)) (st *sg-stat*) (gc (mem-ref #x10000060 :u16)))
+  (let ((now (sg-ms)) (st *sg-stat*) (gc (mem-ref #x10000060 :u16)))
     ;; (start ticks longest last pen gc0 least-free gc-seen faults0)
     (if (null st)
         (setq *sg-stat* (list now 0 0 now 0 gc nil gc (sg-faults)))
@@ -366,45 +380,45 @@ after one (a leak shows as it falling; \"-\" when every tick was long), frames d
           ;; one collection in a short tick: the pointer read now is near where that collection left it
           ;; (in a long tick, seconds of allocation since: no reading)
           (when (and (= gc (logand #xFFFF (1+ (eighth st))))
-                     (< (- now (fourth st)) (floor internal-time-units-per-second 5)))
+                     (< (- now (fourth st)) 200))
             (let ((free (- (get-alloc-limit) (get-alloc-ptr))))
               (setf (seventh st) (if (seventh st) (min (seventh st) free) free))))
           (setf (eighth st) gc)
           (setf (third st) (max (third st) (- now (fourth st))) (fourth st) now)
           (when *pd-pen* (incf (fifth st)))
-          (when (> (- now (first st)) (* 5 internal-time-units-per-second))
+          (when (> (- now (first st)) 5000)
             (let ((ns (and (fboundp 'narm-status) (ignore-errors (narm-status)))))
               (sg-send "LOG" (format nil "stat ~D ticks/5s, longest ~D ms, pen ~D, gc ~D, free ~A, forms ~A, translated ~A, dropped ~D, faults ~D, ms ~{~D~^/~} (console/net/relays/screen)"
                                      (second st)
-                                     (floor (* 1000 (third st)) internal-time-units-per-second)
+                                     (third st)
                                      (fifth st)
                                      (logand #xFFFF (- gc (sixth st)))
                                      (or (seventh st) "-")
                                      (getf ns :forms) (getf ns :translated)
                                      (if (boundp '*bt-net-dropped*) (symbol-value '*bt-net-dropped*) 0)
                                      (- (sg-faults) (ninth st))
-                                     (map 'list (lambda (u) (floor (* 1000 u) internal-time-units-per-second)) *sg-spent*))))
+                                     (coerce *sg-spent* 'list))))
             (fill *sg-spent* 0)
             (setq *sg-stat* (list now 0 0 now 0 gc nil gc (sg-faults))))))))
 
 (defvar *sg-spent* (make-array 4 :initial-element 0)
   "Time in each part of the ticks since the last stat line: the console and queue, the network's
-frames, the relays, the screen (internal time units).")
+frames, the relays, the screen (milliseconds).")
 
 (defun sg-spent (i t0)
   "The time since T0 added to part I: the time now."
-  (let ((now (get-internal-real-time)))
+  (let ((now (sg-ms)))
     (incf (svref *sg-spent* i) (- now t0))
     now))
 
 (defun sg-tick ()
   (sg-stat)
-  (let ((t0 (get-internal-real-time)))
+  (let ((t0 (sg-ms)))
     (sg-poll)
     (sg-drain)
     (setq t0 (sg-spent 0 t0))
     (when (fboundp 'sg-relays-tick) (sg-relays-tick))
-    (setq t0 (get-internal-real-time))
+    (setq t0 (sg-ms))
     (let ((now (list *usb-dtr* *sg-linked* (if (fboundp 'sg-relays-key) (sg-relays-key) 0))))
       (unless (or *sg-queue* (equal now *sg-shown*))
         (setq *sg-shown* now)
@@ -422,7 +436,7 @@ frames, the relays, the screen (internal time units).")
   (pd-fill (+ x 24) (+ y 21) 22 6 *pd-accent*)
   (pd-fill (+ x 36) (+ y 27) 4 8 *pd-accent*) (pd-fill (+ x 42) (+ y 27) 4 6 *pd-accent*))
 
-(dolist (f '(sg-spent sg-faults sg-stat sg-store-load sg-store-save sg-load-signer sg-send sg-drain sg-note sg-announce sg-name-relays
+(dolist (f '(sg-ms sg-spent sg-faults sg-stat sg-store-load sg-store-save sg-load-signer sg-send sg-drain sg-note sg-announce sg-name-relays
              sg-publish sg-seen-p sg-event sg-line sg-poll sg-status sg-short sg-approve sg-new-code sg-make-key sg-draw
              sg-open sg-tick sg-close sg-icon))
   (compile f))
