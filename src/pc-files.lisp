@@ -165,9 +165,11 @@
             (serious-condition (e) (%pcf-say :fail (format nil "~A" f) (format nil "~A" e)))))))))
 
 ;;; THE SHELF: peas on the network -- each Blossom server of the settings (t420-shares.lisp),
-;;; mounted at /Volumes/NAME, offers its *.pea.  A pea's name and what it needs are read once per
-;;; file: a Blossom file is named by its hash, so what was read stays true.
-(defvar *pcf-shelf-seen* (make-hash-table :test 'equal) "file name -> (NAME SOURCE-ID DEPENDS-ON).")
+;;; mounted at /Volumes/NAME, offers its *.pea.  A pea's name, what it needs and whether it has a
+;;; layer this desk can use are read once per file: a Blossom file is named by its hash, so what was
+;;; read stays true.
+(defvar *pcf-shelf-seen* (make-hash-table :test 'equal)
+  "file name -> (NAME SOURCE-ID DEPENDS-ON LAYER): LAYER, whether it has a layer this desk can use.")
 (defvar *pcf-shelf* nil "The last PEA-AVAILABLE, for the Startup window.")
 
 (defun %pcf-read-file (path)
@@ -177,7 +179,8 @@
 (defun pea-available ()
   "The peas the Blossom servers in the settings offer, each a plist: :NAME, :STATE (:INSTALLED,
    :AVAILABLE, or :NEWER when the desk has another build of it), :NEEDS (names not in the desk),
-   :SERVER and :FILE.  Mounts each server first; one that cannot be reached is left out."
+   :LAYER (it has a layer this desk can use, so it installs without compiling), :SERVER and :FILE.
+   Mounts each server first; one that cannot be reached is left out."
   (let ((out nil))
     (dolist (server (remove-if-not (lambda (s) (getf s :url)) (t4-share-servers)))
       (let ((at (ignore-errors (t4-share-mount server))))
@@ -188,23 +191,30 @@
                              (let ((pea (ignore-errors (pea-from-octets (%pcf-read-file p)))))
                                (when pea
                                  (setf (gethash key *pcf-shelf-seen*)
-                                       (list (pea-name pea) (pea-source-id pea) (pea-depends-on pea))))))))
+                                       (list (pea-name pea) (pea-source-id pea) (pea-depends-on pea)
+                                             (and (ignore-errors (pea-usable-layers pea)) t))))))))
               (when info
-                (destructuring-bind (name id deps) info
+                (destructuring-bind (name id deps &optional layer) info
                   (let ((have (pea-installed name)))
                     (push (list :name name
                                 :state (cond ((null have) :available)
                                              ((equal (getf have :source-id) id) :installed)
                                              (t :newer))
                                 :needs (remove-if #'pea-installed deps)
+                                :layer layer
                                 :server (getf server :name) :file file
                                 :at (or (ignore-errors (file-write-date p)) 0))
                           out)))))))))
-    ;; one build of each name: the newest upload (a server keeps every build it was given)
+    ;; one build of each name: one with a layer this desk can use before one without (a server
+    ;; keeps every build it was given, and a build for other machines would compile here), then
+    ;; the newest upload
     (let ((best (make-hash-table :test 'equal)))
       (dolist (e out)
         (let ((b (gethash (getf e :name) best)))
-          (when (or (null b) (> (getf e :at) (getf b :at))) (setf (gethash (getf e :name) best) e))))
+          (when (or (null b)
+                    (and (getf e :layer) (not (getf b :layer)))
+                    (and (eq (getf e :layer) (getf b :layer)) (> (getf e :at) (getf b :at))))
+            (setf (gethash (getf e :name) best) e))))
       (setq out nil)
       (maphash (lambda (k e) (declare (ignore k)) (push e out)) best))
     (setq *pcf-shelf* (sort out #'string< :key (lambda (x) (getf x :name))))))
