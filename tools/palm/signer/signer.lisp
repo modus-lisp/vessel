@@ -370,25 +370,41 @@ after one (a leak shows as it falling; \"-\" when every tick was long), frames d
           (when *pd-pen* (incf (fifth st)))
           (when (> (- now (first st)) (* 5 internal-time-units-per-second))
             (let ((ns (and (fboundp 'narm-status) (ignore-errors (narm-status)))))
-              (sg-send "LOG" (format nil "stat ~D ticks/5s, longest ~D ms, pen ~D, gc ~D, free ~A, forms ~A, translated ~A, dropped ~D"
+              (sg-send "LOG" (format nil "stat ~D ticks/5s, longest ~D ms, pen ~D, gc ~D, free ~A, forms ~A, translated ~A, dropped ~D, ms ~{~D~^/~} (console/net/relays/screen)"
                                      (second st)
                                      (floor (* 1000 (third st)) internal-time-units-per-second)
                                      (fifth st)
                                      (logand #xFFFF (- gc (sixth st)))
                                      (or (seventh st) "-")
                                      (getf ns :forms) (getf ns :translated)
-                                     (if (boundp '*bt-net-dropped*) (symbol-value '*bt-net-dropped*) 0))))
+                                     (if (boundp '*bt-net-dropped*) (symbol-value '*bt-net-dropped*) 0)
+                                     (map 'list (lambda (u) (floor (* 1000 u) internal-time-units-per-second)) *sg-spent*))))
+            (fill *sg-spent* 0)
             (setq *sg-stat* (list now 0 0 now 0 gc nil gc)))))))
+
+(defvar *sg-spent* (make-array 4 :initial-element 0)
+  "Time in each part of the ticks since the last stat line: the console and queue, the network's
+frames, the relays, the screen (internal time units).")
+
+(defun sg-spent (i t0)
+  "The time since T0 added to part I: the time now."
+  (let ((now (get-internal-real-time)))
+    (incf (svref *sg-spent* i) (- now t0))
+    now))
 
 (defun sg-tick ()
   (sg-stat)
-  (sg-poll)
-  (sg-drain)
-  (when (fboundp 'sg-relays-tick) (sg-relays-tick))
-  (let ((now (list *usb-dtr* *sg-linked* (if (fboundp 'sg-relays-key) (sg-relays-key) 0))))
-    (unless (or *sg-queue* (equal now *sg-shown*))
-      (setq *sg-shown* now)
-      (sg-draw))))
+  (let ((t0 (get-internal-real-time)))
+    (sg-poll)
+    (sg-drain)
+    (setq t0 (sg-spent 0 t0))
+    (when (fboundp 'sg-relays-tick) (sg-relays-tick))
+    (setq t0 (get-internal-real-time))
+    (let ((now (list *usb-dtr* *sg-linked* (if (fboundp 'sg-relays-key) (sg-relays-key) 0))))
+      (unless (or *sg-queue* (equal now *sg-shown*))
+        (setq *sg-shown* now)
+        (sg-draw)))
+    (sg-spent 3 t0)))
 
 (defun sg-close ()
   (setq *pd-usb-owner* nil)
@@ -401,7 +417,7 @@ after one (a leak shows as it falling; \"-\" when every tick was long), frames d
   (pd-fill (+ x 24) (+ y 21) 22 6 *pd-accent*)
   (pd-fill (+ x 36) (+ y 27) 4 8 *pd-accent*) (pd-fill (+ x 42) (+ y 27) 4 6 *pd-accent*))
 
-(dolist (f '(sg-stat sg-store-load sg-store-save sg-load-signer sg-send sg-drain sg-note sg-announce sg-name-relays
+(dolist (f '(sg-spent sg-stat sg-store-load sg-store-save sg-load-signer sg-send sg-drain sg-note sg-announce sg-name-relays
              sg-publish sg-seen-p sg-event sg-line sg-poll sg-status sg-short sg-approve sg-new-code sg-make-key sg-draw
              sg-open sg-tick sg-close sg-icon))
   (compile f))

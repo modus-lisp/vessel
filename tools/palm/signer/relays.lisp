@@ -235,16 +235,20 @@ left out."
           ((not (sg-online-p))
            (when *sg-was-online* (sg-relays-close))
            (when (sg-link-p) (sg-net-poll) (sg-ask-gateway)))
-          ((sg-net-poll-and-prepare) (setq *sg-was-online* t))  ; a key made this tick: no relay ticked
+          ((let ((t0 (get-internal-real-time)))
+             (prog1 (sg-net-poll-and-prepare) (sg-spent 1 t0)))
+           (setq *sg-was-online* t))                            ; a key made this tick: no relay ticked
           (t
            (setq *sg-was-online* t)
-           (dolist (w *sg-ws*)
-             (let ((was (ws-state w)) (why (ws-why w)))
-               (handler-case (ws-tick w #'sg-resolve #'sg-relay-opened #'sg-relay-message)
-                 (error (e) (sg-note "~A: ~A" (ws-host w) e) (ws-down w "an error here")))
-               ;; noted as it goes down, and again when it fails another way (its name not found)
-               (when (and (eq (ws-state w) :down) (or (not (eq was :down)) (not (equal why (ws-why w)))))
-                 (sg-note "~A: ~A" (ws-host w) (ws-why w)))))))))
+           (let ((t0 (get-internal-real-time)))
+             (dolist (w *sg-ws*)
+               (let ((was (ws-state w)) (why (ws-why w)))
+                 (handler-case (ws-tick w #'sg-resolve #'sg-relay-opened #'sg-relay-message)
+                   (error (e) (sg-note "~A: ~A" (ws-host w) e) (ws-down w "an error here")))
+                 ;; noted as it goes down, and again when it fails another way (its name not found)
+                 (when (and (eq (ws-state w) :down) (or (not (eq was :down)) (not (equal why (ws-why w)))))
+                   (sg-note "~A: ~A" (ws-host w) (ws-why w)))))
+             (sg-spent 2 t0))))))
 
 (defun sg-net-poll-and-prepare ()
   "Online: the frames taken; then, while every relay is down, the TLS key pairs their ClientHellos
