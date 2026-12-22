@@ -52,10 +52,15 @@
 
 (defvar *ws-units-per-ms* (max 1 (floor internal-time-units-per-second 1000)))
 (defun ws-now ()
-  "Milliseconds, from any start.  Divided, not multiplied first: on the Palm (* 1000 ...) of the
-microsecond clock is a bignum, and the floor of it another -- 109 us and 337 bytes a call (measured),
-a dozen calls a tick."
-  (floor (get-internal-real-time) *ws-units-per-ms*))
+  "Milliseconds, from any start.  On Modus the board's own counter, a fixnum for six days: its
+microsecond clock is a bignum after nine minutes on a 32-bit board (2^29 us), and (* 1000 ...) of
+it before the floor was another -- 109 us and 337 bytes a call on the Palm (measured), a dozen
+calls a tick; the counter is 3 us and nothing."
+  #+modus (let ((hz (cntfrq)))
+            (if (and (integerp hz) (> hz 0))
+                (let ((k (rdtsc))) (+ (* (floor k hz) 1000) (floor (* (mod k hz) 1000) hz)))
+                (floor (get-internal-real-time) *ws-units-per-ms*)))
+  #-modus (floor (get-internal-real-time) *ws-units-per-ms*))
 
 (defun tcp-sum (seg src dst)
   "The checksum of SEG (its own field zero) between addresses SRC and DST."
