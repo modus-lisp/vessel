@@ -35,7 +35,7 @@
 (defvar *pd-pressed* nil)   (defvar *pd-pen* nil)      (defvar *pd-keys* 0)
 (defvar *pd-last-ut* -1)    (defvar *pd-pals* '())     (defvar *pd-tab-w* 0)
 (defvar *pd-home-sel* 0)    (defvar *pd-boot-ut* 0)    (defvar *pd-ticks* 0)
-(defvar *pd-home* nil)      (defvar *pd-minute* -1)
+(defvar *pd-home* nil)      (defvar *pd-minute* -1) (defvar *pd-second* -1)
 (defvar *pd-pad* nil)          ; the pad rather than the keyboard
 (defvar *pd-pad-shown* nil)    ; on the screen now (PD-OPEN forgets it): the writing pad's state
 (defvar *pd-pad-box* nil)      ; :letters or :digits while a stroke is being written
@@ -1438,8 +1438,13 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (when *pd-asleep* (pm-idle 184320) (return-from pd-tick))
   (when *bt-on* (handler-case (bt-poll) (t () (setq *bt-on* nil))))
   (when (and *pd-app* (pd-app-tick *pd-app*)) (funcall (pd-app-tick *pd-app*)))
-  (let ((m (floor (get-universal-time) 60)))
-    (unless (eql m *pd-minute*) (setq *pd-minute* m) (pd-title-time))))
+  ;; the title's clock, looked at once a second of the board's counter: the date is a bignum on a
+  ;; 32-bit board, and its FLOOR every tick was the idle loop's largest cost after paging (measured)
+  (let ((s (let ((hz (cntfrq))) (if (and (integerp hz) (> hz 0)) (floor (rdtsc) hz) -1))))
+    (unless (and (eql s *pd-second*) (>= s 0))
+      (setq *pd-second* s)
+      (let ((m (floor (get-universal-time) 60)))
+        (unless (eql m *pd-minute*) (setq *pd-minute* m) (pd-title-time))))))
 
 (defun palm-desk-start ()
   "The desk up: the colours, the fonts, the pen, the applications, home."
@@ -1457,7 +1462,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
         *pd-pad-help* nil *pd-text-redraw* nil)
   (setq *bt-key-hook* #'pd-bt-key *bt-paired-hook* #'pd-bt-paired)
   (setq *pd-pen-ups* 0 *pd-asleep* nil *pd-pwr-idle* (pm-power-level) *pd-pwr-last* (pm-power-level) *pd-pwr-at* 0)
-  (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1
+  (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1 *pd-second* -1
         *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0
         ;; Home is reached by name (PD-FIND-APP), not in its own grid
         *pd-home* (make-pd-app "Modus" #'pd-icon-info #'pd-home-open :event #'pd-home-event))
