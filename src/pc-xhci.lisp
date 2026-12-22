@@ -303,10 +303,11 @@
 (defun %px-speed-mps0 (speed) (case speed (4 512) (3 64) (t 8)))
 
 ;;; ---- control transfers -----------------------------------------------------------------------
-(defun %px-control (slot rtype req value index len)
+(defun %px-control (slot rtype req value index len &optional out)
   "A control transfer on SLOT's endpoint 0 (IN when RTYPE's bit 7 is set: the data lands at
-   %PX-DATA).  The byte count moved, or -1."
+   %PX-DATA; OUT sends OUT's first LEN octets, a vector).  The byte count moved, or -1."
   (let* ((ring (%px-ep0-ring slot)) (in (logbitp 7 rtype)))
+    (when (and out (not in)) (dotimes (i len) (setf (mem-ref (+ (%px-data) i) :u8) (aref out i))))
     (%px-ring-put ring (logior rtype (ash req 8) (ash value 16)) (logior index (ash len 16))
                   8 (logior (ash 2 10) (ash 1 6) (ash (cond ((zerop len) 0) (in 3) (t 2)) 16)))
     (when (plusp len)
@@ -450,16 +451,9 @@
                    (setq st (%px-hub-port-status slot p))
                    (dolist (f '(20 16 17)) (%px-hub-req slot #x23 1 f p 0)) ; clear C_RESET C_CONNECTION C_ENABLE
                    (when (and st (logbitp 1 (car st)))                  ; enabled
-                     (let* ((speed (cond (ss 4) ((logbitp 9 (car st)) 2) ((logbitp 10 (car st)) 3) (t 1)))
-                            ;; below a high-speed hub a full/low-speed device's TT is that hub's;
-                            ;; below a full-speed hub, its parent's
-                            (tt (cond ((>= speed 3) nil)
-                                      ((= (getf hub :speed) 3) (list slot p mtt))
-                                      ((getf hub :tt-slot) (list (getf hub :tt-slot) (getf hub :tt-port) (getf hub :mtt)))))
-                            (child (list :root (getf hub :root) :depth (+ depth 1)
-                                         :route (logior (getf hub :route 0) (ash p (* 4 depth)))
-                                         :speed speed :tt-slot (first tt) :tt-port (second tt) :mtt (third tt))))
-                       (%px-device child)))))))))
+                     ;; below a high-speed hub a full/low-speed device's TT is that hub's; below a
+                     ;; full-speed hub, its parent's (%PX-CHILD-PLACE)
+                     (%px-device (%px-child-place hub p (car st))))))))))
 
 (defun %px-device (place)
   "Address the device at PLACE; walk it if a hub, bind it if a keyboard or mouse."
@@ -538,7 +532,12 @@
                     (%px-say "~[keyboard~;mouse~]: slot ~D, endpoint ~D" k slot ep)
                     (%px-arm k))))))))))
 
+(defvar *px-ep-handlers* nil
+  "Transfer events for endpoints other drivers own: ((slot . dci) . function of code and residual).")
+
 (defun %px-report (slot dci code residual)
+  (let ((h (cdr (assoc (cons slot dci) *px-ep-handlers* :test #'equal))))
+    (when h (return-from %px-report (funcall h code residual))))
   (let ((k (position-if (lambda (h) (and h (= (first h) slot) (= (second h) dci))) *px-hid*)))
     (when k
       (when (or (= code 1) (= code 13))
@@ -549,6 +548,127 @@
                 (%t4u-kbd-report b)
                 (when (>= n 3) (%t4u-mouse-report b n))))))
       (%px-arm k))))
+
+;;; ---- endpoints for other drivers ---------------------------------------------------------------
+;;; A class driver (pc-usb-net.lisp's USB Ethernet) asks for its pipes here: their transfer rings
+;;; told to the controller with Configure Endpoint, their events sent to it by *PX-EP-HANDLERS*.
+
+(defun px-configure-endpoints (dev eps)
+  "Add EPS to DEV's slot: a list of (DCI TYPE MPS RING), TYPE 2 bulk OUT, 6 bulk IN (xHCI 6.2.3).
+   Each RING is initialised (64 TRBs).  Whether the controller took them."
+  (let* ((slot (getf dev :slot)) (ctx (getf *px* :ctx))
+         (top (reduce #'max eps :key #'first :initial-value (or (cdr (assoc slot *px-ctx-entries*)) 1))))
+    (setq *px-ctx-entries* (acons slot top (remove slot *px-ctx-entries* :key #'car)))
+    (%px-clear (%px-input) (* 33 ctx))
+    (%px-w (+ (%px-in-ctx 0) 4) (reduce #'logior eps :key (lambda (e) (ash 1 (first e))) :initial-value 1))
+    (%px-slot-ctx dev :entries top)
+    (dolist (e eps)
+      (destructuring-bind (dci type mps ring) e
+        (%px-ring-init ring 64)
+        (%px-ep-ctx dci type mps ring :avg 1024)))
+    (let ((code (first (%px-command (%px-input) 0 0 (logior (ash 12 10) (ash slot 24))))))
+      (unless (= code 1) (%px-say "slot ~D: Configure Endpoint failed (code ~D)" slot code))
+      (= code 1))))
+
+(defun px-endpoint-reset (dev dci ring)
+  "A halted endpoint going again: Reset Endpoint, its ring emptied and the dequeue pointer set to
+   its start (the device's own halt is the caller's: CLEAR_FEATURE)."
+  (let ((slot (getf dev :slot)))
+    (%px-command 0 0 0 (logior (ash 14 10) (ash dci 16) (ash slot 24)))           ; Reset Endpoint
+    (%px-ring-init ring 64)
+    (%px-command (logior ring 1) 0 0 (logior (ash 16 10) (ash dci 16) (ash slot 24))))) ; Set TR Dequeue
+
+(defun px-transfer (dev dci ring buf len in)
+  "One Normal TRB on RING for LEN octets at BUF (IN: a short packet ends it), and the doorbell."
+  (%px-ring-put ring buf 0 len (logior (ash 1 10) (ash 1 5) (if in (ash 1 2) 0)))   ; Normal, IOC, ISP
+  (%px-ring-db (getf dev :slot) dci))
+
+;;; ---- devices that come and go -------------------------------------------------------------------
+;;; Ports are walked once at start (PX-START).  For a driver that must find its device again -- one
+;;; that leaves the bus and comes back, as the T420's dock Ethernet does -- a device is enumerated
+;;; again at its place, and ports with something new on them are walked.
+
+(defun %px-same-place (a b)
+  (and (eql (getf a :root) (getf b :root)) (eql (getf a :route 0) (getf b :route 0))
+       (eql (getf a :depth 0) (getf b :depth 0))))
+
+(defun %px-hub-of (dev)
+  "The hub DEV is on, or NIL for a root port's device."
+  (let ((d (getf dev :depth 0)))
+    (when (plusp d)
+      (let ((route (logand (getf dev :route 0) (1- (ash 1 (* 4 (- d 1)))))))
+        (find-if (lambda (h) (and (= (getf h :class) 9) (eql (getf h :root) (getf dev :root))
+                                  (eql (getf h :depth 0) (- d 1)) (eql (getf h :route 0) route)))
+                 *px-devices*)))))
+
+(defun %px-hub-port-reset (hub p)
+  "Reset port P of HUB: its (status . change) after, or NIL."
+  (let ((slot (getf hub :slot)))
+    (%px-hub-req slot #x23 3 4 p 0)                                    ; PORT_RESET
+    (%px-wait (lambda () (let ((s (%px-hub-port-status slot p))) (and s (logbitp 4 (cdr s))))) 500)
+    (%px-sleep 20)
+    (prog1 (%px-hub-port-status slot p)
+      (dolist (f '(20 16 17)) (%px-hub-req slot #x23 1 f p 0)))))
+
+(defun %px-child-place (hub p st)
+  "The place of what is on port P of HUB, its port status ST (enabled)."
+  (let* ((ss (= (getf hub :speed) 4)) (depth (getf hub :depth 0)) (slot (getf hub :slot))
+         (mtt (and (= (getf hub :speed) 3) (= (getf hub :protocol) 2)))
+         (speed (cond (ss 4) ((logbitp 9 st) 2) ((logbitp 10 st) 3) (t 1)))
+         (tt (cond ((>= speed 3) nil)
+                   ((= (getf hub :speed) 3) (list slot p mtt))
+                   ((getf hub :tt-slot) (list (getf hub :tt-slot) (getf hub :tt-port) (getf hub :mtt))))))
+    (list :root (getf hub :root) :depth (+ depth 1)
+          :route (logior (getf hub :route 0) (ash p (* 4 depth)))
+          :speed speed :tt-slot (first tt) :tt-port (second tt) :mtt (third tt))))
+
+(defun %px-forget (dev)
+  "DEV off the list and its slot disabled."
+  (setq *px-devices* (remove dev *px-devices*))
+  (setq *px-ep-handlers* (remove (getf dev :slot) *px-ep-handlers* :key #'caar))
+  (setq *px-ctx-entries* (remove (getf dev :slot) *px-ctx-entries* :key #'car))
+  (%px-command 0 0 0 (logior (ash 10 10) (ash (getf dev :slot) 24))))   ; Disable Slot
+
+(defun px-reenumerate (dev)
+  "Reset DEV's port and address what is there again (a new slot).  The new device, or NIL."
+  (when *px*
+    (let ((hub (%px-hub-of dev)) (place nil))
+      (%px-forget dev)
+      (if hub
+          (let* ((p (logand (ash (getf dev :route 0) (* -4 (- (getf dev :depth) 1))) 15))
+                 (st (%px-hub-port-reset hub p)))
+            (when (and st (logbitp 1 (car st))) (setq place (%px-child-place hub p (car st)))))
+          (let ((speed (%px-port-reset (getf dev :root))))
+            (when speed (setq place (list :root (getf dev :root) :route 0 :depth 0 :speed speed)))))
+      (when place
+        (%px-device place)
+        (find-if (lambda (d) (%px-same-place d place)) *px-devices*)))))
+
+(defun px-scan-new ()
+  "Walk root ports and hub ports with something on them that no device on the list sits at.
+   How many devices were added."
+  (let ((n (length *px-devices*)))
+    (when *px*
+      (dotimes (i (getf *px* :ports))
+        (let* ((p (+ i 1)) (sc (%px-r (%px-portsc p))))
+          (when (and (logbitp 0 sc)
+                     (not (find-if (lambda (d) (%px-same-place d (list :root p :route 0 :depth 0))) *px-devices*)))
+            (let ((speed (ignore-errors (%px-port-reset p))))
+              (when speed (%px-device (list :root p :route 0 :depth 0 :speed speed)))))))
+      (dolist (hub (remove-if-not (lambda (d) (= (getf d :class) 9)) *px-devices*))
+        (let ((slot (getf hub :slot)) (depth (getf hub :depth 0)))
+          (loop for p from 1 to 15
+                do (let ((st (%px-hub-port-status slot p)))
+                     (unless st (return))
+                     (when (and (logbitp 0 (car st))
+                                (not (find-if (lambda (d) (%px-same-place
+                                                           d (list :root (getf hub :root) :depth (+ depth 1)
+                                                                   :route (logior (getf hub :route 0) (ash p (* 4 depth))))))
+                                              *px-devices*)))
+                       (let ((st2 (%px-hub-port-reset hub p)))
+                         (when (and st2 (logbitp 1 (car st2)))
+                           (%px-device (%px-child-place hub p (car st2)))))))))))
+      (- (length *px-devices*) n))))
 
 ;;; ---- the desk's calls ----------------------------------------------------------------------------
 (defun px-start ()

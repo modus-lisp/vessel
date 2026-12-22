@@ -134,9 +134,9 @@
 
 (defun %rtl-rd (type addr)
   "The dword holding ADDR in block TYPE, or NIL."
-  (when (= (%t4u-ctl (%rtl-dev) #xC0 5 (logand addr #xFFFC) type 4) 4)
-    (logior (%t4u-byte (%t4u-data-buf) 0) (ash (%t4u-byte (%t4u-data-buf) 1) 8)
-            (ash (%t4u-byte (%t4u-data-buf) 2) 16) (ash (%t4u-byte (%t4u-data-buf) 3) 24))))
+  (when (= (%pun-ctl (%rtl-dev) #xC0 5 (logand addr #xFFFC) type 4) 4)
+    (logior (%t4u-byte (%pun-data (%rtl-dev)) 0) (ash (%t4u-byte (%pun-data (%rtl-dev)) 1) 8)
+            (ash (%t4u-byte (%pun-data (%rtl-dev)) 2) 16) (ash (%t4u-byte (%pun-data (%rtl-dev)) 3) 24))))
 
 (defun %rtl-r (type addr bytes)
   (let ((d (or (%rtl-rd type addr) 0)))
@@ -149,8 +149,7 @@
   (let* ((s (logand addr 3)) (byen (ash (ecase bytes (1 #x11) (2 #x33) (4 #xFF)) s))
          (d (ash (logand v (1- (ash 1 (* 8 bytes)))) (* 8 s)))
          (dev (%rtl-dev)))
-    (t4-usb-control (getf dev :addr) (getf dev :speed) (getf dev :tthub) (getf dev :ttport) (getf dev :mps0)
-                    #x40 5 (logand addr #xFFFC) (logior type (logand byen #xFF)) 4
+    (%pun-ctl dev #x40 5 (logand addr #xFFFC) (logior type (logand byen #xFF)) 4
                     (vector (logand d 255) (logand (ash d -8) 255) (logand (ash d -16) 255) (logand (ash d -24) 255)))))
 (defun rtl-w8 (type addr v) (%rtl-w type addr 1 v))
 (defun rtl-w16 (type addr v) (%rtl-w type addr 2 v))
@@ -279,9 +278,12 @@
   (destructuring-bind (dev area usb e) found
     (declare (ignore e))
     (let ((*t4u-area* area) (*t4-usb* usb))
-      (%t4u-configure dev 1)
+      (%pun-configure dev 1)
       (setq *pun* (list :dev dev :area area :usb usb :kind :rtl8153 :cfg 1
-                        :in 1 :out 2 :in-mps 512 :out-mps 512))
+                        :in 1 :out 2
+                        ;; SuperSpeed (xHCI speed 4): 1024-octet packets
+                        :in-mps (if (and (getf dev :slot) (= (getf dev :speed) 4)) 1024 512)
+                        :out-mps (if (and (getf dev :slot) (= (getf dev :speed) 4)) 1024 512)))
       (%rtl-init)
       (%rtl-up)
       ;; no wait for the link (no cable: the desk would stall at every look): enabled now if it is

@@ -26,9 +26,58 @@
 
 (defun %pun-qh (dir) (%t4u-va (if (eq dir :in) #x8000 #x8080)))
 (defun %pun-td (dir) (%t4u-va (if (eq dir :in) #x8100 #x8140)))
-(defun %pun-in-buf () (%t4u-va #x9000))         ; 2 KB, page-aligned
-(defun %pun-out-buf () (%t4u-va #xA000))        ; 2 KB
-(defun %pun-rx-buf () (%t4u-va #xB000))         ; the frame the stack reads (NIC-RX-BUF)
+;; on xHCI (pc-xhci.lisp), the controller's 1 MB area: the pipes' rings at +#x30800 / +#x30C00
+;; (past its keyboard's and mouse's), the buffers at +#x46000.. (past its page tables)
+(defun %pun-xp (&optional (p *pun*)) (getf (getf p :dev) :slot))
+(defun %pun-in-buf (&optional (p *pun*)) (if (%pun-xp p) (%px-va #x46000) (%t4u-va #x9000)))   ; 2 KB
+(defun %pun-out-buf (&optional (p *pun*)) (if (%pun-xp p) (%px-va #x47000) (%t4u-va #xA000))) ; 2 KB
+(defun %pun-rx-buf (&optional (p *pun*)) (if (%pun-xp p) (%px-va #x48000) (%t4u-va #xB000)))  ; NIC-RX-BUF
+
+;;; ---- the transport: EHCI (t420-usb.lisp) or xHCI (pc-xhci.lisp) ---------------------------------
+;;; A device on xHCI is a slot (its plist has :SLOT); on EHCI an address.  Everything above these
+;;; few functions -- ECM, the RTL8153, the keeper -- is the same on both.
+
+(defun %pun-ctl (dev rtype req value index len &optional out)
+  "A control transfer to DEV (IN data at %PUN-DATA; OUT sends OUT, a vector).  Bytes moved, or -1."
+  (if (getf dev :slot)
+      (%px-control (getf dev :slot) rtype req value index len out)
+      (t4-usb-control (getf dev :addr) (getf dev :speed) (getf dev :tthub) (getf dev :ttport)
+                      (getf dev :mps0) rtype req value index len out)))
+
+(defun %pun-data (dev) (if (getf dev :slot) (%px-data) (%t4u-data-buf)))
+
+(defun %pun-configure (dev cfg)
+  (unless (and (= (%pun-ctl dev #x80 8 0 0 1) 1) (= (%t4u-byte (%pun-data dev) 0) cfg))
+    (%pun-ctl dev #x00 9 cfg 0 0)))                      ; SET_CONFIGURATION
+
+(defun %pun-string (dev index)
+  "String descriptor INDEX of DEV (English), or NIL."
+  (when (plusp index)
+    (let ((n (%pun-ctl dev #x80 6 (logior #x300 index) #x409 64)))
+      (when (> n 2)
+        (let* ((b (%pun-data dev)) (len (min n (%t4u-byte b 0))))
+          (coerce (loop for i from 2 below len by 2
+                        for c = (%t4u-u16 b i)
+                        collect (if (< 31 c 127) (code-char c) #\?))
+                  'string))))))
+
+(defvar *pun-xs* (vector :idle :idle)
+  "xHCI: the IN and OUT pipes' last transfer: :IDLE, :ARMED, or (code . residual) from its event.")
+(defun %pun-x-ring (dir) (%px-va (if (eq dir :in) #x30800 #x30C00)))
+(defun %pun-x-dci (p dir) (if (eq dir :in) (+ 1 (* 2 (getf p :in))) (* 2 (getf p :out))))
+
+(defun %pun-status (dir)
+  "DIR's transfer: :BUSY, :HALT, or the octets it fell short of what was armed."
+  (if (%pun-xp)
+      (progn
+        (%px-events)
+        (let ((s (aref *pun-xs* (if (eq dir :in) 0 1))))
+          (cond ((eq s :armed) :busy)
+                ((eq s :idle) 0)
+                ((member (car s) '(1 13)) (cdr s))          ; success, short packet
+                (t :halt))))
+      (let ((tok (%t4u-r (+ (%pun-td dir) 8))))
+        (cond ((logbitp 7 tok) :busy) ((logbitp 6 tok) :halt) (t (logand (ash tok -16) #x7FFF))))))
 
 (defmacro %with-pun ((&optional (p '*pun*)) &body body)
   "BODY with the EHCI layer pointed at the adapter's controller."
@@ -39,10 +88,10 @@
 
 (defun %pun-config-bytes (dev index)
   "Configuration descriptor INDEX of DEV, all of it, as a list of octets, or NIL."
-  (when (= (%t4u-ctl dev #x80 6 (logior #x200 index) 0 9) 9)
-    (let ((total (min 2048 (%t4u-u16 (%t4u-data-buf) 2))))
-      (when (= (%t4u-ctl dev #x80 6 (logior #x200 index) 0 total) total)
-        (loop for i below total collect (%t4u-byte (%t4u-data-buf) i))))))
+  (when (= (%pun-ctl dev #x80 6 (logior #x200 index) 0 9) 9)
+    (let ((total (min 2048 (%t4u-u16 (%pun-data dev) 2))))
+      (when (= (%pun-ctl dev #x80 6 (logior #x200 index) 0 total) total)
+        (loop for i below total collect (%t4u-byte (%pun-data dev) i))))))
 
 (defun %pun-parse (bytes)
   "The ECM function in one configuration's descriptors: a plist (:cfg :comm-if :data-if :data-alt
@@ -81,7 +130,7 @@
 
 (defun %pun-mac (dev imac)
   "The MAC from string descriptor IMAC (12 hex digits), as a vector of 6 octets, or NIL."
-  (let ((s (and imac (%t4u-string dev imac))))
+  (let ((s (and imac (%pun-string dev imac))))
     (when (and s (= (length s) 12) (every (lambda (c) (digit-char-p c 16)) s))
       (coerce (loop for k below 6 collect (parse-integer s :start (* 2 k) :end (+ 2 (* 2 k)) :radix 16))
               'vector))))
@@ -102,8 +151,8 @@
           (let ((*t4u-area* area) (*t4-usb* usb))
             (dolist (d devs)
               (unless (eql (getf d :class) 9)
-                (when (= (%t4u-ctl d #x80 6 #x100 0 18) 18)
-                  (let ((n (%t4u-byte (%t4u-data-buf) 17)))
+                (when (= (%pun-ctl d #x80 6 #x100 0 18) 18)
+                  (let ((n (%t4u-byte (%pun-data d) 17)))
                     (dotimes (k n)
                       (let ((e (%pun-parse (%pun-config-bytes d k))))
                         (when e (push (list d area usb e) out) (return))))))))))))
@@ -111,16 +160,36 @@
 
 ;;; ---- the pipes ----------------------------------------------------------------------------------
 
-(defun %pun-arm (dir bytes)
-  "Arm DIR's one qTD for BYTES from or into its buffer."
+(defun %pun-arm (dir bytes &optional (p *pun*))
+  "Arm DIR's one transfer for BYTES from or into its buffer."
+  (when (%pun-xp p)
+    (setf (aref *pun-xs* (if (eq dir :in) 0 1)) :armed)
+    (return-from %pun-arm
+      (px-transfer (getf p :dev) (%pun-x-dci p dir) (%pun-x-ring dir)
+                   (if (eq dir :in) (%pun-in-buf p) (%pun-out-buf p)) bytes (eq dir :in))))
   (let ((td (%pun-td dir)) (buf (if (eq dir :in) (%pun-in-buf) (%pun-out-buf))))
     (%t4u-td td nil nil bytes (if (eq dir :in) 1 0) buf)
     (let ((qh (%pun-qh dir)))
       (when (logbitp 6 (%t4u-r (+ qh 24))) (%t4u-w (+ qh 24) 0))   ; a halted overlay: clear it
       (%t4u-w (+ qh 16) (%t4u-pa td)))))
 
+(defun %pun-link-x (p)
+  "xHCI: the adapter's bulk IN and OUT endpoints configured, their events to *PUN-XS*, IN armed."
+  (let* ((dev (getf p :dev)) (slot (getf dev :slot)) (in (%pun-x-dci p :in)) (out (%pun-x-dci p :out)))
+    (setq *pun-xs* (vector :idle :idle))
+    (when (px-configure-endpoints dev (list (list in 6 (getf p :in-mps) (%pun-x-ring :in))
+                                            (list out 2 (getf p :out-mps) (%pun-x-ring :out))))
+      (setq *px-ep-handlers*
+            (list* (cons (cons slot in) (lambda (code res) (setf (aref *pun-xs* 0) (cons code res))))
+                   (cons (cons slot out) (lambda (code res) (setf (aref *pun-xs* 1) (cons code res))))
+                   (remove slot *px-ep-handlers* :key #'caar)))
+      (%pun-arm :in 2048 p)
+      t)))
+
 (defun %pun-link (p)
-  "Put the adapter's two QHs in the async ring for good: head -> IN -> OUT -> head."
+  "Put the adapter's two QHs in the async ring for good: head -> IN -> OUT -> head (xHCI: its two
+   endpoints configured)."
+  (when (%pun-xp p) (return-from %pun-link (%pun-link-x p)))
   (let* ((dev (getf p :dev)) (in (%pun-qh :in)) (out (%pun-qh :out)))
     (dolist (q (list (list in (getf p :in) (getf p :in-mps)) (list out (getf p :out) (getf p :out-mps))))
       (destructuring-bind (qh ep mps) q
@@ -132,10 +201,13 @@
         (%t4u-w (+ qh 8) (%t4u-qh-caps (getf dev :tthub) (getf dev :ttport) 0 0))
         (%t4u-w (+ qh 16) 1) (%t4u-w (+ qh 20) 1)))
     (%t4u-ring-add (list in out))
-    (%pun-arm :in 2048)))
+    (%pun-arm :in 2048 p)))
 
 (defun %pun-clear-halt (p dir)
-  (%t4u-ctl (getf p :dev) #x02 1 0 (if (eq dir :in) (logior #x80 (getf p :in)) (getf p :out)) 0))
+  (when (%pun-xp p)                       ; the controller's endpoint too: Reset Endpoint, ring anew
+    (px-endpoint-reset (getf p :dev) (%pun-x-dci p dir) (%pun-x-ring dir))
+    (setf (aref *pun-xs* (if (eq dir :in) 0 1)) :idle))
+  (%pun-ctl (getf p :dev) #x02 1 0 (if (eq dir :in) (logior #x80 (getf p :in)) (getf p :out)) 0))
 
 ;;; ---- the NIC functions --------------------------------------------------------------------------
 
@@ -145,12 +217,12 @@
     (if (null p)
         0
         (%with-pun (p)
-          (let ((tok (%t4u-r (+ (%pun-td :in) 8))))
-            (cond ((logbitp 7 tok) 0)                                ; still armed: nothing yet
-                  ((logbitp 6 tok)                                   ; halted: clear, arm again
+          (let ((st (%pun-status :in)))
+            (cond ((eq st :busy) 0)                                  ; still armed: nothing yet
+                  ((eq st :halt)                                     ; halted: clear, arm again
                    (incf (aref *pun-stats* 2))
                    (%pun-clear-halt p :in) (%pun-arm :in 2048) 0)
-                  (t (let* ((n (- 2048 (logand (ash tok -16) #x7FFF)))
+                  (t (let* ((n (- 2048 st))
                             (rtl (eq (getf p :kind) :rtl8153))
                             (src (if rtl (+ (%pun-in-buf) 24) (%pun-in-buf))))
                        ;; Realtek: a 24-byte descriptor, its low 15 bits the frame's length with the CRC
@@ -174,11 +246,11 @@
   (let ((p *pun*))
     (when (and p (>= len 14))
       (%with-pun (p)
-        (let ((td (%pun-td :out)))
+        (progn
           ;; the previous frame first (a frame is one transfer; there is one qTD)
-          (unless (%t4u-wait (lambda () (not (logbitp 7 (%t4u-r (+ td 8))))) 50)
+          (unless (%t4u-wait (lambda () (not (eq (%pun-status :out) :busy))) 50)
             (incf (aref *pun-stats* 3)))
-          (when (logbitp 6 (%t4u-r (+ td 8))) (incf (aref *pun-stats* 3)) (%pun-clear-halt p :out))
+          (when (eq (%pun-status :out) :halt) (incf (aref *pun-stats* 3)) (%pun-clear-halt p :out))
           ;; a frame that fills its last packet exactly would need a zero-length packet to end it:
           ;; one octet more instead (the receiver's IP length ignores it)
           (let* ((rtl (eq (getf p :kind) :rtl8153)) (h (if rtl 8 0))
@@ -205,15 +277,15 @@
   (when found
     (destructuring-bind (dev area usb e) found
       (let ((*t4u-area* area) (*t4-usb* usb))
-        (%t4u-configure dev (getf e :cfg))
+        (%pun-configure dev (getf e :cfg))
         ;; data interface: the setting with the pipes, none, then the pipes again.  Linux's ECM
         ;; gadget (u_ether) marks its link suspended when the bus idles -- a host rebooting -- and
         ;; clears that only on a resume or a disconnect, not a connect: its frames then wait for a
         ;; wakeup forever (a Pi Zero's, 2026-12-21).  Leaving the setting is a disconnect.
-        (%t4u-ctl dev #x01 11 (getf e :data-alt) (getf e :data-if) 0)
-        (%t4u-ctl dev #x01 11 0 (getf e :data-if) 0)
-        (%t4u-ctl dev #x01 11 (getf e :data-alt) (getf e :data-if) 0)
-        (%t4u-ctl dev #x21 #x43 #x0C (getf e :comm-if) 0)              ; directed + broadcast
+        (%pun-ctl dev #x01 11 (getf e :data-alt) (getf e :data-if) 0)
+        (%pun-ctl dev #x01 11 0 (getf e :data-if) 0)
+        (%pun-ctl dev #x01 11 (getf e :data-alt) (getf e :data-if) 0)
+        (%pun-ctl dev #x21 #x43 #x0C (getf e :comm-if) 0)              ; directed + broadcast
         (let ((p (append (list :dev dev :area area :usb usb :mac (%pun-mac dev (getf e :imac))) e)))
           (%pun-link p)
           (%t4u-say "USB Ethernet: address ~D, config ~D, MAC ~{~2,'0X~^:~}"
@@ -340,11 +412,11 @@
 
 (defun %pun-candidate (d)
   "(D AREA USB ECM-PLIST) if D is an adapter this driver takes (ECM-PLIST NIL for a known ID), else NIL."
-  (let ((key (cons (getf d :addr) (getf d :id))))
+  (let ((key (cons (or (getf d :addr) (list :slot (getf d :slot))) (getf d :id))))
     (cond ((member (getf d :id) *pun-known-ids*) (list d *t4u-area* *t4-usb* nil))
           ((or (eql (getf d :class) 9) (member key *pun-not* :test #'equal)) nil)
-          ((= (%t4u-ctl d #x80 6 #x100 0 18) 18)
-           (let ((n (%t4u-byte (%t4u-data-buf) 17)))
+          ((= (%pun-ctl d #x80 6 #x100 0 18) 18)
+           (let ((n (%t4u-byte (%pun-data d) 17)))
              (or (dotimes (k n)
                    (let ((e (%pun-parse (%pun-config-bytes d k))))
                      (when e (return (list d *t4u-area* *t4-usb* e)))))
@@ -376,8 +448,19 @@
              (when (and f (ignore-errors (pc-usb-net-open f)))
                (return *pun*)))))))))
 
+(defun %pun-attempt-x ()
+  "The xHCI controller (pc-xhci.lisp): ports with something new walked; each adapter enumerated
+   again at its place and opened at once.  *PUN*, or NIL."
+  (when (and (boundp '*px*) (symbol-value '*px*))
+    (ignore-errors (px-scan-new))
+    (dolist (d (copy-list (symbol-value '*px-devices*)))
+      (when (%pun-candidate d)
+        (let* ((d2 (px-reenumerate d)) (f (and d2 (%pun-candidate d2))))
+          (when (and f (ignore-errors (pc-usb-net-open f)))
+            (return *pun*)))))))
+
 (defun %pun-alive-p ()
-  (%with-pun () (>= (%t4u-ctl (getf *pun* :dev) #x80 0 0 0 2) 2)))     ; GET_STATUS
+  (%with-pun () (>= (%pun-ctl (getf *pun* :dev) #x80 0 0 0 2) 2)))     ; GET_STATUS
 
 (defun %pun-watch-link ()
   "A vendor adapter (one with :LINK) enabled when its link comes up, as Linux does; a link that
@@ -408,7 +491,7 @@
                    (when *pun-net-on* (setq *pun-keep-ip* t))
                    (setq *pun* nil *pun-net-on* nil *pun-dhcp* nil *pun-keep-fails* 0 *pun-keep-wait* 0))))
             (t
-             (let ((p (ignore-errors (%pun-attempt))))
+             (let ((p (or (ignore-errors (%pun-attempt)) (ignore-errors (%pun-attempt-x)))))
                (if p
                    (progn (setq *pun-keep-wait* 0)
                           (when *pun-keep-ip*
