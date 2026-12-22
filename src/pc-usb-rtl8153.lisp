@@ -295,6 +295,6 @@
         (setf (getf *pun* :mac) (vector (ldb (byte 8 0) lo) (ldb (byte 8 8) lo) (ldb (byte 8 16) lo)
                                         (ldb (byte 8 24) lo) (ldb (byte 8 0) hi) (ldb (byte 8 8) hi))))
       (%pun-link *pun*)
-      (%t4u-say "USB Ethernet: RTL8153 (vendor), address ~D, link ~(~A~), MAC ~{~2,'0X~^:~}"
-                (getf dev :addr) (getf *pun* :link) (coerce (getf *pun* :mac) 'list))
+      (%t4u-say "USB Ethernet: RTL8153 (vendor), ~A, link ~(~A~), MAC ~{~2,'0X~^:~}"
+                (%pun-where dev) (getf *pun* :link) (coerce (getf *pun* :mac) 'list))
       *pun*)))

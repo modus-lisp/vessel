@@ -44,6 +44,10 @@
       (t4-usb-control (getf dev :addr) (getf dev :speed) (getf dev :tthub) (getf dev :ttport)
                       (getf dev :mps0) rtype req value index len out)))
 
+(defun %pun-where (dev)
+  "DEV for the log: its xHCI slot or EHCI address."
+  (if (getf dev :slot) (format nil "xHCI slot ~D" (getf dev :slot)) (format nil "address ~D" (getf dev :addr))))
+
 (defun %pun-data (dev) (if (getf dev :slot) (%px-data) (%t4u-data-buf)))
 
 (defun %pun-configure (dev cfg)
@@ -288,8 +292,8 @@
         (%pun-ctl dev #x21 #x43 #x0C (getf e :comm-if) 0)              ; directed + broadcast
         (let ((p (append (list :dev dev :area area :usb usb :mac (%pun-mac dev (getf e :imac))) e)))
           (%pun-link p)
-          (%t4u-say "USB Ethernet: address ~D, config ~D, MAC ~{~2,'0X~^:~}"
-                    (getf dev :addr) (getf e :cfg) (coerce (or (getf p :mac) #()) 'list))
+          (%t4u-say "USB Ethernet: ~A, config ~D, MAC ~{~2,'0X~^:~}"
+                    (%pun-where dev) (getf e :cfg) (coerce (or (getf p :mac) #()) 'list))
           (setq *pun* p))))))
 
 (defun %pun-idle ()
@@ -486,8 +490,8 @@
              (if (%pun-alive-p)
                  (progn (setq *pun-keep-fails* 0) (%pun-watch-link))
                  (when (>= (incf *pun-keep-fails*) 2)
-                   (%t4u-say "USB Ethernet: address ~D stopped answering: looking again"
-                             (getf (getf *pun* :dev) :addr))
+                   (%t4u-say "USB Ethernet: ~A stopped answering: looking again"
+                             (%pun-where (getf *pun* :dev)))
                    (when *pun-net-on* (setq *pun-keep-ip* t))
                    (setq *pun* nil *pun-net-on* nil *pun-dhcp* nil *pun-keep-fails* 0 *pun-keep-wait* 0))))
             (t
