@@ -40,9 +40,25 @@ ap.add_argument('sock'); ap.add_argument('--type', default=''); ap.add_argument(
 ap.add_argument('--log', action='store_true')
 ap.add_argument('--forward', action='store_true')
 ap.add_argument('--internet', action='store_true',
-                help='also DNS at 10.77.0.1 (this computer\'s resolver) and TCP to any address, carried there')
+                help='also DNS at the access point (this computer\'s resolver) and TCP to any address, carried there')
 ap.add_argument('--delay', type=float, default=0.0, help='seconds from the HID channel open to the typing')
+ap.add_argument('--phone', choices=('android', 'ios'),
+                help='the access point a phone sharing its connection, not the Pi: see PHONES')
 a = ap.parse_args()
+
+# --phone: Bluetooth tethering as a phone does it.  Its own subnet (Android's 192.168.44.0/24, iOS
+# Personal Hotspot's 172.20.10.0/28), DNS at the phone, ARP answered at once; after BNEP setup the
+# filters a phone's stack sets (protocol types, multicast); IPv6 router adverts and other multicast;
+# now and then an extension header; and the link's own events -- role switch, sniff mode in and out,
+# slots and packet types changed -- that a phone's link manager brings about.
+PHONES = {'android': dict(ip=(192, 168, 44, 1), lease=(192, 168, 44, 173), mask=(255, 255, 255, 0),
+                          name=b'Pixel 7', cls=(0x0c, 0x02, 0x5a)),
+          'ios': dict(ip=(172, 20, 10, 1), lease=(172, 20, 10, 2), mask=(255, 255, 255, 240),
+                      name=b'iPhone', cls=(0x0c, 0x02, 0x7a))}
+PHONE = PHONES.get(a.phone)
+MASK = bytes(PHONE['mask']) if PHONE else bytes([255, 255, 255, 0])
+if PHONE: NAP_IP, LEASE_IP, ARP_LATE = bytes(PHONE['ip']), bytes(PHONE['lease']), 0
+def dotted(ip): return '.'.join(map(str, ip))
 
 def log(*x):
     if a.log: print('bt-radio:', *x, file=sys.stderr, flush=True)
@@ -55,10 +71,11 @@ else: sys.exit('bt-radio: no socket ' + a.sock)
 log('connected')
 
 PEERS = {KBD: dict(name=a.peer_name.encode(), cls=(0x40, 0x25, 0x00), kind='kbd', pin=None, handle=1),
-         NAP: dict(name=b'modulator', cls=(0x00, 0x03, 0x02), kind='nap', pin=b'0000', handle=2)}
+         NAP: dict(name=PHONE['name'] if PHONE else b'modulator', cls=PHONE['cls'] if PHONE else (0x00, 0x03, 0x02),
+                   kind='nap', pin=b'0000', handle=2)}
 st = {'name': b'Tungsten E2', 'peer': None, 'ident': 0, 'chans': {}, 'typed': False, 'auth': False, 'enc': False,
       'keys': {}, 'pairing': None, 'frag': b'', 'tcp': {},
-      'local': bytes(6), 'late': [], 'loud_at': 0}
+      'local': bytes(6), 'late': [], 'loud_at': 0, 'phone_at': 0, 'phone_n': 0, 'sniff': False}
 
 def out(b): s.sendall(b)
 def event(code, params): log('event %02x %s' % (code, params.hex()[:80])); out(bytes([4, code, len(params)]) + params)
@@ -179,15 +196,20 @@ def tcp_seg(dst_ip, sport, dport, seq, ack, flags, data=b'', src=NAP_IP):
 
 def eth_out(dst_mac, etype, payload):
     """To the host over BNEP: compressed when both ends are the link's own."""
-    if dst_mac == st['host_mac']: frame = bytes([2]) + struct.pack('!H', etype) + payload
-    else: frame = bytes([0]) + dst_mac + NAP_MAC + struct.pack('!H', etype) + payload
+    ext = b''
+    if PHONE:
+        st['phone_n'] += 1
+        if st['phone_n'] % 7 == 0: ext = bytes([0x00, 3, 5, 0, 0])       # an extension: a control message (an empty multicast filter)
+    head = bytes([2 | (0x80 if ext else 0)]) if dst_mac == st['host_mac'] else \
+        bytes([0x80 if ext else 0]) + dst_mac + NAP_MAC
+    frame = head + struct.pack('!H', etype) + ext + payload
     l2cap(chan(0x0f)['remote'], frame)
 
 def dhcp_reply(req, kind):
     xid, chaddr = req[4:8], req[28:44]
     b = struct.pack('!BBBB', 2, 1, 6, 0) + xid + bytes(8) + LEASE_IP + NAP_IP + bytes(4) + chaddr
     b += bytes(192) + bytes([99, 130, 83, 99])
-    b += bytes([53, 1, kind, 54, 4]) + NAP_IP + bytes([51, 4, 0, 1, 81, 128, 1, 4, 255, 255, 255, 0, 3, 4]) + NAP_IP
+    b += bytes([53, 1, kind, 54, 4]) + NAP_IP + bytes([51, 4, 0, 1, 81, 128, 1, 4]) + MASK + bytes([3, 4]) + NAP_IP
     b += bytes([6, 4]) + NAP_IP + bytes([255])
     return b
 
@@ -336,7 +358,7 @@ def ip_in(src_mac, p):
 def eth_in(dst, src, etype, payload):
     st['host_mac'] = src
     if etype == 0x0806 and len(payload) >= 28 and payload[24:28] == NAP_IP and payload[6:8] == b'\x00\x01':
-        log('ARP who-has 10.77.0.1')
+        log('ARP who-has ' + dotted(NAP_IP))
         r = struct.pack('!HHBBH', 1, 0x0800, 6, 4, 2) + NAP_MAC + NAP_IP + payload[8:14] + payload[14:18]
         st['late'].append((time.time() + ARP_LATE, src, 0x0806, r))
     elif etype == 0x0800:
@@ -354,7 +376,12 @@ def bnep_in(d):
             ok = dst[-2:] == b'\x11\x16' and src[-2:] == b'\x11\x15'
             l2cap(chan(0x0f)['remote'], bytes([1, 2]) + (b'\x00\x00' if ok else b'\x00\x02'))
             st['host_mac'] = st['local'][::-1]
+            if ok and PHONE:                                          # a phone's filters, set at once
+                l2cap(chan(0x0f)['remote'], bytes([1, 3, 0, 8, 0x08, 0x00, 0x08, 0x06, 0x86, 0xdd, 0x86, 0xdd]))
+                l2cap(chan(0x0f)['remote'], bytes([1, 5, 0, 12]) + bytes.fromhex('01005e000000') + bytes.fromhex('01005e7fffff'))
         elif ctl in (3, 5): l2cap(chan(0x0f)['remote'], bytes([1, ctl + 1, 0, 0]))
+        elif ctl in (4, 6): log('BNEP filter answer %d: %s' % (ctl, d[2:4].hex()))
+        else: log('BNEP control %d' % ctl)
         return
     if t == 0: dst, src, at = d[1:7], d[7:13], 13
     elif t == 2: dst, src, at = NAP_MAC, host, 1
@@ -454,6 +481,17 @@ def late_and_loud():
     now = time.time()
     for x in [x for x in st['late'] if x[0] <= now]:
         st['late'].remove(x); eth_out(*x[1:])
+    if PHONE and st['peer'] and now >= st['phone_at']:
+        st['phone_at'] = now + 3; h = struct.pack('<H', handle())
+        if not st.get('switched'):                                    # once: role switch, slots, packet types
+            st['switched'] = True
+            event(0x12, b'\x00' + st['peer'] + b'\x01')                  # Role Change: we are slave
+            event(0x1b, h + b'\x05')                                     # Max Slots Change
+            event(0x1d, b'\x00' + h + struct.pack('<H', 0xcc18))         # Connection Packet Type Changed
+        st['sniff'] = not st['sniff']                                 # Mode Change: sniff, active, ...
+        event(0x14, b'\x00' + h + bytes([2 if st['sniff'] else 0]) + struct.pack('<H', 800 if st['sniff'] else 0))
+        if st.get('host_mac') and chan(0x0f):                         # a router advert to all nodes
+            eth_out(bytes.fromhex('333300000001'), 0x86dd, bytes(6) + b'\x3a\xff' + bytes(32) + b'\x86' + bytes(63))
     if st.get('host_mac') and chan(0x0f) and now >= st['loud_at']:
         st['loud_at'] = now + 1
         eth_out(bytes.fromhex('01005e0000fb'), 0x0800, ipv4(bytes([224, 0, 0, 251]), 17, bytes(1200)))
