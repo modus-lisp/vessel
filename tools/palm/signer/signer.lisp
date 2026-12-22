@@ -352,18 +352,22 @@ gcs).  The desk's ticks are its only look at the pen: a gap longer than a tap lo
 
 (defun sg-stat ()
   "Every 5 s a LOG line: ticks, the longest, pen ticks, collections, the least the heap had free just
-after one (a leak shows as it falling), frames dropped."
+after one (a leak shows as it falling; \"-\" when every tick was long), frames dropped."
   (let ((now (get-internal-real-time)) (st *sg-stat*) (gc (mem-ref #x10000060 :u16)))
     ;; (start ticks longest last pen gc0 least-free gc-seen)
     (if (null st)
         (setq *sg-stat* (list now 0 0 now 0 gc nil gc))
         (progn
           (incf (second st))
+          ;; one collection in a short tick: the pointer read now is near where that collection left it
+          ;; (in a long tick, seconds of allocation since: no reading)
+          (when (and (= gc (logand #xFFFF (1+ (eighth st))))
+                     (< (- now (fourth st)) (floor internal-time-units-per-second 5)))
+            (let ((free (- (get-alloc-limit) (get-alloc-ptr))))
+              (setf (seventh st) (if (seventh st) (min (seventh st) free) free))))
+          (setf (eighth st) gc)
           (setf (third st) (max (third st) (- now (fourth st))) (fourth st) now)
           (when *pd-pen* (incf (fifth st)))
-          (unless (= gc (eighth st))                                ; a collection since the last tick
-            (let ((free (- (get-alloc-limit) (get-alloc-ptr))))
-              (setf (seventh st) (if (seventh st) (min (seventh st) free) free) (eighth st) gc)))
           (when (> (- now (first st)) (* 5 internal-time-units-per-second))
             (let ((ns (and (fboundp 'narm-status) (ignore-errors (narm-status)))))
               (sg-send "LOG" (format nil "stat ~D ticks/5s, longest ~D ms, pen ~D, gc ~D, free ~A, forms ~A, translated ~A, dropped ~D"

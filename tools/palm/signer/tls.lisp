@@ -169,12 +169,14 @@ no key, carries the build time."
 then goes as soon as TCP is up -- Cloudflare closes a connection with none in 15 s, and the Palm
 takes seconds a key.")
 
-(defun %tl-mark (tl phase) (push (cons phase (ws-now)) (tl-times tl)))
+(defun %tl-mark (tl phase)
+  "PHASE (a string: a keyword's name may print as another's on the Palm -- :HELLO came out :FOLDED2)."
+  (push (cons phase (ws-now)) (tl-times tl)))
 
 (defun tls-times (tl)
   "When TL reached each phase, as text: milliseconds from its start."
   (let ((t0 (cdr (car (last (tl-times tl))))))
-    (format nil "~{~A~^, ~}" (mapcar (lambda (m) (format nil "~(~A~) ~D" (car m) (- (cdr m) t0)))
+    (format nil "~{~A~^, ~}" (mapcar (lambda (m) (format nil "~A ~D" (car m) (- (cdr m) t0)))
                                      (rest (reverse (tl-times tl)))))))
 
 (defun tls-prepare (&optional (n 3))
@@ -332,7 +334,7 @@ our arithmetic in a server's clock): true if one was made."
     (%tl-keys tl (tl-cap tl) t)
     (%tl-keys tl (tl-sap tl) nil)
     (setf (tl-state tl) :verify (tl-since tl) (ws-now) (tl-chs tl) nil (tl-shs tl) nil)
-    (%tl-mark tl :finished)
+    (%tl-mark tl "finished")
     (when (tl-early tl)
       (dolist (d (tl-out tl)) (%tl-send tl 23 d))
       (setf (tl-out tl) '()))))
@@ -342,7 +344,7 @@ our arithmetic in a server's clock): true if one was made."
   (%tl-validate tl)
   (%tl-check-cv tl)
   (setf (tl-state tl) :open (tl-certs tl) '() (tl-cv tl) nil)
-  (%tl-mark tl :checked)
+  (%tl-mark tl "checked")
   (dolist (d (tl-out tl)) (%tl-send tl 23 d))
   (setf (tl-out tl) '()))
 
@@ -365,7 +367,7 @@ also closes a connection with no ClientHello in 15 s), or we have waited 20 s."
           (case (tl-state tl)
             (:sh (unless (= type 2) (error "expected the ServerHello"))
                  (%tl-server-hello tl msg)
-                 (%tl-mark tl :keys)
+                 (%tl-mark tl "keys")
                  (setf (tl-state tl) :flight))
             (:flight
              (case type
@@ -420,7 +422,7 @@ also closes a connection with no ClientHello in 15 s), or we have waited 20 s."
   "A TLS connection to HOST (the name it must prove) at IP and PORT, begun: its handshake follows.
 EARLY: what is written before the handshake ends is sent before the server is authenticated."
   (let ((tl (make-tl :tcp (tcp-open ip port) :host host :early early)))
-    (%tl-mark tl :start)
+    (%tl-mark tl "start")
     (push tl *tls-live*)
     tl))
 
@@ -430,9 +432,9 @@ EARLY: what is written before the handshake ends is sent before the server is au
     (unless (eq (tl-state tl) :closed)
       (tcp-pump c)
       (when (and (eq (tl-state tl) :hello) (eq (tc-state c) :open))
-        (%tl-mark tl :tcp)
+        (%tl-mark tl "tcp")
         (%tl-client-hello tl)
-        (%tl-mark tl :hello)
+        (%tl-mark tl "hello")
         (setf (tl-state tl) :sh))
       (let ((d (tcp-read c)))
         (when d (setf (tl-rbuf tl) (if (zerop (length (tl-rbuf tl))) d (%tl-cat (tl-rbuf tl) d)))))
