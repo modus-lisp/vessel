@@ -50,7 +50,12 @@
 (defun %get16 (v i) (+ (* 256 (aref v i)) (aref v (1+ i))))
 (defun %get32 (v i) (+ (* 65536 (%get16 v i)) (%get16 v (+ i 2))))
 
-(defun ws-now () "Milliseconds, from any start." (floor (* 1000 (get-internal-real-time)) internal-time-units-per-second))
+(defvar *ws-units-per-ms* (max 1 (floor internal-time-units-per-second 1000)))
+(defun ws-now ()
+  "Milliseconds, from any start.  Divided, not multiplied first: on the Palm (* 1000 ...) of the
+microsecond clock is a bignum, and the floor of it another -- 109 us and 337 bytes a call (measured),
+a dozen calls a tick."
+  (floor (get-internal-real-time) *ws-units-per-ms*))
 
 (defun tcp-sum (seg src dst)
   "The checksum of SEG (its own field zero) between addresses SRC and DST."
