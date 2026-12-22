@@ -168,6 +168,8 @@ left out."
 
 (defun sg-relay-opened (w)
   "W is up: the clock from it if the bridge has not set it, the subscription, and what it is owed."
+  (when (and (fboundp 'tls-times) (ws-tls w))
+    (sg-send "LOG" (format nil "~A: TLS ~A" (ws-host w) (funcall 'tls-times (ws-tcp w)))))
   (let ((u (and (not *sg-clock*) (ws-date w) (sg-http-date (ws-date w)))))
     (when u
       (set-universal-time u)
@@ -233,9 +235,9 @@ left out."
           ((not (sg-online-p))
            (when *sg-was-online* (sg-relays-close))
            (when (sg-link-p) (sg-net-poll) (sg-ask-gateway)))
+          ((sg-net-poll-and-prepare) (setq *sg-was-online* t))  ; a key made this tick: no relay ticked
           (t
            (setq *sg-was-online* t)
-           (sg-net-poll)
            (dolist (w *sg-ws*)
              (let ((was (ws-state w)) (why (ws-why w)))
                (handler-case (ws-tick w #'sg-resolve #'sg-relay-opened #'sg-relay-message)
@@ -243,6 +245,17 @@ left out."
                ;; noted as it goes down, and again when it fails another way (its name not found)
                (when (and (eq (ws-state w) :down) (or (not (eq was :down)) (not (equal why (ws-why w)))))
                  (sg-note "~A: ~A" (ws-host w) (ws-why w)))))))))
+
+(defun sg-net-poll-and-prepare ()
+  "Online: the frames taken; then, while every relay is down, the TLS key pairs their ClientHellos
+will need made first, one a tick and before any connection (no server's clock runs yet) -- true
+while that goes on.  Later, refilled when no handshake is under way."
+  (sg-net-poll)
+  (when (fboundp 'tls-prepare)
+    (let ((n (count-if #'ws-tls *sg-ws*)))
+      (if (every (lambda (w) (eq (ws-state w) :down)) *sg-ws*)
+          (funcall 'tls-prepare n)
+          (progn (funcall 'tls-prepare n) nil)))))
 
 (defun sg-relays-key ()
   "What SG-RELAYS-STATUS depends on, as a number: looked at every tick, so it makes no garbage."
@@ -304,7 +317,7 @@ left out."
         (sg-note (if ip "online: ~A" "no network: ~A") (or ip (first *bt-log*) "no answer")))))
   (sg-draw))
 
-(dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-link-p sg-online-p sg-ask-gateway sg-arp-in sg-net-frame sg-net-poll
+(dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-link-p sg-online-p sg-ask-gateway sg-arp-in sg-net-frame sg-net-poll sg-net-poll-and-prepare
              sg-relays-set sg-relays-close sg-relays-up sg-relay-opened sg-relay-names sg-http-date sg-relay-message
              sg-relays-publish sg-relays-tick sg-relays-key sg-relays-status sg-words sg-relays-screen sg-relays-draw
              sg-access-point sg-go-online sg-radio-hold))

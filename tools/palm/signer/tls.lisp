@@ -65,6 +65,7 @@ no key, carries the build time."
   ckey civ skey siv (cseq 0) (sseq 0)   ; the keys in use each way
   (certs '())                           ; the server's chain, parsed, leaf first
   (early nil)                           ; what was written goes at our Finished, not after the checks
+  (times '())                           ; (phase . WS-NOW), newest first: TLS-TIMES
   (cv nil)                              ; its CertificateVerify, checked in :VERIFY: (code sig signed)
   (since 0)                             ; when :VERIFY began (WS-NOW)
   (out '())                             ; plaintext written before the handshake ended, oldest first
@@ -163,8 +164,31 @@ no key, carries the build time."
 
 (defun %tl-ext (type data) (%tl-cat (%tl-bytes (ash type -8) (logand type 255) (ash (length data) -8) (logand (length data) 255)) data))
 
+(defvar *tls-spares* '()
+  "Ephemeral X25519 key pairs (PRIV . PUB) made ahead (TLS-PREPARE), each used once: a ClientHello
+then goes as soon as TCP is up -- Cloudflare closes a connection with none in 15 s, and the Palm
+takes seconds a key.")
+
+(defun %tl-mark (tl phase) (push (cons phase (ws-now)) (tl-times tl)))
+
+(defun tls-times (tl)
+  "When TL reached each phase, as text: milliseconds from its start."
+  (let ((t0 (cdr (car (last (tl-times tl))))))
+    (format nil "~{~A~^, ~}" (mapcar (lambda (m) (format nil "~(~A~) ~D" (car m) (- (cdr m) t0)))
+                                     (rest (reverse (tl-times tl)))))))
+
+(defun tls-prepare (&optional (n 3))
+  "One more key pair for *TLS-SPARES* if it has fewer than N and no handshake is under way (none of
+our arithmetic in a server's clock): true if one was made."
+  (when (and (< (length *tls-spares*) n)
+             (notany (lambda (o) (member (tl-state o) '(:hello :sh :flight :verify))) *tls-live*))
+    (let ((priv (natrium:random-bytes 32)))
+      (push (cons priv (natrium:x25519-base priv)) *tls-spares*)
+      t)))
+
 (defun %tl-client-hello (tl)
-  (let* ((priv (natrium:random-bytes 32)) (pub (natrium:x25519-base priv))
+  (let* ((pair (or (pop *tls-spares*) (let ((p (natrium:random-bytes 32))) (cons p (natrium:x25519-base p)))))
+         (priv (car pair)) (pub (cdr pair))
          (host (%ascii (tl-host tl))) (hn (length host))
          (alpn (%ascii "http/1.1"))
          (exts (%tl-cat
@@ -308,6 +332,7 @@ no key, carries the build time."
     (%tl-keys tl (tl-cap tl) t)
     (%tl-keys tl (tl-sap tl) nil)
     (setf (tl-state tl) :verify (tl-since tl) (ws-now) (tl-chs tl) nil (tl-shs tl) nil)
+    (%tl-mark tl :finished)
     (when (tl-early tl)
       (dolist (d (tl-out tl)) (%tl-send tl 23 d))
       (setf (tl-out tl) '()))))
@@ -317,6 +342,7 @@ no key, carries the build time."
   (%tl-validate tl)
   (%tl-check-cv tl)
   (setf (tl-state tl) :open (tl-certs tl) '() (tl-cv tl) nil)
+  (%tl-mark tl :checked)
   (dolist (d (tl-out tl)) (%tl-send tl 23 d))
   (setf (tl-out tl) '()))
 
@@ -339,6 +365,7 @@ also closes a connection with no ClientHello in 15 s), or we have waited 20 s."
           (case (tl-state tl)
             (:sh (unless (= type 2) (error "expected the ServerHello"))
                  (%tl-server-hello tl msg)
+                 (%tl-mark tl :keys)
                  (setf (tl-state tl) :flight))
             (:flight
              (case type
@@ -393,6 +420,7 @@ also closes a connection with no ClientHello in 15 s), or we have waited 20 s."
   "A TLS connection to HOST (the name it must prove) at IP and PORT, begun: its handshake follows.
 EARLY: what is written before the handshake ends is sent before the server is authenticated."
   (let ((tl (make-tl :tcp (tcp-open ip port) :host host :early early)))
+    (%tl-mark tl :start)
     (push tl *tls-live*)
     tl))
 
@@ -402,7 +430,9 @@ EARLY: what is written before the handshake ends is sent before the server is au
     (unless (eq (tl-state tl) :closed)
       (tcp-pump c)
       (when (and (eq (tl-state tl) :hello) (eq (tc-state c) :open))
+        (%tl-mark tl :tcp)
         (%tl-client-hello tl)
+        (%tl-mark tl :hello)
         (setf (tl-state tl) :sh))
       (let ((d (tcp-read c)))
         (when d (setf (tl-rbuf tl) (if (zerop (length (tl-rbuf tl))) d (%tl-cat (tl-rbuf tl) d)))))
@@ -441,7 +471,7 @@ authenticated)."
 (dolist (f '(%tl-bytes %tl-cat %tl-u24 %tl-fail %tl-th %tl-label %tl-extract %tl-derived %tl-finished %tl-keys
              %tl-nonce %tl-seal %tl-open %tl-send %tl-ext %tl-client-hello %tl-server-hello %tl-scheme
              %tl-certificates %tl-certificate-verify %tl-check-cv %tl-now %tl-root-key %tl-anchor %tl-validate
-             %tl-server-finished %tl-verify %tl-verify-now-p %tl-handshake %tl-record tls-open tls-pump tls-write tls-read tls-state
+             %tl-server-finished %tl-verify %tl-verify-now-p %tl-mark tls-times tls-prepare %tl-handshake %tl-record tls-open tls-pump tls-write tls-read tls-state
              tls-fin tls-shut tls-use-roots %tl-hex make-tl))
   (compile f))
 

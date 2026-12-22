@@ -28,6 +28,7 @@
 ;; question queues something else first, then its answer
 (defvar *frames* '()) (defvar *asked* '())
 (defun modus.net:nic-rx-buf () 4096)
+(defun get-alloc-limit () 300000) (defun get-alloc-ptr () 60000)
 (defun modus.net:nic-receive ()
   (let ((f (pop *frames*)))
     (if f (progn (loop for b in f for i from 4096 do (setf (gethash i *mem*) b)) (length f)) 0)))

@@ -351,23 +351,30 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
 gcs).  The desk's ticks are its only look at the pen: a gap longer than a tap loses the tap.")
 
 (defun sg-stat ()
-  (let ((now (get-internal-real-time)) (st *sg-stat*))
+  "Every 5 s a LOG line: ticks, the longest, pen ticks, collections, the least the heap had free just
+after one (a leak shows as it falling), frames dropped."
+  (let ((now (get-internal-real-time)) (st *sg-stat*) (gc (mem-ref #x10000060 :u16)))
+    ;; (start ticks longest last pen gc0 least-free gc-seen)
     (if (null st)
-        (setq *sg-stat* (list now 0 0 now 0 (mem-ref #x10000060 :u16)))
+        (setq *sg-stat* (list now 0 0 now 0 gc nil gc))
         (progn
           (incf (second st))
           (setf (third st) (max (third st) (- now (fourth st))) (fourth st) now)
           (when *pd-pen* (incf (fifth st)))
+          (unless (= gc (eighth st))                                ; a collection since the last tick
+            (let ((free (- (get-alloc-limit) (get-alloc-ptr))))
+              (setf (seventh st) (if (seventh st) (min (seventh st) free) free) (eighth st) gc)))
           (when (> (- now (first st)) (* 5 internal-time-units-per-second))
             (let ((ns (and (fboundp 'narm-status) (ignore-errors (narm-status)))))
-              (sg-send "LOG" (format nil "stat ~D ticks/5s, longest ~D ms, pen ~D, gc ~D, forms ~A, translated ~A, dropped ~D"
+              (sg-send "LOG" (format nil "stat ~D ticks/5s, longest ~D ms, pen ~D, gc ~D, free ~A, forms ~A, translated ~A, dropped ~D"
                                      (second st)
                                      (floor (* 1000 (third st)) internal-time-units-per-second)
                                      (fifth st)
-                                     (logand #xFFFF (- (mem-ref #x10000060 :u16) (sixth st)))
+                                     (logand #xFFFF (- gc (sixth st)))
+                                     (or (seventh st) "-")
                                      (getf ns :forms) (getf ns :translated)
                                      (if (boundp '*bt-net-dropped*) (symbol-value '*bt-net-dropped*) 0))))
-            (setq *sg-stat* (list now 0 0 now 0 (mem-ref #x10000060 :u16))))))))
+            (setq *sg-stat* (list now 0 0 now 0 gc nil gc)))))))
 
 (defun sg-tick ()
   (sg-stat)
