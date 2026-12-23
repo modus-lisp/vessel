@@ -44,10 +44,19 @@
 
 (defun %bt-hold ()
   "What the radio has sent, read into *BT-HELD*: while we wait to send, our FIFO filling would stop
-   the radio (flow control), and a radio that cannot send stops taking what we send."
+   the radio (flow control), and a radio that cannot send stops taking what we send.  Read to the
+   buffer's own length (a caller may have made it longer), and a full buffer doubled, to
+   64 KB: a buffer that stopped taking at 4096 bytes left the radio unread once a long tick
+   had held that much (the Signer's), and the link was lost (\"the radio takes nothing\", device)."
   (unless *bt-held* (setq *bt-held* (make-array 4096 :element-type '(unsigned-byte 8))))
-  (loop while (and (logtest (%hw-r #x14) 1) (< *bt-held-n* 4096))
-        do (setf (aref *bt-held* *bt-held-n*) (logand (%hw-r 0) #xFF))
+  (loop while (logtest (%hw-r #x14) 1)
+        do (when (>= *bt-held-n* (length *bt-held*))
+             (when (>= (length *bt-held*) 65536) (return))
+             (let ((new (make-array (min 65536 (* 2 (length *bt-held*)))
+                                    :element-type '(unsigned-byte 8))))
+               (replace new *bt-held* :end2 *bt-held-n*)
+               (setq *bt-held* new)))
+           (setf (aref *bt-held* *bt-held-n*) (logand (%hw-r 0) #xFF))
            (incf *bt-held-n*)))
 
 (defun bt-send (bytes)

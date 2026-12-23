@@ -107,16 +107,15 @@ answer can come after it stopped waiting."
 (defun sg-radio-hold ()
   "Through seconds of computation (a TLS handshake's): what the radio sent, read into BT-POLL's
 held bytes.  Left unread, the UART's flow control stops the radio for as long, and the E2's radio
-does not come back from that: the link times out (measured: dropped 30 s after DHCP, twice)."
+does not come back from that: the link times out (measured: dropped 30 s after DHCP, twice).  The
+kernel's %BT-HOLD, the buffer made +SG-HELD+ long first (it grows from there)."
   (when *bt-handle*
     (let ((h *bt-held*))
       (when (or (null h) (< (length h) +sg-held+))
         (let ((new (make-array +sg-held+ :element-type '(unsigned-byte 8))))
           (when h (replace new h :end2 *bt-held-n*))
-          (setq *bt-held* new h new)))
-      (loop while (and (< *bt-held-n* +sg-held+) (logtest (%hw-r #x14) 1))
-            do (setf (aref h *bt-held-n*) (logand (%hw-r 0) #xFF))
-               (incf *bt-held-n*)))))
+          (setq *bt-held* new))))
+    (%bt-hold)))
 
 (defun sg-net-frame (b n)
   "The frame at B, N bytes: TCP to the connections, a question for our address answered."
