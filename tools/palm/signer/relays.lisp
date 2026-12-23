@@ -248,6 +248,10 @@ radio log's last lines), and a redial set for 5 s on."
     (sg-go-online)
     (when (sg-link-p) (setq *sg-redial-at* nil))))
 
+(defun sg-opening-p (w)
+  "W is between its connection's start and its handshake's end."
+  (let ((s (ws-state w))) (or (eq s :connecting) (eq s :http))))
+
 (defun sg-relays-tick ()
   "One look at the network and each relay; never waits, but for a name's address."
   (when *sg-signer*
@@ -269,7 +273,12 @@ radio log's last lines), and a redial set for 5 s on."
            (let ((t0 (sg-ms)))
              ;; one handler for all of them (each one is ~400 bytes of garbage on the Palm, signalled
              ;; or not): an error takes down the relay it came from, and the rest go on under another
-             (let ((rest *sg-ws*) (was nil) (why nil))
+             ;; one handshake at a time: on the Palm a TLS one holds the CPU for seconds a tick,
+             ;; and three at once after a redial left the radio unread long enough to drop the link
+             ;; again (overnight 2026-12-23: 6 drops in 8 minutes).  A relay down and due waits
+             ;; while another is opening.
+             (let ((rest *sg-ws*) (was nil) (why nil) (opening nil))
+               (dolist (w rest) (when (sg-opening-p w) (setq opening t)))
                (flet ((noted (w)
                         ;; noted as it goes down, and again when it fails another way (its name not found)
                         (when (and (eq (ws-state w) :down) (or (not (eq was :down)) (not (equal why (ws-why w)))))
@@ -279,7 +288,9 @@ radio log's last lines), and a redial set for 5 s on."
                               (loop while rest
                                     do (let ((w (first rest)))
                                          (setq was (ws-state w) why (ws-why w))
-                                         (ws-tick w #'sg-resolve #'sg-relay-opened #'sg-relay-message)
+                                         (unless (and opening (eq was :down))
+                                           (ws-tick w #'sg-resolve #'sg-relay-opened #'sg-relay-message))
+                                         (when (sg-opening-p w) (setq opening t))
                                          (noted w)
                                          (pop rest)))
                             (error (e)
