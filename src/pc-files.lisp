@@ -102,21 +102,24 @@
            (when (%t4r-parse k v) (if (eq k :remote) (if (string-equal v "yes") "on" "off") "for remote access"))))
         (t :unknown)))
 
+(defun pc-config-take (text)
+  "TEXT is CONFIG.TXT's: its settings become PC-CONFIG's, and each is acted on."
+  (setq *pcf-config* (%pcf-parse text))
+  (dolist (c *pcf-config*)
+    (let ((r (handler-case (%pcf-apply (car c) (cdr c)) (error () nil))))
+      (cond ((null r) (%pcf-say :fail (car c)
+                                ;; never a TURN server's password in the log or on the screen
+                                (if (string= (car c) "remote-turn")
+                                    "needs turn:host:port, a user and a password, with spaces between"
+                                    (format nil "cannot use ~S" (cdr c)))))
+            ((eq r :unknown) (%pcf-say :skip (car c) "not a setting this desk knows"))
+            (t (%pcf-say :ok (car c) r))))))
+
 (defun pc-files-config ()
   "Read the table and CONFIG.TXT, and act on it: early in the desk's start, before the clock."
   (setq *pcf-report* nil *pcf-peas* nil *pcf-config* nil *pcf-files* (%pcf-table))
   (let ((f (find "CONFIG.TXT" *pcf-files* :key #'first :test #'string-equal)))
-    (when f
-      (setq *pcf-config* (%pcf-parse (map 'string #'code-char (%pcf-octets f))))
-      (dolist (c *pcf-config*)
-        (let ((r (handler-case (%pcf-apply (car c) (cdr c)) (error () nil))))
-          (cond ((null r) (%pcf-say :fail (car c)
-                                    ;; never a TURN server's password in the log or on the screen
-                                    (if (string= (car c) "remote-turn")
-                                        "needs turn:host:port, a user and a password, with spaces between"
-                                        (format nil "cannot use ~S" (cdr c)))))
-                ((eq r :unknown) (%pcf-say :skip (car c) "not a setting this desk knows"))
-                (t (%pcf-say :ok (car c) r))))))))
+    (when f (pc-config-take (map 'string #'code-char (%pcf-octets f))))))
 
 (defun %pcf-install (pea file)
   (let ((t0 (get-internal-real-time)) (r nil))

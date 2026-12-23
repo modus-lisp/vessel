@@ -262,9 +262,13 @@
 (defvar *t4fs-asked* 0 "The last sequence number a thread used.")
 (defparameter *t4fs-answer-secs* 60 "How long a thread waits for the main thread's answer.")
 
+(defvar *t4fs-any-thread* nil
+  "T where any thread may drive the disk and store into its objects: cooperative threads over one
+   heap (the PowerPC Mac), which switch only where they wait, and nothing here does.")
+
 (defun %t4fs-thread-p ()
   "Whether this is a thread, not the main one (whose disk and objects these are)."
-  (and (fboundp 'modus-int::%bt-slot-p) (funcall 'modus-int::%bt-slot-p) t))
+  (and (not *t4fs-any-thread*) (fboundp 'modus-int::%bt-slot-p) (funcall 'modus-int::%bt-slot-p) t))
 
 (defun %t4fs-chan (name &rest args)
   "Call MODUS's channel function NAME (a string): the desk is compiled before it is known."
@@ -415,7 +419,7 @@
             (symbol-value s) #'%t4fs-cab)
       (when (boundp '*t4-idle-hooks*)
         (pushnew '%t4fs-idle *t4-idle-hooks*)
-        (when (ignore-errors (%t4fs-channels)) (pushnew '%t4fs-serve *t4-idle-hooks*)))
+        (when (and (not *t4fs-any-thread*) (ignore-errors (%t4fs-channels))) (pushnew '%t4fs-serve *t4-idle-hooks*)))
       t)))
 
 (defun t4-data-unmount ()
