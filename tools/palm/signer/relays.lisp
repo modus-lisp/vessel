@@ -229,6 +229,26 @@ funcall a relay)."
       ;; out before the next request's seconds of arithmetic, not after them
       (sg-net-poll))))
 
+;;; ---- the link lost -----------------------------------------------------------------------------
+
+(defvar *sg-redial-at* nil "When to dial the access point again (WS-NOW), or NIL: not lost.")
+
+(defun sg-link-lost ()
+  "The link went: the radio's state noted (what the bytes held through a long tick came to, the
+radio log's last lines), and a redial set for 5 s on."
+  (sg-note "link lost: bnep ~A, handle ~A, held ~D of ~D (taken ~D); ~{~A~^ | ~}"
+           *bt-bnep-state* *bt-handle* *bt-held-n* (if *bt-held* (length *bt-held*) 0) *bt-held-at*
+           (mapcar (lambda (l) (subseq l 0 (min 60 (length l))))
+                   (subseq *bt-log* 0 (min 4 (length *bt-log*)))))
+  (setq *sg-redial-at* (+ (ws-now) 5000)))
+
+(defun sg-redial ()
+  "Lost and not on the Relays screen: the access point dialled again, every 30 s."
+  (when (and *sg-redial-at* (>= (ws-now) *sg-redial-at*) (not *sg-editing*))
+    (setq *sg-redial-at* (+ (ws-now) 30000))
+    (sg-go-online)
+    (when (sg-link-p) (setq *sg-redial-at* nil))))
+
 (defun sg-relays-tick ()
   "One look at the network and each relay; never waits, but for a name's address."
   (when *sg-signer*
@@ -236,8 +256,12 @@ funcall a relay)."
       (setq *sg-ws* (remove nil (mapcar #'ws-for *sg-direct*))))
     (cond ((null *sg-ws*))
           ((not (sg-online-p))
-           (when *sg-was-online* (sg-relays-close))
-           (when (sg-link-p) (sg-net-poll) (sg-ask-gateway)))
+           (when *sg-was-online*
+             (sg-link-lost)
+             (sg-relays-close))
+           (if (sg-link-p)
+               (progn (sg-net-poll) (sg-ask-gateway))
+               (sg-redial)))
           ((let ((t0 (sg-ms)))
              (prog1 (sg-net-poll-and-prepare) (sg-spent 1 t0)))
            (setq *sg-was-online* t))                            ; a key made this tick: no relay ticked
@@ -344,6 +368,6 @@ while that goes on.  Later, refilled when no handshake is under way."
 (dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-link-p sg-online-p sg-ask-gateway sg-arp-in sg-net-frame sg-net-poll sg-net-poll-and-prepare
              sg-relays-set sg-relays-close sg-relays-up sg-relay-opened sg-relay-names sg-http-date sg-relay-message
              sg-relays-publish sg-relays-tick sg-relays-key sg-relays-status sg-words sg-relays-screen sg-relays-draw
-             sg-access-point sg-go-online sg-radio-hold))
+             sg-access-point sg-go-online sg-radio-hold sg-link-lost sg-redial))
   (compile f))
 (setq *sg-relays-p* t)
