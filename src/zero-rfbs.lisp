@@ -44,10 +44,12 @@
 (defvar *lock* nil "Guards *CLIENTS* and *EVENTS*.")
 (defvar *events* nil "Desk events from clients, newest first (the desk's encoding, kiln-zero).")
 (defvar *screen* nil
-  "NIL for the Zero's HDMI scanout, else a plist of the screen's two functions:
+  "NIL for the Zero's HDMI scanout, else a plist of the screen's functions:
    :GEOMETRY (no arguments; values address pitch width height -- address and pitch may be NIL)
    :COPY-ROW (Y ADDRESS BYTES; screen row Y to raw memory at ADDRESS, BYTES long, as 32-bit
    B,G,R,X pixels -- ADDRESS is a row buffer's, and nothing may allocate before the copy)
+   or, where a collection can run during a copy (threads that share a heap and are preempted),
+   :FILL-ROW (Y ROW; screen row Y into the byte vector ROW itself)
    and optionally :ROW-DIFF (A B FROM TO; the pixels FROM..TO-1 of the 32-bit rows at raw
    addresses A and B: (values FIRST LAST+1) where they differ, or NIL -- a native compare).")
 (defvar *encodings* '(16 15 0)
@@ -161,7 +163,10 @@
   "Scanout rows Y0..Y1-1 into the byte vectors of ROWS, with the console's native copy -- in ONE
    call on the screen thread when there is one (it uses the same scratch block for its presents).
    A call per row was 480 cross-core round trips a frame."
-  (let ((copy (getf *screen* :copy-row)))
+  (let ((copy (getf *screen* :copy-row)) (fill (getf *screen* :fill-row)))
+    (when fill
+      (loop for y from y0 below y1 do (funcall fill y (aref rows y)))
+      (return-from %copy-rows rows))
     (when copy
       (loop for y from y0 below y1
             do (let ((row (aref rows y)))
