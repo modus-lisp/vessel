@@ -27,12 +27,76 @@
 (defun bt-uart-state ()
   "The HWUART as it is: a plist of its registers, the divisor (DLAB set a moment, LCR put back)
    and so the baud.  Reads RBR not at all: no byte is taken."
-  (let* ((lcr (%hw-r #xC)) (ier (%hw-r 4)) (mcr (%hw-r #x10)) (lsr (%hw-r #x14)) (msr (%hw-r #x18))
-         (div (progn (%hw-w #xC (logior lcr #x80))
-                     (prog1 (logior (logand (%hw-r 0) #xFF) (ash (logand (%hw-r 4) #xFF) 8))
-                       (%hw-w #xC lcr)))))
-    (list :ier ier :lcr lcr :mcr mcr :lsr lsr :msr msr :div div
-          :baud (if (zerop div) 0 (floor 921600 div)))))
+  (let ((ring *bt-ring-on*))                    ; with DLAB set, the ring's FIQ would read DLL as a byte
+    (when ring (bt-ring-stop))
+    (prog1
+        (let* ((lcr (%hw-r #xC)) (ier (%hw-r 4)) (mcr (%hw-r #x10)) (lsr (%hw-r #x14)) (msr (%hw-r #x18))
+               (div (progn (%hw-w #xC (logior lcr #x80))
+                           (prog1 (logior (logand (%hw-r 0) #xFF) (ash (logand (%hw-r 4) #xFF) 8))
+                             (%hw-w #xC lcr)))))
+          (list :ier ier :lcr lcr :mcr mcr :lsr lsr :msr msr :div div
+                :baud (if (zerop div) 0 (floor 921600 div))))
+      (when ring (bt-ring-start)))))
+
+(defconstant +bt-ring+ #x0E0D0000
+  "The radio's ring (modus boot/boot-arm32-cl.lisp EMIT-RX-DRAIN, the board's :FIQ-RX): +0 head
+   (the FIQ's), +4 tail (ours), +8 FIQs taken, +12 times it was full, bytes from +#x100, #x8000.")
+(defconstant +bt-ring-mask+ #x7FFF)
+(defvar *bt-ring-on* nil
+  "True once BT-RING-START armed the FIQ: the radio's bytes are then the ring's, and the UART's RBR
+   is not read here at all (the FIQ may take a byte between an LSR read and an RBR read).")
+
+(defvar *bt-ring-wanted* t "BT-INIT arms the ring (BT-RING-START) once the radio answers.")
+
+(defun %bt-rx-ready-p ()
+  "A byte from the radio is waiting: in the ring once armed, else in the UART."
+  (if *bt-ring-on*
+      (/= (mem-ref +bt-ring+ :u32) (mem-ref (+ +bt-ring+ 4) :u32))
+      (logtest (%hw-r #x14) 1)))
+
+(defun %bt-rx-byte ()
+  "The next byte from the radio (%BT-RX-READY-P said there is one)."
+  (if *bt-ring-on*
+      (let* ((tl (mem-ref (+ +bt-ring+ 4) :u32))
+             (b (mem-ref (+ +bt-ring+ #x100 tl) :u8)))
+        (setf (mem-ref (+ +bt-ring+ 4) :u32) (logand (1+ tl) +bt-ring-mask+))
+        b)
+      (logand (%hw-r 0) #xFF)))
+
+(defconstant +bt-ost+ #x0E800000 "The OS timer (OSMR3 +#xC, OSCR +#x10, OSSR +#x14, OIER +#x1C).")
+(defconstant +bt-intc+ #x0E900000 "The interrupt controller (ICMR +4, ICLR +8); OS timer match 3 is bit 29.")
+
+(defun bt-ring-start ()
+  "The radio read by FIQ from now on, every 4 ms whatever runs (the stub's EMIT-RX-DRAIN): OS timer
+   match 3 routed to FIQ and unmasked, the stub's flag (vars +200) set so the pager returns with FIQ
+   on.  What the UART holds now is the ring's first bytes.  Idempotent."
+  (unless *bt-ring-on*
+    (setf (mem-ref +bt-ring+ :u32) 0 (mem-ref (+ +bt-ring+ 4) :u32) 0
+          (mem-ref (+ +bt-ring+ 8) :u32) 0 (mem-ref (+ +bt-ring+ 12) :u32) 0)
+    (%ip-out32 (+ +bt-ost+ #x0C) (logand (+ (%ip-in32 (+ +bt-ost+ #x10)) 14746) #xFFFFFFFF))
+    (%ip-out32 (+ +bt-ost+ #x14) 8)                                         ; OSSR: M3 cleared
+    (%ip-out32 (+ +bt-ost+ #x1C) (logior (%ip-in32 (+ +bt-ost+ #x1C)) 8))   ; OIER: E3
+    (%ip-out32 (+ +bt-intc+ 8) (logior (%ip-in32 (+ +bt-intc+ 8)) (ash 1 29)))  ; ICLR: to FIQ
+    (%ip-out32 (+ +bt-intc+ 4) (logior (%ip-in32 (+ +bt-intc+ 4)) (ash 1 29)))  ; ICMR: on
+    (setq *bt-ring-on* t)
+    (%ip-out32 #x10C8 1))
+  t)
+
+(defun bt-ring-stop ()
+  "Back to reading the UART here: the FIQ masked off at the controller, what the ring still holds
+   moved to *BT-HELD* first."
+  (when *bt-ring-on*
+    (%ip-out32 (+ +bt-intc+ 4) (logand (%ip-in32 (+ +bt-intc+ 4)) (lognot (ash 1 29))))
+    (%ip-out32 (+ +bt-ost+ #x1C) (logand (%ip-in32 (+ +bt-ost+ #x1C)) (lognot 8)))
+    (%ip-out32 #x10C8 0)
+    (%bt-hold)
+    (setq *bt-ring-on* nil))
+  t)
+
+(defun bt-ring-stat ()
+  "The ring now: (:FIQS n :FULL n :WAITING n), the bytes waiting in it."
+  (list :fiqs (mem-ref (+ +bt-ring+ 8) :u32) :full (mem-ref (+ +bt-ring+ 12) :u32)
+        :waiting (logand (- (mem-ref +bt-ring+ :u32) (mem-ref (+ +bt-ring+ 4) :u32)) +bt-ring-mask+)))
 
 (defun %bt-wait (ms)
   "Internal-time units in MS milliseconds."
@@ -49,14 +113,14 @@
    64 KB: a buffer that stopped taking at 4096 bytes left the radio unread once a long tick
    had held that much (the Signer's), and the link was lost (\"the radio takes nothing\", device)."
   (unless *bt-held* (setq *bt-held* (make-array 4096 :element-type '(unsigned-byte 8))))
-  (loop while (logtest (%hw-r #x14) 1)
+  (loop while (%bt-rx-ready-p)
         do (when (>= *bt-held-n* (length *bt-held*))
              (when (>= (length *bt-held*) 65536) (return))
              (let ((new (make-array (min 65536 (* 2 (length *bt-held*)))
                                     :element-type '(unsigned-byte 8))))
                (replace new *bt-held* :end2 *bt-held-n*)
                (setq *bt-held* new)))
-           (setf (aref *bt-held* *bt-held-n*) (logand (%hw-r 0) #xFF))
+           (setf (aref *bt-held* *bt-held-n*) (%bt-rx-byte))
            (incf *bt-held-n*)))
 
 (defun bt-send (bytes)
@@ -77,8 +141,8 @@
   "The bytes in RBR until none has come for MS milliseconds: a list."
   (let ((out '()) (end (+ (get-internal-real-time) (%bt-wait ms))))
     (loop
-      (cond ((logtest (%hw-r #x14) 1)
-             (push (logand (%hw-r 0) #xFF) out)
+      (cond ((%bt-rx-ready-p)
+             (push (%bt-rx-byte) out)
              (setq end (+ (get-internal-real-time) (%bt-wait ms))))
             ((> (get-internal-real-time) end) (return (nreverse out)))))))
 
@@ -98,7 +162,9 @@
 ;;; waits are theirs.  Our RTS must be OFF while it starts: on, the radio comes up deaf.
 
 (defun bt-power (on)
-  "The radio off; then, if ON, started, at 115200 baud, ready for a command."
+  "The radio off; then, if ON, started, at 115200 baud, ready for a command.  The ring off first
+   (BT-INIT starts it again): the UART is set up anew, DLAB and all."
+  (bt-ring-stop)
   (%pm-gpio-out 80 nil) (%pm-gpio-out 32 nil) (%pm-gpio-out 33 nil)
   (%hw-w #x10 8)                                         ; RTS off, no flow control
   (when on
@@ -158,7 +224,9 @@ random, marked locally administered.")
 (defvar *bt-on* nil "True once BT-INIT found the radio: the desk then polls it.")
 
 (defun %bt-lost ()
-  "The radio is no longer to be trusted: no link; BT-INIT starts it again."
+  "The radio is no longer to be trusted: no link; BT-INIT starts it again.  The ring's counts go
+   to the log (BT-RING-STAT): a FULL there says the radio was read too slowly even so."
+  (when *bt-ring-on* (bt-log "lost; ring ~S" (bt-ring-stat)))
   (setq *bt-handle* nil *bt-chans* '() *bt-bnep* nil *bt-bnep-state* nil *bt-frag* nil))
 
 (defun bt-log (fmt &rest args)
@@ -184,13 +252,13 @@ random, marked locally administered.")
 (defun bt-poll ()
   "The bytes waiting in the UART, through the parser: events answered or queued, ACL handled."
   (unless *bt-rx* (setq *bt-rx* (make-array 2100 :element-type '(unsigned-byte 8) :initial-element 0) *bt-rx-n* 0))
-  (loop while (or (< *bt-held-at* *bt-held-n*) (logtest (%hw-r #x14) 1))
+  (loop while (or (< *bt-held-at* *bt-held-n*) (%bt-rx-ready-p))
         do (when (>= *bt-rx-n* 2100) (setq *bt-rx-n* 0))           ; nothing is that long: lost sync
            (setf (aref *bt-rx* *bt-rx-n*)                          ; what was held first: it came first
                  (if (< *bt-held-at* *bt-held-n*)
                      (prog1 (aref *bt-held* *bt-held-at*)
                        (when (= (incf *bt-held-at*) *bt-held-n*) (setq *bt-held-at* 0 *bt-held-n* 0)))
-                     (logand (%hw-r 0) #xFF)))
+                     (%bt-rx-byte)))
            (incf *bt-rx-n*)
            (let ((n (%bt-whole)))
              (when n
@@ -518,6 +586,7 @@ random, marked locally administered.")
     (let ((r (bt-command 4 9)))                                ; Read BD_ADDR
       (when (and r (zerop (aref r 0)))
         (setq *bt-on* t *bt-local* (%bt-addr r 1))
+        (when *bt-ring-wanted* (bt-ring-start))                  ; read by FIQ from now on
         (bt-addr-string r 1)))))
 
 (defun bt-inquiry (&optional (units 4))

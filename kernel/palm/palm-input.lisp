@@ -33,8 +33,9 @@
    OIER is left at OSMR1 alone meanwhile, its stale matches cleared, so that Palm OS's old tick
    cannot keep ending idle at once; it is 0 again after (Modus takes no timer interrupt)."
   (%ip-out32 (+ +pm-intc+ #x14) 0)                                   ; ICCR: DIM 0
-  ;; the stub's PC sampler (FIQ on OSMR2, on while its flag at #x10C0 is set) keeps E2 and M2
-  (let ((keep (if (zerop (%ip-in32 #x10C0)) 0 4)))
+  ;; the stub's PC sampler (FIQ on OSMR2, on while its flag at #x10C0 is set) keeps E2 and M2, and
+  ;; the radio's ring (FIQ on OSMR3, its flag at #x10C8: palm-bt.lisp BT-RING-START) E3 and M3
+  (let ((keep (logior (if (zerop (%ip-in32 #x10C0)) 0 4) (if (zerop (%ip-in32 #x10C8)) 0 8))))
     (%ip-out32 (+ +pm-ost+ #x1C) keep)                               ; OIER: none (or the sampler)
     (%ip-out32 (+ +pm-ost+ #x14) (- #xF keep))                       ; OSSR: M0-M3 cleared
     (%ip-out32 (+ +pm-ost+ #x04) (logand (+ (%ip-in32 (+ +pm-ost+ #x10)) ticks) #xFFFFFFFF))   ; OSMR1
