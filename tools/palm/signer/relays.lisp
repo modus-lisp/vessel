@@ -276,8 +276,9 @@ radio log's last lines), and a redial set for 5 s on."
     (cond ((null *sg-ws*))
           ((not (sg-online-p))
            (cond (*sg-was-online* (sg-link-lost) (sg-relays-close))
-                 ;; or it went before the Signer was ever on it: up since the start, an address given
-                 ((not (or *sg-redial-at* (sg-link-p) (zerop (mem-ref (+ +sg-net+ #x18) :u8))))
+                 ;; or it went before the Signer was ever on it: put up since the start (*PD-BT-LINK*, which
+                 ;; a disconnect asked for clears; the stack's address can be left from before a reset)
+                 ((not (or *sg-redial-at* (sg-link-p) (not (eq (second *pd-bt-link*) :net))))
                   (sg-link-lost)))
            (if (sg-link-p)
                (progn (sg-net-poll) (sg-ask-gateway) (sg-note-silent))
