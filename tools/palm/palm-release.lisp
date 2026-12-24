@@ -68,7 +68,7 @@
                  (handler-case
                      (let ((r (n "CL-NOSTR.RELAY" "CONNECT-RELAY" u)) (answer nil))
                        (n "CL-NOSTR.RELAY" "PUBLISH" r event :on-ok (lambda (ok why) (setq answer (list ok why))))
-                       (loop repeat 100 until answer do (sleep 0.1))
+                       (loop repeat 100 until answer do (n "CL-NOSTR.RELAY" "PUMP" 0.1))
                        (when (first answer) (incf good))
                        (format t "~:[NO~;OK~] ~A ~@[~A~]~%" (first answer) u (second answer)))
                    (error (e) (format t "NO ~A ~A~%" u e))))
