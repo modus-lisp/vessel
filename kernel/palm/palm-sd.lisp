@@ -180,6 +180,28 @@
         (setq *sd-why* "MODUS.DAT's clusters do not add up") (return-from sd-open-file nil))
       (setq *sd-file* l *sd-why* "ready"))))
 
+;;; An empty file has no clusters, so making one is one directory sector's write, the FAT untouched.
+(defun sd-make-empty (name11)
+  "An empty file NAME11 in the root, unless there is one; true if it is there after."
+  (unless (and (or *sd-ok* (sd-init)) (sd-volume)) (return-from sd-make-empty nil))
+  (when (sd-find name11) (return-from sd-make-empty t))
+  (dolist (s (%sd-root-sectors) nil)
+    (let ((b (sd-read s)))
+      (unless b (return nil))
+      (dotimes (e 16)
+        (let* ((at (* 32 e)) (free (aref b at)))
+          ;; a deleted file's entry, or the first never used, if the one after it ends the
+          ;; directory still (in another sector: not looked at, so not used)
+          (when (or (= free #xE5)
+                    (and (zerop free) (< e 15) (zerop (aref b (+ at 32)))))
+            (dotimes (i 32) (setf (aref b (+ at i)) 0))
+            (dotimes (i 11) (setf (aref b (+ at i)) (char-code (char name11 i))))
+            (setf (aref b (+ at 11)) #x20                                    ; archive
+                  (aref b (+ at 16)) #x21 (aref b (+ at 18)) #x21 (aref b (+ at 24)) #x21)   ; 1980-01-01
+            (sd-write s b)
+            (return-from sd-make-empty (and (sd-find name11) t)))
+          (when (zerop free) (return-from sd-make-empty nil)))))))
+
 ;;; ---- timing ---------------------------------------------------------------------------------
 
 (defun sd-bench (&optional (n 64))

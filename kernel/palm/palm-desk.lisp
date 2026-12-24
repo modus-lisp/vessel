@@ -914,6 +914,12 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   (pd-fill 0 20 320 300 *pd-paper*)
   (pd-text-c 0 320 140 "Back to Palm OS ...")
   (handler-case (pd-store-save) (t () nil))
+  ;; the mark MODUS.PRC looks for (modus boot-arm32-palm-prc.lisp, +PALM-PRC-MARK+): without it,
+  ;; the reset starts Modus again unless a button is held as Palm OS comes up
+  (unless (handler-case (sd-make-empty "MODUS   PLM") (t () nil))
+    (pd-text-c 0 320 170 "Hold a button until")
+    (pd-text-c 0 320 190 "Palm OS is up.")
+    (sleep 4))
   (palm-os))
 
 (defun palm-os ()
