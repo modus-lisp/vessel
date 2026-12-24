@@ -8,7 +8,7 @@ res=[(prc[78+10*i:82+10*i],)+struct.unpack('>HI',prc[82+10*i:88+10*i]) for i in 
 off={(t,i):o for t,i,o in res}; ends=sorted(o for _,_,o in res)+[len(prc)]
 o=off[(b'code',1)]; code=prc[o:ends[ends.index(o)+1]]
 C,S,D=0x10000,0x30000,0x40000
-def run(cmd,note=None,keys=0,vols=(),mount=0,stop=None):
+def run(cmd,note=None,keys=0,vols=(),mount=0,stop=None,model=b'Zir4'):
     """vols: list of sets of paths; returns (d0, calls, vols, sp ok)"""
     vols=[set(v) for v in vols]; calls=[]; clock=[1000]; ev=[0]; u=Uc(UC_ARCH_M68K,UC_MODE_BIG_ENDIAN); u.ctl_set_cpu_model(UC_CPU_M68K_M68000)
     u.mem_map(0,0x80000); u.mem_write(C,code)
@@ -30,6 +30,11 @@ def run(cmd,note=None,keys=0,vols=(),mount=0,stop=None):
         elif t==0xA234: name='sound %d'%r16(sp)
         elif t in(0xA200,0xA05F,0xA021): a0=0x50000; name=None
         elif t in(0xA3A2,0xA376): a0=0x50000; name=None
+        elif t==0xA27B:
+            if (bytes(u.mem_read(sp,4)),r16(sp+4))!=(b'psys',21): name='FtrGet?'
+            elif model: u.mem_write(r32(sp+6),model); name=None
+            else: d0=0x0C01; name=None
+        elif t==0xA194: name='ALERT %d %s'%(r16(sp),bytes(u.mem_read(r32(sp+2),8)).split(b'\0')[0].decode())
         elif t==0xA0F7: d0=clock[0]; name=None
         elif t==0xA11D:
             ev[0]+=1; clock[0]+=r32(sp+4); w16(r32(sp),22 if stop==ev[0] else 0); name=None if ev[0]>1 else 'events'
@@ -62,6 +67,17 @@ def case(name,want,gone=None,**k):
     ok,c,v=run(**k); s=[x for x in c if x not in('startup','exit')]
     good=ok and c[0]=='startup' and c[-1]=='exit' and all(any(w in x for x in s) for w in want['yes']) and not any(w in x for x in s for w in want.get('no',())) and (gone is None or all(M not in x for x in v)==gone)
     bad+=not good; print('ok  ' if good else 'FAIL',name,'|',' ; '.join(s))
+TRY=sys.argv[2].encode() if len(sys.argv)>2 else None    # a MODUS_PALM_TRY build, for that model
+if TRY:
+    case('its own model',{'yes':['TAKEOVER'],'no':['ALERT']},cmd=0,model=TRY)
+    for m in (b'Zir4',b'TnT5',b'Cct1',None):
+        if m!=TRY: case('another: %s'%m,{'yes':['ALERT 1000 '+(m or b'????').decode()],'no':['TAKEOVER']},cmd=0,model=m)
+    case('reset',{'yes':[],'no':['register']},cmd=5,model=TRY)
+    print('BAD' if bad else 'ALL OK',bad); sys.exit(bad)
+for m in (b'D050',b'Arz1',b'MT64',b'Zi22',b'Cct1',None):
+    n=(m or b'????').decode()
+    case('tapped on '+n,{'yes':['ALERT 1000 '+n],'no':['TAKEOVER','sound','enum']},cmd=0,model=m,vols=[[M]])
+    case('reset on '+n,{'yes':[],'no':['register','ALERT']},cmd=5,model=m)
 case('reset',{'yes':['register rstf','register Mdus']},cmd=5)
 case('reset done, no button',{'yes':['deferred Mdus']},cmd=51,note=b'rstf')
 case('reset done, button held',{'yes':['keys'],'no':['deferred']},cmd=51,note=b'rstf',keys=8)
