@@ -27,6 +27,7 @@ ap.add_argument('image'); ap.add_argument('out'); ap.add_argument('steps', nargs
 ap.add_argument('--mb', type=int, default=16)
 ap.add_argument('--qemu', default=os.environ.get('PALM_QEMU', 'qemu-system-arm'))
 ap.add_argument('--loader'); ap.add_argument('--card')
+ap.add_argument('--boot-key', help='a button (as key:) held while the loader reads the card')
 ap.add_argument('--wait', type=int, default=1800)
 ap.add_argument('--record')
 ap.add_argument('--probe', action='store_true', help='OUT/probe.sock: a QMP socket left for another program (a sampler)')
@@ -131,6 +132,9 @@ def pen(x, y, down=None):
 keys = {'left': 'left', 'right': 'right', 'up': 'up', 'down': 'down', 'center': 'ret',
         'contacts': 'f1', 'calendar': 'f2', 'tasks': 'f3', 'notes': 'f4', 'hotsync': 'h', 'power': 'p'}
 t0 = time.time()
+if a.boot_key:
+    hold = lambda d: qmp('input-send-event', {'events': [{'type': 'key', 'data': {'down': d, 'key': {'type': 'qcode', 'data': keys[a.boot_key]}}}]})
+    hold(True); until('SDL: go', a.wait); hold(False)
 until('Modus CL REPL', a.wait)
 print(f'desk-run: desk up in {time.time() - t0:.0f} s')
 for step in a.steps:
