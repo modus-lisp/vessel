@@ -214,18 +214,53 @@ def dhcp_reply(req, kind):
     return b
 
 # --forward: the host's TCP ended here, its bytes carried on to a socket.  What the host takes in order
-# only; what it has not acknowledged in a second sent again, as a real sender does (the host drops
-# frames it has no room for).
+# only; what is lost sent again as Linux does: after a time out measured from the round trip (RFC 6298;
+# a fixed second filled a busy host's queue with copies), or three acknowledgements alike, and then the
+# next hole at each acknowledgement until all that had been sent by then is through (RFC 6582).
+# BT_RADIO_DROP=100,400: those data segments, counted from 1, lost on the way.
 fwd = {}
+DROP = {int(x) for x in os.environ.get('BT_RADIO_DROP', '').split(',') if x}
+segs = 0
 TRACE = bool(os.environ.get('BT_RADIO_TRACE'))                       # every forwarded segment, logged
 
 def fwd_send(k, c, flags, data=b'', at=None):
+    global segs
     seq = c['seq'] if at is None else at
     if TRACE: log('> %d %s seq %d ack %d len %d' % (k[0], hex(flags), seq - 5000, c['rcv'], len(data)))
-    eth_out(c['mac'], 0x0800, ipv4(c['ip'], 6, tcp_seg(c['ip'], k[1], k[0], seq, c['rcv'], flags, data, k[2]), k[2]))
+    if data: segs += 1
+    if data and segs in DROP: log('segment %d lost on purpose' % segs)
+    else: eth_out(c['mac'], 0x0800, ipv4(c['ip'], 6, tcp_seg(c['ip'], k[1], k[0], seq, c['rcv'], flags, data, k[2]), k[2]))
     if at is None:
         c['seq'] = (c['seq'] + len(data) + (1 if flags & 3 else 0)) & 0xffffffff
-        if data: c.setdefault('out', bytearray()).extend(data); c['sent_at'] = time.time()
+        if data:
+            if not c['out']: c['sent_at'] = time.time()
+            c['out'].extend(data)
+            if not c.get('timed'): c['timed'] = (c['seq'], time.time())
+
+def ahead(a, b): return 0 < ((a - b) & 0xffffffff) <= 0x7fffffff
+
+def fwd_again(k, c):
+    """The oldest unacknowledged segment, again; a round trip measured across it would mean nothing."""
+    c['timed'] = None
+    fwd_send(k, c, 0x18, bytes(c['out'][:1360]), at=c['una'])
+    c['sent_at'] = time.time()
+
+def fwd_acked(k, c, ack):
+    """Our data up to ACK arrived: the round trip measured, the next hole filled."""
+    now = time.time()
+    if c.get('timed') and not ahead(c['timed'][0], ack):
+        r = now - c['timed'][1]; c['timed'] = None
+        if 'srtt' in c: c['var'] += (abs(c['srtt'] - r) - c['var']) / 4; c['srtt'] += (r - c['srtt']) / 8
+        else: c['srtt'], c['var'] = r, r / 2
+        c['rto'] = min(120.0, c['srtt'] + max(0.2, 4 * c['var']))      # (a longer wait stands until a new measure)
+    c['sent_at'], c['dups'] = now, 0
+    if c.get('recover') is not None:
+        if c['out'] and ahead(c['recover'], ack): fwd_again(k, c)
+        else: c['recover'], c['high'], c['slow'] = None, c['recover'], False
+
+def fwd_lost(k, c, why):
+    log('forward %d: %d again: %s' % (k[1], c['una'] - 5001, why))
+    c['recover'] = c['seq']; fwd_again(k, c)
 
 def forward_in(mac, src, sport, dport, seq, ack, flags, data, dst=NAP_IP):
     k = (sport, dport, dst); c = fwd.get(k)
@@ -247,10 +282,14 @@ def forward_in(mac, src, sport, dport, seq, ack, flags, data, dst=NAP_IP):
     if flags & 0x04: log('forward %d: reset' % dport); c['sock'].close(); del fwd[k]; return
     if flags & 0x10:
         done = (ack - c['una']) & 0xffffffff
-        if 0 < done <= len(c['out']) + 1:                             # +1: our FIN
-            del c['out'][:done]; c['sent_at'] = time.time(); c['rto'] = 1.0
         if done <= 0x7fffffff: c['una'] = ack
         c['win'] = struct.unpack('!H', last_win)[0]
+        if 0 < done <= len(c['out']) + 1:                             # +1: our FIN
+            del c['out'][:done]; fwd_acked(k, c, ack)
+        elif done == 0 and c['out'] and not data:
+            c['dups'] = c.get('dups', 0) + 1
+            if c['dups'] == 3 and c.get('recover') is None and not ahead(c.get('high', 5001), c['una']):
+                fwd_lost(k, c, 'three acknowledgements alike')
     if data:
         if seq == c['rcv']:
             c['rcv'] = (seq + len(data)) & 0xffffffff
@@ -274,10 +313,10 @@ def forward_out():
                 c['pending'] = None; fwd_send(k, c, 0x12)
             continue
         if c.get('out') and time.time() - c['sent_at'] > c.get('rto', 1.0):  # not acknowledged: again,
-            fwd_send(k, c, 0x18, bytes(c['out'][:1360]), at=c['una'])        # backing off as Linux does
-            c['sent_at'] = time.time(); c['rto'] = min(16.0, 2 * c.get('rto', 1.0))
+            c['slow'] = True; fwd_lost(k, c, 'nothing for %.1f s' % c.get('rto', 1.0))         # backing off as Linux does
+            c['rto'] = min(120.0, 2 * c.get('rto', 1.0))
         room = min(1360, c['win'] - ((c['seq'] - c['una']) & 0xffffffff))
-        if c['fin'] or room <= 0: continue
+        if c['fin'] or room <= 0 or c.get('slow'): continue              # after a time out, first what was lost
         try: d = c['sock'].recv(room)
         except BlockingIOError: continue
         except OSError: d = b''
