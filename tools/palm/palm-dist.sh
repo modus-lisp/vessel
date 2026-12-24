@@ -1,6 +1,6 @@
 #!/bin/sh
 # palm-dist.sh IMAGE PRC PRC-AUTOSTART OUT.zip -- what someone else needs to run Modus on their Tungsten|E2:
-# the image, the launcher (tap only, and the one that starts after a reset), a blank MODUS.DAT and MODUS.NEW,
+# the image, the launcher (tap only, run by Palm OS from the card; and the one to HotSync, that starts after a reset), a blank MODUS.DAT and MODUS.NEW,
 # dist/README.txt, the licences.  Stops if the image has a key, a relay or an address in it.
 # FONT-LICENSE, MODUS_DIR, LIBS (the libraries' checkouts, each with its LICENSE) from the environment.
 set -e
@@ -12,9 +12,9 @@ for f in "$IMAGE" "$PRC" "$AUTO"; do
     echo "palm-dist: $f: not for others, see above"; exit 1; fi
 done
 cmp -s "$PRC" "$AUTO" && { echo "palm-dist: the two launchers are the same"; exit 1; }
-T=$(mktemp -d); D=$T/modus-tungsten-e2; mkdir -p "$D/card" "$D/palm" "$D/palm-autostart" "$D/licences"
+T=$(mktemp -d); D=$T/modus-tungsten-e2; mkdir -p "$D/card/PALM/Launcher" "$D/palm-autostart" "$D/licences"
 cp "$IMAGE" "$D/card/MODUS.BIN"; truncate -s 65536 "$D/card/MODUS.DAT"; truncate -s 15204352 "$D/card/MODUS.NEW"
-cp "$PRC" "$D/palm/MODUS.PRC"; cp "$AUTO" "$D/palm-autostart/MODUS.PRC"
+cp "$PRC" "$D/card/PALM/Launcher/MODUS.PRC"; cp "$AUTO" "$D/palm-autostart/MODUS.PRC"
 sed 's/$/\r/' "$HERE/dist/README.txt" > "$D/README.txt"
 cp "${MODUS_DIR:?}/LICENSE" "$D/licences/modus.txt"; cp "$HERE/../../LICENSE" "$D/licences/vessel.txt"
 for l in $LIBS; do cp "$l/LICENSE" "$D/licences/$(basename "$l").txt"; done

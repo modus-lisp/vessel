@@ -21,8 +21,12 @@ INSTALL
      MODUS.BIN   Modus
      MODUS.DAT   your settings and data (empty now; keep it when you update)
      MODUS.NEW   room for updates (optional, 15 MB)
-2. Install MODUS.PRC (in the folder "palm") on the Palm with HotSync.
-3. Put the card in the Palm and tap the Modus icon.
+     PALM        with the launcher in it.  If the card has a PALM folder, put
+                 PALM/Launcher/MODUS.PRC in with what is there.
+2. Put the card in the Palm.
+3. In Palm OS's Launcher, choose the card in the menu at the top right, and
+   tap the Modus icon.
+No HotSync is needed.
 
 A loading bar fills, then the desk appears.  The first time, set the clock
 and, if taps land in the wrong place, the pen (Digitizer).
@@ -35,12 +39,14 @@ always starts Palm OS without Modus.
 
 REMOVE IT
 ---------
-Delete "Modus" in Palm OS (Launcher, menu, Delete), and the MODUS files from
-the card.
+Delete the MODUS files, and PALM/Launcher/MODUS.PRC, from the card.  If you
+installed the launcher below, delete "Modus" in Palm OS too (Launcher, menu,
+Delete).
 
 START MODUS AFTER EVERY RESET (optional)
 ----------------------------------------
-Install MODUS.PRC from the folder "palm-autostart" instead.  "Back to Palm OS"
+This needs HotSync: install MODUS.PRC from the folder "palm-autostart", and
+delete PALM/Launcher/MODUS.PRC from the card.  "Back to Palm OS"
 then stays in Palm OS once; after any other reset Modus starts by itself, and
 UP + reset gets you to Palm OS.
 
