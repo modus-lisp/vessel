@@ -26,7 +26,7 @@ QEMU serves the HWUART as its fourth serial port, a socket this connects to:
 As on the real E2 the radio has no address of its own: it is zeros until Broadcom's Write BD_ADDR,
 and again after each HCI Reset.
 """
-import argparse, os, select, socket, struct, sys, time
+import signal, argparse, os, select, socket, struct, sys, time
 
 ARP_LATE = 4                                            # seconds before the NAP answers who-has
 KBD = bytes([0x64, 0x6f, 0x4d, 0x20, 0x1f, 0x00])       # 00:1F:20:4D:6F:64
@@ -534,6 +534,14 @@ def late_and_loud():
     if st.get('host_mac') and chan(0x0f) and now >= st['loud_at']:
         st['loud_at'] = now + 1
         eth_out(bytes.fromhex('01005e0000fb'), 0x0800, ipv4(bytes([224, 0, 0, 251]), 17, bytes(1200)))
+
+def hang_up(*_):
+    """SIGUSR1: every far end closes at once, as when a network goes away."""
+    log('every connection closed there')
+    for c in fwd.values():
+        try: c['sock'].shutdown(socket.SHUT_RD)
+        except OSError: pass
+signal.signal(signal.SIGUSR1, hang_up)
 
 buf = b''
 while True:
