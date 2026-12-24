@@ -58,6 +58,13 @@
    the panel, which goes on below the screen over the silk-screen (Graffiti and the soft buttons), to
    about row 448 -- QEMU's model has the same panel.")
 
+(defun pm-cal-ok-p (cal)
+  "CAL (*PM-CAL*'s shape) could be this panel's: each edge within 400 raw counts, an eighth of the
+   screen, of where a Tungsten|E2's was measured.  Two stray taps in the Digitizer made one that was not,
+   and PM-PEN-ACCEPT then took nearly every touch for one off the panel: no pen to calibrate with."
+  (and (consp cal) (= (length cal) 4)
+       (every (lambda (a b) (and (integerp a) (<= (abs (- a b)) 400))) cal '(#x159 #xE6E #x0E7 #xB41))))
+
 (defun pm-keys ()
   "The buttons held now: their GPIO bits (+PM-KEY-...+ are the bit numbers)."
   (logand (lognot (%ip-in32 +pm-gpio+)) +pm-key-mask+))
