@@ -1,0 +1,30 @@
+#!/bin/bash
+# signer-test.sh IMAGE LOADER OUT-DIR: the Signer whole, in QEMU: a relay here, the Palm on it over an emulated
+# Bluetooth network, a client (signer/client.lisp) that connects, pings, and has 20 and 9000 characters signed,
+# the pen allowing each.  Passes only if both signatures verify.
+# PALM_QEMU: a qemu-system-arm with qemu-palmte2.patch.  RELAY: a command that serves a relay on
+# 127.0.0.1:$PORT (exported) until it is killed.  WS: the libraries (default: this vessel's siblings).
+IMAGE=$(realpath "${1:?usage: signer-test.sh IMAGE LOADER OUT-DIR}"); LOADER=$(realpath "$2"); mkdir -p "$3"; R=$(realpath "$3")
+P=$(cd "$(dirname "$0")" && pwd); WS=$(realpath "${WS:-$P/../../..}"); export PORT=$((21000 + RANDOM % 9000))
+: "${PALM_QEMU:?}" "${RELAY:?a command that serves a relay on port \$PORT}"
+rm -f "$R"/{bt.sock,console.txt,uri}; : > "$R/client.out"
+(cd "$R" && exec $RELAY) > "$R/relay.log" 2>&1 & B=$!
+for i in $(seq 150); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 0.2; done
+python3 "$P/desk-run.py" "$IMAGE" "$R" --loader "$LOADER" --mb 16 --wait 200 --probe --bt "$R/bt.sock" \
+  "wait:10" "send:(in-package :modus.mvm)" "wait:2" \
+  "send:(progn (setq *sg-echo* t) (bt-init) (print (list :net (funcall (first *bt-net-fns*) (list #x13 #x71 #xda #x7d #x1a 0) \"modulator\"))))" "until:(:NET " "wait:2" \
+  "send:(pd-go \"Signer\")" "wait:4" "tapuntil:160,255,$R/console.txt,a new key" "wait:2" \
+  "send:(progn (sg-relays-set (list \"ws://10.77.0.1:$PORT\")) (setq *sg-editing* nil *pd-kbd-sink* nil) (pd-go \"Signer\"))" \
+  "until:connect: waiting for you" "wait:3" "shot:ask" "tapuntil:240,255,$R/client.out,<- connect" "until:sign_event: waiting for you" "wait:3" "shot:sign" \
+  "tapuntil:240,255,$R/client.out,20 BYTES SIGNED" "wait:15" "shot:sign2" "tapuntil:240,255,$R/client.out,9000 BYTES SIGNED" "wait:2" > "$R/desk.out" 2>&1 & DESK=$!
+up() { kill -0 $DESK 2>/dev/null; }
+until [ -S "$R/bt.sock" ] || ! up; do sleep 0.5; done
+python3 -u "$P/bt-radio.py" "$R/bt.sock" --forward --internet > "$R/radio.out" 2>&1 & RADIO=$!
+until grep -aq "LOG up: " "$R/console.txt" 2>/dev/null || ! up; do sleep 1; done; sleep 3
+tr -d '\r' < "$R/console.txt" | grep -ao "bunker://[^ ]*" | grep "$PORT" | tail -1 > "$R/uri"
+timeout 300 sbcl --script "$P/signer/client.lisp" "$R/uri" "ws://127.0.0.1:$PORT" "$WS/" > "$R/client.out" 2>&1 & C=$!
+while up && kill -0 $C 2>/dev/null; do sleep 0.5; done   # a client that fails ends the test
+for i in 1 2 3 4 5 6 7 8 9 10; do up || break; sleep 0.5; done
+kill $DESK $C $RADIO $B 2>/dev/null; wait 2>/dev/null
+sed 's/secret=[^& ]*/secret=REDACTED/g' "$R/client.out" | cut -c1-110 | head -20; grep -a "HEAP\|heap ex" "$R/console.txt"
+[ "$(grep -c "BYTES SIGNED VALID: T" "$R/client.out")" = 2 ] && echo PASS || { echo FAIL; tail -n 3 "$R/desk.out"; exit 1; }
