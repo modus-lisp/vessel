@@ -100,6 +100,13 @@ NIL if one of them is not that.  Begun by BL-TICK."
           ((and code (or (= code 429) (<= 500 code 599))) (%bl-down b (format nil "HTTP ~D" code)))
           (t (%bl-fail b (if code (format nil "HTTP ~D" code) "not an HTTP server"))))))
 
+(defun %bl-hash-p (ctx sha)
+  "True if CTX, finished here, comes to SHA (hex)."
+  (let ((d (natrium:sha256-final-into ctx (%octets 32))))
+    (dotimes (i 32 t)
+      (unless (= (aref d i) (+ (* 16 (digit-char-p (char sha (* 2 i)) 16)) (digit-char-p (char sha (1+ (* 2 i))) 16)))
+        (return nil)))))
+
 (defun %bl-body (b v start)
   "V from START is the body's next bytes: hashed, and to the sink.  The last one settles it."
   (let ((s (min (bl-skip b) (- (length v) start))))
@@ -114,12 +121,9 @@ NIL if one of them is not that.  Begun by BL-TICK."
     (cond ((< end (length v)) (%bl-fail b "more came than its size"))
           ((= (bl-got b) (bl-size b))
            (%bl-close b)
-           (let ((d (natrium:sha256-final-into (bl-ctx b) (%octets 32))) (sha (bl-sha b)))
-             (if (dotimes (i 32 t)
-                   (unless (= (aref d i) (+ (* 16 (digit-char-p (char sha (* 2 i)) 16)) (digit-char-p (char sha (1+ (* 2 i))) 16)))
-                     (return nil)))
-                 (setf (bl-state b) :done (bl-why b) nil)
-                 (setf (bl-state b) :failed (bl-why b) "its hash is not the one asked for")))))))
+           (if (%bl-hash-p (bl-ctx b) (bl-sha b))
+               (setf (bl-state b) :done (bl-why b) nil)
+               (setf (bl-state b) :failed (bl-why b) "its hash is not the one asked for"))))))
 
 (defun %bl-take (b v)
   "V, the connection's next bytes."
@@ -168,6 +172,6 @@ EVERY bytes; (state bytes milliseconds connections why)."
                (incf next every)))
     (list (bl-state b) (bl-got b) (- (ws-now) t0) (bl-conns b) (bl-why b))))
 
-(dolist (f '(make-bl %bl-hex-p bl-for %bl-close %bl-fail %bl-down %bl-connect %bl-field %bl-number %bl-head %bl-body
+(dolist (f '(make-bl %bl-hex-p bl-for %bl-close %bl-fail %bl-down %bl-connect %bl-field %bl-number %bl-head %bl-hash-p %bl-body
              %bl-take bl-tick bl-run))
   (compile f))
