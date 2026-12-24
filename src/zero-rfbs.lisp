@@ -136,28 +136,52 @@
               (/= 1 (cl-user::mem-ref (%data-address v) :u32))))
       *big-endian*))
 
+(defun %row-diff-octets (a b from n)
+  "(values FIRST LAST+1), the pixels FROM..N-1 where row buffers A and B differ, or NIL.  By
+   AREF, never an address: where a thread's time slice can end in a loop (the PowerPC Mac),
+   another's allocation may move the rows; and a word is a bignum there."
+  (declare (type (simple-array (unsigned-byte 8) (*)) a b) (fixnum from n)
+           (optimize (speed 3) (safety 0)))
+  (let ((o (* 4 from)) (end (* 4 n)))
+    (declare (fixnum o end))
+    (loop (when (>= o end) (return-from %row-diff-octets nil))
+          (unless (and (eq (aref a o) (aref b o)) (eq (aref a (+ o 1)) (aref b (+ o 1)))
+                       (eq (aref a (+ o 2)) (aref b (+ o 2))))
+            (return))
+          (setq o (+ o 4)))
+    (let ((e (- end 4)))
+      (declare (fixnum e))
+      (loop (unless (and (> e o) (eq (aref a e) (aref b e)) (eq (aref a (+ e 1)) (aref b (+ e 1)))
+                         (eq (aref a (+ e 2)) (aref b (+ e 2))))
+              (return))
+            (setq e (- e 4)))
+      (values (ash o -2) (+ 1 (ash e -2))))))
+
 (defun %row-diff (a b &optional (from 0) to)
   "(values FIRST LAST+1), the byte range where row buffers A and B differ, or NIL -- four bytes
    per load.  CL:MISMATCH did this a byte at a time through the generic sequence path and was
    99% of the sender's time on the board.  FROM and TO (pixels) bound where to look."
   (let* ((n (min (floor (length a) 4) (or to most-positive-fixnum)))
-         (native (getf *screen* :row-diff))
-         (pa (%data-address a)) (pb (%data-address b)) (lo nil))
-    (when native
-      (multiple-value-bind (m e) (funcall native pa pb (max 0 from) n)
+         (native (getf *screen* :row-diff)))
+    (when (or native (%big-endian-p))
+      (multiple-value-bind (m e)
+          (if native
+              (funcall native (%data-address a) (%data-address b) (max 0 from) n)
+              (%row-diff-octets a b (max 0 from) n))
         (return-from %row-diff (and m (values (* 4 m) (* 4 e))))))
-    (loop for k from (max 0 from) below n do
-      (unless (eql (cl-user::mem-ref (+ pa (* 4 k)) :u32) (cl-user::mem-ref (+ pb (* 4 k)) :u32))
-        (setf lo k)
-        (return)))
-    (when lo
-      (let ((hi lo))
-        (loop for k from (1- n) above lo
-              do (unless (eql (cl-user::mem-ref (+ pa (* 4 k)) :u32)
-                              (cl-user::mem-ref (+ pb (* 4 k)) :u32))
-                   (setf hi k)
-                   (return)))
-        (values (* 4 lo) (* 4 (1+ hi)))))))
+    (let ((pa (%data-address a)) (pb (%data-address b)) (lo nil))
+      (loop for k from (max 0 from) below n do
+        (unless (eql (cl-user::mem-ref (+ pa (* 4 k)) :u32) (cl-user::mem-ref (+ pb (* 4 k)) :u32))
+          (setf lo k)
+          (return)))
+      (when lo
+        (let ((hi lo))
+          (loop for k from (1- n) above lo
+                do (unless (eql (cl-user::mem-ref (+ pa (* 4 k)) :u32)
+                                (cl-user::mem-ref (+ pb (* 4 k)) :u32))
+                     (setf hi k)
+                     (return)))
+          (values (* 4 lo) (* 4 (1+ hi))))))))
 
 (defun %copy-rows (rows y0 y1)
   "Scanout rows Y0..Y1-1 into the byte vectors of ROWS, with the console's native copy -- in ONE
@@ -246,6 +270,33 @@
 (defvar *tile-buf* nil "%PACK-TILES' output, grown and kept: the caller copies out of it.")
 (defvar *tile-pal* (make-array 127 :initial-element 0))
 
+(defvar *tile-px* nil "One tile's pixels as #xRRGGBB fixnums, %PACK-TILES' scratch.")
+
+(defun %tile-load (rows y0 x0 tw th px be)
+  "The TW x TH pixels at X0,Y0 of ROWS into PX, row after row, as #xRRGGBB."
+  (declare (type (simple-array (unsigned-byte 32) (*)) px) (fixnum y0 x0 tw th)
+           (optimize (speed 3) (safety 0)))
+  (let ((k 0))
+    (declare (fixnum k))
+    (dotimes (ly th)
+      (declare (fixnum ly))
+      (let ((row (aref (the simple-vector rows) (+ y0 ly))) (o (* 4 x0)))
+        (declare (type (simple-array (unsigned-byte 8) (*)) row) (fixnum o))
+        (if be
+            ;; AREFs: with the types declared they cost less than two halves of a word, and the
+            ;; word itself, #xBBGGRRXX, is a bignum on a 32-bit machine
+            (dotimes (lx tw)
+              (declare (fixnum lx))
+              (setf (aref px k) (logior (ash (aref row (+ o 2)) 16) (ash (aref row (+ o 1)) 8) (aref row o)))
+              (setq k (+ k 1) o (+ o 4)))
+            ;; one 32-bit load a pixel; nothing here allocates, so the row cannot move
+            (let ((a (+ (%data-address row) o)))
+              (declare (fixnum a))
+              (dotimes (lx tw)
+                (declare (fixnum lx))
+                (setf (aref px k) (logand (cl-user::mem-ref a :u32) #xFFFFFF))
+                (setq k (+ k 1) a (+ a 4)))))))))
+
 (defun %pack-tiles (rows y0 y1 tile fmt &optional (x0 0) x1)
   "Rows Y0..Y1-1, columns X0..X1-1 (all of them by default), as TILE-pixel tiles: (values BUF LEN).  FMT is the CPIXEL: :BGR or :RGB (3
    bytes), or the (RED GREEN BLUE) shifts of a 16-bit 5:5:5 pixel (2 bytes, little-endian).
@@ -259,112 +310,129 @@
                     b
                     (setf *tile-buf* (make-array (max need (if b (* 2 (length b)) 65536))
                                                  :element-type '(unsigned-byte 8))))))
-         (pal *tile-pal*) (i 0) (be (%big-endian-p)))
-    ;; A pixel is one 32-bit load at the row's data address (taken per row: nothing in a row's
-    ;; loop allocates, so the row cannot move under it).  Three AREFs a pixel were most of the
-    ;; sender's time on the board.
-    ;; Big-endian, the word would be #xBBGGRRXX -- and on ppc32 a bignum, allocated -- so the
-    ;; pixel is put together from its two 16-bit halves, B,G and R,X.
-    (labels ((px (ra x)
-               (if be
-                   (let* ((a (+ ra (* 4 x))) (bg (cl-user::mem-ref a :u16))
-                          (rx (cl-user::mem-ref (+ a 2) :u16)))
-                     (logior (ash (logand rx #xFF00) 8) (ash (logand bg #xFF) 8) (ash bg -8)))
-                   (logand (cl-user::mem-ref (+ ra (* 4 x)) :u32) #xFFFFFF)))
-             (cpix (p)
-               (let ((b (logand p 255)) (g (logand (ash p -8) 255)) (r (ash p -16)))
-                 (cond ((eq fmt :bgr)
-                        (setf (aref buf i) b (aref buf (+ i 1)) g (aref buf (+ i 2)) r) (incf i 3))
-                       ((eq fmt :rgb)
-                        (setf (aref buf i) r (aref buf (+ i 1)) g (aref buf (+ i 2)) b) (incf i 3))
-                       (t (let ((v (logior (ash (ash r -3) (first fmt)) (ash (ash g -3) (second fmt))
-                                           (ash (ash b -3) (third fmt)))))
-                            (setf (aref buf i) (logand v 255) (aref buf (+ i 1)) (ash v -8))
-                            (incf i 2))))))
-             (%slot (p n) (dotimes (k n nil) (when (= (svref pal k) p) (return k))))
-             (run-length (len)                      ; LEN-1 as 255s and a final byte < 255
-               (let ((v (1- len)))
-                 (loop while (>= v 255) do (setf (aref buf i) 255) (incf i) (decf v 255))
-                 (setf (aref buf i) v) (incf i))))
-     ;; A TILE'S STATE LIVES OUT HERE, reset per tile: bound inside the tile loop, the two local
-     ;; functions below closed over fresh cells every tile -- 212 bytes a tile, 877 KB a 16-pixel
-     ;; TRLE frame of the T420's desk.
-     (let ((n 0) (over nil) (runs 0) (plen 0) (rlb 0) (prev -1) (len 0) (pl nil))
-      (labels ((close-run ()
-                 (let ((lb (1+ (floor (1- len) 255))))
-                   (incf runs) (incf plen lb) (incf rlb (if (= len 1) 1 (1+ lb)))))
+         (px (let ((b *tile-px*))
+               (if (and b (>= (length b) (* tile tile)))
+                   b
+                   (setf *tile-px* (make-array (* tile tile) :element-type '(unsigned-byte 32))))))
+         (i 0) (be (%big-endian-p)))
+    (loop for ty from 0 below h by tile for th = (min tile (- h ty)) do
+      (loop for tx from 0 below w by tile for tw = (min tile (- w tx)) do
+        (%tile-load rows (+ y0 ty) (+ x0 tx) tw th px be)
+        (setf i (%pack-tile px tw th cp fmt buf i))))
+    (values buf i)))
+
+(defun %pack-tile (px tw th cp fmt buf i)
+  "The tile PX (%TILE-LOAD) into BUF from I on, in its smallest form: where it ends.
+   TYPED, AND EVERY COUNTER A LOCAL: as local functions closing over their counters, on pixels
+   fetched one by one, this took a PowerBook G4 1.2 s for a 1024x768 frame."
+  (declare (type (simple-array (unsigned-byte 32) (*)) px) (type (simple-array (unsigned-byte 8) (*)) buf)
+           (fixnum tw th cp i) (optimize (speed 3) (safety 0)))
+  (let* ((pal *tile-pal*) (np (* tw th)) (n 0) (over nil) (runs 0) (plen 0) (rlb 0) (prev -1) (len 0)
+         (bgr (eq fmt :bgr)) (rgb (eq fmt :rgb))
+         (s0 (if (consp fmt) (first fmt) 0)) (s1 (if (consp fmt) (second fmt) 0)) (s2 (if (consp fmt) (third fmt) 0)))
+    (declare (type simple-vector pal) (fixnum np n runs plen rlb prev len s0 s1 s2))
+    (macrolet ((cpix (form)
+                 `(let ((p ,form))
+                    (declare (fixnum p))
+                    (cond (bgr (setf (aref buf i) (logand p 255) (aref buf (+ i 1)) (logand (ash p -8) 255)
+                                     (aref buf (+ i 2)) (ash p -16))
+                               (setq i (+ i 3)))
+                          (rgb (setf (aref buf i) (ash p -16) (aref buf (+ i 1)) (logand (ash p -8) 255)
+                                     (aref buf (+ i 2)) (logand p 255))
+                               (setq i (+ i 3)))
+                          (t (let ((v (logior (ash (ash p -19) s0) (ash (logand (ash p -11) 31) s1)
+                                              (ash (logand (ash p -3) 31) s2))))
+                               (declare (fixnum v))
+                               (setf (aref buf i) (logand v 255) (aref buf (+ i 1)) (ash v -8))
+                               (setq i (+ i 2)))))))
+               (slot (p)                          ; P's place in the palette, or -1
+                 `(let ((k 0)) (declare (fixnum k))
+                    (loop (when (>= k n) (return -1))
+                          (when (eq (svref pal k) ,p) (return k))
+                          (setq k (+ k 1)))))
+               (close-run ()
+                 `(let ((lb (if (< len 256) 1 (+ 1 (floor (- len 1) 255)))))
+                    (declare (fixnum lb))
+                    (setq runs (+ runs 1) plen (+ plen lb) rlb (+ rlb (if (eq len 1) 1 (+ 1 lb))))))
+               (run-length ()                     ; LEN-1 as 255s and a final byte < 255
+                 `(let ((v (- len 1)))
+                    (declare (fixnum v))
+                    (loop (when (< v 255) (return))
+                          (setf (aref buf i) 255) (setq i (+ i 1) v (- v 255)))
+                    (setf (aref buf i) v) (setq i (+ i 1))))
                (emit-run ()
-                 (if pl
-                     (let ((k (%slot prev n)))
-                       (if (= len 1)
-                           (progn (setf (aref buf i) k) (incf i))
-                           (progn (setf (aref buf i) (+ 128 k)) (incf i) (run-length len))))
-                     (progn (cpix prev) (run-length len)))))
-      (loop for ty from 0 below h by tile for th = (min tile (- h ty)) do
-        (loop for tx from 0 below w by tile for tw = (min tile (- w tx)) do
-          ;; Pass 1: the palette (up to 127), the runs, and what each RLE form would cost.
-          (setf n 0 over nil runs 0 plen 0 rlb 0 prev -1 len 0)
-          (progn
-            (progn
-              (dotimes (ly th)
-                (let ((row (%data-address (aref rows (+ y0 ty ly)))))
-                  (dotimes (lx tw)
-                    (let ((p (px row (+ x0 tx lx))))
-                      (if (= p prev)
-                          (incf len)
-                          (progn
-                            (when (plusp len) (close-run))
-                            (setf prev p len 1)
-                            (unless (or over (%slot p n))
-                              (if (= n 127) (setf over t)
-                                  (progn (setf (svref pal n) p) (incf n))))))))))
-              (close-run))
-            (let* ((raw (* tw th cp))
-                   (prle (+ (* runs cp) plen))
-                   (bpp (cond ((<= n 2) 1) ((<= n 4) 2) (t 4)))
-                   (packed (if (and (not over) (<= n 16)) (+ (* n cp) (* th (ceiling (* tw bpp) 8))) raw))
-                   (palrle (if over raw (+ (* n cp) rlb)))
-                   (best (min raw prle packed palrle)))
-              (cond
-                ((and (not over) (= n 1)) (setf (aref buf i) 1) (incf i) (cpix (svref pal 0)))
-                ((= best raw)
-                 (setf (aref buf i) 0) (incf i)
-                 (dotimes (ly th)
-                   (let ((row (%data-address (aref rows (+ y0 ty ly)))))
-                     (dotimes (lx tw) (cpix (px row (+ x0 tx lx)))))))
-                ((= best packed)
-                 (setf (aref buf i) n) (incf i)
-                 (dotimes (k n) (cpix (svref pal k)))
-                 (let ((lp -1) (li 0))
-                   (dotimes (ly th)
-                     (let ((row (%data-address (aref rows (+ y0 ty ly)))) (acc 0) (nbits 0))
-                       (dotimes (lx tw)
-                         (let ((p (px row (+ x0 tx lx))))
-                           (unless (= p lp) (setf lp p li (%slot p n)))
-                           (setf acc (logior (ash acc bpp) li)))
-                         (incf nbits bpp)
-                         (when (>= nbits 8)
-                           (decf nbits 8)
-                           (setf (aref buf i) (logand (ash acc (- nbits)) 255)) (incf i)
-                           (setf acc (logand acc (1- (ash 1 nbits))))))
-                       (when (plusp nbits)
-                         (setf (aref buf i) (logand (ash acc (- 8 nbits)) 255)) (incf i))))))
-                (t
-                 ;; Pass 2: the runs again, as plain RLE (CPIXEL + length) or palette RLE (index,
-                 ;; with bit 7 set and a length after it when the run is longer than one pixel).
-                 (setf pl (= best palrle) prev -1 len 0)
-                 (setf (aref buf i) (if pl (+ 128 n) 128)) (incf i)
-                 (when pl (dotimes (k n) (cpix (svref pal k))))
-                 (dotimes (ly th)
-                   (let ((row (%data-address (aref rows (+ y0 ty ly)))))
-                     (dotimes (lx tw)
-                       (let ((p (px row (+ x0 tx lx))))
-                         (if (= p prev)
-                             (incf len)
-                             (progn (when (plusp len) (emit-run))
-                                    (setf prev p len 1)))))))
-                 (emit-run)))))))
-      (values buf i))))))
+                 `(if pl
+                      (let ((k (slot prev)))
+                        (declare (fixnum k))
+                        (if (eq len 1)
+                            (progn (setf (aref buf i) k) (setq i (+ i 1)))
+                            (progn (setf (aref buf i) (+ 128 k)) (setq i (+ i 1)) (run-length))))
+                      (progn (cpix prev) (run-length)))))
+      ;; Pass 1: the palette (up to 127), the runs, and what each RLE form would cost.
+      (dotimes (x np)
+        (declare (fixnum x))
+        (let ((p (aref px x)))
+          (declare (fixnum p))
+          (if (eq p prev)
+              (setq len (+ len 1))
+              (progn
+                (when (> len 0) (close-run))
+                (setq prev p len 1)
+                (unless (or over (>= (the fixnum (slot p)) 0))
+                  (if (eq n 127) (setq over t)
+                      (progn (setf (svref pal n) p) (setq n (+ n 1)))))))))
+      (close-run)
+      (let* ((raw (* np cp))
+             (prle (+ (* runs cp) plen))
+             (bpp (cond ((<= n 2) 1) ((<= n 4) 2) (t 4)))
+             (packed (if (and (not over) (<= n 16)) (+ (* n cp) (* th (ash (+ (* tw bpp) 7) -3))) raw))
+             (palrle (if over raw (+ (* n cp) rlb)))
+             (best (min raw prle packed palrle)))
+        (declare (fixnum raw prle bpp packed palrle best))
+        (cond
+          ((and (not over) (eq n 1)) (setf (aref buf i) 1) (setq i (+ i 1)) (cpix (svref pal 0)))
+          ((eq best raw)
+           (setf (aref buf i) 0) (setq i (+ i 1))
+           (dotimes (x np) (declare (fixnum x)) (cpix (aref px x))))
+          ((eq best packed)
+           (setf (aref buf i) n) (setq i (+ i 1))
+           (dotimes (k n) (declare (fixnum k)) (cpix (svref pal k)))
+           (let ((lp -1) (li 0) (x 0))
+             (declare (fixnum lp li x))
+             (dotimes (ly th)
+               (declare (fixnum ly))
+               (let ((acc 0) (nbits 0))
+                 (declare (fixnum acc nbits))
+                 (dotimes (lx tw)
+                   (declare (fixnum lx))
+                   (let ((p (aref px x)))
+                     (declare (fixnum p))
+                     (unless (eq p lp) (setq lp p li (slot p))))
+                   (setq x (+ x 1)
+                         acc (logior (ash acc bpp) li)
+                         nbits (+ nbits bpp))
+                   (when (>= nbits 8)               ; BPP divides 8: exactly 8
+                     (setf (aref buf i) acc)
+                     (setq i (+ i 1) acc 0 nbits 0)))
+                 (when (> nbits 0)
+                   (setf (aref buf i) (logand (ash acc (- 8 nbits)) 255)) (setq i (+ i 1)))))))
+          (t
+           ;; Pass 2: the runs again, as plain RLE (CPIXEL + length) or palette RLE (index,
+           ;; with bit 7 set and a length after it when the run is longer than one pixel).
+           (let ((pl (eq best palrle)))
+             (setq prev -1 len 0)
+             (setf (aref buf i) (if pl (+ 128 n) 128)) (setq i (+ i 1))
+             (when pl (dotimes (k n) (declare (fixnum k)) (cpix (svref pal k))))
+             (dotimes (x np)
+               (declare (fixnum x))
+               (let ((p (aref px x)))
+                 (declare (fixnum p))
+                 (if (eq p prev)
+                     (setq len (+ len 1))
+                     (progn (when (> len 0) (emit-run))
+                            (setq prev p len 1)))))
+             (emit-run)))))
+      i)))
 
 (defun %cpixel-format (c)
   "The CPIXEL a tile carries for client C.  At 32 bpp glass's B,G,R -- what glass's own server
