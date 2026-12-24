@@ -67,6 +67,6 @@ case('auto-start, mark on 2nd volume',{'yes':['vol2 '+M+': ok'],'no':['switch']}
 case('auto-start, card not mounted',{'yes':['switch']},cmd=51,note=b'Mdus')
 case('launch, no mark',{'yes':['TAKEOVER']},cmd=0,vols=[['/MODUS.BIN']])
 case('launch, no card',{'yes':['TAKEOVER']},cmd=0)
-case('launch, MARK (mounted late)',{'yes':['ok'],'no':['TAKEOVER']},True,cmd=0,vols=[[M]])
+case('launch by a tap: the card not touched',{'yes':['TAKEOVER'],'no':['enum','delete']},False,cmd=0,vols=[[M]])
 case('other launch code',{'yes':[],'no':['TAKEOVER','switch','enum']},cmd=1)
 print('BAD' if bad else 'ALL OK',bad)
