@@ -12,7 +12,7 @@
 (defvar *screen* '()) (defvar *notes* '()) (defvar *buttons* '()) (defvar *sent* nil) (defvar *closed* 0) (defvar *restarted* nil)
 (defvar *pd-buttons* '()) (defvar *pd-paper* 0) (defvar *pd-accent* 0) (defvar *pd-grey* 0) (defvar *sg-editing* nil) (defvar *sg-update* nil)
 (defun pd-fill (&rest r) r) (defun pd-rrect (&rest r) r) (defun pd-text (x y s &rest r) (declare (ignore x y r)) (push s *screen*))
-(defun pd-wrap (s n) (declare (ignore n)) (list s))
+(defun sg-words (s) (remove "" (uiop:split-string s) :test #'string=))
 (defun pd-button (x y w h label fn &rest r) (declare (ignore x y w h r)) (push (cons label fn) *pd-buttons*))
 (defun sg-note (f &rest a) (push (apply #'format nil f a) *notes*)) (defun sg-online-p () t) (defun sg-resolve (h) h) (defun sg-close () nil)
 (defun palm-restart () (setq *restarted* t))
@@ -61,6 +61,9 @@
   (check "a part missing or wrong: refused" (refused r "missing")))
 (check "junk, and too much of it: refused" (and (refused "{" "not an event") (refused (make-string 5000 :initial-element #\{) "too long")))
 
+(check "lines break between words, and a long word inside it"
+       (and (equal (%rl-wrap "12.8 MB over Bluetooth. This Modus stays on the card") '("12.8 MB over Bluetooth. This Modus" "stays on the card"))
+            (equal (mapcar #'length (%rl-wrap (concatenate 'string "a " (make-string 80 :initial-element #\x)))) '(1 38 38 4)) (equal (%rl-wrap "") '(""))))
 (fresh) (rl-event (release)) (tap "Update to")
 (check "a tap says what it is, and nothing has begun" (and (shows "Better.") (shows "12.8 MB") (null *tried*) (has "Not now")))
 (tap "Not now") (check "Not now: still offered" (has "Update to build 8"))

@@ -61,10 +61,20 @@
 
 ;;; ---- the update's screen --------------------------------------------------------------------
 
+(defun %rl-wrap (string)
+  "STRING in lines of at most 38 characters, broken between words; a word longer than that, inside it."
+  (let ((lines '()) (line ""))
+    (dolist (w (sg-words string))
+      (cond ((string= line "") (setq line w))
+            ((<= (+ (length line) 1 (length w)) 38) (setq line (concatenate 'string line " " w)))
+            (t (push line lines) (setq line w)))
+      (loop while (> (length line) 38) do (push (subseq line 0 38) lines) (setq line (subseq line 38))))
+    (nreverse (cons line lines))))
+
 (defun %rl-page (lines)
   (setq *sg-editing* t *pd-buttons* '())
   (pd-fill 0 22 320 298 *pd-paper*)
-  (let ((y 34)) (dolist (l lines) (dolist (w (pd-wrap l 38)) (pd-text 8 y w) (incf y 20)))))
+  (let ((y 34)) (dolist (l lines) (dolist (w (%rl-wrap l)) (pd-text 8 y w) (incf y 20)))))
 
 (defun %rl-back () (setq *sg-editing* nil *sg-update* nil) (sg-draw))
 
@@ -122,5 +132,5 @@
              (progn (%rl-page (list "The update did not come:" (or (up-why u) "") "" "This Modus is as it was."))
                     (pd-button 8 238 304 34 "Back" #'%rl-back :solid))))))))
 
-(dolist (f '(rl-opened %rl-number rl-read rl-event rl-button %rl-page %rl-back rl-screen %rl-try rl-start rl-stop rl-restart rl-tick))
+(dolist (f '(rl-opened %rl-number rl-read rl-event rl-button %rl-wrap %rl-page %rl-back rl-screen %rl-try rl-start rl-stop rl-restart rl-tick))
   (compile f))
