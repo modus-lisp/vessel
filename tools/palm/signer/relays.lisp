@@ -206,13 +206,14 @@ funcall a relay)."
 
 (defun sg-relay-message (w octets)
   "One message from W: an event is the Signer's, an OK settles what was owed, a refusal is shown."
-  (let* ((s (map 'string #'code-char octets)) (n (length s)) (tag (subseq s 0 (min n 12))))
-    (cond ((search "\"EVENT\"" tag)
-           (let ((a (position #\{ s)) (b (position #\} s :from-end t)))
+  (let* ((n (length octets)) (tag (%text octets 0 (min n 12)))
+         (s (if (search "\"EVENT\"" tag) nil (%text octets))))
+    (cond ((null s)                                        ; the event alone made a string: it can be 32 KB
+           (let ((a (position 123 octets)) (b (position 125 octets :from-end t)))            ; { and }
              (when (and a b (< a b))
-               (if (and (fboundp 'rl-event) (search "\"release\"" s :end2 a))
-                   (rl-event (subseq s a (1+ b)))
-                   (sg-event (subseq s a (1+ b)))))))
+               (let ((release (and (fboundp 'rl-event) (search "\"release\"" (%text octets 0 a))))
+                     (e (%text octets a (1+ b))))
+                 (if release (rl-event e) (sg-event e))))))
           ((search "\"OK\"" tag)
            (let ((o (find-if (lambda (o) (and (eq (first o) w) (search (second o) s))) *sg-owed*)))
              (when o (setq *sg-owed* (remove o *sg-owed*)))
@@ -220,6 +221,8 @@ funcall a relay)."
              (when (search "false" s) (sg-note "~A: ~A" (ws-host w) (subseq s (min n (or (search "false" s) 0)))))))
           ((or (search "\"CLOSED\"" tag) (search "\"AUTH\"" tag) (search "\"NOTICE\"" tag))
            (sg-note "~A: ~A" (ws-host w) (subseq s 0 (min n 200)))))))
+
+(setq *ws-on-skip* (lambda (w n) (sg-note "~A: a message of ~D KB passed over: too much for the Palm" (ws-host w) (ceiling n 1024))))
 
 (defun sg-relays-publish (event json)
   "A response to every relay: now, or when its connection comes back."

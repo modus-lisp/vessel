@@ -83,7 +83,7 @@ NIL if one of them is not that.  Begun by BL-TICK."
 
 (defun %bl-head (b end)
   "The answer's header, BUF[0,END): the body follows, or it is no use."
-  (let* ((head (map 'string #'code-char (subseq (bl-buf b) 0 end)))
+  (let* ((head (%text (bl-buf b) 0 end))
          (sp (position #\Space head)) (code (%bl-number head (if sp (1+ sp) 0)))
          (length (%bl-number (%bl-field head "content-length"))))
     (cond ((%bl-field head "transfer-encoding") (%bl-fail b "the server sends it in chunks"))
@@ -129,7 +129,7 @@ NIL if one of them is not that.  Begun by BL-TICK."
   "V, the connection's next bytes."
   (if (eq (bl-state b) :body)
       (%bl-body b v 0)
-      (let* ((buf (concatenate '(vector (unsigned-byte 8)) (bl-buf b) v))
+      (let* ((buf (if (bl-buf b) (%join (list (bl-buf b) v)) v))
              (end (loop for i from 0 below (- (length buf) 3)
                         when (and (= (aref buf i) 13) (= (aref buf (+ i 1)) 10) (= (aref buf (+ i 2)) 13) (= (aref buf (+ i 3)) 10))
                           return i)))

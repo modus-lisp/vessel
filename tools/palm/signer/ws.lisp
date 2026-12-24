@@ -43,6 +43,16 @@
   (ack-due nil))
 
 (defun %octets (n) (make-array n :element-type '(unsigned-byte 8) :initial-element 0))
+(defun %text (octets &optional (start 0) (end (length octets)))
+  "OCTETS[START,END) as a string, a character each.  A loop: (MAP 'STRING ...) makes 33 bytes a character
+on Modus and holds them until it is done, so three relays with one 8 KB request ended the Palm's heap."
+  (let ((s (make-string (- end start))))
+    (loop for i from start below end for k from 0 do (setf (char s k) (code-char (aref octets i))))
+    s))
+(defun %join (vectors)
+  "The octets of VECTORS, a list, one after another.  (CONCATENATE: 5 bytes made for each.)"
+  (let ((v (%octets (reduce #'+ vectors :key #'length))) (at 0))
+    (dolist (p vectors v) (replace v p :start1 at) (incf at (length p)))))
 (defun %seq+ (a n) (logand (+ a n) #xFFFFFFFF))
 (defun %seq- (a b) "A - B as a signed distance."
   (let ((d (logand (- a b) #xFFFFFFFF))) (if (>= d #x80000000) (- d #x100000000) d)))
@@ -116,9 +126,9 @@ calls a tick; the counter is 3 us and nothing."
 (defun tcp-read (c)
   "What has come since the last read, as one octet vector, or NIL."
   (when (tc-in c)
-    (let* ((l (nreverse (tc-in c))) (v (%octets (reduce #'+ l :key #'length))) (at 0))
+    (let ((l (nreverse (tc-in c))))
       (setf (tc-in c) '())
-      (dolist (p l v) (replace v p :start1 at) (incf at (length p))))))
+      (if (rest l) (%join l) (first l)))))
 
 (defun tcp-shut (c)
   "Done with C: a reset, which frees both ends at once (nothing of ours is owed an orderly end)."
@@ -222,6 +232,11 @@ Without this one lost segment costs the whole window behind it, sent again a pie
 ;;; ---- WebSocket (RFC 6455, client, text) ----------------------------------------------------------
 
 (defconstant +ws-max+ 32768 "The longest message taken: the Palm's heap is small.")
+(defconstant +ws-budget+ 40000
+  "What messages on their way may come to, over all the relays: three relays with one 30 KB request
+do not fit the heap together, and the first of them is enough.")
+(defvar *ws-coming* '() "(ws . size) of each message begun and not whole.")
+(defvar *ws-on-skip* nil "(lambda (ws size)), or NIL: told of a message passed over.")
 
 (defstruct ws
   url host port path
@@ -230,6 +245,7 @@ Without this one lost segment costs the whole window behind it, sent again a pie
   tcp
   (buf (%octets 0))                     ; bytes not parsed yet
   (parts '())                           ; a message's fragments, newest first
+  (skip 0) (dropping nil)               ; octets to pass over; the rest of the message too
   (retry-at 0) (wait 2000)
   (heard-at 0) (pinged nil)
   (why nil) (date nil)                  ; DATE: the handshake's Date header, when the relay sent one
@@ -280,6 +296,7 @@ Without this one lost segment costs the whole window behind it, sent again a pie
   "W's connection ended: tried again after a wait that doubles to a minute."
   (when (ws-tcp w) (%ln-shut (ws-tcp w)))
   (setf (ws-state w) :down (ws-tcp w) nil (ws-why w) why (ws-buf w) (%octets 0) (ws-parts w) '() (ws-pinged w) nil
+        (ws-skip w) 0 (ws-dropping w) nil *ws-coming* (remove w *ws-coming* :key #'car)
         (ws-retry-at w) (+ (ws-now) (ws-wait w)) (ws-wait w) (min 60000 (* 2 (ws-wait w)))))
 
 (defun ws-connect (w ip)
@@ -320,7 +337,7 @@ it proves the other end speaks WebSocket, not who it is.)"
                     when (and (= (aref b i) 13) (= (aref b (+ i 1)) 10) (= (aref b (+ i 2)) 13) (= (aref b (+ i 3)) 10))
                       return i)))
     (cond (end
-           (let* ((head (map 'string #'code-char (subseq b 0 end))) (sp (position #\Space head))
+           (let* ((head (%text b 0 end)) (sp (position #\Space head))
                   (code (and sp (ignore-errors (parse-integer head :start (1+ sp) :junk-allowed t))))
                   (field (lambda (name)
                            (let ((d (search (concatenate 'string (coerce (list (code-char 10)) 'string) name ": ")
@@ -333,17 +350,42 @@ it proves the other end speaks WebSocket, not who it is.)"
                                 (format nil "refused: HTTP ~A" code))))))
           ((> (length b) 4096) (ws-down w "not a WebSocket")))))
 
+(defun %ws-room-p (w n)
+  "May W's message, N octets so far as is known, be kept?  Noted as coming if so."
+  (let ((others (loop for (o . size) in *ws-coming* unless (eq o w) sum size)))
+    (when (and (<= n +ws-max+) (<= (+ n others) +ws-budget+))
+      (setq *ws-coming* (cons (cons w n) (remove w *ws-coming* :key #'car)))
+      t)))
+
+(defun %ws-pass-over (w size n fin)
+  "W's frame, its N octets still to come or in the buffer, and the message it is of: not kept.  The relay
+stays: hung up on, it would only send the same message again."
+  (let* ((b (ws-buf w)) (k (min n (length b))))
+    (unless (ws-dropping w) (when *ws-on-skip* (funcall *ws-on-skip* w size)))
+    (setf (ws-buf w) (subseq b k) (ws-skip w) (- n k) (ws-dropping w) (not fin) (ws-parts w) '()
+          *ws-coming* (remove w *ws-coming* :key #'car))
+    t))
+
 (defun %ws-take-frame (w on-message)
   "One whole frame from W's bytes, acted on: true if there was one."
+  (when (plusp (ws-skip w))
+    (let ((k (min (ws-skip w) (length (ws-buf w)))))
+      (decf (ws-skip w) k)
+      (setf (ws-buf w) (subseq (ws-buf w) k))))
   (let* ((b (ws-buf w)) (have (length b)))
     (when (< have 2) (return-from %ws-take-frame nil))
     (let* ((b0 (aref b 0)) (op (logand b0 15)) (n (logand (aref b 1) 127)) (h 2))
       (when (logtest (aref b 1) 128) (ws-down w "a masked frame from the relay") (return-from %ws-take-frame nil))
       (cond ((= n 126) (when (< have 4) (return-from %ws-take-frame nil)) (setq n (%get16 b 2) h 4))
             ((= n 127) (when (< have 10) (return-from %ws-take-frame nil))
-                       (setq n (if (zerop (%get32 b 2)) (%get32 b 6) (1+ +ws-max+)) h 10)))
-      (when (> (+ n (reduce #'+ (ws-parts w) :key #'length)) +ws-max+)
-        (ws-down w "a message too long for the Palm") (return-from %ws-take-frame nil))
+                       (unless (zerop (%get32 b 2))
+                         (ws-down w "a message too long for anyone") (return-from %ws-take-frame nil))
+                       (setq n (%get32 b 6) h 10)))
+      (if (< op 8)
+          (let ((size (+ n (reduce #'+ (ws-parts w) :key #'length))))
+            (when (or (ws-dropping w) (not (%ws-room-p w size)))
+              (return-from %ws-take-frame (%ws-pass-over w size (+ h n) (logtest b0 128)))))
+          (when (> n 125) (ws-down w "a bad frame from the relay") (return-from %ws-take-frame nil)))
       (when (< have (+ h n)) (return-from %ws-take-frame nil))
       (let ((data (subseq b h (+ h n))))
         (setf (ws-buf w) (subseq b (+ h n)))
@@ -351,8 +393,8 @@ it proves the other end speaks WebSocket, not who it is.)"
           ((0 1 2)
            (push data (ws-parts w))
            (when (logtest b0 128)
-             (let* ((l (reverse (ws-parts w))) (m (if (rest l) (apply #'concatenate '(vector (unsigned-byte 8)) l) (first l))))
-               (setf (ws-parts w) '())
+             (let* ((l (reverse (ws-parts w))) (m (if (rest l) (%join l) (first l))))
+               (setf (ws-parts w) '() *ws-coming* (remove w *ws-coming* :key #'car))
                (funcall on-message w m))))
           (9 (%ln-write (ws-tcp w) (ws-frame 10 data)))
           (8 (ws-down w "closed by the relay"))))
@@ -371,7 +413,7 @@ ON-MESSAGE (w octets) for each message."
           (let ((d (%ln-read c)))
             (when d
               (setf (ws-heard-at w) now (ws-pinged w) nil
-                    (ws-buf w) (if (zerop (length (ws-buf w))) d (concatenate '(vector (unsigned-byte 8)) (ws-buf w) d)))))
+                    (ws-buf w) (if (zerop (length (ws-buf w))) d (%join (list (ws-buf w) d))))))
           (when (and (eq (ws-state w) :connecting) (eq (%ln-state c) :open)) (setf (ws-state w) :http))
           (when (eq (ws-state w) :http)
             (%ws-take-http w)
@@ -390,9 +432,9 @@ ON-MESSAGE (w octets) for each message."
                  (%ln-write c (ws-frame 9 (%octets 0)))))))
     (ws-state w)))
 
-(dolist (f '(tcp-sum %tc-emit %tc-transmit tcp-open tcp-write tcp-read tcp-shut tcp-pump %tc-keep-early %tc-join-early tcp-input
+(dolist (f '(%text %join tcp-sum %tc-emit %tc-transmit tcp-open tcp-write tcp-read tcp-shut tcp-pump %tc-keep-early %tc-join-early tcp-input
              %ln-pump %ln-write %ln-read %ln-state %ln-why %ln-fin %ln-shut
-             ws-frame ws-send ws-down ws-connect %ws-public-url %ws-take-http %ws-take-frame ws-tick
+             ws-frame ws-send ws-down ws-connect %ws-room-p %ws-pass-over %ws-public-url %ws-take-http %ws-take-frame ws-tick
              ;; the constructors too: translated on the Palm at their first call, a structure's
              ;; module wants more heap than the Signer leaves (measured: MAKE-WS, 230 KB free)
              make-tc make-ws %octets %seq+ %seq- %put16 %put32 %get16 %get32 ws-now %tc-drop

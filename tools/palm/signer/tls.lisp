@@ -289,7 +289,7 @@ our arithmetic in a server's clock): true if one was made."
   "True if TOP is a root, or a root signed it: *TLS-ROOTS* read for both."
   (let ((v *tls-roots*) (at 0) (issuer (seal::certificate-issuer top)) (subject (seal::certificate-subject top)))
     (loop while (and v (< at (length v)))
-          do (let* ((sn (%get16 v at)) (s (map 'string #'code-char (subseq v (+ at 2) (+ at 2 sn))))
+          do (let* ((sn (%get16 v at)) (s (%text v (+ at 2) (+ at 2 sn)))
                     (kn (%get16 v (+ at 2 sn))) (spki (subseq v (+ at 4 sn) (+ at 4 sn kn)))
                     (after (+ (* 4294967296 (aref v (+ at 4 sn kn))) (* 65536 (%get16 v (+ at 5 sn kn)))
                               (%get16 v (+ at 7 sn kn)))))
