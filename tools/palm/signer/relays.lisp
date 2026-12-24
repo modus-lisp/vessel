@@ -96,6 +96,15 @@ answer can come after it stopped waiting."
     (setq *sg-arp-at* (ws-now))
     (modus-int::arp-request (mem-ref (+ +sg-net+ #x1C) :u32))))
 
+(defvar *sg-asked-since* nil "When the asking began (WS-NOW), T once its failing has been noted, or NIL.")
+
+(defun sg-note-silent ()
+  "A link up on which the gateway has not said its address for 20 s: noted, once."
+  (cond ((null *sg-asked-since*) (setq *sg-asked-since* (ws-now)))
+        ((and (integerp *sg-asked-since*) (> (abs (- (ws-now) *sg-asked-since*)) 20000))
+         (setq *sg-asked-since* t)
+         (sg-note "connected, but the access point does not answer"))))
+
 (defun sg-arp-in (b)
   "An ARP frame: a question for our address answered, the gateway's answer kept."
   (if (and (= (mem-ref (+ b 21) :u8) 2) (= (sg-mem32 (+ b 28)) (mem-ref (+ +sg-net+ #x1C) :u32)))
@@ -266,17 +275,18 @@ radio log's last lines), and a redial set for 5 s on."
       (setq *sg-ws* (remove nil (mapcar #'ws-for *sg-direct*))))
     (cond ((null *sg-ws*))
           ((not (sg-online-p))
-           (when *sg-was-online*
-             (sg-link-lost)
-             (sg-relays-close))
+           (cond (*sg-was-online* (sg-link-lost) (sg-relays-close))
+                 ;; or it went before the Signer was ever on it: up since the start, an address given
+                 ((not (or *sg-redial-at* (sg-link-p) (zerop (mem-ref (+ +sg-net+ #x18) :u8))))
+                  (sg-link-lost)))
            (if (sg-link-p)
-               (progn (sg-net-poll) (sg-ask-gateway))
-               (sg-redial)))
+               (progn (sg-net-poll) (sg-ask-gateway) (sg-note-silent))
+               (progn (setq *sg-asked-since* nil) (sg-redial))))
           ((let ((t0 (sg-ms)))
              (prog1 (sg-net-poll-and-prepare) (sg-spent 1 t0)))
-           (setq *sg-was-online* t))                            ; a key made this tick: no relay ticked
+           (setq *sg-was-online* t *sg-asked-since* nil))       ; a key made this tick: no relay ticked
           (t
-           (setq *sg-was-online* t)
+           (setq *sg-was-online* t *sg-asked-since* nil)
            (let ((t0 (sg-ms)))
              ;; one handler for all of them (each one is ~400 bytes of garbage on the Palm, signalled
              ;; or not): an error takes down the relay it came from, and the rest go on under another
@@ -385,6 +395,6 @@ while that goes on.  Later, refilled when no handshake is under way."
 (dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-link-p sg-online-p sg-ask-gateway sg-arp-in sg-net-frame sg-net-poll sg-net-poll-and-prepare
              sg-relays-set sg-relays-close sg-relays-up sg-relay-opened sg-relay-names sg-http-date sg-relay-message
              sg-relays-publish sg-relays-tick sg-relays-key sg-relays-status sg-words sg-relays-screen sg-relays-draw
-             sg-access-point sg-go-online sg-radio-hold sg-link-lost sg-redial))
+             sg-access-point sg-go-online sg-radio-hold sg-link-lost sg-redial sg-note-silent))
   (compile f))
 (setq *sg-relays-p* t)
