@@ -1,11 +1,18 @@
-MODUS FOR THE PALM TUNGSTEN|E2
-==============================
+MODUS FOR PALM
+==============
 
 Modus is a small Lisp system with its own desk: memo pad, sketches, a
 calculator, a Lisp prompt, Bluetooth networking and a signer for Nostr.
 It is started from Palm OS and runs from an SD card.
 
-ONLY FOR THE TUNGSTEN|E2.  Do not try it on any other Palm.
+WHICH PALMS
+-----------
+Tested on:  Tungsten|E2
+On any other model the launcher says so, shows that model's code, and stops;
+Palm OS carries on and nothing is changed.  Each model needs work and a test
+version of its own before it is added here.  If you have another Palm and want
+to help, open an issue with the code it shows, at
+  https://github.com/modus-lisp/vessel
 
 BEFORE YOU START
 ----------------
