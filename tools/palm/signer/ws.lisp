@@ -9,7 +9,7 @@
 ;;;;
 ;;;; WHY NOT net/ip.lisp's TCP.  It has one connection, waits inside its calls, and never sends a
 ;;;; lost segment again.  This keeps its IP below and does: several connections, retransmission with
-;;;; backoff, in-order receive (what comes early is dropped; the peer sends it again).
+;;;; backoff, and what comes early kept until the hole before it is filled.
 ;;;;
 ;;;; The file is portable but for *TCP-OUT*, which the Palm's glue (relays.lisp) and the test
 ;;;; (tools/palm/signer/ws-test.lisp, a lossy peer on SBCL) each set.
@@ -36,6 +36,7 @@
   (unacked '())                         ; (seq flags data) oldest first
   (pending '())                         ; octet vectors not sent yet, oldest first
   (in '())                              ; octet vectors received, newest first
+  (early '())                           ; (seq . octets) past a hole, within the window
   (fin nil)                             ; the peer closed its side
   (rto 1000) (tries 0) (sent-at 0)
   (recover nil)                         ; after a loss: what had been sent by then
@@ -93,7 +94,7 @@ calls a tick; the counter is 3 us and nothing."
     (%tc-emit c seq flags data)))
 
 (defun %tc-drop (c why)
-  (setf (tc-state c) :closed (tc-why c) (or (tc-why c) why) (tc-unacked c) '() (tc-pending c) '())
+  (setf (tc-state c) :closed (tc-why c) (or (tc-why c) why) (tc-unacked c) '() (tc-pending c) '() (tc-early c) '())
   (setq *tcp-conns* (remove c *tcp-conns*)))
 
 (defun tcp-open (ip port)
@@ -145,6 +146,25 @@ calls a tick; the counter is 3 us and nothing."
                  (%tc-transmit c 24 (if (= n (length p)) p (subseq p 0 n)))))
       (when (tc-ack-due c) (%tc-emit c (tc-nxt c) 16 (%octets 0))))))
 
+(defun %tc-keep-early (c seq octets)
+  "OCTETS from SEQ, past a hole: kept, if they are inside the window and there is room for them.
+Without this one lost segment costs the whole window behind it, sent again a piece at a time."
+  (when (and (<= (%seq- (%seq+ seq (length octets)) (tc-rcv c)) +tcp-window+)
+             (not (assoc seq (tc-early c)))
+             (<= (+ (length octets) (reduce #'+ (tc-early c) :key (lambda (e) (length (cdr e))))) +tcp-window+))
+    (push (cons seq octets) (tc-early c))))
+
+(defun %tc-join-early (c)
+  "The hole is filled, or some of it: what was kept and follows now, taken; what is old, let go."
+  (loop
+    (let ((e (find-if (lambda (e) (>= (%seq- (tc-rcv c) (car e)) 0)) (tc-early c))))
+      (unless e (return))
+      (setf (tc-early c) (remove e (tc-early c)))
+      (let ((skip (%seq- (tc-rcv c) (car e))) (n (length (cdr e))))
+        (when (< skip n)
+          (push (if (zerop skip) (cdr e) (subseq (cdr e) skip)) (tc-in c))
+          (setf (tc-rcv c) (%seq+ (car e) n)))))))
+
 (defun tcp-input (src seg)
   "SEG, a TCP segment from address SRC: true if it was one of ours."
   (when (< (length seg) 20) (return-from tcp-input nil))
@@ -189,8 +209,13 @@ calls a tick; the counter is 3 us and nothing."
              (when (and (>= skip 0) (<= skip n) (not (tc-fin c)))
                (when (< skip n)
                  (push (subseq seg (+ off skip)) (tc-in c))
-                 (setf (tc-rcv c) (%seq+ seq n)))
-               (when (logtest flags 1) (setf (tc-rcv c) (%seq+ (tc-rcv c) 1) (tc-fin c) t)))))
+                 (setf (tc-rcv c) (%seq+ seq n))
+                 (when (tc-early c) (%tc-join-early c)))
+               ;; (nothing can follow a FIN, so nothing joined moved RCV past this one)
+               (when (logtest flags 1) (setf (tc-rcv c) (%seq+ (tc-rcv c) 1) (tc-fin c) t)))
+             ;; an early FIN is left for the peer to send again
+             (when (and (< skip 0) (plusp n) (not (logtest flags 1)) (not (tc-fin c)))
+               (%tc-keep-early c seq (subseq seg off)))))
          (tcp-pump c))))
     t))
 
@@ -365,7 +390,7 @@ ON-MESSAGE (w octets) for each message."
                  (%ln-write c (ws-frame 9 (%octets 0)))))))
     (ws-state w)))
 
-(dolist (f '(tcp-sum %tc-emit %tc-transmit tcp-open tcp-write tcp-read tcp-shut tcp-pump tcp-input
+(dolist (f '(tcp-sum %tc-emit %tc-transmit tcp-open tcp-write tcp-read tcp-shut tcp-pump %tc-keep-early %tc-join-early tcp-input
              %ln-pump %ln-write %ln-read %ln-state %ln-why %ln-fin %ln-shut
              ws-frame ws-send ws-down ws-connect %ws-public-url %ws-take-http %ws-take-frame ws-tick
              ;; the constructors too: translated on the Palm at their first call, a structure's
