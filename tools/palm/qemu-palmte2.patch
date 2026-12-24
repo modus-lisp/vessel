@@ -12,10 +12,10 @@ index f1817734..e7088851 100644
  arm_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
 diff --git a/hw/arm/palmte2.c b/hw/arm/palmte2.c
 new file mode 100644
-index 00000000..d8b694f5
+index 00000000..1d147b98
 --- /dev/null
 +++ b/hw/arm/palmte2.c
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,358 @@
 +/*
 + * Palm Tungsten|E2 (2005): Intel PXA255, 320x320 16 bpp LCD on the PXA's own controller, SD on the
 + * PXA MMC controller, GPIO keys, and a Wolfson WM9712 touch digitiser on the AC97 link.
@@ -41,6 +41,7 @@ index 00000000..d8b694f5
 + */
 +
 +#include "qemu/osdep.h"
++#include "qemu/timer.h"
 +#include "qapi/error.h"
 +#include "hw/arm/pxa.h"
 +#include "hw/arm/boot.h"
@@ -251,6 +252,28 @@ index 00000000..d8b694f5
 +
 +static PalmKeys palm_keys;
 +
++/*
++ * PALM_CARD_STICKY_MS=N: the card answers nothing until its power (GPIO55) has been off for N ms
++ * at one go -- a card Palm OS was using just before the loader took over.
++ */
++extern bool pxa2xx_mmci_mute;
++static void palm_card_power(void *opaque, int n, int on)
++{
++    static int64_t off_at = -1;
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++
++    if (!on) {
++        off_at = now;
++    } else if (off_at >= 0) {
++        if (now - off_at >= atoi(getenv("PALM_CARD_STICKY_MS"))) {
++            pxa2xx_mmci_mute = false;
++        }
++        fprintf(stderr, "card: power off %d ms: %s\n", (int)(now - off_at),
++                pxa2xx_mmci_mute ? "mute" : "answers");
++        off_at = -1;
++    }
++}
++
 +static int palm_key_gpio(QKeyCode q)
 +{
 +    switch (q) {
@@ -314,6 +337,10 @@ index 00000000..d8b694f5
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(udc), &error_fatal);
 +    sysbus_mmio_map(SYS_BUS_DEVICE(udc), 0, 0x40600000);
 +    sysbus_connect_irq(SYS_BUS_DEVICE(udc), 0, qdev_get_gpio_in(mpu->pic, 11));   /* USB service */
++    if (getenv("PALM_CARD_STICKY_MS")) {
++        pxa2xx_mmci_mute = true;
++        qdev_connect_gpio_out(mpu->gpio, 55, qemu_allocate_irq(palm_card_power, NULL, 0));
++    }
 +    qdev_connect_gpio_out(mpu->gpio, 53, qdev_get_gpio_in_named(udc, "pullup", 0));
 +    qdev_connect_gpio_out_named(udc, "vbus-n", 0, qdev_get_gpio_in(mpu->gpio, 35));
 +
@@ -1572,3 +1599,56 @@ index 00000000..a587f2e9
 +}
 +
 +type_init(udc_register_types)
+diff --git a/hw/sd/pxa2xx_mmci.c b/hw/sd/pxa2xx_mmci.c
+index 124fbf8b..adb0f522 100644
+--- a/hw/sd/pxa2xx_mmci.c
++++ b/hw/sd/pxa2xx_mmci.c
+@@ -19,6 +19,7 @@
+ #include "hw/sd/sd.h"
+ #include "hw/qdev-properties.h"
+ #include "qemu/log.h"
++#include "qemu/timer.h"
+ #include "qemu/module.h"
+ #include "trace.h"
+ #include "qom/object.h"
+@@ -213,6 +214,13 @@ static void pxa2xx_mmci_fifo_update(PXA2xxMMCIState *s)
+     pxa2xx_mmci_int_update(s);
+ }
+ 
++/* a board's card that answers nothing (palmte2: PALM_CARD_STICKY_MS) */
++bool pxa2xx_mmci_mute;
++/* PALM_MMC_TIMED: CMD0 with its 80 initial clocks takes 0.41 ms at 312.5 kHz, STAT showing an end
++   before that; the clock stopped earlier, the card has not had it and answers nothing */
++static int64_t init_at = -1;
++static bool init_cut;
++
+ static void pxa2xx_mmci_wakequeues(PXA2xxMMCIState *s)
+ {
+     int rsplen, i;
+@@ -228,7 +236,11 @@ static void pxa2xx_mmci_wakequeues(PXA2xxMMCIState *s)
+     request.arg = s->arg;
+     request.crc = 0;	/* FIXME */
+ 
+-    rsplen = sdbus_do_command(&s->sdbus, &request, response);
++    if (getenv("PALM_MMC_TIMED") && (s->cmdat & (1 << 6))) {   /* INIT */
++        init_at = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
++        init_cut = false;
++    }
++    rsplen = pxa2xx_mmci_mute || init_cut ? 0 : sdbus_do_command(&s->sdbus, &request, response);
+     s->intreq |= INT_END_CMD;
+ 
+     memset(s->resp_fifo, 0, sizeof(s->resp_fifo));
+@@ -372,6 +384,13 @@ static void pxa2xx_mmci_write(void *opaque,
+         }
+ 
+         if (value & STRPCL_STOP_CLK) {
++            if (init_at >= 0) {
++                int64_t us = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) - init_at;
++
++                init_cut = us < 410;
++                init_at = -1;
++                fprintf(stderr, "card: CMD0 had %d us: %s\n", (int)us, init_cut ? "cut off" : "whole");
++            }
+             s->status &= ~STAT_CLK_EN;
+             s->intreq |= INT_CLK_OFF;
+             s->active = 0;
