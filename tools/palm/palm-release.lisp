@@ -9,6 +9,7 @@
 ;;;;                                   [--text LINE] [--name NAME] [--event OUT.json] [--publish]
 ;;;;     the release: only shown, unless --publish -- then the image goes to every server, is fetched back from
 ;;;;     each and compared, and the signed event goes to the relays, last.  No server or relay is assumed.
+;;;;     --server PALM-URL=URL: the server is PALM-URL to a Palm (on its access point, say) and URL from here.
 ;;;; N is the image's --config N, and greater than the last release's.
 
 (require :asdf) (require :sb-posix)
@@ -42,7 +43,10 @@
              (opt "--pubkey") *name* (build)))
    (format t "~A: build ~D of ~A, releases by ~A~%" (opt "--config") (build) *name* (opt "--pubkey")))
   (t
-   (let* ((publish (member "--publish" *args* :test #'string=)) (servers (progn (need "--server") (args "--server"))) (relays (args "--relay")))
+   (let* ((publish (member "--publish" *args* :test #'string=)) (both (progn (need "--server")
+                                                                                     (mapcar (lambda (s) (let ((e (position #\= s))) (cons (subseq s 0 e) (if e (subseq s (1+ e)) s))))
+                                                                                             (args "--server"))))
+          (named (mapcar #'car both)) (servers (mapcar #'cdr both)) (relays (args "--relay")))
      (when publish (need "--relay"))
      (system (if publish "cl-nostr" "cl-nostr/core"))
      (let* ((data (with-open-file (s (need "--image") :element-type '(unsigned-byte 8))
@@ -51,7 +55,7 @@
             (kp (n "CL-NOSTR.KEYS" "KEYPAIR-FROM-SECRET" (string-trim '(#\Space #\Newline #\Return #\Tab) (uiop:read-file-string (need "--key-file")))))
             (event (n "CL-NOSTR.EVENT" "BUILD-EVENT" kp 30078 (opt "--text" "")
                       :tags `(("d" ,*name*) ("build" ,(format nil "~D" (build))) ("x" ,sha) ("size" ,(format nil "~D" (length data)))
-                              ,@(mapcar (lambda (s) (list "server" (string-right-trim "/" s))) servers))))
+                              ,@(mapcar (lambda (s) (list "server" (string-right-trim "/" s))) named))))
             (json (n "CL-NOSTR.EVENT" "EVENT->JSON" event)))
        (assert (<= (length data) #xE80000) () "the image is bigger than a Palm's second file")
        (format t "build ~D of ~A: ~D bytes, ~A~%by ~A~%~A~%" (build) *name* (length data) sha (n "CL-NOSTR.KEYS" "PUBLIC-HEX" kp) json)
