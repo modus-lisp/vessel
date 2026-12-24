@@ -121,6 +121,13 @@
   (and *t4-data* (not (getf *t4-data* :ram))))
 
 (declaim (ftype function %t4fs-flush-all))
+(defvar *t4fs-any-thread* nil
+  "NIL: only the main thread may drive the disk (A THREAD'S FILE OPERATIONS, below).  Where any
+   thread may -- threads over one heap (the PowerPC Mac) -- a function that calls its argument, a
+   function of nothing, with the volume to itself: it takes a lock its holder may take again.")
+(defun %t4fs-alone (f)
+  (if *t4fs-any-thread* (funcall *t4fs-any-thread* f) (funcall f)))
+
 (defun %t4fs-volume ()
   "The volume, with anything CL's file functions buffered for it written first."
   (prog1 (getf (or *t4-data* (t4-data-open) (error "no data volume: ~A" *t4-data-why*)) :volume)
@@ -128,11 +135,11 @@
 
 (defun t4-data-list (&optional (path "/"))
   "The entries of the directory PATH: (NAME DIRP SIZE FIRST-CLUSTER) each, or NIL."
-  (%t4fs-fs "FAT32-DIRECTORY" (%t4fs-volume) path))
+  (%t4fs-alone (lambda () (%t4fs-fs "FAT32-DIRECTORY" (%t4fs-volume) path))))
 
 (defun t4-data-read (path)
   "The file at PATH as bytes, or NIL."
-  (%t4fs-fs "FAT32-READ-FILE" (%t4fs-volume) path))
+  (%t4fs-alone (lambda () (%t4fs-fs "FAT32-READ-FILE" (%t4fs-volume) path))))
 
 (defun t4-data-read-string (path)
   "The file at PATH as a string (bytes as Latin-1; UTF-8 text reads as its bytes), or NIL."
@@ -141,12 +148,15 @@
 (defun t4-data-write (path data)
   "Write DATA (bytes, or a string of 8-bit characters) to PATH, creating or replacing it."
   (let ((b (if (stringp data) (map '(vector (unsigned-byte 8)) #'char-code data) data)))
-    (%t4fs-fs "FAT32-WRITE-FILE" (%t4fs-volume) path b)
-    (%t4fs-fs "FAT32-SYNC" (%t4fs-volume))
+    (%t4fs-alone (lambda ()
+                   (%t4fs-fs "FAT32-WRITE-FILE" (%t4fs-volume) path b)
+                   (%t4fs-fs "FAT32-SYNC" (%t4fs-volume))))
     (length b)))
 
-(defun t4-data-delete (path) (%t4fs-fs "FAT32-DELETE" (%t4fs-volume) path))
-(defun t4-data-mkdir (path) (%t4fs-fs "FAT32-MKDIR" (%t4fs-volume) path))
+(defun t4-data-delete (path)
+  (%t4fs-alone (lambda () (%t4fs-fs "FAT32-DELETE" (%t4fs-volume) path))))
+(defun t4-data-mkdir (path)
+  (%t4fs-alone (lambda () (%t4fs-fs "FAT32-MKDIR" (%t4fs-volume) path))))
 
 (defun t4-settings ()
   "The settings file's plist (*T4-DATA-SETTINGS*), or NIL: no volume, no file, or not a plist."
@@ -262,10 +272,6 @@
 (defvar *t4fs-asked* 0 "The last sequence number a thread used.")
 (defparameter *t4fs-answer-secs* 60 "How long a thread waits for the main thread's answer.")
 
-(defvar *t4fs-any-thread* nil
-  "T where any thread may drive the disk and store into its objects: cooperative threads over one
-   heap (the PowerPC Mac), which switch only where they wait, and nothing here does.")
-
 (defun %t4fs-thread-p ()
   "Whether this is a thread, not the main one (whose disk and objects these are)."
   (and (not *t4fs-any-thread*) (fboundp 'modus-int::%bt-slot-p) (funcall 'modus-int::%bt-slot-p) t))
@@ -325,7 +331,7 @@
                                  (replace v seq :start2 start :end2 end)
                                  (list path pos v 0 (- end start))))
                              args))
-      (apply #'%t4fs-cab-here op args)))
+      (%t4fs-alone (lambda () (apply #'%t4fs-cab-here op args)))))
 
 (defun %t4fs-card-media (path)
   "With no data volume of the desk's own (the one in memory), /Media/ is the boot card's MEDIA
@@ -425,7 +431,7 @@
 (defun t4-data-unmount ()
   "Write what is buffered and take the volume away from CL's file functions."
   (when (t4-data-mounted-p)
-    (%t4fs-flush-all)
+    (%t4fs-alone #'%t4fs-flush-all)
     (setf (symbol-value (%t4fs-cab-var)) nil (symbol-value (%t4fs-kernel-var "*CAB-FDS*")) nil)
     t))
 
@@ -433,4 +439,4 @@
   "The desk's idle hook: buffered writes reach the volume a second after they were made."
   (when (and *t4fs-dirty-at*
              (> (- (get-internal-real-time) *t4fs-dirty-at*) internal-time-units-per-second))
-    (%t4fs-flush-all)))
+    (%t4fs-alone #'%t4fs-flush-all)))
