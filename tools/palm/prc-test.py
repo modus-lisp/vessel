@@ -8,9 +8,9 @@ res=[(prc[78+10*i:82+10*i],)+struct.unpack('>HI',prc[82+10*i:88+10*i]) for i in 
 off={(t,i):o for t,i,o in res}; ends=sorted(o for _,_,o in res)+[len(prc)]
 o=off[(b'code',1)]; code=prc[o:ends[ends.index(o)+1]]
 C,S,D=0x10000,0x30000,0x40000
-def run(cmd,note=None,keys=0,vols=()):
+def run(cmd,note=None,keys=0,vols=(),mount=0,stop=None):
     """vols: list of sets of paths; returns (d0, calls, vols, sp ok)"""
-    vols=[set(v) for v in vols]; calls=[]; u=Uc(UC_ARCH_M68K,UC_MODE_BIG_ENDIAN); u.ctl_set_cpu_model(UC_CPU_M68K_M68000)
+    vols=[set(v) for v in vols]; calls=[]; clock=[1000]; ev=[0]; u=Uc(UC_ARCH_M68K,UC_MODE_BIG_ENDIAN); u.ctl_set_cpu_model(UC_CPU_M68K_M68000)
     u.mem_map(0,0x80000); u.mem_write(C,code)
     w32=lambda a,v:u.mem_write(a,struct.pack('>I',v)); w16=lambda a,v:u.mem_write(a,struct.pack('>H',v))
     r32=lambda a:struct.unpack('>I',u.mem_read(a,4))[0]; r16=lambda a:struct.unpack('>H',u.mem_read(a,2))[0]
@@ -30,13 +30,17 @@ def run(cmd,note=None,keys=0,vols=()):
         elif t==0xA234: name='sound %d'%r16(sp)
         elif t in(0xA200,0xA05F,0xA021): a0=0x50000; name=None
         elif t in(0xA3A2,0xA376): a0=0x50000; name=None
-        elif t==0xA45A: name='TAKEOVER'
+        elif t==0xA0F7: d0=clock[0]; name=None
+        elif t==0xA11D:
+            ev[0]+=1; clock[0]+=r32(sp+4); w16(r32(sp),22 if stop==ev[0] else 0); name=None if ev[0]>1 else 'events'
+        elif t==0xA0A9: name=None
+        elif t==0xA45A: name='TAKEOVER saw %08x'%r32(0x50000+80)
         elif t in(0xA022,0xA061): name=None
         elif t==0xA348:
             sel=u.reg_read(UC_M68K_REG_D2)
             if sel==27:
                 vp,ip=r32(sp),r32(sp+4); it=r32(ip)
-                if it>=len(vols): d0=0x2A0B; w32(ip,0xFFFFFFFF); name='enum none'
+                if it>=len(vols) or clock[0]-1000<mount: d0=0x290D; w32(ip,0xFFFFFFFF); name='enum none' if 'enum none' not in calls else None
                 else: w16(vp,it+1); w32(ip,it+1 if it+1<len(vols) else 0xFFFFFFFF); name='enum vol%d'%(it+1)
             elif sel==8:
                 v=r16(sp); b=bytes(u.mem_read(r32(sp+2),32)).split(b'\0')[0].decode()
@@ -50,7 +54,7 @@ def run(cmd,note=None,keys=0,vols=()):
         u.reg_write(UC_M68K_REG_D0,d0|(0xBAD0000 if t==0xA348 else 0)); u.reg_write(UC_M68K_REG_A0,a0)
         u.reg_write(UC_M68K_REG_PC,pc+2)
     u.hook_add(UC_HOOK_INTR,intr)
-    u.emu_start(C,0x70000,count=5000)
+    u.emu_start(C,0x70000,count=50000)
     return u.reg_read(UC_M68K_REG_PC)==0x70000 and u.reg_read(UC_M68K_REG_A7)==S+4, calls, vols
 M='/MODUS.PLM'; bad=0
 def case(name,want,gone=None,**k):
@@ -61,10 +65,15 @@ def case(name,want,gone=None,**k):
 case('reset',{'yes':['register rstf','register Mdus']},cmd=5)
 case('reset done, no button',{'yes':['deferred Mdus']},cmd=51,note=b'rstf')
 case('reset done, button held',{'yes':['keys'],'no':['deferred']},cmd=51,note=b'rstf',keys=8)
-case('auto-start, no mark',{'yes':['switch 1234 cmd 0']},cmd=51,note=b'Mdus',vols=[['/MODUS.BIN']])
-case('auto-start, MARK',{'yes':['ok'],'no':['switch']},True,cmd=51,note=b'Mdus',vols=[['/MODUS.BIN',M]])
-case('auto-start, mark on 2nd volume',{'yes':['vol2 '+M+': ok'],'no':['switch']},True,cmd=51,note=b'Mdus',vols=[[],[M]])
-case('auto-start, card not mounted',{'yes':['switch']},cmd=51,note=b'Mdus')
+case('our notification',{'yes':['switch 1234 cmd 32769'],'no':['enum']},cmd=51,note=b'Mdus',vols=[[M]])
+A=0x8001
+case('auto-start, no mark',{'yes':['TAKEOVER saw 80002a05'],'no':['events']},cmd=A,vols=[['/MODUS.BIN']])
+case('auto-start, MARK',{'yes':['ok'],'no':['TAKEOVER']},True,cmd=A,vols=[['/MODUS.BIN',M]])
+case('auto-start, mark on 2nd volume',{'yes':['vol2 '+M+': ok'],'no':['TAKEOVER']},True,cmd=A,vols=[[],[M]])
+case('auto-start, MARK, mounted after 1.5 s',{'yes':['events','ok'],'no':['TAKEOVER']},True,cmd=A,vols=[[M]],mount=150)
+case('auto-start, no mark, mounted after 1.5 s',{'yes':['TAKEOVER saw 80962a05']},cmd=A,vols=[[]],mount=150)
+case('auto-start, no card: 3 s',{'yes':['TAKEOVER saw 812c290d']},cmd=A)
+case('auto-start, another app wanted',{'yes':['events'],'no':['TAKEOVER']},cmd=A,stop=3)
 case('launch, no mark',{'yes':['TAKEOVER']},cmd=0,vols=[['/MODUS.BIN']])
 case('launch, no card',{'yes':['TAKEOVER']},cmd=0)
 case('launch by a tap: the card not touched',{'yes':['TAKEOVER'],'no':['enum','delete']},False,cmd=0,vols=[[M]])
