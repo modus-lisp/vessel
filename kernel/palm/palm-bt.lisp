@@ -76,8 +76,11 @@
     (%ip-out32 (+ +bt-ost+ #x0C) (logand (+ (%ip-in32 (+ +bt-ost+ #x10)) 14746) #xFFFFFFFF))
     (%ip-out32 (+ +bt-ost+ #x14) 8)                                         ; OSSR: M3 cleared
     (%ip-out32 (+ +bt-ost+ #x1C) (logior (%ip-in32 (+ +bt-ost+ #x1C)) 8))   ; OIER: E3
-    (%ip-out32 (+ +bt-intc+ 8) (logior (%ip-in32 (+ +bt-intc+ 8)) (ash 1 29)))  ; ICLR: to FIQ
-    (%ip-out32 (+ +bt-intc+ 4) (logior (%ip-in32 (+ +bt-intc+ 4)) (ash 1 29)))  ; ICMR: on
+    ;; ours alone (and the sampler's, match 2, when it is on): what Palm OS left routed or unmasked
+    ;; would interrupt for ever, nobody here clearing it
+    (let ((ours (if (zerop (%ip-in32 #x10C0)) (ash 1 29) (ash 3 28))))
+      (%ip-out32 (+ +bt-intc+ 8) ours)                                      ; ICLR: to FIQ
+      (%ip-out32 (+ +bt-intc+ 4) ours))                                     ; ICMR: on
     (setq *bt-ring-on* t)
     (%ip-out32 #x10C8 1))
   t)
