@@ -183,6 +183,7 @@ funcall a relay)."
                              (if *sg-clock*
                                  (format nil "\"since\":~D" (- (get-universal-time) 2208988800 60))
                                  "\"limit\":0"))))
+  (when (fboundp 'rl-opened) (rl-opened w))
   (dolist (o (reverse *sg-owed*))
     (when (eq (first o) w) (ws-send w (third o))))
   (sg-name-relays)                      ; it may have said its address for clients
@@ -208,7 +209,10 @@ funcall a relay)."
   (let* ((s (map 'string #'code-char octets)) (n (length s)) (tag (subseq s 0 (min n 12))))
     (cond ((search "\"EVENT\"" tag)
            (let ((a (position #\{ s)) (b (position #\} s :from-end t)))
-             (when (and a b (< a b)) (sg-event (subseq s a (1+ b))))))
+             (when (and a b (< a b))
+               (if (and (fboundp 'rl-event) (search "\"release\"" s :end2 a))
+                   (rl-event (subseq s a (1+ b)))
+                   (sg-event (subseq s a (1+ b)))))))
           ((search "\"OK\"" tag)
            (let ((o (find-if (lambda (o) (and (eq (first o) w) (search (second o) s))) *sg-owed*)))
              (when o (setq *sg-owed* (remove o *sg-owed*)))

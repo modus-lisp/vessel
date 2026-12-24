@@ -49,6 +49,7 @@
 (defvar *sg-clock* nil "The clock has been set since boot, from the bridge or a relay.")
 (defvar *sg-seen* '() "The ids of the last events taken, newest first: relays repeat them.")
 (defvar *sg-editing* nil "The Relays screen is up: nothing else draws.")
+(defvar *sg-update* nil "An update of Modus under way (release.lisp), or NIL.")
 (defvar *sg-echo* nil "True: the lines for the bridge go to the Lisp console too (the test reads them).")
 
 (defconstant +sg-sector+ 96)
@@ -325,6 +326,7 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
            (progn
              (dolist (l (reverse (subseq *sg-log* 0 (min 6 (length *sg-log*)))))
                (pd-text 8 y (if (> (length l) 38) (subseq l 0 38) l) :fg *pd-grey*) (incf y 20))
+             (when (fboundp 'rl-button) (rl-button))
              (pd-button 8 238 (if (fboundp 'sg-note-screen) 146 304) 34
                         (cond ((cl-nostr.nip46:signer-secret *sg-signer*)
                                (format nil "Code ~A..." (subseq (cl-nostr.nip46:signer-secret *sg-signer*) 0 8)))
@@ -421,6 +423,7 @@ frames, the relays, the screen (milliseconds).")
     (sg-drain)
     (setq t0 (sg-spent 0 t0))
     (when *sg-relays-p* (sg-relays-tick))
+    (when *sg-update* (rl-tick))
     (setq t0 (sg-ms))
     (let ((now (list *usb-dtr* *sg-linked* (if *sg-relays-p* (sg-relays-key) 0))))
       (unless (or *sg-queue* (equal now *sg-shown*))
