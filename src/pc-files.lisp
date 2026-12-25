@@ -371,7 +371,11 @@
 (defun %pcf-u32 (v i) (+ (%pcf-u16 v i) (* 65536 (%pcf-u16 v (+ i 2)))))
 
 (defun %pcf-partition ()
-  "(values FIRST END) of the EFI System Partition, from the GPT; NIL without one."
+  "(values FIRST END) of the EFI System Partition, from the GPT; NIL without one.  On the machine's own
+   disk (pc-ata.lisp): of the partition it was booted from, which that file has checked."
+  (when (and *t4d* (getf *t4d* :ata))
+    (let ((p (funcall 'pc-boot-partition)))
+      (return-from %pcf-partition (values (second p) (+ (second p) (third p))))))
   (let ((h (%pcf-sector 1)))
     (when (loop for c across "EFI PART" for i from 0 always (= (aref h i) (char-code c)))
       (let ((v (%pcf-sector (%pcf-u32 h 72))))
@@ -381,7 +385,7 @@
               (return (values (%pcf-u32 v (+ e 32)) (+ 1 (%pcf-u32 v (+ e 40))))))))))))
 
 (defparameter *pcf-names* '(("LOG     TXT" . :log) ("SEED    BIN" . :seed) ("COMMAND BIN" . :command)
-                            ("WIFI    BIN" . :wifi)))
+                            ("WIFI    BIN" . :wifi) ("DATA    IMG" . :data)))
 
 (defun %pcf-find ()
   "*PCF-EXTENTS* from the partition's root directory: each known file that is one run of sectors."

@@ -148,8 +148,14 @@
   (list op 0 (ldb (byte 8 24) lba) (ldb (byte 8 16) lba) (ldb (byte 8 8) lba) (ldb (byte 8 0) lba)
         0 (ash n -8) (logand n #xFF) 0))
 
+(defun %t4d-ata-p ()
+  "Whether the disk is not on USB at all but the machine's own (pc-ata.lisp), the main thread's too."
+  (and *t4d* (getf *t4d* :ata) (progn (%t4d-main-only) t)))
+(defun %t4d-count (ok) (if ok (incf (getf *t4d* :ok)) (incf (getf *t4d* :errors))) ok)
+
 (defun t4d-lun-read (lun lba nsec)
   "Read NSEC (<= 64) sectors at LBA of logical unit LUN to #x30000.  T when it worked."
+  (when (%t4d-ata-p) (return-from t4d-lun-read (%t4d-count (funcall 'pc-ata-lun-read lun lba nsec))))
   (with-t4d-bus
     (let ((ok (%t4d-scsi (%t4d-rw10 #x28 lba nsec) :in (* 512 nsec) lun)))
       (if ok (incf (getf *t4d* :ok)) (incf (getf *t4d* :errors)))
@@ -157,6 +163,7 @@
 
 (defun t4d-lun-write (lun lba nsec)
   "Write NSEC (<= 64) sectors from #x30000 to LBA of logical unit LUN.  T when it worked."
+  (when (%t4d-ata-p) (return-from t4d-lun-write (%t4d-count (funcall 'pc-ata-lun-write lun lba nsec))))
   (with-t4d-bus
     (let ((ok (%t4d-scsi (%t4d-rw10 #x2A lba nsec) :out (* 512 nsec) lun)))
       (if ok (incf (getf *t4d* :ok)) (incf (getf *t4d* :errors)))
@@ -170,9 +177,14 @@
   "Write NSEC (<= 64) sectors from #x30000 to LBA of the boot disk (logical unit 0)."
   (t4d-lun-write 0 lba nsec))
 
+(defun t4d-sync ()
+  "Everything written is on the disk.  (The rig's Zero writes through; the machine's own disk has a cache.)"
+  (if (%t4d-ata-p) (funcall 'pc-ata-sync) t))
+
 (defun t4d-lun-ready (lun &key (tries 20))
   "TEST UNIT READY on LUN until it answers (a freshly attached unit reports a unit attention
    first).  T, or NIL: no such unit, or no medium."
+  (when (%t4d-ata-p) (return-from t4d-lun-ready (and (funcall 'pc-ata-lun-sectors lun) t)))
   (and *t4d*
        (dotimes (k tries nil)
          (when (with-t4d-bus (%t4d-scsi '(0 0 0 0 0 0) :in 0 lun)) (return t))
@@ -180,6 +192,8 @@
 
 (defun t4d-lun-capacity (lun)
   "READ CAPACITY (10) of LUN: its sector count and sector size (two values), or NIL."
+  (when (%t4d-ata-p)
+    (let ((n (funcall 'pc-ata-lun-sectors lun))) (return-from t4d-lun-capacity (and n (values n 512)))))
   (when (and *t4d* (with-t4d-bus (%t4d-scsi '(#x25 0 0 0 0 0 0 0 0 0) :in 8 lun)))
     (flet ((be32 (o) (logior (ash (mem-ref (+ #x30000 o) :u8) 24) (ash (mem-ref (+ #x30001 o) :u8) 16)
                              (ash (mem-ref (+ #x30002 o) :u8) 8) (mem-ref (+ #x30003 o) :u8))))
@@ -225,13 +239,20 @@
                         (dotimes (i 512 v) (setf (aref v i) (mem-ref (+ #x30000 i) :u8)))))
                  :no-bios)))
     (unless mbr (return-from t4d-take nil))
+    ;; booted from the machine's own disk (pc-ata.lisp): that is the desk's, and this controller is
+    ;; asked only for a keyboard and a mouse
+    (when (and (eq mbr :no-bios) (fboundp 'pc-ata-take))
+      (setq *t4d* (list :ata t :dev '(:name "the machine's own disk") :ok 0 :errors 0))
+      (if (handler-case (funcall 'pc-ata-take) (error (e) (t4-log "ata: ~A" e) nil))
+          (setq *t4-disk-own* (cons #'t4d-read (symbol-function 'pc-card-write)))
+          (setq *t4d* nil)))
     (%t4d-mark 0)
   (let ((*t4u-area* +t4d-area+) (*t4-usb-devices* nil) (*t4u-next-addr* 1) (*t4-usb* nil))
     (setq *t4-usb* (apply #'%t4u-take *t4d-controller*))
     (when *t4-usb*
       (%t4d-mark 1)
       (%t4d-mark 2)
-      (dotimes (try 4)
+      (dotimes (try (if *t4d* 1 4))
         (setq *t4-usb-devices* nil *t4u-next-addr* 1)
         ;; a retry starts the controller over: at the desk's start the BIOS's handler runs AFTER
         ;; the handoff (the SMI on OS-ownership change) and undoes the setup -- measured, walk 0:
@@ -246,10 +267,11 @@
                 try (length *t4-usb-devices*)
                 (loop for p from 1 to (getf *t4-usb* :ports) collect (%t4u-r (%t4u-portsc p)))
                 (%t4u-opr 0) (%t4u-opr 4) (%t4u-opr #x40))
+        (when *t4d* (ignore-errors (%t4d-adopt-hid)) (return))
         (when (some (lambda (d) (and (/= (getf d :class) 9) (ignore-errors (%t4d-msc-scan d)))) *t4-usb-devices*)
           (return))
         (%t4u-sleep 500))
-      (dolist (dev *t4-usb-devices*)
+      (dolist (dev (if *t4d* nil *t4-usb-devices*))
         (unless (= (getf dev :class) 9)
           (let ((m (ignore-errors (%t4d-msc-scan dev))))
             (when m
@@ -270,7 +292,7 @@
                             (or (getf dev :name) "?") (getf dev :addr) in out mps
                             (and hid (aref hid 0)) (and hid (aref hid 1))))
                 (return)))))))
-    (when *t4d*
+    (when (and *t4d* (not (getf *t4d* :ata)))
       (%t4d-mark 3)
       ;; TEST UNIT READY until the device has settled (a reset gadget can report a unit attention)
       (t4-log "disk: ready after ~A tries"

@@ -62,7 +62,7 @@
   (setq *t4-data* nil *t4-data-why* nil)
   (flet ((no (why) (setq *t4-data-why* why) (return-from t4-data-open nil)))
     (unless (and *t4d* *t4-disk-own*) (no "the boot disk is not the desk's"))
-    (unless (t4d-lun-ready lun) (no (format nil "no logical unit ~D on the boot disk" lun)))
+    (unless (t4d-lun-ready lun) (no (format nil "no logical unit ~D on the boot disk~:[~; (DATA.IMG on its partition)~]" lun (getf *t4d* :ata))))
     (multiple-value-bind (sectors size) (t4d-lun-capacity lun)
       (unless (eql size 512) (no (format nil "unit ~D: ~:[no capacity~;~:*~D-byte sectors~]" lun size)))
       (let* ((s0 (%t4fs-read-bytes lun 0 512))
@@ -76,7 +76,7 @@
              (dev (%t4fs-fs "MAKE-FAT32-BLOCK-DEVICE" bytes
                            (lambda (off n) (%t4fs-read-bytes lun (+ offset off) n))
                            (lambda (off b) (%t4fs-write-bytes lun (+ offset off) b))
-                           (lambda () t)))
+                           (lambda () (or (t4d-sync) (error "data volume: the disk did not flush")))))
              (vol (handler-case (%t4fs-fs "FAT-OPEN" (%t4fs-fs "DEVICE-READ" dev 0 512) dev)
                     (error (c) (no (format nil "unit ~D: ~A" lun c)))))
              (boot (%t4fs-fs "DEVICE-READ" dev 0 512))
