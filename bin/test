@@ -1,7 +1,8 @@
 ":" ; exec "${LISP:-sbcl}" --script "$0" "$@"
 ;;;; bin/test — vessel's tests, offline: the event log (src/klog.lisp): the gift-wrap chain
 ;;;; to the baked npub, and a queue that never blocks with no relay answering; and the Palm desk's
-;;;; handwriting and pen readings (test/palm-ink-test.lisp, palm-pen-test.lisp, each its own process).
+;;;; handwriting and pen readings (test/palm-ink-test.lisp, palm-pen-test.lisp), and the answer to a ping
+;;;; (ping-test.lisp), each its own process.
 ;;;; Exits 0 only if every check passed.  `bin/test --help'.
 
 (require :asdf)
@@ -19,7 +20,7 @@
 
 (uiop:quit (handler-case (progn (handler-bind ((warning #'muffle-warning))
                                   (asdf:test-system "vessel"))
-                                (dolist (test '("test/palm-ink-test.lisp" "test/palm-pen-test.lisp"))
+                                (dolist (test '("test/palm-ink-test.lisp" "test/palm-pen-test.lisp" "test/ping-test.lisp"))
                                   (let ((file (merge-pathnames test (uiop:pathname-parent-directory-pathname
                                                                      (uiop:pathname-directory-pathname *load-truename*)))))
                                     (uiop:run-program (list (or (uiop:getenv "LISP") "sbcl") "--script" (namestring file))

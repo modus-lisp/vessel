@@ -249,6 +249,36 @@
         (dotimes (i n) (setf (aref v i) (mem-ref (+ u 8 i) :u8)))
         (setf (cdr q) (append (cdr q) (list (list rip sport v))))))))
 
+;;; A PING IS ANSWERED HERE, as ARP is below: the pump owns the NIC while it runs, and an echo
+;;; request it dropped had no other taker (a desk with its gateway up was reachable and did not
+;;; answer ping).  Whole datagrams only, and no longer than the frame that brought them -- the
+;;; length in the header is the sender's word.
+(defun %icmp-input (buf len ihl)
+  "Answer an ICMP echo request in the LEN-byte frame at BUF, IP header length IHL."
+  (let* ((total (logior (ash (mem-ref (+ buf 16) :u8) 8) (mem-ref (+ buf 17) :u8)))
+         (n (- total ihl)) (icmp (+ buf 14 ihl))
+         (frag (logior (ash (logand (mem-ref (+ buf 20) :u8) #x3F) 8) (mem-ref (+ buf 21) :u8))))
+    (when (and (>= ihl 20) (>= n 8) (<= (+ 14 total) len) (<= total 1500) (= frag 0)
+               (= (mem-ref icmp :u8) 8) (= (mem-ref (+ icmp 1) :u8) 0))
+      (let ((pkt (make-array (+ 34 n) :initial-element 0)) (st (e1000-state-base)))
+        (flet ((fold (sum)
+                 (loop (when (< sum #x10000) (return)) (setq sum (+ (logand sum #xFFFF) (ash sum -16))))
+                 (logand (lognot sum) #xFFFF)))
+          ;; back to the station it came from, addresses exchanged
+          (dotimes (i 6) (setf (aref pkt i) (mem-ref (+ buf 6 i) :u8)
+                               (aref pkt (+ 6 i)) (mem-ref (+ st #x08 i) :u8)))
+          (setf (aref pkt 12) 8 (aref pkt 14) #x45 (aref pkt 20) #x40 (aref pkt 22) 64 (aref pkt 23) 1)
+          (%put16 pkt 16 (+ 20 n))
+          (dotimes (i 4) (setf (aref pkt (+ 26 i)) (mem-ref (+ buf 30 i) :u8)
+                               (aref pkt (+ 30 i)) (mem-ref (+ buf 26 i) :u8)))
+          (%put16 pkt 24 (fold (%sum16 0 pkt 14 20)))
+          ;; the same message with type 0 (reply) and its checksum
+          (dotimes (i n) (setf (aref pkt (+ 34 i)) (mem-ref (+ icmp i) :u8)))
+          (setf (aref pkt 34) 0)
+          (%put16 pkt 36 0)
+          (%put16 pkt 36 (fold (%sum16 0 pkt 34 n)))
+          (modus.net:nic-send pkt (+ 34 n)))))))
+
 (defun %tcp-retransmit ()
   (let ((now (%now-ms)))
     (dolist (c *tcp-conns*)
@@ -301,6 +331,7 @@
                 (when (= dst me)
                   (cond ((= proto 6) (%tcp-input buf ihl src))
                         ((= proto 17) (%udp-input buf ihl src))
+                        ((= proto 1) (%icmp-input buf len ihl))
                         (*net-pump-other* (funcall *net-pump-other* buf len)))))
               (progn
                 ;; AN ARP REQUEST FOR US IS ANSWERED HERE.  This pump owns the NIC while it runs,
