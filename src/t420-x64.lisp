@@ -243,48 +243,75 @@
     #xC9 #x74 #x14 #x48 #x8B #x06 #x48 #xD1 #xE8 #x89 #x07 #x48 #x83 #xC6 #x08 #x48 #x83 #xC7
     #x04 #xFF #xC9 #xEB #xE8 #x5F #x5E #x8B #x43 #x10 #x48 #x01 #xC6 #x8B #x43 #x14 #x48 #x01
     #xC7 #x49 #xFF #xC8 #xEB #xC7 #x41 #x58 #x5A #x59 #x5F #x5E #x5B #x31 #xC0 #xC3))
-(defvar *t4x-blit* nil)
-(defun %t4-blit-fn ()
-  (or *t4x-blit*
-      (setf *t4x-blit*
-            (let ((a (ignore-errors (modus-int::%mmap-exec-page 4096))) (i 0))
-              (if (and (integerp a) (> a 4096))
-                  (progn (dolist (b *t4x-blit-code*) (setf (mem-ref (+ a i) :u8) b) (setq i (+ i 1)))
-                         (modus-int::%word->val (logior a 3)))
-                  :lisp)))))
+;;; A PIXEL VECTOR IS 8 BYTES A PIXEL (above) OR 4: since modus 95c115ec bare x64 packs its
+;;; (UNSIGNED-BYTE 32) vectors, a raw word each (app.lisp %KILN-PX-BYTES says which PX is).  Read as
+;;; the other, the desk was shown at half size, twice side by side, in the wrong colours, over
+;;; whatever memory followed the vector (the T420, 2026-12-25).  The packed copy is the routine above with
+;;; its column loop REP MOVSD: ... mov ecx,[rbx+8]; rep movsd; pop rdi; pop rsi ...
+(defparameter *t4x-blit4-code*
+  '(#x53 #x56 #x57 #x51 #x52 #x41 #x50 #xBB #x00 #xF0 #x4F #x0F #x8B #x33 #x8B #x7B #x04 #x44
+    #x8B #x43 #x0C #x4D #x85 #xC0 #x0F #x84 #x1A #x00 #x00 #x00 #x56 #x57 #x8B #x4B #x08 #xF3
+    #xA5 #x5F #x5E #x8B #x43 #x10 #x48 #x01 #xC6 #x8B #x43 #x14 #x48 #x01 #xC7 #x49 #xFF #xC8
+    #xEB #xDD #x41 #x58 #x5A #x59 #x5F #x5E #x5B #x31 #xC0 #xC3))
+(defvar *t4x-blit* nil "The copy of 8-byte pixels: a function, or :LISP.")
+(defvar *t4x-blit4* nil "The copy of packed pixels: a function, or :LISP.")
+
+(defun %t4x-blit-call (f px bytes first stride cols rows dst pitch)
+  "F over PX, a vector of BYTES-byte pixels, from pixel FIRST, STRIDE pixels a row.  Nothing between
+   taking the address and the call allocates."
+  (setf (mem-ref #x0F4FF000 :u32) (+ (modus-int::%val->word px) 7 (* bytes first))
+        (mem-ref #x0F4FF004 :u32) dst
+        (mem-ref #x0F4FF008 :u32) cols
+        (mem-ref #x0F4FF00C :u32) rows
+        (mem-ref #x0F4FF010 :u32) (* bytes stride)
+        (mem-ref #x0F4FF014 :u32) pitch)
+  (funcall f)
+  nil)
+
+(defun %t4x-blit-right-p (f bytes)
+  "Whether F copies what AREF reads: two rows of three pixels out of a small vector, to scratch."
+  (let ((v (make-array 12 :element-type '(unsigned-byte 32) :initial-element 0)) (at #x0F4FF140))
+    (dotimes (i 12) (setf (aref v i) (logxor #xFF804020 (* i #x01030507))))
+    (dotimes (i 8) (setf (mem-ref (+ at (* 4 i)) :u32) 0))
+    (%t4x-blit-call f v bytes 1 5 3 2 at 16)
+    (dotimes (r 2 t)
+      (dotimes (c 4)
+        (unless (= (mem-ref (+ at (* 16 r) (* 4 c)) :u32) (if (< c 3) (aref v (+ 1 (* 5 r) c)) 0))
+          (return-from %t4x-blit-right-p nil))))))
+
+(defun %t4x-blit-made (code bytes)
+  "The routine CODE as a function, tried on this image's vectors first; or :LISP, the slow copy, which
+   is right whatever the layout."
+  (let ((f (%t4x-install-code code)))
+    (cond ((null f) :lisp)
+          ((%t4x-blit-right-p f bytes) f)
+          (t (t4-log "x64: the native copy of ~D-byte pixels is wrong for this image: copying in Lisp" bytes)
+             :lisp))))
+
+(defun %t4x-blit-fn (bytes)
+  "The native copy for vectors of BYTES-byte pixels, or :LISP."
+  (if (= bytes 4)
+      (or *t4x-blit4* (setf *t4x-blit4* (%t4x-blit-made *t4x-blit4-code* 4)))
+      (or *t4x-blit* (setf *t4x-blit* (%t4x-blit-made *t4x-blit-code* 8)))))
+
 (defun %t4-copy (px pw sx sy cols rows dx dy)
-  (let ((f (%t4-blit-fn)))
+  (let* ((bytes (%kiln-px-bytes px)) (f (%t4x-blit-fn bytes)))
     (if (eq f :lisp)
         (dotimes (r rows)
           (let ((src (+ (* (+ sy r) pw) sx)) (dst (%t4-px-addr dx (+ dy r))))
             (dotimes (c cols)
               (setf (mem-ref dst :u32) (aref px src))
               (setq src (+ src 1) dst (+ dst 4)))))
-        (progn
-          (setf (mem-ref #x0F4FF000 :u32) (+ (modus-int::%val->word px) 7 (* 8 (+ (* sy pw) sx)))
-                (mem-ref #x0F4FF004 :u32) (%t4-px-addr dx dy)
-                (mem-ref #x0F4FF008 :u32) cols
-                (mem-ref #x0F4FF00C :u32) rows
-                (mem-ref #x0F4FF010 :u32) (* 8 pw)
-                (mem-ref #x0F4FF014 :u32) *t4-pitch*)
-          (funcall f)))
+        (%t4x-blit-call f px bytes (+ (* sy pw) sx) pw cols rows (%t4-px-addr dx dy) *t4-pitch*))
     nil))
 
 (defun %t4-row-to (px pw y cols dst)
-  "t420.lisp's, natively: desk row Y to raw memory at DST, one row of the blit above (its
-   source address and strides are this layout's)."
-  (let ((f (%t4-blit-fn)))
+  "t420.lisp's, natively: desk row Y to raw memory at DST, one row of the blit above."
+  (let* ((bytes (%kiln-px-bytes px)) (f (%t4x-blit-fn bytes)))
     (if (eq f :lisp)
         (let ((src (* y pw)))
           (dotimes (c cols) (setf (mem-ref (+ dst (* 4 c)) :u32) (aref px (+ src c)))))
-        (progn
-          (setf (mem-ref #x0F4FF000 :u32) (+ (modus-int::%val->word px) 7 (* 8 y pw))
-                (mem-ref #x0F4FF004 :u32) dst
-                (mem-ref #x0F4FF008 :u32) cols
-                (mem-ref #x0F4FF00C :u32) 1
-                (mem-ref #x0F4FF010 :u32) (* 8 pw)
-                (mem-ref #x0F4FF014 :u32) (* 4 cols))
-          (funcall f)))
+        (%t4x-blit-call f px bytes (* y pw) pw cols 1 dst (* 4 cols)))
     nil))
 
 ;;; --- an :I420 desk shown natively, x64 ------------------------------------------------------------
