@@ -341,8 +341,18 @@
         (let ((code (first (%px-xfer-done))))
           (cond ((= code 1) len)
                 ((= code 13) len)              ; short packet on the data stage: the status's event
-                (t -1)))
-        -1)))
+                (t (%px-ep0-again slot 14) -1)))
+        (progn (%px-ep0-again slot 15) -1))))
+
+(defun %px-ep0-again (slot command)
+  "SLOT's endpoint 0 ready for the next request after one that failed.  A device says no to a request by
+   a STALL, and the controller then holds the endpoint halted until it is told to reset it (COMMAND 14);
+   one that never answered is stopped instead (15).  Its ring begins again.  (Without this the first
+   request a device did not know was the last it heard: a hub's port that said no to one CLEAR_FEATURE.)"
+  (let ((ring (%px-ep0-ring slot)) (target (logior (ash 1 16) (ash slot 24))))
+    (%px-command 0 0 0 (logior (ash command 10) target))
+    (%px-ring-init ring 64)
+    (%px-command (logior ring 1) 0 0 (logior (ash 16 10) target))))         ; Set TR Dequeue Pointer
 
 ;; A short data stage ends with an event for the data TRB (code 13, its residual) and then the
 ;; status stage's.  The byte count wanted is the residual's: so IN transfers ask what they can
@@ -405,11 +415,13 @@
         (declare (ignore s))
         (unless (= code 1)
           (%px-say "~A: Address Device failed (code ~D)" (%px-where dev) code)
+          (%px-command 0 0 0 (logior (ash 10 10) (ash slot 24)))                  ; Disable Slot
           (return-from %px-address nil)))
       ;; the device descriptor's first 8 bytes: its EP0 packet size (a full-speed device's may be
       ;; 8, 16, 32 or 64 -- told to the controller with Evaluate Context)
       (when (< (%px-get-descriptor slot 1 0 8) 0)
         (%px-say "~A: no device descriptor" (%px-where dev))
+          (%px-command 0 0 0 (logior (ash 10 10) (ash slot 24)))                  ; Disable Slot
         (return-from %px-address nil))
       (let ((m (%px-byte (%px-data) 7)))
         (when (and (< speed 3) (/= m mps0) (member m '(8 16 32 64)))
@@ -479,7 +491,8 @@
 
 (defun %px-device (place)
   "Address the device at PLACE; walk it if a hub, bind it if a keyboard or mouse."
-  (let ((dev (ignore-errors (%px-address place))))
+  (let ((dev (or (ignore-errors (%px-address place))
+                 (progn (%px-sleep 100) (ignore-errors (%px-address place))))))      ; some answer the second time
     (when dev
       (push dev (%px-devices))
       (if (= (getf dev :class) 9)
