@@ -179,58 +179,6 @@
                                          (#x0B (return-from %i2t-acpi-place (%acpi-u16 (+ j 5)))))))))))))
   nil)
 
-;;; ---- HID ---------------------------------------------------------------------------------------------
-(defun hid-input-fields (d)
-  "The input fields the report descriptor D (octets) describes: (application usage, report ID or NIL, first bit after the
-   ID, bits, signed, relative) each; usages are page << 16 | usage."
-  (let ((pos 0) (n (length d)) (page 0) (size 0) (count 0) (id nil) (lmin 0) (stack nil) (bits nil) (out nil)
-        (usages nil) (umin nil) (umax nil) (app nil) (depth 0))
-    (flet ((u (v len) (if (= len 4) v (logior (ash page 16) v))))
-      (loop while (< pos n)
-            do (let* ((p (aref d pos)) (len (aref #(0 1 2 4) (logand p 3))) (type (logand (ash p -2) 3)) (tag (ash p -4)) (v 0))
-                 (if (= p #xFE)
-                     (incf pos (+ 3 (if (< (+ pos 1) n) (aref d (+ pos 1)) 0)))
-                     (progn
-                       (dotimes (i len) (when (< (+ pos 1 i) n) (setq v (logior v (ash (aref d (+ pos 1 i)) (* 8 i))))))
-                       (case type
-                         (1 (case tag
-                              (0 (setq page v)) (7 (setq size v)) (8 (setq id v)) (9 (setq count v))
-                              (1 (setq lmin (if (and (plusp len) (logbitp (- (* 8 len) 1) v)) -1 0)))
-                              (10 (push (list page size count id lmin) stack))
-                              (11 (let ((s (pop stack))) (when s (destructuring-bind (a b c e f) s (setq page a size b count c id e lmin f)))))))
-                         (2 (case tag (0 (push (u v len) usages)) (1 (setq umin (u v len))) (2 (setq umax (u v len)))))
-                         (0 (case tag
-                              (10 (when (zerop depth) (setq app (car (last usages)))) (incf depth))
-                              (12 (setq depth (max 0 (- depth 1))))
-                              (8 (let ((cell (or (assoc id bits) (car (push (cons id 0) bits)))) (us (reverse usages)))
-                                   (dotimes (i (min count 1024))
-                                     (let ((x (cond (us (if (cdr us) (pop us) (car us)))
-                                                    ((and umin umax) (min umax (+ umin i))))))
-                                       (when (and x (not (logbitp 0 v)))               ; not a constant
-                                         (push (list app id x (cdr cell) size (minusp lmin) (logbitp 2 v)) out))
-                                       (incf (cdr cell) size))))))
-                            (setq usages nil umin nil umax nil)))
-                       (incf pos (+ 1 len)))))))
-    (nreverse out)))
-
-(defun hid-pointer (fields)
-  "Where a mouse's report has its fields: (:id report ID or NIL :buttons (bit ...) :x (bit size signed) :y :wheel), or NIL."
-  (let ((x (find-if (lambda (f) (and (= (third f) #x10030) (seventh f))) fields)))
-    (when x
-      (let ((mine (remove-if-not (lambda (f) (and (eql (first f) (first x)) (eql (second f) (second x)))) fields)))
-        (flet ((at (u) (let ((f (find u mine :key #'third))) (and f (list (fourth f) (fifth f) (sixth f))))))
-          (and (at #x10031)
-               (list :id (second x) :x (at #x10030) :y (at #x10031) :wheel (at #x10038)
-                     :buttons (loop for k from 1 to 3 for f = (at (+ #x90000 k)) collect (and f (first f))))))))))
-
-(defun hid-bits (b at bit size signed)
-  "The field of SIZE bits at BIT after octet AT of B."
-  (let ((v 0) (last (floor (+ bit size -1) 8)))
-    (loop for i from last downto (floor bit 8)
-          do (setq v (logior (ash v 8) (if (< (+ at i) (length b)) (aref b (+ at i)) 0))))
-    (setq v (logand (ash v (- (mod bit 8))) (- (ash 1 size) 1)))
-    (if (and signed (logbitp (- size 1) v)) (- v (ash 1 size)) v)))
-
 (defun %i2t-u16 (o) (logior (aref *i2t-buf* o) (ash (aref *i2t-buf* (+ o 1)) 8)))
 
 (defun %i2t-descriptor (base slave)
@@ -254,7 +202,8 @@
                                 (setq *i2t-buf* (make-array dl :element-type '(unsigned-byte 8) :initial-element 0)))
                               (%dwi-transfer base slave (list (logand dr 255) (ash dr -8)) dl 500))
                        (subseq *i2t-buf* 0 dl)))
-               (p (and d (hid-pointer (ignore-errors (hid-input-fields d))))))
+               (p (and d (hid-pointer (ignore-errors (hid-input-fields d)))))
+               (p (and p (not (getf p :max)) p)))                         ; a touchscreen is on I2C too: not the pad
           (%i2t-say "~(~4,'0X:~4,'0X~) at ~(~X~), its descriptor at ~(~X~)~:[: no mouse's report in it~;~]" vid pid slave r p)
           (when p
             (setq *i2t* (list :base base :slave slave :max (max 4 (min max (length *i2t-buf*))) :pointer p)
@@ -281,17 +230,11 @@
 ;;; ---- reports -----------------------------------------------------------------------------------------
 (defun %i2t-report ()
   "The report in *I2T-BUF*, its length first, as desk events."
-  (let ((n (%i2t-u16 0)) (p (getf *i2t* :pointer)))
+  (let ((n (%i2t-u16 0)))
     (if (<= n 2)
         (incf (svref *i2t-stats* 1))
-        (let ((id (getf p :id)))
-          (incf (svref *i2t-stats* 0))
-          (when (or (null id) (= (aref *i2t-buf* 2) id))
-            (let ((at (if id 3 2)) (buttons 0))
-              (flet ((f (k) (let ((w (getf p k))) (if w (hid-bits *i2t-buf* at (first w) (second w) (third w)) 0))))
-                (loop for bit in (getf p :buttons) for k from 0
-                      do (when (and bit (= 1 (hid-bits *i2t-buf* at bit 1 nil))) (setq buttons (logior buttons (ash 1 k)))))
-                (%t4u-pointer (f :x) (f :y) buttons (f :wheel)))))))))
+        (progn (incf (svref *i2t-stats* 0))
+               (hid-pointer-report (getf *i2t* :pointer) *i2t-buf* 2)))))
 
 (defun pc-i2c-hid-poll ()
   "The desk's: the read under way looked at, or the next one begun.  Never waits."

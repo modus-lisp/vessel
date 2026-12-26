@@ -3,8 +3,8 @@
 ;;;; The T420's USB is EHCI (t420-usb.lisp).  A newer PC has xHCI only, often no 8042 either, so
 ;;;; without this the desk boots to a screen nothing can reach.  The basics, polled like the EHCI
 ;;;; driver: every xHCI controller on the PCI bus is taken from the firmware, each root port with
-;;;; something on it is reset and its device addressed, and the first boot keyboard and boot mouse
-;;;; of each controller are bound -- their reports go to t420-usb.lisp's decoders, so the desk sees
+;;;; something on it is reset and its device addressed, and each controller's first boot keyboard, boot
+;;;; mouse and other pointer (a virtual machine's tablet, a touchscreen: pc-hid.lisp) are bound -- their reports go to t420-usb.lisp's decoders, so the desk sees
 ;;;; the same events.  Hubs are walked, hubs inside hubs.  The stick the desk was booted from is
 ;;;; pc-usb-disk.lisp's, a USB Ethernet adapter pc-usb-net.lisp's.  Not yet: a keyboard or mouse
 ;;;; plugged in later.
@@ -25,7 +25,8 @@
 ;;;;   +0x30000 + k*0x400: the keyboard's (k 0) and mouse's (1) interrupt rings
 ;;;;   +0x30800, +0x30C00: a USB Ethernet adapter's (pc-usb-net.lisp), its buffers +0x46000..+0x49000
 ;;;;   +0x31000..+0x39000: USB disks' (pc-usb-disk.lisp), their command and status blocks at +0x41800
-;;;;   +0x40000 control data (4 KB)  +0x41000 + k*64: the keyboard's and mouse's reports
+;;;;   +0x39000: the interrupt ring of a pointer that is no boot mouse (k 2)
+;;;;   +0x40000 control data (4 KB)  +0x41000 + k*64: the keyboard's, mouse's and other pointer's reports
 ;;;; and in the first controller's megabyte only:
 ;;;;   +0x50000..+0x60000 not this file's: OHCI controllers' schedules (pc-ohci.lisp)
 ;;;;   +0x60000..+0x80000 not this file's: UHCI controllers' schedules (pc-uhci.lisp)
@@ -44,7 +45,7 @@
 (defvar *px-all* nil "Every controller taken, in the order of their :N.")
 (defvar *px-started* nil)
 (defvar *px-log* nil "What bring-up said, newest first.")
-(defvar *px-reports* (vector 0 0))
+(defvar *px-reports* (vector 0 0 0))
 
 ;;; What a controller is in the middle of, in its :ST vector.
 (defmacro %px-st (k) `(svref (second *px*) ,k))              ; :ST is the plist's first key
@@ -53,7 +54,7 @@
 (defmacro %px-cmd-done () '(%px-st 2))     ; the last Command Completion: (code slot trb)
 (defmacro %px-xfer-done () '(%px-st 3))    ; the last transfer event on a control endpoint: (code slot residual)
 (defmacro %px-devices () '(%px-st 4))      ; devices addressed: plists (:hc :slot :port :speed :mps0 :id :name)
-(defmacro %px-hid () '(%px-st 5))          ; the bound keyboard and mouse: #((slot dci mps) or NIL, ...)
+(defmacro %px-hid () '(%px-st 5))          ; the bound keyboard, mouse and other pointer: #((slot dci mps fields) or NIL, ...)
 (defmacro %px-ctx-entries () '(%px-st 6))  ; per slot, the highest DCI configured: an alist
 (defmacro %px-ep-handlers () '(%px-st 7))  ; events for endpoints other drivers own: ((slot . dci) . function of code and residual)
 (defmacro %px-area () '(%px-st 8))
@@ -84,7 +85,7 @@
 (defun %px-input () (%px-va #x8000))
 (defun %px-devctx (slot) (%px-va (+ #x10000 (* slot #x1000))))
 (defun %px-ep0-ring (slot) (+ (%px-devctx slot) #x800))
-(defun %px-int-ring (k) (%px-va (+ #x30000 (* k #x400))))
+(defun %px-int-ring (k) (%px-va (if (= k 2) #x39000 (+ #x30000 (* k #x400)))))
 (defun %px-data () (%px-va #x40000))
 (defun %px-report-buf (k) (%px-va (+ #x41000 (* k 64))))
 (defun %px-scratch-page (i) (%px-va (+ #x80000 (* i #x1000))))
@@ -254,7 +255,7 @@
            (slots (min 32 (logand hcs1 #xFF)))
            (ports (ash hcs1 -24))
            (scratch (logior (ash (logand (ash hcs2 -21) #x1F) 5) (logand (ash hcs2 -27) #x1F)))
-           (*px* (list :st (vector nil (cons 0 1) nil nil nil (vector nil nil) nil nil area nil)
+           (*px* (list :st (vector nil (cons 0 1) nil nil nil (vector nil nil nil) nil nil area nil)
                        :n (length *px-all*) :bdf (list bus dev fn) :base base :ops (+ base caplen)
                        :rt (+ base (logand (%px-r (+ base #x18)) (lognot #x1F)))
                        :db (+ base (logand (%px-r (+ base #x14)) (lognot 3)))
@@ -501,23 +502,27 @@
 
 ;;; ---- HID -----------------------------------------------------------------------------------------
 (defun %px-hid-scan (slot)
-  "SLOT's boot keyboard / mouse interfaces: ((proto iface ep mps interval cfg) ...)."
+  "SLOT's HID interfaces: ((proto iface ep mps interval cfg octets) ...) -- PROTO 1 a boot keyboard, 2 a boot
+   mouse, 3 one that only its report descriptor, of OCTETS, tells about."
   (when (>= (%px-get-descriptor slot 2 0 9) 9)
     (let ((total (min 1024 (%px-u16 (%px-data) 2))))
       (when (>= (%px-get-descriptor slot 2 0 total) 9)
-        (let ((b (%px-data)) (cfg (%px-byte (%px-data) 5)) (pos 0) (iface nil) (proto 0) (out nil))
+        (let ((b (%px-data)) (cfg (%px-byte (%px-data) 5)) (pos 0) (iface nil) (proto 0) (octets 0) (out nil))
           (loop while (< pos total)
                 do (let ((len (%px-byte b pos)) (typ (%px-byte b (+ pos 1))))
                      (when (zerop len) (return))
                      (cond ((= typ 4)
-                            (if (and (= (%px-byte b (+ pos 5)) 3) (= (%px-byte b (+ pos 6)) 1)
-                                     (member (%px-byte b (+ pos 7)) '(1 2)))
-                                (setq iface (%px-byte b (+ pos 2)) proto (%px-byte b (+ pos 7)))
+                            (if (= (%px-byte b (+ pos 5)) 3)
+                                (setq iface (%px-byte b (+ pos 2)) octets 0
+                                      proto (if (and (= (%px-byte b (+ pos 6)) 1) (member (%px-byte b (+ pos 7)) '(1 2)))
+                                                (%px-byte b (+ pos 7))
+                                                3))
                                 (setq iface nil)))
+                           ((and (= typ #x21) iface (>= len 9)) (setq octets (%px-u16 b (+ pos 7))))   ; HID's own
                            ((and (= typ 5) iface (logbitp 7 (%px-byte b (+ pos 2)))
                                  (= (logand (%px-byte b (+ pos 3)) 3) 3))
                             (push (list proto iface (logand (%px-byte b (+ pos 2)) #xF)
-                                        (logand (%px-u16 b (+ pos 4)) #x7FF) (%px-byte b (+ pos 6)) cfg)
+                                        (logand (%px-u16 b (+ pos 4)) #x7FF) (%px-byte b (+ pos 6)) cfg octets)
                                   out)
                             (setq iface nil)))
                      (incf pos len)))
@@ -530,24 +535,34 @@
       (let ((n 3)) (loop while (and (< n 10) (< (ash 1 (+ n 1)) (* 8 (max 1 binterval)))) do (incf n)) n)))
 
 (defun %px-arm (k)
-  "One Normal TRB for a report on interrupt ring K (0 keyboard, 1 mouse), and the doorbell."
+  "One Normal TRB for a report on interrupt ring K (0 keyboard, 1 mouse, 2 other pointer), and the doorbell."
   (let ((h (aref (%px-hid) k)))
     (when h
       (%px-ring-put (%px-int-ring k) (%px-report-buf k) 0 (third h)
                     (logior (ash 1 10) (ash 1 5) (ash 1 2)))           ; Normal, IOC, ISP
       (%px-ring-db (first h) (second h)))))
 
+(defun %px-hid-fields (slot iface octets)
+  "Where the pointer that is interface IFACE of SLOT has its fields (pc-hid.lisp HID-POINTER), or NIL: no pointer."
+  (when (and (fboundp 'hid-pointer) (< 0 octets 4097)
+             (plusp (%px-control slot #x81 6 #x2200 iface octets)))
+    (let ((d (make-array octets :element-type '(unsigned-byte 8))) (b (%px-data)))
+      (dotimes (i octets) (setf (aref d i) (%px-byte b i)))
+      (ignore-errors (funcall 'hid-pointer (funcall 'hid-input-fields d))))))
+
 (defun %px-bind (dev)
-  "Bind DEV's boot keyboard and boot mouse interfaces, where none is bound yet (a receiver for
+  "Bind DEV's keyboard, mouse and other pointer interfaces, where none is bound yet (a receiver for
    both is one device with two interfaces)."
   (let ((slot (getf dev :slot)) (speed (getf dev :speed)) (ctx (getf *px* :ctx)) (configured nil))
     (dolist (i (ignore-errors (%px-hid-scan slot)))
-      (destructuring-bind (proto iface ep mps interval cfg) i
-        (let ((k (- proto 1)) (dci (+ (* 2 ep) 1)))
-          (unless (aref (%px-hid) k)
-            (unless configured
-              (%px-control slot #x00 9 cfg 0 0)                         ; SET_CONFIGURATION
-              (setq configured t))
+      (destructuring-bind (proto iface ep mps interval cfg octets) i
+        (let* ((k (- proto 1)) (dci (+ (* 2 ep) 1))
+               (free (not (aref (%px-hid) k))) (fields nil))
+          (when (and free (not configured))
+            (%px-control slot #x00 9 cfg 0 0)                           ; SET_CONFIGURATION
+            (setq configured t))
+          (when (and free (= k 2)) (setq fields (%px-hid-fields slot iface octets)))
+          (when (and free (or (< k 2) fields))
             (let ((top (max dci (or (cdr (assoc slot (%px-ctx-entries))) 1))))
               (setf (%px-ctx-entries) (acons slot top (remove slot (%px-ctx-entries) :key #'car)))
               (%px-ring-init (%px-int-ring k) 64)
@@ -561,10 +576,10 @@
               (if (/= code 1)
                   (%px-say "slot ~D: Configure Endpoint failed (code ~D)" slot code)
                   (progn
-                    (%px-control slot #x21 #x0B 0 iface 0)              ; SET_PROTOCOL: boot
+                    (when (< k 2) (%px-control slot #x21 #x0B 0 iface 0))  ; SET_PROTOCOL: boot
                     (%px-control slot #x21 #x0A 0 iface 0)              ; SET_IDLE: report on change
-                    (setf (aref (%px-hid) k) (list slot dci (min 64 mps)))
-                    (%px-say "~[keyboard~;mouse~]: slot ~D, endpoint ~D" k slot ep)
+                    (setf (aref (%px-hid) k) (list slot dci (min 64 mps) fields))
+                    (%px-say "~[keyboard~;mouse~;tablet or the like~]: slot ~D, endpoint ~D" k slot ep)
                     (%px-arm k))))))))))
 
 (defun %px-report (slot dci code residual)
@@ -576,9 +591,12 @@
         (let* ((h (aref (%px-hid) k)) (n (- (third h) residual)) (b (%px-report-buf k)))
           (incf (aref *px-reports* k))
           (when (plusp n)
-            (if (= k 0)
-                (%t4u-kbd-report b)
-                (when (>= n 3) (%t4u-mouse-report b n))))))
+            (case k
+              (0 (%t4u-kbd-report b))
+              (1 (when (>= n 3) (%t4u-mouse-report b n)))
+              (t (let ((v (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)))
+                   (dotimes (i n) (setf (aref v i) (%px-byte b i)))
+                   (funcall 'hid-pointer-report (fourth h) v 0)))))))
       (%px-arm k))))
 
 ;;; ---- endpoints for other drivers ---------------------------------------------------------------
@@ -730,7 +748,7 @@
       (when *px-all* (%px-sleep 100))                       ; ports settle after the reset
       (dolist (c *px-all*) (let ((*px* c)) (%px-enumerate)))
       ;; the globals' one: a keyboard's or mouse's, else the first
-      (setq *px* (or (find-if (lambda (c) (let ((*px* c)) (or (aref (%px-hid) 0) (aref (%px-hid) 1)))) *px-all*)
+      (setq *px* (or (find-if (lambda (c) (let ((*px* c)) (some #'identity (%px-hid)))) *px-all*)
                      (first *px-all*)))))
   (reduce #'+ *px-all* :key (lambda (c) (let ((*px* c)) (length (%px-devices))))))
 
