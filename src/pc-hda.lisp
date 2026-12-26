@@ -74,17 +74,21 @@
 ;;; ---- the controller ------------------------------------------------------------------------------
 
 (defun %hda-find ()
-  "(bus dev fn vendor:device) of the first HD Audio controller (class 04:03), or NIL."
-  (loop for bus from 0 below 8
-        do (loop for dev from 0 below 32
-                 do (loop for fn from 0 below 8
-                          do (let ((id (modus-int::pci-config-read bus dev fn 0)))
-                               (when (and (/= (logand id #xFFFF) #xFFFF) (/= id 0)
-                                          (= (ash (modus-int::pci-config-read bus dev fn 8) -16) #x0403))
-                                 (return-from %hda-find (list bus dev fn id)))
-                               (when (and (= fn 0) (or (= (logand id #xFFFF) #xFFFF)
-                                                       (not (logbitp 23 (modus-int::pci-config-read bus dev 0 #x0C)))))
-                                 (return)))))))
+  "Every HD Audio controller on the PCI bus: (bus dev fn vendor:device) each.  Class 04:03; and Intel's of
+   class 04:01, which is the same controller where the firmware has turned its sound processor on (an
+   AC'97 one of that class has I/O registers, not memory)."
+  (let ((hda nil) (dsp nil) (rd #'modus-int::pci-config-read))
+    (dotimes (bus 256)
+      (dotimes (dev 32)
+        (unless (= (logand (funcall rd bus dev 0 0) #xFFFF) #xFFFF)
+          (dotimes (fn (if (logbitp 23 (funcall rd bus dev 0 #x0C)) 8 1))
+            (let ((id (funcall rd bus dev fn 0)))
+              (unless (or (= (logand id #xFFFF) #xFFFF) (zerop id))
+                (let ((class (ash (funcall rd bus dev fn 8) -16)) (here (list bus dev fn id)))
+                  (cond ((= class #x0403) (push here hda))
+                        ((and (= class #x0401) (= (logand id #xFFFF) #x8086) (not (logbitp 0 (funcall rd bus dev fn #x10))))
+                         (push here dsp))))))))))
+    (append (nreverse hda) (nreverse dsp))))
 
 (defun %hda-pci-setup (bus dev fn id)
   "Memory and bus mastering on; the controller's DMA made coherent with the CPU's caches where the
@@ -345,38 +349,49 @@
             ((logbitp 6 a) (%hda-note "ThinkPad: MUTED by the mute button (EC #x30 = ~2,'0x) -- press it" a))
             (t (%hda-note "ThinkPad: not muted (EC #x30 = ~2,'0x)" a))))))
 
+(defun %hda-open-at (bus dev fn id)
+  "The controller at BUS:DEV.FN with its codecs set up and the stream running: true, or NIL when it has
+   nothing to play through (a graphics card's, whose outputs are its monitors')."
+  (let ((bar (%hda-pci-setup bus dev fn id)))
+    (when (or (zerop bar)
+              (and (> bar #xFFFFFFFF) (not (and (fboundp '%px-map-high) (funcall '%px-map-high bar #x4000)))))
+      (%hda-note "~8,'0x at ~d:~d.~d: its registers cannot be reached" id bus dev fn)
+      (return-from %hda-open-at nil))
+    (setq *hda* (list :bdf (list bus dev fn) :id id
+                      :ssid (modus-int::pci-config-read bus dev fn #x2C)
+                      :base (modus-int::pc-mmio-map bar #x4000)))
+    (let* ((codecs (%hda-reset)) (gcap (%hda-r16 0))
+           (iss (logand (ash gcap -8) #xF)) (oss (logand (ash gcap -12) #xF)))
+      (%hda-note "~8,'0x at ~d:~d.~d, codecs ~b, ~d out streams" id bus dev fn codecs oss)
+      (setf (getf *hda* :sd) (+ #x80 (* #x20 iss)))
+      (cond
+        ((or (zerop codecs) (zerop oss)) (%hda-note "nothing to play through") nil)
+        (t (%hda-rings)
+           (let ((dacs nil))
+             (dotimes (cad 15)
+               (when (logbitp cad codecs)
+                 (setf dacs (append dacs (%hda-codec-setup cad 1)))))
+             (setf (getf *hda* :dacs) dacs)
+             (cond ((null dacs)
+                    (%hda-note "no output path")
+                    (%hda-w8 #x4C 0) (%hda-w8 #x5C 0) (%hda-ms 1)       ; its rings are the next one's
+                    (%hda-w32 #x08 0)
+                    nil)
+                   (t (%hda-stream-start 1)
+                      (%hda-thinkpad-note)
+                      (setf (getf *hda* :running) t)))))))))
+
 (defun hda-open (&optional (rate 48000) (channels 1))
-  "The speaker: the first HD Audio controller, its codecs set up, the stream running.  True when it
-   is; once tried, a second call answers what the first found."
+  "The speaker: the first HD Audio controller with an output for one, its codecs set up, the stream
+   running.  True when it is; once tried, a second call answers what the first found."
   (if *hda-tried*
       (and *hda* (getf *hda* :running))
       (progn
         (setq *hda-tried* t *hda-log* nil *hda-channels* (if (eql channels 2) 2 1))
         (unless (= rate 48000) (%hda-note "asked for ~d Hz: plays at 48000" rate))
-        (let ((f (%hda-find)))
-          (if (null f)
-              (progn (%hda-note "no HD Audio controller") nil)
-              (destructuring-bind (bus dev fn id) f
-                (let ((bar (%hda-pci-setup bus dev fn id)))
-                  (setq *hda* (list :bdf (list bus dev fn) :id id
-                                    :ssid (modus-int::pci-config-read bus dev fn #x2C)
-                                    :base (modus-int::pc-mmio-map bar #x4000)))
-                  (let* ((codecs (%hda-reset)) (gcap (%hda-r16 0))
-                         (iss (logand (ash gcap -8) #xF)) (oss (logand (ash gcap -12) #xF)))
-                    (%hda-note "~8,'0x at ~d:~d.~d, codecs ~b, ~d out streams" id bus dev fn codecs oss)
-                    (setf (getf *hda* :sd) (+ #x80 (* #x20 iss)))
-                    (cond
-                      ((or (zerop codecs) (zerop oss)) (%hda-note "nothing to play through") nil)
-                      (t (%hda-rings)
-                         (let ((dacs nil))
-                           (dotimes (cad 15)
-                             (when (logbitp cad codecs)
-                               (setf dacs (append dacs (%hda-codec-setup cad 1)))))
-                           (setf (getf *hda* :dacs) dacs)
-                           (cond ((null dacs) (%hda-note "no output path") nil)
-                                 (t (%hda-stream-start 1)
-                                    (%hda-thinkpad-note)
-                                    (setf (getf *hda* :running) t))))))))))))))
+        (let ((all (%hda-find)))
+          (or (some (lambda (f) (apply #'%hda-open-at f)) all)
+              (progn (unless all (%hda-note "no HD Audio controller")) (setq *hda* nil) nil))))))
 
 ;;; ---- the samples ---------------------------------------------------------------------------------
 
