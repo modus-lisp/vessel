@@ -552,14 +552,15 @@
 
 (defun %t4u-s8 (v) (if (> v 127) (- v 256) v))
 
-(defun %t4u-mouse-report (b n)
-  (let* ((btn (%t4u-byte b 0))
-         ;; X11: 1 left 2 middle 4 right; a boot mouse: bit 0 left, 1 right, 2 middle
-         (mask (logior (logand btn 1) (if (logbitp 2 btn) 2 0) (if (logbitp 1 btn) 4 0)))
-         (dx (%t4u-s8 (%t4u-byte b 1))) (dy (%t4u-s8 (%t4u-byte b 2)))
-         (wheel (if (> n 3) (%t4u-s8 (%t4u-byte b 3)) 0)))
+;; X11's button bits: 1 left 2 middle 4 right; a mouse's: bit 0 left, 1 right, 2 middle
+(defun %t4u-mouse-buttons (b) (logior (logand b 1) (if (logbitp 2 b) 2 0) (if (logbitp 1 b) 4 0)))
+
+(defun %t4u-pointer (dx dy buttons wheel)
+  "The pointer moved by (DX,DY), Y downward, with a mouse's BUTTONS down and the wheel turned by WHEEL: as
+   desk events.  For whatever reports as a mouse does (pc-i2c-hid.lisp's touchpads too)."
+  (let ((mask (%t4u-mouse-buttons buttons)))
     (setf *t4-px* (max 0 (min (- *t4-w* 1) (+ *t4-px* dx)))
-          *t4-py* (max 0 (min (- *t4-h* 1) (+ *t4-py* dy))))          ; USB Y grows downward
+          *t4-py* (max 0 (min (- *t4-h* 1) (+ *t4-py* dy))))
     (setq *t4u-buttons* mask)
     (%t4-pointer-hide) (%t4-pointer-show)
     (flet ((ev (m) (setf *t4-events* (nconc *t4-events*
@@ -570,6 +571,11 @@
       (unless (zerop wheel)
         (let ((w (if (plusp wheel) 8 16)))
           (dotimes (i (min 5 (abs wheel))) (ev (logior mask w)) (ev mask)))))))
+
+(defun %t4u-mouse-report (b n)
+  "A boot mouse's report of N bytes at B, or one with the wheel after it."
+  (%t4u-pointer (%t4u-s8 (%t4u-byte b 1)) (%t4u-s8 (%t4u-byte b 2)) (%t4u-byte b 0)
+                (if (> n 3) (%t4u-s8 (%t4u-byte b 3)) 0)))
 
 (defvar *t4u-reports* (vector 0 0) "Reports taken from the keyboard and the mouse.")
 (defvar *t4u-errors* (vector 0 0) "Interrupt transfers that ended halted.")
@@ -628,6 +634,7 @@
   (when (fboundp 'pu-poll) (funcall 'pu-poll))          ; UHCI's (pc-uhci.lisp)
   (when (fboundp 't4d-hid-poll) (funcall 't4d-hid-poll))
   (when (fboundp 'px-poll) (funcall 'px-poll))          ; xHCI's (pc-xhci.lisp)
+  (when (fboundp 'pc-i2c-hid-poll) (funcall 'pc-i2c-hid-poll))     ; a laptop's touchpad (pc-i2c-hid.lisp)
   (%t4u-repeat-tick))
 
 (defun %t4u-poll-hid ()

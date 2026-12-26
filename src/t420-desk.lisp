@@ -287,6 +287,9 @@
   ;; ... and the EHCI controllers the BIOS does not boot from (t420-usb.lisp)
   (when (fboundp 't4-usb-start)
     (t4-log "kiln t420: usb ~A" (handler-case (funcall 't4-usb-start) (error (c) (princ-to-string c)))))
+  ;; a laptop's touchpad on I2C (pc-i2c-hid.lisp)
+  (when (fboundp 'pc-i2c-hid-start)
+    (handler-case (funcall 'pc-i2c-hid-start) (error (c) (t4-log "touchpad: ~A" c))))
   (%t4-phase "usb")
   ;; the boot disk, from the BIOS (t420-usb-disk.lisp): its USB code then goes quiet in SMM, as it
   ;; does under Linux, instead of re-arming the other controller's SMIs
