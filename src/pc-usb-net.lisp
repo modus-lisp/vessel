@@ -40,7 +40,7 @@
 (defun %pun-ctl (dev rtype req value index len &optional out)
   "A control transfer to DEV (IN data at %PUN-DATA; OUT sends OUT, a vector).  Bytes moved, or -1."
   (if (getf dev :slot)
-      (%px-control (getf dev :slot) rtype req value index len out)
+      (let ((*px* (%px-of dev))) (%px-control (getf dev :slot) rtype req value index len out))
       (t4-usb-control (getf dev :addr) (getf dev :speed) (getf dev :tthub) (getf dev :ttport)
                       (getf dev :mps0) rtype req value index len out)))
 
@@ -48,7 +48,7 @@
   "DEV for the log: its xHCI slot or EHCI address."
   (if (getf dev :slot) (format nil "xHCI slot ~D" (getf dev :slot)) (format nil "address ~D" (getf dev :addr))))
 
-(defun %pun-data (dev) (if (getf dev :slot) (%px-data) (%t4u-data-buf)))
+(defun %pun-data (dev) (if (getf dev :slot) (let ((*px* (%px-of dev))) (%px-data)) (%t4u-data-buf)))
 
 (defun %pun-configure (dev cfg)
   (unless (and (= (%pun-ctl dev #x80 8 0 0 1) 1) (= (%t4u-byte (%pun-data dev) 0) cfg))
@@ -66,7 +66,8 @@
                   'string))))))
 
 (defvar *pun-xs* (vector :idle :idle)
-  "xHCI: the IN and OUT pipes' last transfer: :IDLE, :ARMED, or (code . residual) from its event.")
+  "xHCI: the IN and OUT pipes' last transfer: :IDLE, :ARMED, or its event's code * 2^24 + residual
+   (a number: whichever thread took the event, there is nothing of its heap in here).")
 (defun %pun-x-ring (dir) (%px-va (if (eq dir :in) #x30800 #x30C00)))
 (defun %pun-x-dci (p dir) (if (eq dir :in) (+ 1 (* 2 (getf p :in))) (* 2 (getf p :out))))
 
@@ -78,14 +79,14 @@
         (let ((s (aref *pun-xs* (if (eq dir :in) 0 1))))
           (cond ((eq s :armed) :busy)
                 ((eq s :idle) 0)
-                ((member (car s) '(1 13)) (cdr s))          ; success, short packet
+                ((member (ash s -24) '(1 13)) (logand s #xFFFFFF))          ; success, short packet
                 (t :halt))))
       (let ((tok (%t4u-r (+ (%pun-td dir) 8))))
         (cond ((logbitp 7 tok) :busy) ((logbitp 6 tok) :halt) (t (logand (ash tok -16) #x7FFF))))))
 
 (defmacro %with-pun ((&optional (p '*pun*)) &body body)
-  "BODY with the EHCI layer pointed at the adapter's controller."
-  `(let* ((%p ,p) (*t4u-area* (getf %p :area)) (*t4-usb* (getf %p :usb)))
+  "BODY with the EHCI layer, or the xHCI one, pointed at the adapter's controller."
+  `(let* ((%p ,p) (*t4u-area* (getf %p :area)) (*t4-usb* (getf %p :usb)) (*px* (%px-of (getf %p :dev))))
      ,@body))
 
 ;;; ---- finding the ECM function -----------------------------------------------------------------
@@ -146,7 +147,7 @@
     (dolist (c (remove-duplicates
                 (list* (list *t4u-area* *t4-usb* *t4-usb-devices*)
                        ;; the boot disk's controller: a gadget there (the Zero) can carry ECM too
-                       (list +t4d-area+ (first *t4d-walk*) (second *t4d-walk*))
+                       (list *t4d-area* (first *t4d-walk*) (second *t4d-walk*))
                       (mapcar (lambda (m) (list (getf m :area) (getf m :ctl) (getf m :devices)))
                               (remove-if-not #'consp *t4u-more*)))
                 :key #'first :from-end t))
@@ -179,14 +180,15 @@
 
 (defun %pun-link-x (p)
   "xHCI: the adapter's bulk IN and OUT endpoints configured, their events to *PUN-XS*, IN armed."
-  (let* ((dev (getf p :dev)) (slot (getf dev :slot)) (in (%pun-x-dci p :in)) (out (%pun-x-dci p :out)))
+  (let* ((dev (getf p :dev)) (slot (getf dev :slot)) (in (%pun-x-dci p :in)) (out (%pun-x-dci p :out))
+         (*px* (%px-of dev)))
     (setq *pun-xs* (vector :idle :idle))
     (when (px-configure-endpoints dev (list (list in 6 (getf p :in-mps) (%pun-x-ring :in))
                                             (list out 2 (getf p :out-mps) (%pun-x-ring :out))))
-      (setq *px-ep-handlers*
-            (list* (cons (cons slot in) (lambda (code res) (setf (aref *pun-xs* 0) (cons code res))))
-                   (cons (cons slot out) (lambda (code res) (setf (aref *pun-xs* 1) (cons code res))))
-                   (remove slot *px-ep-handlers* :key #'caar)))
+      (setf (%px-ep-handlers)
+            (list* (cons (cons slot in) (lambda (code res) (setf (aref *pun-xs* 0) (+ (ash code 24) res))))
+                   (cons (cons slot out) (lambda (code res) (setf (aref *pun-xs* 1) (+ (ash code 24) res))))
+                   (remove slot (%px-ep-handlers) :key #'caar)))
       (%pun-arm :in 2048 p)
       t)))
 
@@ -405,9 +407,9 @@
 (defun %pun-each-controller (fn)
   "FN called with each desk EHCI controller's globals bound (what it changes kept), until it
    answers non-NIL; that answer."
-  (or (and *t4-usb* (not (eql *t4u-area* +t4d-area+)) (funcall fn))
+  (or (and *t4-usb* (not (eql *t4u-area* *t4d-area*)) (funcall fn))
       (dolist (c *t4u-more*)
-        (when (and (consp c) (not (eql (getf c :area) +t4d-area+)))   ; never the boot disk's
+        (when (and (consp c) (not (eql (getf c :area) *t4d-area*)))   ; never the boot disk's
           (let ((r (with-t4u-ctx (c)
                      (prog1 (funcall fn)
                        (setf (getf c :devices) *t4-usb-devices* (getf c :hid) *t4u-hid*
@@ -416,7 +418,7 @@
 
 (defun %pun-candidate (d)
   "(D AREA USB ECM-PLIST) if D is an adapter this driver takes (ECM-PLIST NIL for a known ID), else NIL."
-  (let ((key (cons (or (getf d :addr) (list :slot (getf d :slot))) (getf d :id))))
+  (let ((key (cons (or (getf d :addr) (list :slot (getf d :hc) (getf d :slot))) (getf d :id))))
     (cond ((member (getf d :id) *pun-known-ids*) (list d *t4u-area* *t4-usb* nil))
           ((or (eql (getf d :class) 9) (member key *pun-not* :test #'equal)) nil)
           ((= (%pun-ctl d #x80 6 #x100 0 18) 18)
@@ -453,15 +455,16 @@
                (return *pun*)))))))))
 
 (defun %pun-attempt-x ()
-  "The xHCI controller (pc-xhci.lisp): ports with something new walked; each adapter enumerated
+  "The xHCI controllers (pc-xhci.lisp): ports with something new walked; each adapter enumerated
    again at its place and opened at once.  *PUN*, or NIL."
-  (when (and (boundp '*px*) (symbol-value '*px*))
-    (ignore-errors (px-scan-new))
-    (dolist (d (copy-list (symbol-value '*px-devices*)))
-      (when (%pun-candidate d)
-        (let* ((d2 (px-reenumerate d)) (f (and d2 (%pun-candidate d2))))
-          (when (and f (ignore-errors (pc-usb-net-open f)))
-            (return *pun*)))))))
+  (dolist (c *px-all*)
+    (let ((*px* c))
+      (ignore-errors (px-scan-new))
+      (dolist (d (copy-list (%px-devices)))
+        (when (%pun-candidate d)
+          (let* ((d2 (px-reenumerate d)) (f (and d2 (%pun-candidate d2))))
+            (when (and f (ignore-errors (pc-usb-net-open f)))
+              (return-from %pun-attempt-x *pun*))))))))
 
 (defun %pun-alive-p ()
   (%with-pun () (>= (%pun-ctl (getf *pun* :dev) #x80 0 0 0 2) 2)))     ; GET_STATUS

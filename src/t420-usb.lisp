@@ -748,8 +748,12 @@
   "Take the controllers (%T4U-CONTROLLERS), enumerate each one's bus, bind the first keyboard
    and mouse on each.  The first is *T4-USB* and its globals; the rest go on *T4U-MORE*, each with
    its own 64 KB of schedules after the first's.  The devices found."
-  (setf *t4-usb* nil *t4-usb-devices* nil *t4u-next-addr* 1 *t4u-more* nil *t4u-hid* (vector nil nil))
-  (let ((k 0) (n 0))
+  ;; the boot disk's controller is there already, when it had a keyboard or a mouse and no disk of
+  ;; the desk's (t420-usb-disk.lisp %T4D-ADOPT-HID): kept, after the others
+  (let ((k 0) (n 0)
+        (kept (and (boundp '*t4d-area*)
+                   (remove (symbol-value '*t4d-area*) *t4u-more* :test-not #'eql :key (lambda (c) (getf c :area))))))
+    (setf *t4-usb* nil *t4-usb-devices* nil *t4u-next-addr* 1 *t4u-more* nil *t4u-hid* (vector nil nil))
     (dolist (bdf (%t4u-controllers))
       ;; 64 KB each from #x0F300000, not USB audio's (#x0F320000, t420-usb-audio.lisp) nor the
       ;; boot disk's (#x0F380000)
@@ -770,6 +774,7 @@
       (when c
         (setf *t4-usb* (getf c :ctl) *t4u-area* (getf c :area) *t4-usb-devices* (getf c :devices)
               *t4u-hid* (getf c :hid))))
+    (setq *t4u-more* (append *t4u-more* kept))
     ;; then the companions, which have the ports the EHCI controllers just let go of
     (dolist (f '(po-start pu-start))
       (when (fboundp f) (incf n (or (ignore-errors (funcall f)) 0))))

@@ -202,9 +202,11 @@
 ;;; channel's baseline before it takes the disk.  So the baseline takes it, and taking it twice
 ;;; is the first time's answer (a second take would reset a controller in use).
 (defvar *t4x-take* (symbol-function 't4d-take))
+(defvar *t4x-taken* nil)
 (defun t4d-take ()
-  ;; (a disk found and not ours is an answer too: NIL, and its bus keeps its keyboard)
-  (if *t4d* (and *t4-disk-own* *t4d*) (funcall *t4x-take*)))
+  ;; (a disk found and not ours is an answer too, and so is none: NIL, and its bus keeps its keyboard)
+  (unless *t4x-taken* (setq *t4x-taken* t) (funcall *t4x-take*))
+  (and *t4-disk-own* *t4d*))
 (defvar *t4x-baseline* (symbol-function 't4-cmd-baseline))
 (defun t4-cmd-baseline ()
   (unless *t4-disk-own* (handler-case (t4d-take) (error (c) (t4-log "disk: ~A" c))))
@@ -779,6 +781,7 @@
     ("network rings" #x0C000000 #x0C600000)
     ("USB and network block" #x0F000000 #x0F500000)
     ("HD Audio rings and samples" #x0F500000 #x0F540000)
+    ("page tables, SATA and NVMe queues" #x0F540000 #x0F560000)   ; pc-xhci.lisp, pc-disk.lisp
     ("handler frames, I/O scratch" #x0FD00000 #x10000000)
     ("stack" #x2E000000 #x30000000))
   ;; Not here: the JIT arena (#x30000000..#x38000000) and the saved core (from #x38000000).
@@ -825,6 +828,14 @@
               (push (list name lo hi (format nil "~D KB not in the map" (floor (- (- hi lo) covered) 1024)))
                     out))))))
     (setq *pc-memmap-conflicts* (nreverse out))))
+
+(defun pc-ram-free-p (lo hi)
+  "Whether the firmware's map calls all of [LO, HI) RAM free for us (or there is no map to ask)."
+  (let ((map (%pc-memmap)) (covered 0))
+    (or (null map)
+        (dolist (e map (>= covered (- hi lo)))
+          (when (member (first e) '(1 2 3 4 7))
+            (let ((a (max lo (second e))) (b (min hi (third e)))) (when (> b a) (incf covered (- b a)))))))))
 
 (defun pc-memmap-log ()
   (let ((c (pc-memmap-check)))

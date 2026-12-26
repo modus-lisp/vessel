@@ -86,7 +86,9 @@
   (let ((s (and (find-package "NATRIUM") (find-symbol "*DEFAULT-DRBG*" "NATRIUM"))))
     (when (and s (boundp s)) (setf (symbol-value s) nil))))
 
-(defun %t4e-seed-lba () (or *t4-seed-lba* (+ *t4-log-lba* 4032)))
+(defun %t4e-seed-lba ()
+  "The seed's sector, or NIL: the desk's log is a file (pc-files.lisp) and no seed is beside it."
+  (or *t4-seed-lba* (and (not *t4-log-text*) (+ *t4-log-lba* 4032))))
 
 (defun %t4e-sha512 (bytes)
   (funcall (symbol-function (find-symbol "SHA512" "NATRIUM")) bytes))
@@ -119,7 +121,7 @@
 
 (defun %t4e-read-seed ()
   "The disk's seed sector as (pool-seed identity-seed), or NIL (no disk, or no seed written)."
-  (when (and (fboundp '%t4-disk-p) (%t4-disk-p) (%t4-disk-read (%t4e-seed-lba) 1)
+  (when (and (fboundp '%t4-disk-p) (%t4-disk-p) (%t4e-seed-lba) (%t4-disk-read (%t4e-seed-lba) 1)
              (loop for c across "T4SEED" for i from 0
                    always (= (mem-ref (+ #x30000 i) :u8) (char-code c))))
     (let ((pool (make-array 64 :element-type '(unsigned-byte 8)))

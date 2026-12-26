@@ -371,9 +371,9 @@
 (defun %pcf-u32 (v i) (+ (%pcf-u16 v i) (* 65536 (%pcf-u16 v (+ i 2)))))
 
 (defun %pcf-partition ()
-  "(values FIRST END) of the EFI System Partition, from the GPT; NIL without one.  On the machine's own
-   disk (pc-ata.lisp): of the partition it was booted from, which that file has checked."
-  (when (and *t4d* (getf *t4d* :ata))
+  "(values FIRST END) of the EFI System Partition, from the GPT; NIL without one.  On a disk pc-disk.lisp
+   took: of the partition the desk was booted from, which that file has checked."
+  (when (and *t4d* (getf *t4d* :own))
     (let ((p (funcall 'pc-boot-partition)))
       (return-from %pcf-partition (values (second p) (+ (second p) (third p))))))
   (let ((h (%pcf-sector 1)))
@@ -423,12 +423,16 @@
 
 (defun pc-card-find ()
   "Where the desk's files are on the disk T4D-READ reads, the LBAs the rest of the desk uses set from
-   them.  T when it is the desk's own disk: LOG.TXT and SEED.BIN there, and the seed kiln's."
+   them.  T when it is the desk's own disk: LOG.TXT and SEED.BIN there, and the seed kiln's.  On a disk
+   pc-disk.lisp has checked is the one booted from, LOG.TXT is enough: a public image has no seed
+   (everybody's would be the same), and its desk goes without."
   (setq *pcf-extents* (handler-case (%pcf-find) (error (e) (t4-log "card: ~A" e) nil)))
   (flet ((at (kind) (cdr (assoc kind *pcf-extents*))))
-    (when (and (at :log) (= (second (at :log)) 2560) (at :seed)
-               (let ((v (ignore-errors (%pcf-sector (first (at :seed))))))
-                 (and v (loop for c in '(84 52 83 69 69 68 0 0) for i from 0 always (= (aref v i) c)))))
+    (when (and (at :log) (= (second (at :log)) 2560)
+               (if (at :seed)
+                   (let ((v (ignore-errors (%pcf-sector (first (at :seed))))))
+                     (and v (loop for c in '(84 52 83 69 69 68 0 0) for i from 0 always (= (aref v i) c))))
+                   (and *t4d* (getf *t4d* :own))))
       (setq *t4-log-lba* (first (at :log)) *t4-log-text* t *t4-seed-lba* (first (at :seed)))
       (setq *t4-cmd-lba* (first (at :command))) ; no COMMAND.BIN: NIL, no command channel
       (when (at :wifi) (setq *t4i-fw-lba* (first (at :wifi)) *t4i-fw-bytes* (third (at :wifi))))

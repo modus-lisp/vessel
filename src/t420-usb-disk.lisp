@@ -20,6 +20,9 @@
 
 (defparameter *t4d-controller* '(0 #x1A 0) "PCI (bus dev fn) of the boot disk's EHCI.")
 (defconstant +t4d-area+ #x0F380000)
+(defvar *t4d-area* +t4d-area+
+  "Where the boot disk's controller has its schedules: another when it is not *T4D-CONTROLLER* as set here
+   (T4D-TAKE).")
 (defvar *t4d-walk* nil "The last walk of the boot disk's bus: (controller devices).")
 (defvar *t4d* nil
   "The disk once taken: a plist (:ctl :devices :dev :in :out :mps :tag :blocks :ok :errors).")
@@ -39,7 +42,7 @@
 (defmacro with-t4d-bus (&body body)
   `(progn
      (%t4d-main-only)
-     (let ((*t4-usb* (getf *t4d* :ctl)) (*t4u-area* +t4d-area+) (*t4-usb-devices* (getf *t4d* :devices)))
+     (let ((*t4-usb* (getf *t4d* :ctl)) (*t4u-area* *t4d-area*) (*t4-usb-devices* (getf *t4d* :devices)))
        ,@body)))
 
 (defun %t4d-mark (k)
@@ -78,7 +81,7 @@
 
 (defun %t4d-qh-init (dir dev ep mps)
   (let ((qh (%t4d-qh dir)))
-    (%t4u-clear qh 128)
+    (%t4u-clear (+ qh 4) 124)                    ; not the link: a second disk's turn, and the QH is in the ring
     (%t4u-w (+ qh 4) (%t4u-qh-chars (getf dev :addr) ep mps (getf dev :speed) :rl 4))
     (%t4u-w (+ qh 8) (%t4u-qh-caps (getf dev :tthub) (getf dev :ttport) 0 0))
     (%t4u-w (+ qh 16) 1) (%t4u-w (+ qh 20) 1)))
@@ -148,26 +151,34 @@
   (list op 0 (ldb (byte 8 24) lba) (ldb (byte 8 16) lba) (ldb (byte 8 8) lba) (ldb (byte 8 0) lba)
         0 (ash n -8) (logand n #xFF) 0))
 
-(defun %t4d-ata-p ()
-  "Whether the disk is not on USB at all but the machine's own (pc-ata.lisp), the main thread's too."
-  (and *t4d* (getf *t4d* :ata) (progn (%t4d-main-only) t)))
+(defun %t4d-own-p ()
+  "Whether pc-disk.lisp has the disk (a stick on xHCI, or one of the machine's own), the main thread's too."
+  (and *t4d* (getf *t4d* :own) (progn (%t4d-main-only) t)))
 (defun %t4d-count (ok) (if ok (incf (getf *t4d* :ok)) (incf (getf *t4d* :errors))) ok)
+
+;;; A stick has one unit and its data volume is DATA.IMG on its partition (pc-files.lisp): unit 1 is then
+;;; those sectors of unit 0.  :DATA in *T4D* says so (T4D-TAKE), the file's (LBA SECTORS BYTES).
+(defun %t4d-place (lun lba nsec)
+  "(values UNIT LBA) on the disk for LBA of LUN, or NIL: past the end of the file that LUN is."
+  (let ((x (and (= lun 1) (getf *t4d* :data))))
+    (cond ((null x) (values lun lba))
+          ((and (<= 0 lba) (<= (+ lba nsec) (second x))) (values 0 (+ (first x) lba))))))
+
+(defun %t4d-move (op dir lun lba nsec)
+  (multiple-value-bind (unit at) (%t4d-place lun lba nsec)
+    (%t4d-count (and unit (with-t4d-bus (%t4d-scsi (%t4d-rw10 op at nsec) dir (* 512 nsec) unit))))))
 
 (defun t4d-lun-read (lun lba nsec)
   "Read NSEC (<= 64) sectors at LBA of logical unit LUN to #x30000.  T when it worked."
-  (when (%t4d-ata-p) (return-from t4d-lun-read (%t4d-count (funcall 'pc-ata-lun-read lun lba nsec))))
-  (with-t4d-bus
-    (let ((ok (%t4d-scsi (%t4d-rw10 #x28 lba nsec) :in (* 512 nsec) lun)))
-      (if ok (incf (getf *t4d* :ok)) (incf (getf *t4d* :errors)))
-      ok)))
+  (if (%t4d-own-p)
+      (%t4d-count (funcall 'pc-disk-lun-read lun lba nsec))
+      (%t4d-move #x28 :in lun lba nsec)))
 
 (defun t4d-lun-write (lun lba nsec)
   "Write NSEC (<= 64) sectors from #x30000 to LBA of logical unit LUN.  T when it worked."
-  (when (%t4d-ata-p) (return-from t4d-lun-write (%t4d-count (funcall 'pc-ata-lun-write lun lba nsec))))
-  (with-t4d-bus
-    (let ((ok (%t4d-scsi (%t4d-rw10 #x2A lba nsec) :out (* 512 nsec) lun)))
-      (if ok (incf (getf *t4d* :ok)) (incf (getf *t4d* :errors)))
-      ok)))
+  (if (%t4d-own-p)
+      (%t4d-count (funcall 'pc-disk-lun-write lun lba nsec))
+      (%t4d-move #x2A :out lun lba nsec)))
 
 (defun t4d-read (lba nsec)
   "Read NSEC (<= 64) sectors at LBA of the boot disk (logical unit 0) to #x30000."
@@ -179,12 +190,13 @@
 
 (defun t4d-sync ()
   "Everything written is on the disk.  (The rig's Zero writes through; the machine's own disk has a cache.)"
-  (if (%t4d-ata-p) (funcall 'pc-ata-sync) t))
+  (if (%t4d-own-p) (funcall 'pc-disk-sync) t))
 
 (defun t4d-lun-ready (lun &key (tries 20))
   "TEST UNIT READY on LUN until it answers (a freshly attached unit reports a unit attention
    first).  T, or NIL: no such unit, or no medium."
-  (when (%t4d-ata-p) (return-from t4d-lun-ready (and (funcall 'pc-ata-lun-sectors lun) t)))
+  (when (%t4d-own-p) (return-from t4d-lun-ready (and (funcall 'pc-disk-lun-sectors lun) t)))
+  (when (and (= lun 1) *t4d* (getf *t4d* :data)) (return-from t4d-lun-ready t))
   (and *t4d*
        (dotimes (k tries nil)
          (when (with-t4d-bus (%t4d-scsi '(0 0 0 0 0 0) :in 0 lun)) (return t))
@@ -192,8 +204,9 @@
 
 (defun t4d-lun-capacity (lun)
   "READ CAPACITY (10) of LUN: its sector count and sector size (two values), or NIL."
-  (when (%t4d-ata-p)
-    (let ((n (funcall 'pc-ata-lun-sectors lun))) (return-from t4d-lun-capacity (and n (values n 512)))))
+  (when (and (= lun 1) *t4d* (getf *t4d* :data)) (return-from t4d-lun-capacity (values (second (getf *t4d* :data)) 512)))
+  (when (%t4d-own-p)
+    (let ((n (funcall 'pc-disk-lun-sectors lun))) (return-from t4d-lun-capacity (and n (values n 512)))))
   (when (and *t4d* (with-t4d-bus (%t4d-scsi '(#x25 0 0 0 0 0 0 0 0 0) :in 8 lun)))
     (flet ((be32 (o) (logior (ash (mem-ref (+ #x30000 o) :u8) 24) (ash (mem-ref (+ #x30001 o) :u8) 16)
                              (ash (mem-ref (+ #x30002 o) :u8) 8) (mem-ref (+ #x30003 o) :u8))))
@@ -219,40 +232,77 @@
 
 ;;; ---- taking it ---------------------------------------------------------------------------------
 
-(defun %t4d-ours-p ()
-  "Whether the disk T4D-READ reads is the desk's own: its partition has the files a desk writes
-   (pc-files.lisp PC-CARD-FIND, which also says where they are)."
-  (and (fboundp 'pc-card-find) (funcall 'pc-card-find)))
+(defun %t4d-boot-partition ()
+  "What the desk was booted from (pc-disk.lisp PC-BOOT-PARTITION), or NIL: not known, or not that image."
+  (and (fboundp 'pc-boot-partition) (funcall 'pc-boot-partition)))
 
-(defun t4d-take ()
-  "Take the boot disk's controller from the BIOS, walk its bus, open the first mass storage
-   device.  From here INT 13h on that disk is gone: the desk's disk is this.  The plist, or NIL."
-  ;; the boot disk's first sector, as the BIOS reads it: the disk found below must be the same
-  ;; one (on another PC the boot disk can be elsewhere, and this one somebody's stick).  With no
-  ;; BIOS (the x64 image boots through UEFI and exits its boot services) there is nobody to ask:
-  ;; :NO-BIOS, and the first disk on *T4D-CONTROLLER* is taken if it is one `kiln t420' made
-  ;; (%T4D-OURS-P).  The log is written to raw sectors: a partition table alone, which any
-  ;; stick has, let a desk write its log into whatever disk was plugged in there.
-  (let ((mbr (if (%t4-bios-p)
-                 (and (%t4-disk-read 0 1)
-                      (let ((v (make-array 512 :element-type '(unsigned-byte 8))))
-                        (dotimes (i 512 v) (setf (aref v i) (mem-ref (+ #x30000 i) :u8)))))
-                 :no-bios)))
-    (unless mbr (return-from t4d-take nil))
-    ;; booted from the machine's own disk (pc-ata.lisp): that is the desk's, and this controller is
-    ;; asked only for a keyboard and a mouse
-    (when (and (eq mbr :no-bios) (fboundp 'pc-ata-take))
-      (setq *t4d* (list :ata t :dev '(:name "the machine's own disk") :ok 0 :errors 0))
-      (if (handler-case (funcall 'pc-ata-take) (error (e) (t4-log "ata: ~A" e) nil))
-          (setq *t4-disk-own* (cons #'t4d-read (symbol-function 'pc-card-write)))
-          (setq *t4d* nil)))
-    (%t4d-mark 0)
-  (let ((*t4u-area* +t4d-area+) (*t4-usb-devices* nil) (*t4u-next-addr* 1) (*t4-usb* nil))
+(defun %t4d-ours-p ()
+  "Whether the disk T4D-READ reads is the desk's own: the one it was booted from, where that is known, and
+   its partition has the files a desk writes (pc-files.lisp PC-CARD-FIND, which also says where they are)."
+  (let ((part (%t4d-boot-partition)))
+    (and (or (null part) (funcall 'pc-boot-disk-p part (lambda (lba n) (t4d-lun-read 0 lba n))))
+         (fboundp 'pc-card-find) (funcall 'pc-card-find))))
+
+(defun %t4d-open (dev msc)
+  "*T4D*: the mass storage device DEV, MSC its interface (%T4D-MSC-SCAN's)."
+  (destructuring-bind (iface in out mps cfg) msc
+    (%t4u-ctl dev #x00 9 cfg 0 0)                            ; SET_CONFIGURATION
+    ;; a keyboard and a mouse on this bus too -- the rig's Zero has both beside the
+    ;; disk, in the same configuration.  Before the bulk QHs: binding makes control
+    ;; transfers, and each one leaves the async ring with only its head
+    (let ((hid (let ((*t4u-hid* nil)) (ignore-errors (%t4u-hid-bind)) *t4u-hid*)))
+      (%t4d-qh-init :in dev in mps)
+      (%t4d-qh-init :out dev out mps)
+      (%t4d-ring)
+      (setq *t4d* (list :ctl *t4-usb* :devices *t4-usb-devices* :dev dev :iface iface
+                        :in in :out out :mps mps :tag 0 :ok 0 :errors 0
+                        :hid (or hid (vector nil nil)) :keys (make-array 8 :initial-element 0)
+                        :hid-reports (vector 0 0) :hid-errors (vector 0 0)))
+      (%t4u-say "disk: ~A (address ~D, bulk ~D/~D, ~D bytes); on its bus a keyboard ~:[no~;yes~], a mouse ~:[no~;yes~]"
+                (or (getf dev :name) "?") (getf dev :addr) in out mps
+                (and hid (aref hid 0)) (and hid (aref hid 1))))))
+
+(defun %t4d-check (mbr)
+  "Whether the disk just opened is the desk's; if so its reads and writes go there from now on."
+  (%t4d-mark 3)
+  ;; TEST UNIT READY until the device has settled (a reset gadget can report a unit attention)
+  (t4-log "disk: ready after ~A tries"
+          (dotimes (k 50 :never)
+            (when (with-t4d-bus (%t4d-scsi '(0 0 0 0 0 0) :in 0)) (return k))
+            (%t4u-sleep 100)))
+  ;; the desk's disk is this from here, if its first sector is the BIOS's
+  (%t4d-mark 4)
+  (if (and (dotimes (k 10 nil) (when (t4d-read 0 1) (return t)) (%t4u-sleep 100))
+           (if (eq mbr :no-bios)
+               (%t4d-ours-p)
+               (dotimes (i 512 t) (unless (= (mem-ref (+ #x30000 i) :u8) (aref mbr i)) (return nil)))))
+      (progn (setq *t4-disk-own* (cons #'t4d-read
+                                       ;; no BIOS: only into the desk's own files
+                                       (if (eq mbr :no-bios) (symbol-function 'pc-card-write) #'t4d-write)))
+             ;; one unit only (a stick, not the rig's Zero): its data volume is a file on the partition
+             (when (and (eq mbr :no-bios) (boundp '*pcf-extents*))
+               (let ((data (cdr (assoc :data (symbol-value '*pcf-extents*)))))
+                 (when (and data
+                            (not (with-t4d-bus
+                                   (and (= (%t4u-ctl (getf *t4d* :dev) #xA1 #xFE 0 (getf *t4d* :iface) 1) 1)   ; Get Max LUN
+                                        (plusp (%t4u-byte (%t4u-data-buf) 0))))))
+                   (setf (getf *t4d* :data) data))))
+             (%t4d-mark 5)
+             t)
+      (progn (%t4u-say "disk: ~A is not the boot disk, or unreadable (~D ok, ~D failed)"
+                       (getf (getf *t4d* :dev) :name) (getf *t4d* :ok) (getf *t4d* :errors))
+             nil)))
+
+(defun %t4d-take-on (mbr tries)
+  "Take *T4D-CONTROLLER* from the BIOS, walk its bus (up to TRIES times, for a disk) and open its mass
+   storage devices until one is the desk's.  With *T4D* already pc-disk.lisp's, only a keyboard and a mouse
+   are looked for."
+  (let ((*t4u-area* *t4d-area*) (*t4-usb-devices* nil) (*t4u-next-addr* 1) (*t4-usb* nil))
     (setq *t4-usb* (apply #'%t4u-take *t4d-controller*))
     (when *t4-usb*
       (%t4d-mark 1)
       (%t4d-mark 2)
-      (dotimes (try (if *t4d* 1 4))
+      (dotimes (try tries)
         (setq *t4-usb-devices* nil *t4u-next-addr* 1)
         ;; a retry starts the controller over: at the desk's start the BIOS's handler runs AFTER
         ;; the handoff (the SMI on OS-ownership change) and undoes the setup -- measured, walk 0:
@@ -267,62 +317,71 @@
                 try (length *t4-usb-devices*)
                 (loop for p from 1 to (getf *t4-usb* :ports) collect (%t4u-r (%t4u-portsc p)))
                 (%t4u-opr 0) (%t4u-opr 4) (%t4u-opr #x40))
-        (when *t4d* (ignore-errors (%t4d-adopt-hid)) (return))
+        (when *t4d* (ignore-errors (%t4d-adopt-hid)) (return-from %t4d-take-on nil))
         (when (some (lambda (d) (and (/= (getf d :class) 9) (ignore-errors (%t4d-msc-scan d)))) *t4-usb-devices*)
           (return))
         (%t4u-sleep 500))
-      (dolist (dev (if *t4d* nil *t4-usb-devices*))
+      (dolist (dev *t4-usb-devices*)
         (unless (= (getf dev :class) 9)
           (let ((m (ignore-errors (%t4d-msc-scan dev))))
             (when m
-              (destructuring-bind (iface in out mps cfg) m
-                (%t4u-ctl dev #x00 9 cfg 0 0)                            ; SET_CONFIGURATION
-                ;; a keyboard and a mouse on this bus too -- the rig's Zero has both beside the
-                ;; disk, in the same configuration.  Before the bulk QHs: binding makes control
-                ;; transfers, and each one leaves the async ring with only its head
-                (let ((hid (let ((*t4u-hid* nil)) (ignore-errors (%t4u-hid-bind)) *t4u-hid*)))
-                  (%t4d-qh-init :in dev in mps)
-                  (%t4d-qh-init :out dev out mps)
-                  (%t4d-ring)
-                  (setq *t4d* (list :ctl *t4-usb* :devices *t4-usb-devices* :dev dev :iface iface
-                                    :in in :out out :mps mps :tag 0 :ok 0 :errors 0
-                                    :hid (or hid (vector nil nil)) :keys (make-array 8 :initial-element 0)
-                                    :hid-reports (vector 0 0) :hid-errors (vector 0 0)))
-                  (%t4u-say "disk: ~A (address ~D, bulk ~D/~D, ~D bytes); on its bus a keyboard ~:[no~;yes~], a mouse ~:[no~;yes~]"
-                            (or (getf dev :name) "?") (getf dev :addr) in out mps
-                            (and hid (aref hid 0)) (and hid (aref hid 1))))
-                (return)))))))
-    (when (and *t4d* (not (getf *t4d* :ata)))
-      (%t4d-mark 3)
-      ;; TEST UNIT READY until the device has settled (a reset gadget can report a unit attention)
-      (t4-log "disk: ready after ~A tries"
-              (dotimes (k 50 :never)
-                (when (with-t4d-bus (%t4d-scsi '(0 0 0 0 0 0) :in 0)) (return k))
-                (%t4u-sleep 100)))
-      ;; the desk's disk is this from here, if its first sector is the BIOS's
-      (%t4d-mark 4)
-      (if (and (dotimes (k 10 nil) (when (t4d-read 0 1) (return t)) (%t4u-sleep 100))
-               (if (eq mbr :no-bios)
-                   (%t4d-ours-p)
-                   (dotimes (i 512 t) (unless (= (mem-ref (+ #x30000 i) :u8) (aref mbr i)) (return nil)))))
-          (progn (setq *t4-disk-own* (cons #'t4d-read
-                                           ;; no BIOS: only into the desk's own files
-                                           (if (eq mbr :no-bios) (symbol-function 'pc-card-write) #'t4d-write))) (%t4d-mark 5))
-          (%t4u-say "disk: ~A is not the boot disk, or unreadable (~D ok, ~D failed)"
-                    (getf (getf *t4d* :dev) :name) (getf *t4d* :ok) (getf *t4d* :errors))))
+              (%t4d-open dev m)
+              (when (%t4d-check mbr) (return t)))))))))
+
+(defun %t4d-take-other (mbr)
+  "The desk was booted from a USB disk that is not on *T4D-CONTROLLER*: look on the PC's other EHCI
+   controllers, with other schedules.  Found, that controller is the boot disk's; else all is as it was."
+  (let ((d *t4d*) (walk *t4d-walk*) (ctl *t4d-controller*) (area *t4d-area*))
+    (setq *t4d-area* (first (last *t4u-areas*)))
+    (dolist (bdf (remove ctl (%t4u-find-ehci) :test #'equal))
+      (setq *t4d* nil *t4d-controller* bdf)
+      (when (%t4d-take-on mbr 2)
+        (setq *t4u-areas* (remove *t4d-area* *t4u-areas*))
+        (return-from %t4d-take-other t)))
+    (setq *t4d* d *t4d-walk* walk *t4d-controller* ctl *t4d-area* area)
+    nil))
+
+(defun t4d-take ()
+  "Take the boot disk's controller from the BIOS, walk its bus, open the mass storage device that is the
+   boot disk.  From here INT 13h on that disk is gone: the desk's disk is this.  The plist, or NIL."
+  ;; the boot disk's first sector, as the BIOS reads it: the disk found below must be the same
+  ;; one (on another PC the boot disk can be elsewhere, and this one somebody's stick).  With no
+  ;; BIOS (the x64 image boots through UEFI and exits its boot services) there is nobody to ask:
+  ;; :NO-BIOS, and a disk is taken if it is the one the loader said (%T4D-OURS-P).  The log is
+  ;; written to raw sectors: a partition table alone, which any stick has, let a desk write its log
+  ;; into whatever disk was plugged in there.
+  (let ((mbr (if (%t4-bios-p)
+                 (and (%t4-disk-read 0 1)
+                      (let ((v (make-array 512 :element-type '(unsigned-byte 8))))
+                        (dotimes (i 512 v) (setf (aref v i) (mem-ref (+ #x30000 i) :u8)))))
+                 :no-bios))
+        (usb t))                                   ; whether the boot disk can be on USB at all
+    (unless mbr (return-from t4d-take nil))
+    ;; a stick on xHCI, or one of the machine's own disks (pc-disk.lisp): that is the desk's, and this
+    ;; controller is asked only for a keyboard and a mouse
+    (when (and (eq mbr :no-bios) (fboundp 'pc-disk-take))
+      (setq usb (member (or (sixth (%t4d-boot-partition)) 0) '(0 5)))
+      (setq *t4d* (list :own t :dev '(:name "pc-disk.lisp's") :ok 0 :errors 0))
+      (if (handler-case (funcall 'pc-disk-take) (error (e) (t4-log "disk: ~A" e) nil))
+          (setq *t4-disk-own* (cons #'t4d-read (symbol-function 'pc-card-write)))
+          (setq *t4d* nil)))
+    (%t4d-mark 0)
+    (%t4d-take-on mbr (if (and usb (null *t4d*)) 4 1))
+    (when (and (eq mbr :no-bios) usb (not *t4-disk-own*) (%t4d-boot-partition))
+      (%t4d-take-other mbr))
     ;; no disk here: a keyboard and mouse on this bus are still the desk's (a PC that booted from
     ;; elsewhere -- a Mac's internal keyboard can be on this controller)
     (unless *t4d* (ignore-errors (%t4d-adopt-hid)))
     ;; the controller is ours either way now: if the BIOS can still reach its disk it is elsewhere,
     ;; but if nothing was found here the BIOS's own path may be gone too -- say so loudly
-    (and *t4-disk-own* *t4d*))))
+    (and *t4-disk-own* *t4d*)))
 
 (defun %t4d-adopt-hid ()
   "The boot disk's controller with no disk on it (*T4D-WALK*, its last walk): bind its first
    keyboard and mouse and poll them with the other controllers' (t420-usb.lisp *T4U-MORE*)."
   (destructuring-bind (&optional ctl devices) *t4d-walk*
     (when ctl
-      (let ((*t4-usb* ctl) (*t4u-area* +t4d-area+) (*t4-usb-devices* devices) (*t4u-hid* (vector nil nil)))
+      (let ((*t4-usb* ctl) (*t4u-area* *t4d-area*) (*t4-usb-devices* devices) (*t4u-hid* (vector nil nil)))
         (%t4u-hid-bind)
         (when (or (aref *t4u-hid* 0) (aref *t4u-hid* 1))
           (setq *t4u-more* (append *t4u-more* (list (%t4u-ctx-now))))

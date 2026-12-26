@@ -1,34 +1,14 @@
-;;;; pc-ata.lisp -- the machine's own disk, when the desk was booted from it (x64 desk).
+;;;; pc-ata.lisp -- a disk behind an IDE-programmed controller, for pc-disk.lisp (x64 desk).
 ;;;;
-;;;; WHICH MACHINES.  A disk behind an IDE-programmed controller (PCI class 01/01): every PC to about
-;;;; 2008, and later ones whose firmware runs its SATA ports "in compatibility mode" -- the ThinkPad
-;;;; T420 here, whose setup is locked that way.  An AHCI controller is not driven.
-;;;;
-;;;; ONLY THE DISK IT BOOTED FROM.  A PC's internal disk holds somebody's data, so nothing is guessed:
-;;;; the first stage (modus boot/efi-first/first.c) leaves the boot volume's own entry in the
-;;;; firmware's device path -- its partition's number, first sector, size and the disk's signature --
-;;;; in the table at #x1D288, and the disk taken is the one whose partition table says exactly that.
-;;;; Booted from a stick, or by a loader that leaves no such entry, the desk does not touch it.
-;;;;
-;;;; WHAT IT WRITES.  Sectors inside LOG.TXT, SEED.BIN and DATA.IMG of that partition's root directory,
-;;;; and no others: %PCA-WRITE, the only way to the drive's write commands, checks each one.  So the
-;;;; filesystem the machine boots from, and every other partition, is never changed by the desk.
-;;;; DATA.IMG is a FAT volume in a file, one run of sectors: the data volume (t420-data.lisp), which
-;;;; the rig's Zero serves as its disk's second logical unit.  Here that is logical unit 1 too, and
-;;;; the disk itself is unit 0, so t420-usb-disk.lisp's T4D- functions are the one interface to both.
+;;;; WHICH MACHINES.  PCI class 01/01: every PC to about 2008, and later ones whose firmware runs its
+;;;; SATA ports "in compatibility mode" -- the ThinkPad T420 here, whose setup is locked that way.
 ;;;;
 ;;;; THE DRIVE (ATA-6 on).  48-bit addressed PIO, polled, through the desk's disk buffer at #x30000
 ;;;; (64 sectors).  16 bits at a time: the T420's controller (8086:1C01) reads its data port 32 bits
 ;;;; wide but ignores a 32-bit write to it -- the drive kept waiting for the sector (QEMU's takes both).
-;;;; A write is durable at PC-ATA-SYNC (FLUSH CACHE EXT), which fs-fat asks for at each of its
-;;;; barriers.  A write that fails its three tries is said once and is the last: each costs seconds,
-;;;; and the log alone asks for one every two.
+;;;; A write is durable after FLUSH CACHE EXT, which fs-fat asks for at each of its barriers.
 
 (in-package :cl-user)
-
-(defvar *pca* nil "The disk taken: (:base :ctl :unit :sectors :model :dirty :failed :read-only :bdf), :FAILED (count :status s :error e) of the last, or NIL.")
-
-(defun %pca-say (fmt &rest args) (t4-log "ata: ~A" (apply #'format nil fmt args)))
 
 ;;; ---- ports known only at run time (as pc-uhci.lisp's) ----------------------------------------------
 ;;; Arguments at #x0F4FF100: +0 port, +4 value or count of words, +8 address, +12 the byte read.
@@ -103,68 +83,12 @@
          t)))
 
 (defun %pca-tries (d thunk)
-  (dotimes (k 3 nil)
-    (when (funcall thunk) (return t))
-    (setf (getf d :failed) (list (+ 1 (or (first (getf d :failed)) 0)) :status (%pca-status (getf d :base)) :error (%pca-in (+ (getf d :base) 1))))
-    (%pca-reset (getf d :base) (getf d :ctl))))
-
-(defun %pca-read (lba nsec)
-  (and *pca* (<= 0 lba) (<= 1 nsec 64) (<= (+ lba nsec) (getf *pca* :sectors))
-       (%pca-tries *pca* (lambda () (%pca-pio *pca* #x24 lba nsec 2)))))              ; READ SECTORS EXT
-
-(defun %pca-ours-p (lba nsec)
-  "Whether the NSEC sectors at LBA are all inside one of the files the desk may write."
-  (some (lambda (x) (and (member (first x) '(:log :seed :data)) (<= (second x) lba)
-                         (<= (+ lba nsec) (+ (second x) (third x)))))
-        *pcf-extents*))
-
-(defun %pca-give-up (what)
-  (unless (getf *pca* :read-only)
-    (setf (getf *pca* :read-only) t)
-    (%pca-say "~A failed (~S): nothing more is written until a restart" what (getf *pca* :failed)))
-  nil)
-
-(defun %pca-write (lba nsec)
-  (and *pca* (not (getf *pca* :read-only)) (<= 1 nsec 64) (<= (+ lba nsec) (getf *pca* :sectors))
-       (if (%pca-ours-p lba nsec) t (progn (incf *pcf-refused*) nil))
-       (progn (setf (getf *pca* :dirty) t)
-              (or (%pca-tries *pca* (lambda () (%pca-pio *pca* #x34 lba nsec 3)))     ; WRITE SECTORS EXT
-                  (%pca-give-up (format nil "writing ~D sector~:P at ~D" nsec lba))))))
-
-(defun pc-ata-sync ()
-  "What was written is on the disk when this answers T."
-  (or (null *pca*) (not (getf *pca* :dirty))
-      (and (getf *pca* :read-only) (return-from pc-ata-sync nil))
-      (let ((base (getf *pca* :base)) (ctl (getf *pca* :ctl)))
-        (and (or (%pca-tries *pca* (lambda () (and (%pca-command base ctl (getf *pca* :unit) 0 0 #xEA)  ; FLUSH CACHE EXT
-                                                   (%pca-wait base #x40 #x40 30000))))
-                 (%pca-give-up "the cache flush"))
-             (progn (setf (getf *pca* :dirty) nil) t)))))
-
-;;; ---- the units T420-USB-DISK's functions reach ------------------------------------------------------
-(defun %pca-data () (cdr (assoc :data *pcf-extents*)))              ; (LBA SECTORS BYTES)
-(defun pc-ata-lun-read (lun lba nsec)
-  (case lun
-    (0 (%pca-read lba nsec))
-    (1 (let ((x (%pca-data))) (and x (<= 0 lba) (<= (+ lba nsec) (second x)) (%pca-read (+ (first x) lba) nsec))))))
-(defun pc-ata-lun-write (lun lba nsec)
-  (case lun
-    (0 (and (%pca-write lba nsec) (pc-ata-sync)))                    ; the log and the seed: at once
-    (1 (let ((x (%pca-data))) (and x (<= 0 lba) (<= (+ lba nsec) (second x)) (%pca-write (+ (first x) lba) nsec))))))
-(defun pc-ata-lun-sectors (lun)
-  (case lun (0 (getf *pca* :sectors)) (1 (second (%pca-data)))))
+  (%pcd-tries thunk
+              (lambda ()
+                (setf (cdr (getf d :failed)) (list :status (%pca-status (getf d :base)) :error (%pca-in (+ (getf d :base) 1))))
+                (%pca-reset (getf d :base) (getf d :ctl)))))
 
 ;;; ---- finding it --------------------------------------------------------------------------------------
-(defun pc-boot-partition ()
-  "The boot volume's entry in the firmware's device path, as the first stage left it: (NUMBER FIRST-SECTOR
-   SECTORS SIGNATURE), SIGNATURE the MBR's (a u32) -- or NIL: no such entry, or a GPT disk's."
-  (when (and (= (mem-ref #x1D280 :u32) #x454C4946) (zerop (mem-ref #x1D28C :u32)))
-    (let ((at (mem-ref #x1D288 :u32)))
-      (when (and (> at #x100000) (= (mem-ref at :u32) #x55444F4D) (= (mem-ref (+ at 16) :u32) #x56524448)   ; "HDRV"
-                 (= (mem-ref (+ at 56) :u8) 1) (= (mem-ref (+ at 57) :u8) 1))                       ; an MBR, signed by it
-        (flet ((u64 (o) (+ (mem-ref (+ at o) :u32) (* 4294967296 (mem-ref (+ at o 4) :u32)))))
-          (list (mem-ref (+ at 20) :u32) (u64 24) (u64 32) (mem-ref (+ at 40) :u32)))))))
-
 (defun %pca-channels ()
   "The IDE channels of the PCI bus's controllers: (BDF COMMAND-BLOCK CONTROL-BLOCK) each."
   (let ((out nil))
@@ -184,7 +108,7 @@
                         (push (list (list bus dev fn) (if (zerop ch) #x1F0 #x170) (if (zerop ch) #x3F6 #x376)) out))))))))))))
 
 (defun %pca-identify (bdf base ctl unit)
-  "The disk that is UNIT on a channel, as *PCA* would hold it, or NIL: nothing there, or not a 48-bit disk."
+  "The disk that is UNIT on a channel, opened, or NIL: nothing there, or not a 48-bit disk."
   (%pca-out ctl 2)                                                        ; no interrupts: polled
   (%pca-out (+ base 6) (logior #xA0 (ash unit 4))) (%pca-settle ctl)
   (unless (member (%pca-status base) '(0 #x7F #xFF))                          ; no drive, or no wires
@@ -202,37 +126,20 @@
                 (big (logbitp 10 (w 83))) (sectors (+ (w 100) (* 65536 (w 101)) (* 4294967296 (w 102)))))
             (%pca-settle ctl)
             (and big (plusp sectors)
-                 (list :base base :ctl ctl :unit unit :sectors sectors :model model :dirty nil :failed nil :read-only nil :bdf bdf))))))))
+                 (%pca-disk bdf base ctl unit sectors model))))))))
 
-(defun %pca-boot-disk-p (part)
-  "Whether *PCA*'s partition table has PART (PC-BOOT-PARTITION's) as it was when the firmware read it."
-  (destructuring-bind (number start sectors signature) part
-    (and (<= 1 number 4) (%pca-read 0 1)
-         (let ((e (+ #x30000 446 (* 16 (- number 1)))))
-           (and (= (mem-ref #x301FE :u16) #xAA55) (= (%pca-u32 #x301B8) signature)
-                (= (%pca-u32 (+ e 8)) start) (= (%pca-u32 (+ e 12)) sectors))))))
-(defun %pca-u32 (a) (+ (mem-ref a :u8) (ash (mem-ref (+ a 1) :u8) 8) (ash (mem-ref (+ a 2) :u8) 16) (ash (mem-ref (+ a 3) :u8) 24)))
+(defun %pca-disk (bdf base ctl unit sectors model)
+  "The disk as pc-disk.lisp has it."
+  (let ((d (list :base base :ctl ctl :unit unit :failed (list :last))))
+    (list :model model :sectors sectors :where (format nil "~{~X:~X.~X~} port ~X, unit ~D" bdf base unit)
+          :read (lambda (lba n) (%pca-tries d (lambda () (%pca-pio d #x24 lba n 2))))        ; READ SECTORS EXT
+          :write (lambda (lba n) (%pca-tries d (lambda () (%pca-pio d #x34 lba n 3))))       ; WRITE SECTORS EXT
+          :flush (lambda ()
+                   (%pca-tries d (lambda () (and (%pca-command base ctl unit 0 0 #xEA)         ; FLUSH CACHE EXT
+                                                 (%pca-wait base #x40 #x40 30000)))))
+          :why (lambda () (format nil "~(~{~A ~X~^, ~}~)" (rest (getf d :failed)))))))
 
-(defun pc-ata-take ()
-  "Take the disk the desk was booted from, if an IDE controller has it and it holds the desk's files
-   (pc-files.lisp PC-CARD-FIND).  T, or NIL with *PCA* NIL."
-  (setq *pca* nil)
-  (let ((part (pc-boot-partition)))
-    (when part
-      (dolist (c (%pca-channels))
-        (dotimes (unit 2)
-          (setq *pca* (%pca-identify (first c) (second c) (third c) unit))
-          (when *pca*
-            (cond ((not (%pca-boot-disk-p part))
-                   (%pca-say "~A on ~X, unit ~D: not what this desk was booted from, left alone" (getf *pca* :model) (second c) unit))
-                  ((pc-card-find)
-                   (%pca-say "~A on ~X, unit ~D, ~D MB: booted from its partition ~D; the desk's log~:[~;, data volume (~:*~D MB)~] there"
-                             (getf *pca* :model) (second c) unit (floor (getf *pca* :sectors) 2048) (first part)
-                             (and (%pca-data) (floor (second (%pca-data)) 2048)))
-                   (return-from pc-ata-take t))
-                  (t (%pca-say "~A: booted from, but no LOG.TXT and SEED.BIN on its partition ~D: not written to"
-                               (getf *pca* :model) (first part))
-                     (setq *pca* nil *pcf-extents* nil)
-                     (return-from pc-ata-take nil)))
-            (setq *pca* nil)))))
-    nil))
+(defun %pca-disks ()
+  (loop for c in (%pca-channels)
+        append (loop for unit below 2 collect (let ((c c) (unit unit)) (lambda () (%pca-identify (first c) (second c) (third c) unit))))))
+(pcd-driver '(1 #x12) '%pca-disks)

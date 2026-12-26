@@ -23,30 +23,81 @@
 (declaim (overridable e1000-dma-addr))
 (defun e1000-dma-addr (addr) addr)
 
-;; The device kind at state+0x20: 0 the classic E1000 (82540EM, QEMU's e1000),
-;; 1 a PCH LAN (82579LM/V, the ThinkPad T420's), whose firmware has already set
-;; it up and whose management engine shares it.  state+0x24: its PCI slot.
-(defun e1000-pch-p () (eql (mem-ref (+ (e1000-state-base) #x20) :u32) 1))
+;; The device kind at state+0x20 (E1000-KIND-OF); state+0x24: where it is on
+;; the PCI bus, bus << 8 | device << 3 | function.
+(defun e1000-kind () (mem-ref (+ (e1000-state-base) #x20) :u32))
+(defun e1000-pch-p () (eql (e1000-kind) 1))
 
-;; Scan PCI bus 0 for an E1000 (8086:100E) or a PCH LAN (8086:1502 / 1503).
-;; Store the register base at state-base+0. Returns it or 0.  EQL, not EQ:
-;; on a 30-bit tower #x100E8086 is a bignum.
+(defun e1000-kind-of (id)
+  "What PCI ID (vendor in the low half) is to this driver, or NIL: 0 the classic
+   E1000 (82540EM, 82545EM: QEMU's, VirtualBox's and VMware's e1000); 1 a PCH
+   LAN with an 82577 / 82579 / I217 / I218 / I219 PHY (the ThinkPad T420's is
+   the 82579LM), whose firmware has already set it up and whose management
+   engine shares it; 2 a PCI Express card or chip of its own (82571 to 82574,
+   82583: QEMU's e1000e); 3 the ICH8 to ICH10 and Ibex Peak chipsets' LAN with
+   other PHYs, left as the firmware had them.  Device IDs from Linux's e1000e.
+   VENDOR and DEVICE apart: on a 30-bit tower the whole ID is a bignum."
+  (let ((d (logand (ash id -16) #xFFFF)))
+    (flet ((in (lo hi) (and (>= d lo) (<= d hi))))
+      (cond ((not (eql (logand id #xFFFF) #x8086)) nil)
+            ((in #x100E #x100F) 0)
+            ((or (in #x1502 #x1503) (in #x10EA #x10EB) (in #x153A #x153B)
+                 (eql d #x1559) (eql d #x155A) (in #x15A0 #x15A3)
+                 (in #x156F #x1570) (in #x15B7 #x15B9) (in #x15BB #x15BE)
+                 (in #x15D6 #x15D8) (in #x15DF #x15E3) (in #x15F4 #x15F5)
+                 (in #x15F9 #x15FC) (in #x0D4C #x0D4F) (eql d #x0D53) (eql d #x0D55)
+                 (in #x0DC5 #x0DC8) (in #x1A1C #x1A1F) (in #x550A #x5511)
+                 (in #x57A0 #x57A1) (in #x57B3 #x57BA))
+             1)
+            ((or (eql d #x10D3) (eql d #x10F6) (in #x105E #x1060) (in #x107D #x107F)
+                 (in #x108B #x108C) (eql d #x109A) (eql d #x10A4) (eql d #x10B9)
+                 (eql d #x10BC) (in #x10D9 #x10DA) (eql d #x150C))
+             2)
+            ((or (in #x1049 #x104D) (eql d #x10BD) (eql d #x10BF) (eql d #x10C0)
+                 (in #x10C2 #x10C5) (in #x10CB #x10CE) (in #x10DE #x10DF)
+                 (eql d #x10E5) (in #x10EF #x10F0) (eql d #x10F5) (eql d #x1501)
+                 (eql d #x1525) (eql d #x294C))
+             3)
+            (t nil)))))
+
+(defun pci-functions (bus dev)
+  "How many functions of DEV to look at: 0 when nothing is there."
+  (cond ((eql (logand (pci-config-read bus dev 0 0) #xFFFF) #xFFFF) 0)
+        ((logtest (pci-config-read bus dev 0 #xC) #x800000) 8)
+        (t 1)))
+
+(defun pci-bus-count ()
+  "One more than the highest bus the firmware put behind bus 0's bridges: 1
+   where there are none (or no firmware)."
+  (let ((top 0))
+    (dotimes (dev 32)
+      (dotimes (fn (pci-functions 0 dev))
+        (when (and (not (eql (logand (pci-config-read 0 dev fn 0) #xFFFF) #xFFFF))
+                   (eql (logand (ash (pci-config-read 0 dev fn #xC) -16) #x7F) 1))
+          (let ((sub (logand (ash (pci-config-read 0 dev fn #x18) -16) #xFF)))
+            (when (> sub top) (setq top sub))))))
+    (+ top 1)))
+
+;; Scan the PCI buses for a NIC this driver knows (E1000-KIND-OF): on a PC a
+;; card is behind a bridge, and the newer chipsets' own LAN is function 6 of
+;; device 31.  Store the register base at state-base+0. Returns it or 0.
 (defun pci-find-e1000 ()
   (let ((found 0))
-    (dotimes (dev 32)
-      (let* ((id (pci-config-read 0 dev 0 0))
-             (kind (cond ((eql id #x100E8086) 0)
-                         ((or (eql id #x15028086) (eql id #x15038086)) 1))))
-        (when (and kind (zerop found))
-          ;; Enable PCI Bus Mastering + Memory Space + I/O Space
-          (let ((cmd (pci-config-read 0 dev 0 4)))
-            (pci-config-write 0 dev 0 4 (logior cmd 7)))
-          ;; Read BAR0 (register 0x10)
-          (let ((bar0 (pci-config-read 0 dev 0 #x10)))
-            (setq found (e1000-map-bar (logand bar0 #xFFFFFFF0)))
-            (setf (mem-ref (e1000-state-base) :u64) found)
-            (setf (mem-ref (+ (e1000-state-base) #x20) :u32) kind)
-            (setf (mem-ref (+ (e1000-state-base) #x24) :u32) dev)))))
+    (dotimes (bus (pci-bus-count))
+      (dotimes (dev 32)
+        (dotimes (fn (if (zerop found) (pci-functions bus dev) 0))
+          (let ((kind (e1000-kind-of (pci-config-read bus dev fn 0))))
+            (when (and kind (zerop found))
+              ;; Enable PCI Bus Mastering + Memory Space + I/O Space
+              (let ((cmd (pci-config-read bus dev fn 4)))
+                (pci-config-write bus dev fn 4 (logior (logand cmd #xFFFF) 7)))
+              ;; Read BAR0 (register 0x10)
+              (let ((bar0 (pci-config-read bus dev fn #x10)))
+                (setq found (e1000-map-bar (logand bar0 #xFFFFFFF0)))
+                (setf (mem-ref (e1000-state-base) :u64) found)
+                (setf (mem-ref (+ (e1000-state-base) #x20) :u32) kind)
+                (setf (mem-ref (+ (e1000-state-base) #x24) :u32)
+                      (logior (ash bus 8) (ash dev 3) fn))))))))
     found))
 
 ;; A device register is one 32-bit access.  MEM-REF :U32 is that where a 32-bit
@@ -146,7 +197,7 @@
 
 ;; Full E1000 initialization
 (defun e1000-init ()
-  (if (e1000-pch-p) (e1000-init-pch) (e1000-init-classic)))
+  (if (eql (e1000-kind) 0) (e1000-init-classic) (e1000-init-pch)))
 
 (defun e1000-init-classic ()
   (let ((mmio (mem-ref (e1000-state-base) :u64))
@@ -254,7 +305,8 @@
     1))
 
 ;;; ---------------------------------------------------------------------------
-;;; PCH LAN (82579LM / 82579V): the ThinkPad T420's.  BIOS-PRESERVING: the
+;;; PCH LAN (82579LM / 82579V, the ThinkPad T420's, and its successors to the
+;;; I219) and the PCI Express chips before it.  BIOS-PRESERVING: the
 ;;; firmware has configured the MAC and the PHY, and the management engine
 ;;; (ME/AMT) shares the device, so there is no CTRL.RST (a reset loses the
 ;;; firmware's setup -- how this NIC was first brought up on a T420, in the
@@ -345,8 +397,37 @@
                     (mapcar (function e1000-read-reg) (list 0 8 #xF00 #x5B54 #xF10))
                     (list oem)))))
 
+(defun e1000-ulp-off ()
+  "The I218's and I219's ultra low power state, where a firmware can leave the
+   PHY with no cable or in standby: have the management engine end it, as
+   Linux's e1000_disable_ulp_lpt_lp does.  (Without the engine's firmware the
+   power-cycle in E1000-PCH-PHY-UP is what wakes the PHY.)  Not seen to be
+   needed yet: written from Linux, no such machine here."
+  (when (logtest (e1000-read-reg #x5B54) #x8000)          ; FWSM: its firmware runs
+    ;; H2ME: ULP off (bit 11), enforce the settings (bit 12)
+    (e1000-write-reg #x5B50 (logior (logand (e1000-read-reg #x5B50) (lognot #x800)) #x1000))
+    (dotimes (i 5000)
+      (when (zerop (logand (e1000-read-reg #x5B54) #x400)) (return t))   ; done
+      (io-delay))
+    (e1000-write-reg #x5B50 (logand (e1000-read-reg #x5B50) (lognot #x1000)))))
+
+(defun e1000-quiet ()
+  "Receiver and transmitter off before the rings move: a firmware that tried to
+   boot from the network may have left both running on its own."
+  (e1000-write-reg #x100 0)
+  (e1000-write-reg #x400 8)
+  (dotimes (i 1000) (io-delay))
+  ;; a chip of its own is reset: it loads its address again from its EEPROM
+  (when (eql (e1000-kind) 2)
+    (e1000-write-reg 0 (logior (e1000-read-reg 0) #x04000000))
+    (dotimes (i 1000) (io-delay))
+    (dotimes (i 10000)
+      (when (zerop (logand (e1000-read-reg 0) #x04000000)) (return t))
+      (io-delay))))
+
 (defun e1000-init-pch ()
   (let ((state (e1000-state-base)))
+    (e1000-quiet)
     ;; the ME: a host driver is loaded (SWSM.DRV_LOAD, CTRL_EXT.DRV_LOAD)
     (e1000-rmw #x5B50 1)
     ;; CTRL_EXT: bit 22 (required on ICH/PCH), 28 DRV_LOAD, 17 RO_DIS
@@ -356,7 +437,7 @@
     (e1000-write-reg #x5B00 (logand (e1000-read-reg #x5B00) (lognot #x3F)))
     ;; errata: RFCTL descriptor corruption bits, KABGTXD TX arbitration
     (e1000-rmw #x5008 #x3C0)
-    (e1000-rmw #x3004 #x50000)
+    (unless (eql (e1000-kind) 2) (e1000-rmw #x3004 #x50000))
     ;; the MAC the firmware left in RAL0/RAH0
     (let ((ral (e1000-read-reg #x5400)) (rah (e1000-read-reg #x5404)))
       (dotimes (i 4) (setf (mem-ref (+ state #x08 i) :u8) (logand (ash ral (* -8 i)) #xFF)))
@@ -371,9 +452,15 @@
     (e1000-init-rx)
     (e1000-init-tx)
     ;; the PHY: awake and negotiating (firmware may have left it powered down)
-    (let ((id (e1000-pch-phy-up)))
-      (%serial-byte 80) (%serial-byte 72) (%serial-byte 89) (%serial-byte 58)
-      (print-hex32 (or id 0)) (%serial-byte 10))
+    (when (e1000-pch-p)
+      (let* ((at (mem-ref (+ state #x24) :u32))
+             (d (logand (ash (pci-config-read (ash at -8) (logand (ash at -3) 31) (logand at 7) 0) -16) #xFFFF)))
+        ;; from the I218 (15A2) on; not the 82577, 82579, I217 and the first I218s
+        (unless (member d (list #x10EA #x10EB #x1502 #x1503 #x153A #x153B #x1559 #x155A #x15A0 #x15A1))
+          (e1000-ulp-off)))
+      (let ((id (e1000-pch-phy-up)))
+        (%serial-byte 80) (%serial-byte 72) (%serial-byte 89) (%serial-byte 58)
+        (print-hex32 (or id 0)) (%serial-byte 10)))
     ;; link: set SLU, keep everything the firmware chose
     (e1000-rmw 0 #x40)
     ;; RX: EN | BAM | BSIZE 2048 | SECRC
@@ -383,8 +470,9 @@
     (e1000-me-wait)
     (e1000-write-reg #x410 #x602008)
     (e1000-me-wait)
-    (e1000-write-reg #x3828 #x0101001F)
-    (e1000-rmw #x3840 #xD800081)
+    ;; (bit 22 on the chips of their own: an erratum of theirs, 82571 and up)
+    (e1000-write-reg #x3828 (if (eql (e1000-kind) 2) #x0141001F #x0101001F))
+    (unless (eql (e1000-kind) 2) (e1000-rmw #x3840 #xD800081))
     (e1000-write-reg #x3820 8)
     (e1000-write-reg #x382C 32)
     ;; TCTL: EN | PSP | CT 15 | COLD 63 | RTLC | MULR (bit 28: a second DMA

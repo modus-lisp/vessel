@@ -62,7 +62,7 @@
   (setq *t4-data* nil *t4-data-why* nil)
   (flet ((no (why) (setq *t4-data-why* why) (return-from t4-data-open nil)))
     (unless (and *t4d* *t4-disk-own*) (no "the boot disk is not the desk's"))
-    (unless (t4d-lun-ready lun) (no (format nil "no logical unit ~D on the boot disk~:[~; (DATA.IMG on its partition)~]" lun (getf *t4d* :ata))))
+    (unless (t4d-lun-ready lun) (no (format nil "no logical unit ~D on the boot disk~:[~; (DATA.IMG on its partition)~]" lun (getf *t4d* :own))))
     (multiple-value-bind (sectors size) (t4d-lun-capacity lun)
       (unless (eql size 512) (no (format nil "unit ~D: ~:[no capacity~;~:*~D-byte sectors~]" lun size)))
       (let* ((s0 (%t4fs-read-bytes lun 0 512))
