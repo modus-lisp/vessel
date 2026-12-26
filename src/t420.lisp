@@ -767,7 +767,10 @@
             (modus-int::pc-mmio-map (logand (modus-int::pci-config-read 0 2 0 #x10) (lognot 15))
                                     #x100000))))
 (defun t4-gpu-reg (off) (modus-int::%mmio-read32 (+ (%t4-gpu-va) off)))
-(defun t4-gpu-set (off v) (modus-int::%mmio-write32 (+ (%t4-gpu-va) off) v))
+(defvar *t4-mirror* nil "What also gets every T4-GPU-SET, (OFF V): a second screen (t420-dvi.lisp), or NIL.")
+(defun t4-gpu-set (off v)
+  (modus-int::%mmio-write32 (+ (%t4-gpu-va) off) v)
+  (when *t4-mirror* (funcall *t4-mirror* off v)))
 
 (defparameter *t4-gpu-ranges*
   '((#x42000 #x100) (#x44000 #x40) (#x45000 #x200) (#x46000 #x100) (#x48000 #x300) (#x4F000 #x100)

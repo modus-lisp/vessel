@@ -331,6 +331,10 @@
   (when (fboundp '%t4-screen-scale)
     (setf *t4-scale* (handler-case (funcall '%t4-screen-scale) (error () 1))))
   (setf *t4-px* (floor *t4-w* 2) *t4-py* (floor *t4-h* 2))
+  ;; a monitor on DVI or HDMI shows the desk as well (t420-dvi.lisp)
+  (when (fboundp 't4-dvi-start)
+    (handler-case (funcall 't4-dvi-start) (error (c) (t4-log "monitor: ~A" c)))
+    (%t4-phase "monitor"))
   ;; the hardware cursor (t420-gpu.lisp), where there is an Intel display engine: the pointer
   ;; is then a plane the display blends, not pixels written into the screen and put back
   (when (and (fboundp 't4g-cursor-on) *t4-native-on*

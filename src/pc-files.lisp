@@ -99,6 +99,9 @@
          (cond ((string-equal v "auto") (setq *t4-scale-asked* nil) "by the panel")
                ((member v '("1" "2" "3") :test #'string=)
                 (setq *t4-scale-asked* (parse-integer v)) "screen pixels to a point of the desk")))
+        ((string= name "monitor")               ; t420-dvi.lisp
+         (cond ((string-equal v "yes") (setf (symbol-value '*t4-dvi*) t) "a second screen shows the desk too")
+               ((string-equal v "no") (setf (symbol-value '*t4-dvi*) nil) "a second screen is left alone")))
         ((string= name "peas")
          (cond ((string-equal v "yes") "installed") ((string-equal v "no") "left alone")))
         ((rassoc name *t4r-names* :test #'string=)      ; t420-remote.lisp reads them
