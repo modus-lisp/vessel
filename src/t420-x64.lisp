@@ -248,9 +248,10 @@
 ;;; in a page of the JIT's exec arena (which a saved core carries): ROWS x COLS tagged pixel words
 ;;; (8 bytes each, value << 1) to 32-bit pixels, its arguments in a block at #x0F4FF000 (it was
 ;;; #x58000: a page the firmware keeps reserved in ~1200 of 6000 machines' maps, linuxhw dmesg) --
-;;;   +0 source address  +4 destination  +8 cols  +12 rows  +16 source stride  +20 dest pitch
+;;;   +0 source address  +8 cols  +12 rows  +16 source stride  +20 dest pitch  +24 destination (u64: a
+;;;   screen may be above 4 GB)
 ;;; -- saving every register it touches (RBX RSI RDI RCX RDX R8) and answering fixnum 0 in RAX:
-;;;   push rbx,rsi,rdi,rcx,rdx,r8; mov ebx,0x0F4FF000; mov esi,[rbx]; mov edi,[rbx+4]; mov r8d,[rbx+12]
+;;;   push rbx,rsi,rdi,rcx,rdx,r8; mov ebx,0x0F4FF000; mov esi,[rbx]; mov rdi,[rbx+0x18]; mov r8d,[rbx+12]
 ;;;   row: test r8,r8; jz done; push rsi; push rdi; mov ecx,[rbx+8]
 ;;;   col: test ecx,ecx; jz rowend; mov rax,[rsi]; shr rax,1; mov [rdi],eax
 ;;;        add rsi,8; add rdi,4; dec ecx; jmp col
@@ -261,7 +262,7 @@
 ;;; vector.  A vector's payload is at its word + 7 on x64 (i386: - 5), 8 bytes a slot.
 ;;; *T4X-BLIT*, not t420.lisp's *T4-BLIT*: a core saved under QEMU may hold :LISP there.
 (defparameter *t4x-blit-code*
-  '(#x53 #x56 #x57 #x51 #x52 #x41 #x50 #xBB #x00 #xF0 #x4F #x0F #x8B #x33 #x8B #x7B #x04 #x44
+  '(#x53 #x56 #x57 #x51 #x52 #x41 #x50 #xBB #x00 #xF0 #x4F #x0F #x8B #x33 #x48 #x8B #x7B #x18 #x44
     #x8B #x43 #x0C #x4D #x85 #xC0 #x0F #x84 #x30 #x00 #x00 #x00 #x56 #x57 #x8B #x4B #x08 #x85
     #xC9 #x74 #x14 #x48 #x8B #x06 #x48 #xD1 #xE8 #x89 #x07 #x48 #x83 #xC6 #x08 #x48 #x83 #xC7
     #x04 #xFF #xC9 #xEB #xE8 #x5F #x5E #x8B #x43 #x10 #x48 #x01 #xC6 #x8B #x43 #x14 #x48 #x01
@@ -272,7 +273,7 @@
 ;;; whatever memory followed the vector (the T420, 2026-12-25).  The packed copy is the routine above with
 ;;; its column loop REP MOVSD: ... mov ecx,[rbx+8]; rep movsd; pop rdi; pop rsi ...
 (defparameter *t4x-blit4-code*
-  '(#x53 #x56 #x57 #x51 #x52 #x41 #x50 #xBB #x00 #xF0 #x4F #x0F #x8B #x33 #x8B #x7B #x04 #x44
+  '(#x53 #x56 #x57 #x51 #x52 #x41 #x50 #xBB #x00 #xF0 #x4F #x0F #x8B #x33 #x48 #x8B #x7B #x18 #x44
     #x8B #x43 #x0C #x4D #x85 #xC0 #x0F #x84 #x1A #x00 #x00 #x00 #x56 #x57 #x8B #x4B #x08 #xF3
     #xA5 #x5F #x5E #x8B #x43 #x10 #x48 #x01 #xC6 #x8B #x43 #x14 #x48 #x01 #xC7 #x49 #xFF #xC8
     #xEB #xDD #x41 #x58 #x5A #x59 #x5F #x5E #x5B #x31 #xC0 #xC3))
@@ -283,7 +284,7 @@
   "F over PX, a vector of BYTES-byte pixels, from pixel FIRST, STRIDE pixels a row.  Nothing between
    taking the address and the call allocates."
   (setf (mem-ref #x0F4FF000 :u32) (+ (modus-int::%val->word px) 7 (* bytes first))
-        (mem-ref #x0F4FF004 :u32) dst
+        (mem-ref #x0F4FF018 :u32) (logand dst #xFFFFFFFF) (mem-ref #x0F4FF01C :u32) (ash dst -32)
         (mem-ref #x0F4FF008 :u32) cols
         (mem-ref #x0F4FF00C :u32) rows
         (mem-ref #x0F4FF010 :u32) (* bytes stride)
@@ -555,7 +556,8 @@
    *T4X-YUV-CODE*.  Nothing between taking the planes' addresses and the call allocates.  (Two
    functions: as one, the image's compiler refused it with a PROGRAM-ERROR.)"
   (let ((f (%t4-yuv-fn)))
-    (if (eq f :lisp)
+    ;; its destination is 32 bits: to a screen above 4 GB a row goes by way of a vector
+    (if (or (eq f :lisp) (> *t4-base* #xFFFFFFFF))
         (funcall *t4x-copy-i420-lisp* fb k sx0 sy0 x y w h)
         (%t4-copy-i420-native f fb k sx0 sy0 x y w h))))
 
