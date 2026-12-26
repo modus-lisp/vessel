@@ -813,19 +813,20 @@
 
 (defvar *kiln-desk-first-windows* nil
   "The windows the desk opens at its start, the last on top: each a menu label, or (LABEL X Y) to
-   put its contents' top left at X, Y on the screen (the frame is around them).  NIL: the desk's own
+   put its contents' top left at X, Y of the desk, in points (the frame is around them).  NIL: the desk's own
    choice.  A platform's desk setup hook (*KILN-DESK-SETUP-HOOKS*) sets it; it knows the screen.")
 
 (defun %kiln-desk-open-at (desk spec)
   "Open SPEC, a label or (LABEL X Y) (*KILN-DESK-FIRST-WINDOWS*).  A label the desk has no app for
    opens nothing."
   (let* ((label (if (consp spec) (first spec) spec))
-         (w (%kiln-desk-open desk label)))
+         (w (%kiln-desk-open desk label))
+         (d (if (and (%wm-desk-p desk) (%wm-sym "WM-DENSITY")) (%wm-call "WM-DENSITY" desk) 1)))   ; pixels to a point
     (when (and w (consp spec) (%wm-desk-p desk))
       ;; through SETF: a structure's slot writers are SETF expansions on bare Modus, not functions
       ;; (FDEFINITION of (SETF SURF-X) is a TYPE-ERROR there); once per window, at the start
-      (eval (list 'setf (list (%wm-sym "SURF-X") (list 'quote w)) (second spec)
-                        (list (%wm-sym "SURF-Y") (list 'quote w)) (third spec))))
+      (eval (list 'setf (list (%wm-sym "SURF-X") (list 'quote w)) (* d (second spec))
+                        (list (%wm-sym "SURF-Y") (list 'quote w)) (* d (third spec)))))
     w))
 
 (defun %kiln-desk-key (desk down keysym)
