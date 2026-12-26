@@ -118,6 +118,9 @@
                                          (or (not (logbitp 7 b)) (logbitp 6 a) (logbitp 6 b))))
                             2000))
            (tds (if two (list t0 t1) (list t0))))
+      (unless (and done (notany (lambda (td) (logbitp 6 (%t4u-r (+ td 8)))) tds))
+        (setf (getf *t4d* :why) (list dir bytes (if done :halted :no-answer)          ; for %T4D-MOVE's line
+                                      (%t4u-r (+ t0 8)) (%t4u-r (+ qh 24)) (%t4u-opr 4))))
       (cond ((not done) (%t4u-w (+ qh 16) 1) nil)
             ((some (lambda (td) (logbitp 6 (%t4u-r (+ td 8)))) tds) nil)
             (t (- bytes (reduce #'+ (mapcar (lambda (td) (logand (ash (%t4u-r (+ td 8)) -16) #x7FFF)) tds))))))))
@@ -164,9 +167,32 @@
     (cond ((null x) (values lun lba))
           ((and (<= 0 lba) (<= (+ lba nsec) (second x))) (values 0 (+ (first x) lba))))))
 
+;;; One transfer in thousands fails on a sound stick, and a desk that then takes the stick for a
+;;; stranger's keeps nothing until the next start (the matrix's stick-ehci, 1 start in 40, 2026-12-26).
+;;; So: the Bulk-Only reset recovery, and the command again.  Reads and writes are both safe to repeat.
+(defun %t4d-recover ()
+  "Bulk-Only Mass Storage Reset, then both pipes cleared: the device waits for a new command."
+  (dolist (dir '(:in :out))                       ; nothing left for the controller on either pipe
+    (%t4u-w (+ (%t4d-qh dir) 16) 1) (%t4u-w (+ (%t4d-qh dir) 24) 0))
+  (%t4u-ctl (getf *t4d* :dev) #x21 #xFF 0 (getf *t4d* :iface) 0)
+  (%t4d-clear-halt :in) (%t4d-clear-halt :out))
+
 (defun %t4d-move (op dir lun lba nsec)
   (multiple-value-bind (unit at) (%t4d-place lun lba nsec)
-    (%t4d-count (and unit (with-t4d-bus (%t4d-scsi (%t4d-rw10 op at nsec) dir (* 512 nsec) unit))))))
+    (%t4d-count
+     (and unit
+          (with-t4d-bus
+            ;; a disk that is gone costs its timeouts once, not three times, for each later call
+            (dotimes (k (if (getf *t4d* :lost) 1 3) (progn (setf (getf *t4d* :lost) t) nil))
+              (setf (getf *t4d* :why) nil)
+              (when (%t4d-scsi (%t4d-rw10 op at nsec) dir (* 512 nsec) unit)
+                (setf (getf *t4d* :lost) nil)
+                (return t))
+              (when (<= (incf (getf *t4d* :retries 0)) 10)
+                (t4-log "disk: ~:[write~;read~] of ~D at ~D failed, try ~D: ~{~A ~D ~A, TD ~8,'0X QH ~8,'0X STS ~8,'0X~}~:[ status ~{~8,'0X~^ ~}~;~]"
+                        (eq dir :in) nsec at (1+ k) (getf *t4d* :why) (getf *t4d* :why)
+                        (loop for o from 0 below 16 by 4 collect (%t4u-r (+ (%t4d-csw) o)))))
+              (%t4d-recover)))))))
 
 (defun t4d-lun-read (lun lba nsec)
   "Read NSEC (<= 64) sectors at LBA of logical unit LUN to #x30000.  T when it worked."
