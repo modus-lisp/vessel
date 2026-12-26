@@ -48,7 +48,8 @@
       (%kz-touch sy0 (+ sy0 rows) sx0 (+ sx0 cols)) ; for a remote viewer (t420.lisp)
       ;; the pointer, if the copy went over it
       (when (and *t4-under*
-                 (< (- sx0 11) *t4-under-x* (+ sx0 cols)) (< (- sy0 16) *t4-under-y* (+ sy0 rows)))
+                 (< (- sx0 (* 11 *t4-scale*)) *t4-under-x* (+ sx0 cols))
+                 (< (- sy0 (* 16 *t4-scale*)) *t4-under-y* (+ sy0 rows)))
         (%t4-pointer-show)))))
 
 ;;; A Y'CBCR DESK (glass :I420), where the image has Media.  Decoded video, a camera and the
@@ -96,7 +97,8 @@
       (%t4-copy-i420 fb k sx0 sy0 x y w h)
       (%kz-touch sy0 (+ sy0 rows) sx0 (+ sx0 cols))
       (when (and *t4-under*
-                 (< (- sx0 11) *t4-under-x* (+ sx0 cols)) (< (- sy0 16) *t4-under-y* (+ sy0 rows)))
+                 (< (- sx0 (* 11 *t4-scale*)) *t4-under-x* (+ sx0 cols))
+                 (< (- sy0 (* 16 *t4-scale*)) *t4-under-y* (+ sy0 rows)))
         (%t4-pointer-show)))))
 
 (defvar *t4-phase-at* nil "GET-INTERNAL-REAL-TIME of the last %T4-PHASE.")
@@ -326,6 +328,8 @@
     (setf (symbol-value '*pun-keep-ip*) (not (integerp (first *t4-ip*))))
     (pushnew 'pc-usb-net-keep *t4-idle-hooks*)
     (when (and *t4-wired* (not (integerp (first *t4-ip*)))) (pushnew 'pc-wired-keep *t4-idle-hooks*)))
+  (when (fboundp '%t4-screen-scale)
+    (setf *t4-scale* (handler-case (funcall '%t4-screen-scale) (error () 1))))
   (setf *t4-px* (floor *t4-w* 2) *t4-py* (floor *t4-h* 2))
   ;; the hardware cursor (t420-gpu.lisp), where there is an Intel display engine: the pointer
   ;; is then a plane the display blends, not pixels written into the screen and put back

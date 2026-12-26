@@ -95,6 +95,10 @@
         ((string= name "yuv")                   ; t420-desk.lisp *T4-YUV*
          (cond ((string-equal v "yes") (setq *t4-yuv* t) "the desk in Y'CbCr")
                ((string-equal v "no") (setq *t4-yuv* nil) "the desk in X8R8G8B8")))
+        ((string= name "scale")                 ; t420-x64.lisp %T4-SCREEN-SCALE
+         (cond ((string-equal v "auto") (setq *t4-scale-asked* nil) "by the panel")
+               ((member v '("1" "2" "3") :test #'string=)
+                (setq *t4-scale-asked* (parse-integer v)) "screen pixels to a point of the desk")))
         ((string= name "peas")
          (cond ((string-equal v "yes") "installed") ((string-equal v "no") "left alone")))
         ((rassoc name *t4r-names* :test #'string=)      ; t420-remote.lisp reads them

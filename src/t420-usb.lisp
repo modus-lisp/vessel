@@ -559,8 +559,8 @@
   "The pointer moved by (DX,DY), Y downward, with a mouse's BUTTONS down and the wheel turned by WHEEL: as
    desk events.  For whatever reports as a mouse does (pc-i2c-hid.lisp's touchpads too)."
   (let ((mask (%t4u-mouse-buttons buttons)))
-    (setf *t4-px* (max 0 (min (- *t4-w* 1) (+ *t4-px* dx)))
-          *t4-py* (max 0 (min (- *t4-h* 1) (+ *t4-py* dy))))
+    (setf *t4-px* (max 0 (min (- *t4-w* 1) (+ *t4-px* (* dx *t4-scale*))))
+          *t4-py* (max 0 (min (- *t4-h* 1) (+ *t4-py* (* dy *t4-scale*)))))
     (setq *t4u-buttons* mask)
     (%t4-pointer-hide) (%t4-pointer-show)
     (flet ((ev (m) (setf *t4-events* (nconc *t4-events*

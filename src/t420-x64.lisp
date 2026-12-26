@@ -154,6 +154,27 @@
             (/= source 2) *t4-w* *t4-h* *t4-base* *t4-pitch* (mem-ref #x1B00C :u32))
     (list *t4-w* *t4-h*)))
 
+(defun %t4-panel-mm ()
+  "The panel's width and height in millimetres and its own width and height in pixels, from the EDID the
+   loader left (modus boot/efi-first/first.c: four u16 at +72 of its table), or NIL."
+  (when (and (= (mem-ref #x1D280 :u32) #x454C4946) (zerop (mem-ref #x1D28C :u32)))
+    (let ((at (mem-ref #x1D288 :u32)))
+      (when (and (> at #x100000) (= (mem-ref at :u32) #x55444F4D))
+        (let ((mm (loop for o from 72 to 78 by 2 collect (mem-ref (+ at o) :u16))))
+          (and (> (first mm) 60) (> (second mm) 60) mm))))))
+
+(defun %t4-screen-scale ()
+  "Screen pixels to a point of the desk: CONFIG.TXT's scale; else 2 on a panel of 150 dots an inch or more
+   -- or, its size unknown, of 1600 rows or more -- that still has 1200 by 750 points at that.  A 14 inch
+   laptop of 2560x1600 is 2; one of 1920x1080, and a desk's 27 inch 2560x1440, stay 1."
+  (let* ((mm (%t4-panel-mm)) (w (max *t4-w* *t4-h*)) (h (min *t4-w* *t4-h*))
+         (dpi (and mm (floor (* w 254) (* 10 (max (first mm) (second mm))))))
+         (k (or *t4-scale-asked*
+                (if (and (>= w 2400) (>= h 1500) (if dpi (>= dpi 150) (>= h 1600))) 2 1))))
+    (t4-log "x64: scale ~D~:[~; (CONFIG.TXT)~]~@[, the panel ~{~D x ~D mm, ~D x ~D~}~]~@[, ~D dots an inch~]"
+            k *t4-scale-asked* mm dpi)
+    k))
+
 ;;; THE PANEL'S OWN RESOLUTION, UNDER UEFI.  GOP on the T420 offers nothing past 1024x768 (the
 ;;; stub takes its largest mode; measured on the machine), the panel is 1366x768, and the panel
 ;;; fitter stretches the 4:3 picture -- the BIOS's picture exactly (t420.lisp's %T4-NATIVE-PANEL,

@@ -10,7 +10,7 @@
 ;;;; core's restart hook is KILN-T420-MAIN.
 ;;;;
 ;;;; The calls, by number, as app.lisp makes them:
-;;;;   1001 size (0 width, 1 height, 2 scale = 1)   1002 fill   1003 present (nothing to do)
+;;;;   1001 size (0 width, 1 height, 2 scale, *T4-SCALE*)   1002 fill   1003 present (nothing to do)
 ;;;;   1004 next event                               1005 blit (unused: see %KILN-BLIT-REGION)
 ;;;;   1006 keyboard (it is always there)            1010 speaker open (none: non-zero)
 ;;;; Events are app.lisp's encoding: type << 40 | y << 20 | x, type 1 press, 2 drag, 3 release,
@@ -209,6 +209,10 @@
 (defvar *t4-px* 100)
 (defvar *t4-py* 100)
 (defvar *t4-under* nil)
+(defvar *t4-scale* 1
+  "Screen pixels to a point of the desk, each way: 2 on a panel so fine that the desk at 1 would be
+   too small to read (t420-x64.lisp %T4-SCREEN-SCALE).  The pointer is drawn this many times larger.")
+(defvar *t4-scale-asked* nil "CONFIG.TXT's scale = 1, 2 or 3; NIL, or auto: by the panel.")
 (defvar *t4-under-x* 0)
 (defvar *t4-under-y* 0)
 (defvar *t4-under-pixels* (make-array 176 :initial-element 0))
@@ -232,22 +236,22 @@
    the pointer drawn into the screen here.")
 
 (defun %t4-pointer-hide ()
-  "Put back what the desk drew under the pointer: its 11 x 16 patch, copied from the desk's
+  "Put back what the desk drew under the pointer: its patch (11 x 16 points), copied from the desk's
    framebuffer (the screen's own pixels are never read back).  Nothing with a hardware cursor."
   (when *t4-under*
     (let ((fb (%t4-desk-fb)))
       (if fb
           (let* ((fw (glass:fb-width fb)) (fh (glass:fb-height fb))
                  (x (max 0 *t4-under-x*)) (y (max 0 *t4-under-y*))
-                 (cols (- (min (+ *t4-under-x* 11) fw *t4-w*) x))
-                 (rows (- (min (+ *t4-under-y* 16) fh *t4-h*) y)))
+                 (cols (- (min (+ *t4-under-x* (* 11 *t4-scale*)) fw *t4-w*) x))
+                 (rows (- (min (+ *t4-under-y* (* 16 *t4-scale*)) fh *t4-h*) y)))
             (when (and (> cols 0) (> rows 0))
               (if (eq (glass:fb-format fb) :i420)
                   (%t4-copy-i420 fb 1 x y x y cols rows)           ; t420-desk.lisp
                   (%t4-copy (glass:fb-pixels fb) fw x y cols rows x y))))
           (let ((x *t4-under-x*) (y *t4-under-y*))
-            (dotimes (r 16)
-              (dotimes (c 11)
+            (dotimes (r (* 16 *t4-scale*))
+              (dotimes (c (* 11 *t4-scale*))
                 (let ((sx (+ x c)) (sy (+ y r)))
                   (when (and (< -1 sx *t4-w*) (< -1 sy *t4-h*))
                     (setf (mem-ref (%t4-px-addr sx sy) :u32) (%t4-desk-pixel sx sy)))))))))
@@ -257,13 +261,13 @@
   (when *t4-hw-pointer*                     ; the display engine draws it: one register write
     (funcall *t4-hw-pointer* *t4-px* *t4-py*)
     (return-from %t4-pointer-show nil))
-  (let ((x *t4-px*) (y *t4-py*))
-    (dotimes (r 16)
-      (let ((line (nth r *t4-arrow*)))
-        (dotimes (c 11)
+  (let ((x *t4-px*) (y *t4-py*) (k *t4-scale*))
+    (dotimes (r (* 16 k))
+      (let ((line (nth (floor r k) *t4-arrow*)))
+        (dotimes (c (* 11 k))
           (let ((sx (+ x c)) (sy (+ y r)))
             (when (and (< -1 sx *t4-w*) (< -1 sy *t4-h*))
-              (case (char line c)
+              (case (char line (floor c k))
                 (#\2 (setf (mem-ref (%t4-px-addr sx sy) :u32) #x000000))
                 (#\1 (setf (mem-ref (%t4-px-addr sx sy) :u32) #xffffff))))))))
     (setf *t4-under-x* x *t4-under-y* y *t4-under* t)))
@@ -443,8 +447,8 @@
         ;; no scroll while it was held: it was a click -- its press now, this packet's release
         (unless *t4-mid-scrolled* (%t4-queue-pointer (logior nb 2))))
       (progn
-        (setf *t4-px* (max 0 (min (- *t4-w* 1) (+ *t4-px* dx)))
-              *t4-py* (max 0 (min (- *t4-h* 1) (- *t4-py* dy))))      ; PS/2 Y grows upward
+        (setf *t4-px* (max 0 (min (- *t4-w* 1) (+ *t4-px* (* dx *t4-scale*))))
+              *t4-py* (max 0 (min (- *t4-h* 1) (- *t4-py* (* dy *t4-scale*)))))      ; PS/2 Y grows upward
         (setf *t4-buttons* nb)
         (%t4-pointer-hide) (%t4-pointer-show)
         ;; type 12: a pointer with all its buttons (bits 48 up), every packet -- a press, a
@@ -914,7 +918,7 @@
 (defun %kiln-sys (n a b c &optional (d 0) (e 8))
   (declare (ignore d e))
   (case n
-    (1001 (case a (0 *t4-w*) (1 *t4-h*) (t 1)))
+    (1001 (case a (0 *t4-w*) (1 *t4-h*) (2 *t4-scale*) (t 1)))
     (1002 (%t4-pointer-hide) (%t4-fill 0 0 (logand b #xFFFF) (floor b 65536) c) (%t4-pointer-show) 0)
     (1004 (%t4-next-event))
     ;; the speaker: pc-hda.lisp's HD Audio where the image has it (x64), else none
