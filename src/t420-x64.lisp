@@ -600,9 +600,10 @@
    (PWT on each page-directory entry, PAT entry 1 WC, then WBINVD and a CR3 reload).  The entries
    that are, or NIL when a page in the range is not mapped that way."
   (ignore-errors
-    (let ((pdpt (logand (mem-ref #x10000 :u32) (lognot #xFFF))) (n 0))
+    (let ((n 0))
       (loop for a from (logand lo (lognot #x1FFFFF)) below hi by #x200000
-            do (let* ((pd (logand (mem-ref (+ pdpt (* 8 (ash a -30))) :u32) (lognot #xFFF)))
+            do (let* ((pdpt (logand (mem-ref (+ #x10000 (* 8 (logand (ash a -39) 511))) :u32) (lognot #xFFF)))
+                      (pd (logand (mem-ref (+ pdpt (* 8 (logand (ash a -30) 511))) :u32) (lognot #xFFF)))
                       (pe (+ pd (* 8 (logand (ash a -21) 511))))
                       (e (mem-ref pe :u32)))
                  (unless (and (logbitp 0 e) (logbitp 7 e) (= (logand e (lognot #xFFF)) (logand a #xFFE00000)))
