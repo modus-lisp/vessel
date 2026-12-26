@@ -310,7 +310,7 @@
   (let ((s (modus-int::e1000-state-base)) (mac (getf p :mac)))
     (dotimes (i 2048) (setf (mem-ref (+ s (* i 4)) :u32) 0))
     (dotimes (i 6) (setf (mem-ref (+ s 8 i) :u8) (aref mac i)))
-    (setq *pun-net-on* nil)
+    (setq *pun-net-on* nil *t4-wired* nil)            ; the wired NIC's driver kept its place in there
     (setf (fdefinition 'modus.net:nic-send) #'pc-usb-net-send
           (fdefinition 'modus.net:nic-receive) #'pc-usb-net-receive
           (fdefinition 'modus.net:nic-rx-buf) #'pc-usb-net-rx-buf)
@@ -400,9 +400,21 @@
       (when (or (plusp (mem-ref (+ s #x28) :u8)) (plusp (mem-ref (+ s #x29) :u8))
                 (> now (cdr *pun-dhcp*)))
         (setq *pun-dhcp* nil *pun-net-on* t)
-        (%t4u-say "IP over USB Ethernet: ~{~D~^.~}"
-                  (loop for k from #x18 to #x1B collect (mem-ref (+ s k) :u8)))
+        (let ((ip (loop for k from #x18 to #x1B collect (mem-ref (+ s k) :u8))))
+          (cond (*pun* (%t4u-say "IP over USB Ethernet: ~{~D~^.~}" ip))
+                (t (setq *t4-ip* ip) (t4-log "network: a cable, and an address: ~{~D~^.~}" ip))))
         t))))
+
+(defvar *pun-wired-next* 0)
+(defun pc-wired-keep ()
+  "The desk's idle hook while the wired NIC has no address (no cable at the start, or nobody answered):
+   DHCP there in steps once it has a link, unless a USB adapter has the stack."
+  (when (and *t4-wired* (not *pun*) (not (and (boundp '*t4i-net-on*) (symbol-value '*t4i-net-on*))))
+    (cond (*pun-dhcp* (if (%t4-carrier-p) (%pun-dhcp-step) (setq *pun-dhcp* nil)))
+          (*pun-net-on* (dotimes (i 16) (when (zerop (modus-int::net-receive)) (return))))
+          ((>= (%t4u-now-ms) *pun-wired-next*)
+           (setq *pun-wired-next* (+ (%t4u-now-ms) 1000))
+           (when (%t4-carrier-p) (setq *pun-dhcp* (cons :start 0)))))))
 
 (defun %pun-each-controller (fn)
   "FN called with each desk EHCI controller's globals bound (what it changes kept), until it

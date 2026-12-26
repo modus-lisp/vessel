@@ -782,6 +782,7 @@
     ("USB and network block" #x0F000000 #x0F500000)
     ("HD Audio rings and samples" #x0F500000 #x0F540000)
     ("page tables, SATA and NVMe queues" #x0F540000 #x0F560000)   ; pc-xhci.lisp, pc-disk.lisp
+    ("Realtek network rings" #x0F560000 #x0F590000)                ; pc-rtl8169.lisp
     ("handler frames, I/O scratch" #x0FD00000 #x10000000)
     ("stack" #x2E000000 #x30000000))
   ;; Not here: the JIT arena (#x30000000..#x38000000) and the saved core (from #x38000000).

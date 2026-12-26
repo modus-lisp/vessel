@@ -123,6 +123,9 @@
 (defvar *t4-nic-probes* nil
   "Drivers of the desk's own for a wired NIC: functions of nothing that find theirs, bind MODUS.NET's NIC
    functions to it and answer true, or NIL.")
+(defvar *t4-wired* nil
+  "Whether MODUS.NET's NIC functions are a wired NIC's: PC-WIRED-KEEP (pc-usb-net.lisp) asks for an address
+   there once a cable is in, when the start got none.")
 (defvar *t4-carrier* nil "A function of nothing for the NIC bound by one of *T4-NIC-PROBES*: whether it has a link.")
 
 (defun %t4-net-up (&optional (total-ms 16000) (window-ms 2000))
@@ -138,13 +141,16 @@
     ;; of it left half the block garbage, and the desk hung before its first log flush)
     (dotimes (i 2048) (setf (mem-ref (+ s (* i 4)) :u32) 0))
     (ignore-errors (modus-int::pci-assign-bars))
-    (cond ((and (eql (modus.net:nic-probe) 0)                      ; the kernel's drivers, then the desk's
-                (not (some (lambda (f) (and (fboundp f) (ignore-errors (funcall f)))) *t4-nic-probes*)))
-           (t4-log "network: no card this desk has a driver for~{; there is ~A~}" (ignore-errors (%t4-nics)))
-           nil)
-          ;; a link takes a few seconds; with no cable there is nothing to ask
-          ((not (%t4-carrier-wait 4000)) (t4-log "network: no cable") nil)
-          (t (%t4-dhcp-arp end window-ms)))))
+    (let* ((kernel (not (eql (modus.net:nic-probe) 0)))                ; the kernel's drivers, then the desk's
+           ;; a link takes a few seconds; with no cable there is nothing to ask
+           (link (and kernel (%t4-carrier-wait 4000)))
+           (desk (and (not link) (some (lambda (f) (and (fboundp f) (ignore-errors (funcall f)))) *t4-nic-probes*))))
+      (when desk (setq link (%t4-carrier-wait 4000)))
+      (setq *t4-wired* (or kernel desk))
+      (cond (link (%t4-dhcp-arp end window-ms))
+            (*t4-wired* (t4-log "network: no cable") nil)
+            (t (t4-log "network: no card this desk has a driver for~{; there is ~A~}" (ignore-errors (%t4-nics)))
+               nil)))))
 
 (defun %t4-carrier-p ()
   "Whether the NIC has a link, as far as it can say."
@@ -315,7 +321,8 @@
   ;; only when the wired NIC got no address
   (when (fboundp 'pc-usb-net-keep)
     (setf (symbol-value '*pun-keep-ip*) (not (integerp (first *t4-ip*))))
-    (pushnew 'pc-usb-net-keep *t4-idle-hooks*))
+    (pushnew 'pc-usb-net-keep *t4-idle-hooks*)
+    (when (and *t4-wired* (not (integerp (first *t4-ip*)))) (pushnew 'pc-wired-keep *t4-idle-hooks*)))
   (setf *t4-px* (floor *t4-w* 2) *t4-py* (floor *t4-h* 2))
   ;; the hardware cursor (t420-gpu.lisp), where there is an Intel display engine: the pointer
   ;; is then a plane the display blends, not pixels written into the screen and put back
