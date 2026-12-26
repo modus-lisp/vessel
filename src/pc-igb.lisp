@@ -5,8 +5,8 @@
 ;;;; descriptors of a newer kind than the E1000's, so kernel/net/e1000.lisp does not drive them; the desk
 ;;;; asks here when that and pc-rtl8169.lisp find nothing (*T4-NIC-PROBES*).
 ;;;;
-;;;; One queue each way, polled.  The chip loads its address from its own memory at a reset, and its PHY
-;;;; negotiates by itself; it is only woken when something left it powered down.  Checked against QEMU's
+;;;; One queue each way, polled.  The chip loads its address from its own memory at a reset; its PHY is told
+;;;; to negotiate when there is no link.  Checked against QEMU's
 ;;;; igb (an 82576); NOT YET RUN ON A REAL CHIP, and nothing simulates an I225.
 ;;;;
 ;;;; MEMORY: pc-rtl8169.lisp's, laid out the same: only one of the two is ever running.
@@ -72,9 +72,10 @@
   (%igb-w #xE000 +rtg-tx+) (%igb-w #xE004 0) (%igb-w #xE008 (* 16 +rtg-ntx+)) (%igb-w #xE010 0) (%igb-w #xE018 0)
   (%igb-w #xE028 #x02000108) (%px-wait (lambda () (logbitp 25 (%igb-r #xE028))) 20)
   (%igb-w #x400 #x010400FA)
-  ;; the PHY, when something left it powered down
+  ;; the PHY: powered down, or with no link (nothing says it will look for one by itself), it negotiates
+  ;; from the start, as Linux has it do every time
   (let ((c (%igb-mdic #x08200000)))
-    (when (and c (logbitp 11 c)) (%igb-mdic #x04201200))))
+    (when (and c (or (logbitp 11 c) (not (%igb-link-p)))) (%igb-mdic #x04201200))))
 
 (defun pc-igb-receive ()
   "The length of the next frame received, or 0; its octets at PC-IGB-RX-BUF until the next call."
