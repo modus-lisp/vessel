@@ -218,17 +218,17 @@
              (error (e) (format nil "plain (tenure refused: ~A)" e))))))
 
 (defvar *t4-mouse-retry-at* nil
-  "When (internal real times) the idle loop tries the PS/2 mouse again, while it has not answered.")
+  "When (internal real times) the idle loop tries the PS/2 keyboard and mouse again, while one has not answered.")
 
 (defun %t4-mouse-retry ()
-  "An idle hook: the PS/2 mouse's init at the next time in *T4-MOUSE-RETRY-AT*, until it answers.
+  "An idle hook: the 8042's init at the next time in *T4-MOUSE-RETRY-AT*, until both answer.
    A try that gets no answer holds the desk a few seconds (the 8042's waits), so there are few."
   (when *t4-mouse-retry-at*
-    (cond (*t4-mouse-ok* (setq *t4-mouse-retry-at* nil))
+    (cond ((and *t4-mouse-ok* *t4-kbd-ok*) (setq *t4-mouse-retry-at* nil))
           ((>= (get-internal-real-time) (first *t4-mouse-retry-at*))
            (pop *t4-mouse-retry-at*)
-           (t4-log "kiln t420: ps/2 mouse from the idle loop: ~:[no answer~;on~]"
-                   (ignore-errors (%t4-mouse-init)))
+           (ignore-errors (%t4-mouse-init))
+           (t4-log "kiln t420: ps/2 from the idle loop: ~A" (%t4-ps2-said))
            (t4-log-flush)))))
 
 (defun %t4-media-p ()
@@ -245,7 +245,7 @@
   ;; and no link; run at boot, as the r-t420n image did, it got DHCP.  No cable: the desk comes
   ;; up once DHCP's tries run out.
   (%t4-console-to-log t)                 ; the console ring on: the pipeline's own messages
-  (setq *t4-8042* :unknown)              ; asked again on this machine (t420.lisp)
+  (setq *t4-8042* :unknown *t4-8042-cfg* nil)              ; asked again on this machine (t420.lisp)
   (%t4-phase "start")
   (when (fboundp 'pc-memmap-log) (ignore-errors (funcall 'pc-memmap-log)))   ; t420-x64.lisp
   ;; the boot card's CONFIG.TXT (pc-files.lisp): before the clock, which it can set the zone of
@@ -281,6 +281,7 @@
   (t4-log "kiln t420: screen write-combining (~D pages)" *t4-wc-pages*)
   (%t4-phase "write-combining")
   (%t4-mouse-init)
+  (when (%t4-8042-p) (t4-log "kiln t420: ps/2: ~A" (%t4-ps2-said)))
   (%t4-phase "ps/2 mouse")
   ;; USB keyboards and mice.  xHCI's first (pc-xhci.lisp; a newer PC's only USB): on some of Intel's
   ;; chipsets it takes ports the firmware had left to EHCI
@@ -313,11 +314,12 @@
   ;; "ps/2 mouse" phase above (17 s of retries) while the BIOS still emulated an 8042 for its USB
   ;; keyboards from SMM, and its config byte came back as the BIOS's (aux clock off, IRQs on).  The
   ;; same init after the disk phase answered in 36 ms (2026-12-18).
-  (unless *t4-mouse-ok*
-    (t4-log "kiln t420: ps/2 mouse again: ~:[no answer~;on~]" (ignore-errors (%t4-mouse-init))))
+  (when (and (%t4-8042-p) (not (and *t4-mouse-ok* *t4-kbd-ok*)))
+    (ignore-errors (%t4-mouse-init))
+    (t4-log "kiln t420: ps/2 again: ~A" (%t4-ps2-said)))
   ;; ...and again from the idle loop: on 2026-12-18 neither try at boot answered, and the same
   ;; call from the command channel, 215 s after the start, did at once
-  (unless *t4-mouse-ok*
+  (when (and (%t4-8042-p) (not (and *t4-mouse-ok* *t4-kbd-ok*)))
     (let ((now (get-internal-real-time)))
       (setq *t4-mouse-retry-at*
             (mapcar (lambda (s) (+ now (* s internal-time-units-per-second))) '(15 45 120))))

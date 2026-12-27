@@ -328,19 +328,57 @@
              (%t4-wait-read))
     (%t4-in)))
 
+(defvar *t4-shift* nil)
+(defvar *t4-ctrl* nil)
+(defvar *t4-e0* nil)
+(defvar *t4-kbd-ok* nil "Whether the keyboard on the 8042 answered %T4-8042-INIT.")
+(defvar *t4-8042-cfg* nil "The controller's config byte as the firmware left it, or NIL (no answer).")
+
+(defun %t4-reply ()
+  "The next byte that is not the aux device's (status bit 5: a mouse's packet), or NIL."
+  (dotimes (i 16 nil)
+    (unless (%t4-wait-read) (return nil))
+    (let* ((s (%t4-status)) (b (%t4-in))) (unless (logbitp 5 s) (return b)))))
+
+(defun %t4-kbd-send (b)
+  "Send B to the keyboard; its answer -- #xFA (ACK), #xFE (resend) -- or NIL.  Key codes in flight are skipped."
+  (%t4-data b)
+  (dotimes (i 8 nil)
+    (let ((r (%t4-reply)))
+      (cond ((null r) (return nil))
+            ((member r '(#xFA #xFE)) (return r))))))
+
+(defun %t4-8042-init ()
+  "The controller and its keyboard, whatever the firmware left: both ports quiet while the config byte is read
+   (a mouse's packet read in its place would be written back as the config), then both on, no IRQs (this layer
+   polls), and the keyboard's codes translated to set 1; and the keyboard itself told to send.  A T420 off its
+   dock, started by UEFI, had a dead keyboard beside a working touchpad: bit 4, the keyboard's clock off, was
+   kept as it was found, and nothing ever enabled the keyboard (2026-12-26)."
+  (%t4-drain) (%t4-cmd #x20)
+  (let ((was (%t4-reply)))
+    (unless *t4-8042-cfg* (setq *t4-8042-cfg* was)))
+  (%t4-cmd #xAD) (%t4-cmd #xA7) (%t4-drain)
+  (%t4-cmd #x20)
+  (let ((cfg (or (%t4-reply) #x04)))
+    (%t4-cmd #x60) (%t4-data (logior #x40 (logand cfg (lognot #x33)))))
+  (%t4-cmd #xAE)
+  (setf *t4-e0* nil *t4-shift* nil *t4-ctrl* nil)
+  (setf *t4-kbd-ok* (dotimes (try 2 nil)
+                      (%t4-drain)
+                      (when (and (eql (%t4-kbd-send #xF6) #xFA)       ; its defaults (code set 2)
+                                 (eql (%t4-kbd-send #xF4) #xFA))      ; send
+                        (return t))))
+  (%t4-cmd #xA8)
+  *t4-kbd-ok*)
+
 (defun %t4-mouse-init ()
-  "Enable the aux port and its device in plain 3-byte PS/2 mode, polled (no IRQ 12).  On a
-   docked T420 the port is shared by the TrackPoint, the touchpad and the dock's mouse port
-   (and a USB mouse, by the BIOS's emulation), any of which may be mid-packet or slow to
-   answer -- so the controller is drained first and each step is tried three times.  The aux
-   port is polled whatever the answers: *T4-MOUSE-OK* only says whether they came."
-  (unless (%t4-8042-p) (return-from %t4-mouse-init (setf *t4-mouse-ok* nil)))
-  (%t4-drain)
-  (%t4-cmd #xA8)                                                      ; enable the aux port
-  (%t4-cmd #x20)                                                      ; read the config byte
-  (let ((cfg (if (%t4-wait-read) (%t4-in) 0)))
-    ;; clear bit 5 (aux clock disabled) and both IRQ enables: this layer polls
-    (%t4-cmd #x60) (%t4-data (logand cfg (lognot (logior #x20 #x02 #x01)))))
+  "The keyboard (%T4-8042-INIT), then the aux port's device in plain 3-byte PS/2 mode, polled (no IRQ 12).
+   On a docked T420 the port is shared by the TrackPoint, the touchpad and the dock's mouse port (and a USB
+   mouse, by the BIOS's emulation), any of which may be mid-packet or slow to answer -- so the controller is
+   drained first and each step is tried three times.  The aux port is polled whatever the answers:
+   *T4-MOUSE-OK* only says whether they came."
+  (unless (%t4-8042-p) (return-from %t4-mouse-init (setf *t4-kbd-ok* nil *t4-mouse-ok* nil)))
+  (%t4-8042-init)
   (let ((ok nil))
     (dotimes (try 3)
       (%t4-drain)
@@ -353,6 +391,11 @@
   (%t4-drain)
   (setf *t4-pkt-n* 0)
   *t4-mouse-ok*)
+
+(defun %t4-ps2-said ()
+  "For the log: what answered on the 8042, and the config byte the firmware left."
+  (format nil "keyboard ~:[no answer~;on~], mouse ~:[no answer~;on~] (config was ~:[unread~;~:*~2,'0X~])"
+          *t4-kbd-ok* *t4-mouse-ok* *t4-8042-cfg*))
 
 ;;; keyboard: scan code set 1, as the 8042 translates it.  A table of (code . (plain shifted)).
 (defparameter *t4-keys*
@@ -369,9 +412,6 @@
           do (setf (svref v code) (cons (char-code plain) (char-code shifted))))
     v))
 
-(defvar *t4-shift* nil)
-(defvar *t4-ctrl* nil)
-(defvar *t4-e0* nil)
 
 (defun %t4-key-keysym (code)
   "The X11 keysym for a set-1 make code (after an E0 prefix when *T4-E0*), or NIL."
