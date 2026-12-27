@@ -36,7 +36,7 @@ ap.add_argument('--bt')
 a = ap.parse_intermixed_args()
 here = os.path.dirname(os.path.abspath(__file__))
 out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
-for f in ('qmp.sock', 'rec.sock', 'probe.sock', 'mon.sock', 'console.txt'):
+for f in ('serial.sock', 'qmp.sock', 'rec.sock', 'probe.sock', 'mon.sock', 'console.txt'):
     try: os.remove(f'{out}/{f}')
     except FileNotFoundError: pass
 loader = a.loader or a.image + '.loader'
