@@ -229,7 +229,7 @@
              (funcall wr #x7019C (funcall rd #x7019C))                 ; DSPASURF: latch
              (setf *t4-w* ew *t4-h* eh *t4-pitch* pitch
                    (mem-ref #x1B024 :u32) ew (mem-ref #x1B028 :u32) eh
-                   (mem-ref #x1B008 :u32) (floor pitch 4))
+                   (mem-ref #x1B008 :u32) (floor pitch 4) (mem-ref #x1B0D0 :u32) (floor pitch 4))
              (t4-log "x64: panel ~Dx~D, fitter off, pitch ~D" ew eh pitch)
              (list ew eh))))))))
 

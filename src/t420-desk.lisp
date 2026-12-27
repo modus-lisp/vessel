@@ -312,7 +312,8 @@
           (setf *t4-base* base *t4-w* w *t4-h* h *t4-pitch* pitch
                 ;; the stub's words, for its console and the crash report
                 (mem-ref #x1B000 :u64) base (mem-ref #x1B008 :u32) (floor pitch 4)
-                (mem-ref #x1B024 :u32) w (mem-ref #x1B028 :u32) h))
+                (mem-ref #x1B024 :u32) w (mem-ref #x1B028 :u32) h
+                (mem-ref #x1B0D0 :u32) (floor pitch 4)))      ; the row as it measured GOP's: the report goes by this
         (t4-log "kiln t420: screen ~Dx~D (the NVIDIA card's own mode)" *t4-w* *t4-h*))))
   (%t4-phase "native panel")
   (setf *t4-wc-pages* (%t4-write-combining))
