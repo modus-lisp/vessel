@@ -13,21 +13,26 @@
 
 (defvar *t4-beam-waits* 0 "Blits that waited for the scanout to leave their rows.")
 
+(defvar *t4-beam-line* nil
+  "A function of no arguments: the row the display is sending now (negative or past the last row
+   between two pictures), or NIL where nothing can say.  Intel's native panel and Kepler cards can.")
+
+(defun %t4-pipe-line () (logand (t4-gpu-reg #x70000) #x1FFF))   ; pipe A's PIPEADSL
+
 (defun %t4-beam-clear (y rows)
-  "TEAR-FREE: wait while the display is scanning rows Y .. Y+ROWS-1 (pipe A's scanline,
-   PIPEADSL).  The copy that follows writes a row in a few microseconds and the scanout takes
+  "TEAR-FREE: wait while the display is scanning rows Y .. Y+ROWS-1 (*T4-BEAM-LINE*).  The copy that follows writes a row in a few microseconds and the scanout takes
    20.8 us a line, so a copy begun above or below the beam finishes before the beam reaches what
    it changed: the screen never shows half of a change.  At most a frame (a full-screen copy
-   waits for vertical blank).  Intel display engine only (the native panel)."
+   waits for vertical blank)."
   ;; HOW IT WAITS (measured on the T420, 2026-12-14): a scanline read is 88 ns and the clock 149, so
   ;; a bare loop read the scanline ~85 times a line -- 16% of an idle desk's samples.  The line says
   ;; how far the beam has to go: past 52 lines (over a millisecond of scan) the CPU halts until the
   ;; next tick (%T4-IDLE-PAUSE: the PIT's, a millisecond at most, so never past the region), and
   ;; nearer it pauses on a port read (1.1 us, ISA timing) between looks.
-  (when *t4-native-on*
+  (when *t4-beam-line*
     (let ((end (+ (get-internal-real-time) (floor internal-time-units-per-second 50))) (waited nil))
       (loop
-        (let ((line (logand (t4-gpu-reg #x70000) #x1FFF)))
+        (let ((line (funcall *t4-beam-line*)))
           (when (or (< line y) (>= line (+ y rows))
                     (>= (get-internal-real-time) end))
             (return))
@@ -37,14 +42,19 @@
               (modus-int::io-in-byte #x80))))
       (when waited (incf *t4-beam-waits*)))))
 
+(defun %t4-drawing (y rows)
+  "Before drawing on rows Y..+ROWS: wait for the beam to leave them, where drawing is showing."
+  (unless *t4-present* (%t4-beam-clear y rows)))
+
 (defun %kiln-blit-region (big k x0 y0 x y w h)
   "Show desk rectangle (X,Y,W,H), already magnified by K into BIG, at screen offset (X0,Y0)."
   (let* ((bw (glass:fb-width big)) (px (glass:fb-pixels big))
          (sx0 (+ x0 (* x k))) (sy0 (+ y0 (* y k)))
          (cols (min (* w k) (- *t4-w* sx0))) (rows (min (* h k) (- *t4-h* sy0))))
     (when (and (> cols 0) (> rows 0))
-      (%t4-beam-clear sy0 rows)
+      (%t4-drawing sy0 rows)
       (%t4-copy px bw (* x k) (* y k) cols rows sx0 sy0)
+      (%t4-drawn sx0 sy0 cols rows)
       (%kz-touch sy0 (+ sy0 rows) sx0 (+ sx0 cols)) ; for a remote viewer (t420.lisp)
       ;; the pointer, if the copy went over it
       (when (and *t4-under*
@@ -93,8 +103,9 @@
   (let* ((sx0 (+ x0 (* x k))) (sy0 (+ y0 (* y k)))
          (cols (min (* w k) (- *t4-w* sx0))) (rows (min (* h k) (- *t4-h* sy0))))
     (when (and (> cols 0) (> rows 0))
-      (%t4-beam-clear sy0 rows)
+      (%t4-drawing sy0 rows)
       (%t4-copy-i420 fb k sx0 sy0 x y w h)
+      (%t4-drawn sx0 sy0 cols rows)
       (%kz-touch sy0 (+ sy0 rows) sx0 (+ sx0 cols))
       (when (and *t4-under*
                  (< (- sx0 (* 11 *t4-scale*)) *t4-under-x* (+ sx0 cols))
@@ -291,7 +302,7 @@
   (t4-gpu-dump "bios")
   (%t4-phase "gpu dump")
   (let ((native (and *t4-native* (%t4-native-panel))))
-    (setf *t4-native-on* (and native t))
+    (setf *t4-native-on* (and native t) *t4-beam-line* (and native '%t4-pipe-line))
     (t4-log "kiln t420: screen ~Dx~D~:[ (VBE)~; (native, the panel fitter off)~]" *t4-w* *t4-h* native))
   ;; a card whose firmware left a small picture scaled up: the monitor's own size (pc-kepler-desk.lisp)
   (when (and *t4-nvidia* (fboundp 'nvk-screen))
@@ -380,6 +391,9 @@
         (progn (setf *kiln-show-move* (symbol-function 't4g-show-move))
                (t4-log "kiln t420: blitter ring running; window moves on the GPU"))
         (t4-log "kiln t420: no blitter")))
+  ;; ... and a Kepler card's (pc-kepler-present.lisp), when the screen is ours
+  (when (and (fboundp 'nvk-desk-up) (symbol-value '*nvk-screen*))
+    (t4-log "nv: ~A" (handler-case (funcall 'nvk-desk-up) (error (c) c))))
   (%t4-phase "cursor and blitter")
   ;; ... and its PEAS: installed before the tenure below, so what they bring is old space too
   (when (and (fboundp 'pc-files-peas) (fboundp 'pea-install-in-memory))

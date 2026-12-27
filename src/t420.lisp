@@ -10,7 +10,7 @@
 ;;;; core's restart hook is KILN-T420-MAIN.
 ;;;;
 ;;;; The calls, by number, as app.lisp makes them:
-;;;;   1001 size (0 width, 1 height, 2 scale, *T4-SCALE*)   1002 fill   1003 present (nothing to do)
+;;;;   1001 size (0 width, 1 height, 2 scale, *T4-SCALE*)   1002 fill   1003 present (%T4-PRESENT)
 ;;;;   1004 next event                               1005 blit (unused: see %KILN-BLIT-REGION)
 ;;;;   1006 keyboard (it is always there)            1010 speaker open (none: non-zero)
 ;;;; Events are app.lisp's encoding: type << 40 | y << 20 | x, type 1 press, 2 drag, 3 release,
@@ -601,6 +601,29 @@
   "A function the desk calls once a frame, or NIL: t420-x64.lisp's video plane, to go off once
    no film shows.")
 
+;;; A SCREEN SHOWN BY FLIPS (pc-kepler-present.lisp): what the desk draws goes to a picture nothing
+;;; shows; where it drew is noted, and shown at once when the pass has drawn all of it.
+(defvar *t4-present* nil
+  "A function of (X0 Y0 X1 Y1), showing what was drawn there, or NIL where drawing is showing.")
+
+(defvar *t4-present-due* 0
+  "The clock (GET-INTERNAL-REAL-TIME) when what was last presented is on the screen: a pass that
+   ends then draws once a refresh, and the next picture need not wait.")
+
+(defvar *t4-damage* nil "The box (X0 Y0 X1 Y1) drawn since the last %T4-PRESENT, or NIL.")
+
+(defun %t4-drawn (x y cols rows)
+  "COLS x ROWS pixels were drawn at (X,Y): for the next %T4-PRESENT."
+  (when *t4-present*
+    (let ((d *t4-damage*) (x1 (+ x cols)) (y1 (+ y rows)))
+      (setf *t4-damage* (if d
+                            (list (min x (first d)) (min y (second d)) (max x1 (third d)) (max y1 (fourth d)))
+                            (list x y x1 y1))))))
+
+(defun %t4-present ()
+  "Show what was drawn since the last time."
+  (when *t4-damage* (apply *t4-present* (shiftf *t4-damage* nil))))
+
 (defun %kiln-frame-wait (ms)
   "Sleep out the rest of a frame, polling the keyboard and mouse meanwhile; the log goes to
    the disk from here when it has news.
@@ -609,13 +632,15 @@
    desk with threads (the gateway's relay links) ran them only inside a blocking call, and they
    never retried a relay.  Each pass now gives the ready threads their turn (BT-YIELD: one runs
    until it blocks or its 10 ms slice ends), at least once a frame, even one with no time left."
+  (%t4-present)
   (let ((tick *t4-remote-tick*))
     (when (and *t4-remote-on* tick) (handler-case (funcall tick) (error () nil))))
   (let ((h *t4-frame-hook*))
     (when h (handler-case (funcall h) (error () nil))))
   (%t4-log-idle)
   (let* ((unit (floor internal-time-units-per-second 1000))
-         (end (+ (get-internal-real-time) (* ms unit)))
+         (now (get-internal-real-time))
+         (end (if (< now *t4-present-due*) *t4-present-due* (+ now (* ms unit))))   ; the display sets the pace
          (threads (%t4-threads-p)))
     (loop (%t4-poll)
           (let ((ran (and threads (funcall 'modus-int::bt-yield))) (now (get-internal-real-time)))
@@ -973,7 +998,9 @@
   (declare (ignore d e))
   (case n
     (1001 (case a (0 *t4-w*) (1 *t4-h*) (2 *t4-scale*) (t 1)))
-    (1002 (%t4-pointer-hide) (%t4-fill 0 0 (logand b #xFFFF) (floor b 65536) c) (%t4-pointer-show) 0)
+    (1002 (%t4-pointer-hide) (%t4-fill 0 0 (logand b #xFFFF) (floor b 65536) c)
+          (%t4-drawn 0 0 (logand b #xFFFF) (floor b 65536)) (%t4-pointer-show) 0)
+    (1003 (%t4-present) 0)
     (1004 (%t4-next-event))
     ;; the speaker: pc-hda.lisp's HD Audio where the image has it (x64), else none
     (1010 (let ((f (getf *t4-audio* :open))) (if (and f (ignore-errors (funcall f a b))) 0 1)))
