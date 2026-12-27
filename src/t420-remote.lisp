@@ -132,15 +132,7 @@
 (defun %t4r-keep (key value)
   "Remember KEY as VALUE.  :VOLUME when the data volume has it, :UNTIL-RESTART when nothing could."
   (setf (getf *t4r-told* key) value)
-  (if (and (t4-data-kept-p)
-           (ignore-errors
-            (let ((settings (copy-list (t4-settings))))
-              (setf (getf settings key) value)
-              (t4-data-write *t4-data-settings*
-                             (let ((*package* (find-package :keyword))) (prin1-to-string settings)))
-              t)))
-      :volume
-      :until-restart))
+  (if (t4-setting-keep key value) :volume :until-restart))
 
 (defun %t4r-owner-from-nsec (text)
   "The npub of the nsec TEXT.  The secret's bytes are zeroed before this returns; only the public

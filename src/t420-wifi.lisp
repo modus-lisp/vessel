@@ -33,9 +33,11 @@
 (defvar *t4i-rx-held* nil "RBDs the last %T4I-RX-PACKETS read, to go back to the card at the next call.")
 
 (defun %t4i-say (fmt &rest args)
+  "Log it, once: what is tried again and says the same again says nothing new."
   (let ((s (apply #'format nil fmt args)))
-    (push s *t4i-log*)
-    (when (fboundp 't4-log) (funcall 't4-log "wifi: ~A" s))
+    (unless (equal s (first *t4i-log*))
+      (push s *t4i-log*)
+      (when (fboundp 't4-log) (funcall 't4-log "wifi: ~A" s)))
     s))
 
 ;;; ---- memory ------------------------------------------------------------------------------------
@@ -62,9 +64,21 @@
 (defun %t4i-set (off m) (%t4i-w off (logior (%t4i-r off) m)))
 (defun %t4i-clr (off m) (%t4i-w off (logand (%t4i-r off) (lognot m))))
 (defun %t4i-rmw (off mask v) (%t4i-w off (logior (logand (%t4i-r off) (lognot mask)) v)))
+;;; A WAIT CAN LEND THE TIME AWAY.  Bring-up, a scan and a join take from tenths of a second to several,
+;;; and the desk has one thread.  Whoever runs them on a coroutine (t420-wifi-keep.lisp) sets *T4I-YIELD*
+;;; to what goes back to the desk until its next pass; every wait of this driver calls it between looks.
+(defvar *t4i-yield* nil "A function of nothing called between two looks of a wait, or NIL: spin.")
+(defun %t4i-yield () (when *t4i-yield* (funcall *t4i-yield*)))
+(defun %t4i-wait (pred ms)
+  "Poll PRED until it holds, for up to MS by the clock: T when it held."
+  (let ((end (+ (get-internal-real-time) (* ms (floor internal-time-units-per-second 1000)))))
+    (loop (when (funcall pred) (return t))
+          (when (> (get-internal-real-time) end) (return nil))
+          (%t4i-yield))))
+
 (defun %t4i-poll (off mask want ms)
-  (%t4u-wait (lambda () (= (logand (%t4i-r off) mask) want)) ms))
-(defun %t4i-delay (ms) (%t4u-wait (lambda () nil) ms))
+  (%t4i-wait (lambda () (= (logand (%t4i-r off) mask) want)) ms))
+(defun %t4i-delay (ms) (%t4i-wait (lambda () nil) ms))
 
 ;; NIC access (spec §2 GRAB / RELEASE)
 (defun %t4i-grab ()
@@ -116,7 +130,7 @@
           (%t4i-delay 2)
           (dotimes (k 10 (progn (%t4i-say "could not prepare the card") nil))
             (%t4i-set #x000 #x08000000)
-            (when (%t4u-wait #'ready 150) (return t))
+            (when (%t4i-wait #'ready 150) (return t))
             (%t4i-delay 25))))))
 
 (defun %t4i-sw-reset ()
@@ -177,11 +191,21 @@
   (let ((v *t4i-fw*))
     (logior (aref v o) (ash (aref v (+ o 1)) 8) (ash (aref v (+ o 2)) 16) (ash (aref v (+ o 3)) 24))))
 
+(defparameter *t4i-fw-file* "/firmware/iwlwifi-6000g2a-6.ucode"
+  "Where the data volume can have the firmware: Intel's file under its own name (linux-firmware's).")
+
+(defun %t4i-read-firmware-file ()
+  "The firmware from the data volume (t420-data.lisp).  T when it is there and its header is right."
+  (let ((v (and (fboundp 't4-data-read) (ignore-errors (funcall 't4-data-read *t4i-fw-file*)))))
+    (cond ((or (null v) (zerop (length v))) (%t4i-say "firmware: none on the boot card, and no ~A" *t4i-fw-file*) nil)
+          ((or (< (length v) 88) (/= (progn (setq *t4i-fw* v) (%t4i-fw-u32 4)) #x0A4C5749))
+           (%t4i-say "firmware: ~A is not the 6205's" *t4i-fw-file*) (setq *t4i-fw* nil) nil)
+          (t t))))
+
 (defun t4i-read-firmware ()
   "Read the firmware file from the boot disk into *T4I-FW*.  T when its header is right."
   (unless (and *t4i-fw-lba* *t4i-fw-bytes*)
-    (%t4i-say "firmware: none on the disk (kiln t420 --wifi-firmware=FILE)")
-    (return-from t4i-read-firmware nil))
+    (return-from t4i-read-firmware (%t4i-read-firmware-file)))
   (let* ((n *t4i-fw-bytes*) (v (make-array n :element-type '(unsigned-byte 8))))
     (loop for done from 0 below n by 32768
           for lba from *t4i-fw-lba* by 64
@@ -287,16 +311,19 @@
   (let ((bdf (%t4i-find)))
     (unless bdf (%t4i-say "no 6205 on the PCI bus") (return-from t4i-take nil))
     (destructuring-bind (bus dev fn) bdf
-      (modus-int::pci-config-write bus dev fn 4 (logior (modus-int::pci-config-read bus dev fn 4) 6))
+      ;; a 64-bit BAR may be above 4 GB (OVMF puts it there, and so may a PC's firmware): the x64
+      ;; desk maps it (pc-disk.lisp PC-PCI-BAR); elsewhere MMIO is 1:1 and only below 4 GB
       (let* ((lo (modus-int::pci-config-read bus dev fn #x10))
              (hi (if (= (logand lo 6) 4) (modus-int::pci-config-read bus dev fn #x14) 0))
-             (phys (logior (ash hi 32) (logand lo (lognot #xF)))))
-        ;; MMIO is mapped 1:1 and only below 4 GB: a BAR above (QEMU's OVMF with a 64-bit
-        ;; window puts it there) would fault the desk at the first read
-        (when (or (zerop phys) (>= phys #x100000000))
-          (%t4i-say "6205 BAR0 ~X is not below 4 GB; not mapped" phys)
+             (phys (logior (ash hi 32) (logand lo (lognot #xF))))
+             (base (cond ((zerop phys) nil)
+                         ((fboundp 'pc-pci-bar) (funcall 'pc-pci-bar bus dev fn 0 #x2000))
+                         ((zerop hi) (modus-int::pc-mmio-map phys #x2000)))))
+        (unless base
+          (%t4i-say "6205 BAR0 ~X cannot be mapped" phys)
           (return-from t4i-take nil))
-        (setq *t4i* (list :bdf bdf :phys phys :base (modus-int::pc-mmio-map phys #x2000)))
+        (modus-int::pci-config-write bus dev fn 4 (logior (modus-int::pci-config-read bus dev fn 4) 6))
+        (setq *t4i* (list :bdf bdf :phys phys :base base))
         (%t4i-say "6205 at ~X:~X.~X, BAR0 ~X, HW_REV ~X" bus dev fn phys (%t4i-r #x028))
         *t4i*))))
 
@@ -332,7 +359,7 @@
     (%t4i-w #x00C #xBA00008B)                                 ; F12
     (%t4i-w #x020 0)                                          ; F13 the firmware runs
     ;; Z1..Z7
-    (need (%t4u-wait (lambda () (logtest (%t4i-r #x008) #x80000008)) 1000) "ALIVE (none came)")
+    (need (%t4i-wait (lambda () (logtest (%t4i-r #x008) #x80000008)) 1000) "ALIVE (none came)")
     (let ((int (%t4i-r #x008)))
       (%t4i-w #x008 int) (%t4i-w #x010 #x40030000)
       (let* ((pkts (%t4i-rx-packets))
@@ -456,15 +483,15 @@
     (setq *t4i-cmd-write* (logand (1+ idx) #xFF))
     (%t4i-w #x460 (logior *t4i-cmd-write* (ash q 8)))
     (when wait
+      ;; the reply is looked for among the notes: while this waits, the desk may take what the card
+      ;; closed (the IP stack's own polls, %T4I-PUMP), and the reply with it
       (let ((reply nil))
-        (%t4u-wait (lambda ()
-                     (dolist (p (%t4i-rx-take) reply)
-                       (if (and (not reply) (= (second p) seq))
-                           (setq reply p)
-                           (setq *t4i-notes* (append *t4i-notes* (list p))))))
+        (%t4i-wait (lambda ()
+                     (setq *t4i-notes* (append *t4i-notes* (%t4i-rx-take))
+                           reply (find seq *t4i-notes* :key #'second)))
                    wait)
-        (if reply (third reply)
-            (progn (%t4i-say "command ~2,'0X: no reply (INT ~8,'0X)" id (%t4i-r 8)) nil))))))
+        (cond (reply (setq *t4i-notes* (remove reply *t4i-notes* :count 1)) (third reply))
+              (t (%t4i-say "command ~2,'0X: no reply (INT ~8,'0X)" id (%t4i-r 8)) nil))))))
 
 (defun t4i-notes-take (&optional cmd)
   "Remove and return the kept notifications (with CMD, only those)."
@@ -548,7 +575,7 @@
 
 (defun %t4i-wait-note (cmd ms)
   "Collect packets into *T4I-NOTES* until one with CMD arrives (T), or MS pass (NIL)."
-  (%t4u-wait (lambda ()
+  (%t4i-wait (lambda ()
                (setq *t4i-notes* (append *t4i-notes* (%t4i-rx-take)))
                (find cmd *t4i-notes* :key #'first))
              ms))
@@ -627,16 +654,16 @@
 
 (defvar *t4i-bss* nil "The last scan's networks: plists (:bssid :ssid :channel :rssi :rsn :privacy).")
 
-(defun %t4i-probe-req ()
-  "A wildcard probe request (§5.2): 42 bytes."
+(defun %t4i-probe-req (&optional (ssid ""))
+  "A probe request (§5.2) for SSID, or for any network: 42 bytes and the name."
   (append (list #x40 0 0 0) (%t4i-zeros 0) (make-list 6 :initial-element #xFF)
           (coerce (getf (t4i-otp-info) :mac) 'list) (make-list 6 :initial-element #xFF)
-          (list 0 0) (list 0 0)
+          (list 0 0) (list 0 (length ssid)) (map 'list #'char-code ssid)
           (list 1 8 #x82 #x84 #x8B #x96 #x0C #x12 #x18 #x24) (list 50 4 #x30 #x48 #x60 #x6C)))
 
-(defun %t4i-scan-cmd ()
+(defun %t4i-scan-cmd (&optional (ssid ""))
   "REPLY_SCAN_CMD's payload for channels 1..13 as the OTP allows them (§5.1, §5.3)."
-  (let* ((probe (%t4i-probe-req))
+  (let* ((probe (%t4i-probe-req ssid))
          (chans (loop for (c flags) in (getf (t4i-otp-info) :ch24)
                       when (logbitp 0 flags)
                         collect (append (%t4i-le 4 (if (logtest flags #xA) 1 0)) (%t4i-le 2 c)
@@ -670,10 +697,12 @@
       (list :bssid (subseq f 16 22) :ssid ssid :channel chan :rssi rssi
             :privacy (logbitp 4 (%t4i-v16 f 34)) :rsn rsn :wpa wpa))))
 
-(defun t4i-scan (&key (ms 6000))
-  "Scan 2.4 GHz.  The networks seen (also in *T4I-BSS*), strongest first, or NIL."
+(defun t4i-scan (&key (ms 6000) ssid)
+  "Scan 2.4 GHz, asking for SSID (a hidden network answers only to its name) or for any network.  The
+   networks seen (also in *T4I-BSS*), strongest first, or NIL.  With *T4I-FRAME-SINK* the beacons go
+   to the sink instead, and the answer is NIL."
   (t4i-notes-take)
-  (let ((r (t4i-cmd #x80 (%t4i-scan-cmd))))
+  (let ((r (t4i-cmd #x80 (%t4i-scan-cmd (if (and ssid (<= (length ssid) 32)) ssid "")))))
     (unless (and r (>= (length r) 4) (= (%t4i-v32 r 0) 1))
       (%t4i-say "scan refused (~A)" r)
       (return-from t4i-scan nil)))
@@ -698,7 +727,7 @@
                                 (setf (getf old :rssi) rssi))
                               (push b seen)))))))))))
     (setq *t4i-bss* (sort seen #'> :key (lambda (b) (or (getf b :rssi) -999))))
-    (%t4i-say "scan: ~D networks" (length *t4i-bss*))
+    (unless *t4i-frame-sink* (%t4i-say "scan: ~D networks" (length *t4i-bss*)))
     *t4i-bss*))
 
 ;;; ---- frames out, and the station layer's device (net/wifi.lisp) --------------------------------
@@ -771,11 +800,11 @@
   t)
 
 (defun %t4i-pump ()
-  "The station layer's poll: frames go to the sink; other notifications are kept (the last 32)."
+  "The station layer's poll: frames go to the sink; other notifications are kept (the last 64)."
   (let ((rest (%t4i-rx-take)))
     (when rest
       (setq *t4i-notes* (append *t4i-notes* rest))
-      (when (> (length *t4i-notes*) 32) (setq *t4i-notes* (last *t4i-notes* 32))))))
+      (when (> (length *t4i-notes*) 64) (setq *t4i-notes* (last *t4i-notes* 64))))))
 
 (defvar *t4i-dev* nil "The WIFI-DEV T4I-WIFI-DEV made last: the idle hook drains it.")
 (defvar *t4i-net-on* nil "T once T4I-NET-UP has the IP stack on *T4I-DEV*.")
@@ -790,12 +819,12 @@
                :set-channel (lambda (ch) (%t4i-tune ch nil))
                :set-bssid (lambda (b) (%t4i-tune *t4i-channel* b))
                :set-key (lambda (&rest r) (declare (ignore r)) nil)
-               :scan (lambda (ssid) (declare (ignore ssid)) (t4i-scan) nil)
+               :scan (lambda (ssid) (t4i-scan :ssid ssid) nil)
                :assoc (lambda (bss)
                         (let ((aid (and (funcall '%authenticate dev bss) (funcall '%associate dev bss))))
                           (when aid (%t4i-assoc-rxon bss aid))
                           aid))
-               :poll #'%t4i-pump))
+               :poll (lambda () (%t4i-yield) (%t4i-pump))))
     (setq *t4i-frame-sink* (lambda (f rssi) (wifi-input dev f :rssi rssi)))
     (setq *t4i-dev* dev)
     (pushnew '%t4i-idle *t4-idle-hooks*)
@@ -812,12 +841,17 @@
           (dotimes (i 16) (when (zerop (modus-int::net-receive)) (return)))
           (progn (wifi-pump dev) (setf (wifi-dev-eth-queue dev) nil))))))
 
+(defvar *t4i-empty-at* 0 "When the last empty poll ended.")
 (defun %t4i-nic-receive ()
-  "MODUS.NET:NIC-RECEIVE over the WiFi device.  An empty poll waits 1 ms: ip.lisp's waits count
-   polls (UDP-RECEIVE 500), sized for a wired NIC's IO-DELAY; over WiFi 500 bare polls were ~10 ms
-   and half the DNS answers (1-30 ms away) were missed."
+  "MODUS.NET:NIC-RECEIVE over the WiFi device.  An empty poll right after another waits 1 ms: ip.lisp's
+   waits count polls (UDP-RECEIVE 500), sized for a wired NIC's IO-DELAY; over WiFi 500 bare polls were
+   ~10 ms and half the DNS answers (1-30 ms away) were missed.  (The desk's idle pass polls once and
+   goes on: no wait for it.)"
   (let ((n (wifi-nic-receive)))
-    (when (zerop n) (modus-int::%sleep-ms 1))
+    (when (zerop n)
+      (when (< (- (get-internal-real-time) *t4i-empty-at*) (floor internal-time-units-per-second 5000))
+        (modus-int::%sleep-ms 1))
+      (setq *t4i-empty-at* (get-internal-real-time)))
     n))
 
 (defun t4i-net-up (dev &key (total-ms 20000) (window-ms 3000))

@@ -170,6 +170,18 @@
   "Setting KEY (a keyword) from the data volume's settings file, or DEFAULT."
   (getf (t4-settings) key default))
 
+(defun t4-setting-keep (key value)
+  "Write setting KEY as VALUE.  T when the data volume has it; NIL when nothing keeps it, and when there is
+   a settings file that cannot be read: writing then would lose everything else in it."
+  (and (t4-data-kept-p)
+       (ignore-errors
+        (let ((settings (copy-list (t4-settings))))
+          (when (or settings (zerop (length (t4-data-read *t4-data-settings*))))
+            (setf (getf settings key) value)
+            (t4-data-write *t4-data-settings*
+                           (let ((*package* (find-package :keyword))) (prin1-to-string settings)))
+            t)))))
+
 (defun t4-data-status ()
   "One line about the data volume, for the log and Settings."
   (cond

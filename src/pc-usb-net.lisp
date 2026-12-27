@@ -409,7 +409,8 @@
 (defun pc-wired-keep ()
   "The desk's idle hook while the wired NIC has no address (no cable at the start, or nobody answered):
    DHCP there in steps once it has a link, unless a USB adapter has the stack."
-  (when (and *t4-wired* (not *pun*) (not (and (boundp '*t4i-net-on*) (symbol-value '*t4i-net-on*))))
+  (when (and *t4-wired* (not *pun*) (not (and (boundp '*t4i-net-on*) (symbol-value '*t4i-net-on*)))
+             (not (and (fboundp 'wk-wired-p) (funcall 'wk-wired-p))))      ; Wi-Fi's keeper has it (t420-wifi-keep.lisp)
     (cond (*pun-dhcp* (if (%t4-carrier-p) (%pun-dhcp-step) (setq *pun-dhcp* nil)))
           (*pun-net-on* (dotimes (i 16) (when (zerop (modus-int::net-receive)) (return))))
           ((>= (%t4u-now-ms) *pun-wired-next*)

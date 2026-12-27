@@ -8,11 +8,12 @@
 ;;;;            bus walked by t420-usb.lisp -- hubs, speeds, names -- the keyboard and mouse bound,
 ;;;;            the PS/2 keyboard and TrackPoint beside them, the data volume on the boot disk's
 ;;;;            second unit (t420-data.lisp), and Rescan.
-;;;;   Network  what the IP stack has (address, gateway, DNS, over which link), the wired port's
-;;;;            boot result, and the Intel 6205: the card, its firmware's health, the network
-;;;;            joined (signal, WPA2, traffic) and the networks heard.  Read only; redrawn every
-;;;;            second while shown.  The station is net/wifi.lisp's, loaded when WiFi is wanted,
-;;;;            so its functions are called by name here.
+;;;;   Network  the address the desk has and over what; the wired port; and Wi-Fi, set up here: on and
+;;;;            off, the networks in range (signal, lock, saved, joined), a password typed for one, a
+;;;;            network that hides its name, disconnect, forget, and whether the cable or Wi-Fi is
+;;;;            used when there are both.  It shows and asks t420-wifi-keep.lisp (WK-VIEW, WK-JOIN ...),
+;;;;            which does the work; redrawn a few times a second while shown.  A typed password is dots
+;;;;            unless Show is on, and is wiped from here when it is handed over.
 ;;;;   Remote   who owns this desk over the nostr gateway (t420-gateway.lisp): the data volume's
 ;;;;            :OWNER, typed here as an npub, a hex key or a NIP-05 name and saved to
 ;;;;            /settings.lisp (T4-SET-OWNER), the gateway's state, and Send link.
@@ -66,24 +67,6 @@
               :gw-mac (unless (every #'zerop (loop for i below 6 collect (mem-ref (+ s #x28 i) :u8)))
                         (mac #x28)))))))
 
-(defun %t4s-wifi ()
-  "The 6205 and its station, for the Network panel: a plist."
-  (let* ((dev (and (boundp '*t4i-dev*) *t4i-dev*))
-         (st (and dev (fboundp 'wifi-status) (ignore-errors (funcall 'wifi-status dev))))
-         (bss (getf st :bss))
-         (table (and dev (fboundp 'wifi-dev-bss-table) (ignore-errors (funcall 'wifi-dev-bss-table dev))))
-         (ap (and bss (cdr (assoc (second bss) table :test #'string=)))))
-    (list :card *t4i*
-          :fw (cond (*t4i-fw* (format nil "~D KB loaded" (floor (length *t4i-fw*) 1024)))
-                    (*t4i-fw-lba* "on the disk")
-                    (t "not on this disk (kiln t420 --wifi-firmware)"))
-          :sw-err (and *t4i* (ignore-errors (logtest (%t4i-r 8) #x02000000)))
-          :mac (and *t4i-otp* (ignore-errors (format nil "~{~2,'0X~^:~}" (coerce (getf (t4i-otp-info) :mac) 'list))))
-          :status st :rssi (getf ap :rssi)
-          :networks (sort (copy-list (if table (mapcar #'cdr table) *t4i-bss*)) #'>
-                          :key (lambda (b) (or (getf b :rssi) -200)))
-          :said (first *t4i-log*))))
-
 ;;; ---- remote access (t420-remote.lisp) -----------------------------------------------------------
 
 (defun %t4s-call (pkg name &rest args)
@@ -98,10 +81,28 @@
         ((<= #xa0 ks #xff) (code-char ks))
         ((<= #x1000000 ks #x110ffff) (code-char (- ks #x1000000)))))
 
-(defun t420-settings-app (fb)
-  "The Settings window.  A desk make-fn."
-  (let ((tab :usb) (hits '()) (dirty t) (drawn-at 0) (was nil) (busy nil) (ctrls (ignore-errors (%t4s-ehci-controllers)))
-        (editing nil) (typed (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)) (said nil))
+(defun %t4s-wk (name &rest args)
+  "The Wi-Fi keeper's function NAME (t420-wifi-keep.lisp, in the x64 desk), or NIL without it."
+  (and (fboundp name) (apply name args)))
+
+(defun %t4s-link-line (first)
+  "(values TEXT IN-P) about the wired port or a USB adapter; FIRST: the stack is on it."
+  (let ((usb (and (boundp '*pun*) (symbol-value '*pun*))))
+    (cond (usb (let ((up (not (eq (getf usb :link) :down))))
+                 (values (if up "USB adapter, connected" "USB adapter, no cable") up)))
+          ((not *t4-wired*) (values "no port this desk has a driver for" nil))
+          ((%t4s-wk '%wk-link-p) (values (if first "connected" "a cable is in") t))
+          ((fboundp '%wk-link-p) (values "no cable" nil))
+          (t (values (if (integerp (first *t4-ip*)) "connected" "no address") nil)))))
+
+(defun t420-settings-app (fb &optional (tab :usb))
+  "The Settings window, TAB shown first.  A desk make-fn."
+  (let ((hits '()) (dirty t) (drawn-at 0) (was nil) (busy nil) (ctrls (ignore-errors (%t4s-ehci-controllers)))
+        (editing nil) (typed (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)) (said nil)
+        ;; Network: the network picked (an SSID, :OTHER or NIL), the hidden one's name, what is typed
+        ;; into (:PASSWORD or :NAME), whether it shows, and the list's first row
+        (picked nil) (name (make-array 0 :element-type 'character :adjustable t :fill-pointer 0))
+        (into :password) (show nil) (top 0) (width 560) (height 400) (asked-at nil) (retype nil))
     (labels ((text (x y s &key (size 13) (color +t4s-ink+) bold)
                (glass:fb-text fb x y s :size size :color color :font (glass:default-font bold)))
              (button (x y w h label kind &key on (size 13))
@@ -173,59 +174,146 @@
                (text 12 y label :size 13 :bold t)
                (text 112 y value :size 12 :color color)
                (+ y 20))
+             (bars (x y rssi color)
+               ;; four bars, those the signal reaches in COLOR
+               (let ((n (or (%t4s-wk 'wk-bars rssi) 0)))
+                 (dotimes (i 4)
+                   (let ((h (+ 3 (* 3 i))))
+                     (glass:fb-rect fb (+ x (* 5 i)) (+ y (- 13 h)) 3 h (if (< i n) color #x30363d))))))
+             (padlock (x y color)
+               (glass:fb-rect fb x (+ y 6) 9 7 color)
+               (glass:fb-rect fb (+ x 1) (+ y 1) 1 5 color) (glass:fb-rect fb (+ x 7) (+ y 1) 1 5 color)
+               (glass:fb-rect fb (+ x 2) y 5 1 color))
+             (fit (s size w &optional bold)
+               ;; S, or as much of it as W pixels hold
+               (let ((font (glass:default-font bold)))
+                 (loop until (or (<= (length s) 1) (<= (glass:text-width s :size size :font font) w))
+                       do (setq s (if (> (length s) 4) (concatenate 'string (subseq s 0 (- (length s) 4)) "...") "")))
+                 s))
+             (typing (x y w what shown label)
+               ;; a box typed into: SHOWN is its text, or LABEL when it is empty
+               (let ((on (eq into what)))
+                 (glass:fb-rect fb x y w 24 (if on #x0b0f14 #x161c24))
+                 (when on (glass:fb-rect fb x (+ y 23) w 1 +t4s-accent+))
+                 (if (and (zerop (length shown)) (not on))
+                     (text (+ x 6) (+ y 5) label :size 12 :color +t4s-dim+)
+                     ;; its end, when it is longer than the box
+                     (let ((s (concatenate 'string shown (if on "_" ""))))
+                       (loop while (and (> (length s) 1) (> (glass:text-width s :size 12) (- w 12)))
+                             do (setq s (subseq s 1)))
+                       (text (+ x 6) (+ y 5) s :size 12)))
+                 (push (list (list :into what) x y w 24) hits)))
+             (secret () (if show (coerce typed 'simple-string) (make-string (length typed) :initial-element #\*)))
              (network-panel (y)
-               (let ((ip (%t4s-stack)) (w (ignore-errors (%t4s-wifi)))
-                     (wired (and (boundp '*t4-ip*) (symbol-value '*t4-ip*))))
-                 (setq y (row y "Address"
-                              (cond ((null (getf ip :ip)) "none")
-                                    (t (format nil "~A~@[ / ~A~]  over ~A" (getf ip :ip) (getf ip :mask)
-                                               (if (and (boundp '*t4i-net-on*) *t4i-net-on*)
-                                                   "WiFi" "Ethernet"))))
-                              :color (if (getf ip :ip) +t4s-ink+ +t4s-dim+)))
-                 (setq y (row y "Gateway" (format nil "~:[none~;~:*~A~]~@[  (~A)~]~@[   DNS ~A~]"
-                                                 (getf ip :gw) (getf ip :gw-mac) (getf ip :dns))))
-                 (setq y (row y "Ethernet" (cond ((consp wired) (format nil "~{~D~^.~} at boot" wired))
-                                                (wired (format nil "~A" wired))
-                                                (t "not started"))
-                              :color +t4s-dim+))
+               (let* ((ip (%t4s-stack)) (v (%t4s-wk 'wk-view)) (nets (getf v :networks))
+                      (over (getf v :has-stack)) (real (and (getf ip :ip) (or (not over) (getf v :ssid)))))
+                 (setq y (row y "Address" (if real (format nil "~A over ~:[Ethernet~;Wi-Fi~]" (getf ip :ip) over) "none")
+                              :color (if real +t4s-ink+ +t4s-dim+)))
+                 (when real
+                   (text 112 (- y 2) (format nil "~@[mask ~A~]~@[   router ~A~]~@[   DNS ~A~]" (getf ip :mask) (getf ip :gw) (getf ip :dns))
+                         :size 11 :color +t4s-dim+)
+                   (incf y 16))
+                 (multiple-value-bind (line in) (%t4s-link-line (not over))
+                   (setq y (row y "Ethernet" line :color (if in +t4s-ink+ +t4s-dim+))))
                  (incf y 6)
-                 (text 12 y "WiFi" :size 13 :bold t)
-                 (text 112 y (cond ((null w) "?")
-                                   ((getf w :card) (format nil "Intel 6205 at ~{~2,'0X:~2,'0X.~D~}~@[  ~A~]"
-                                                           (getf (getf w :card) :bdf) (getf w :mac)))
-                                   (t "Intel 6205: not started"))
-                       :size 12)
-                 (incf y 20)
-                 (when w
-                   (setq y (row y "Firmware" (format nil "~A~:[~;  -- ERROR (SW_ERR): restart with T4I-START~]"
-                                                     (getf w :fw) (getf w :sw-err))
-                                :color (if (getf w :sw-err) #xff7b72 +t4s-ink+)))
-                   (let* ((st (getf w :status)) (bss (getf st :bss)) (stats (getf st :stats)))
-                     (setq y (row y "Network"
-                                  (cond ((null st) "no station (net/wifi.lisp not loaded or not joined)")
-                                        ((and bss (eq (getf st :state) :associated))
-                                         (format nil "~A  ch ~D~@[  ~D dBm~]  ~:[WPA2 handshake pending~;WPA2, port open~]"
-                                                 (first bss) (third bss) (getf w :rssi) (getf st :port)))
-                                        (t (format nil "~(~A~)" (getf st :state))))
-                                  :color (if (getf st :port) +t4s-accent+ +t4s-ink+)))
-                     (when stats
-                       (setq y (row y "Traffic" (format nil "~D in (~D data), ~D out (~D data), ~D dropped"
-                                                        (getf stats :rx 0) (getf stats :rx-data 0)
-                                                        (getf stats :tx 0) (getf stats :tx-data 0)
-                                                        (getf stats :dropped 0))
-                                    :color +t4s-dim+))))
-                   (when (getf w :networks)
-                     (text 12 y "Heard" :size 13 :bold t)
-                     (loop for b in (getf w :networks) for i below 5
-                           do (text 112 y (format nil "~A  ch ~D~@[  ~D dBm~]~:[~;  secured~]"
-                                                  (let ((n (getf b :ssid))) (if (and n (plusp (length n))) n "(hidden)"))
-                                                  (getf b :channel) (getf b :rssi)
-                                                  (or (getf b :rsn) (getf b :rsn-ie) (getf b :privacy)))
-                                    :size 12 :color +t4s-dim+)
-                              (incf y 17))
-                     (incf y 3))
-                   (when (getf w :said)
-                     (row y "Driver" (getf w :said) :color +t4s-dim+)))))
+                 (glass:fb-rect fb 12 y (- width 24) 1 #x21262d)
+                 (incf y 10)
+                 (text 12 (+ y 4) "Wi-Fi" :size 13 :bold t)
+                 (if (null v)
+                     (text 112 (+ y 4) "not in this desk" :size 12 :color +t4s-dim+)
+                     (let ((able (not (member (getf v :phase) '(:no-card :no-station)))))
+                       (when able
+                         (button 60 y 44 22 (if (getf v :on) "On" "Off") (list :wifi (not (getf v :on))) :size 12 :on (getf v :on))
+                         (when (and (getf v :on) (not (member (getf v :phase) '(:switch :no-firmware))))
+                           (button (- width 74) y 62 22 "Refresh" (list :look) :size 12)))
+                       (text (if able 112 60) (+ y 5) (fit (getf v :line) 12 (- width (if able 196 72))) :size 12
+                             :color (ecase (getf v :kind) (:good +t4s-accent+) (:bad #xff7b72) (:busy #xf2c14e) (:plain +t4s-dim+)))
+                       (incf y 30)
+                       (when (and able (getf v :on)) (wifi-list y v nets))))))
+             (wifi-list (y v nets)
+               ;; the networks, then what can be done with the one picked
+               (let* ((foot (- height 74)) (rows (max 1 (floor (- foot y) 22)))
+                      (pick (and (stringp picked) (find-if (lambda (n) (and (equal (getf n :ssid) picked))) nets))))
+                 (setf top (max 0 (min top (- (1+ (length nets)) rows))))
+                 (loop for i from top for n in (nthcdr top nets) repeat rows
+                       do (let* ((ssid (getf n :ssid)) (sec (getf n :security)) (cannot (%t4s-wk 'wk-cannot sec))
+                                 (ink (cond ((getf n :joined) +t4s-accent+) (cannot +t4s-dim+) (t +t4s-ink+)))
+                                 (note (cond ((getf n :joined) "joined") (cannot cannot) ((getf n :saved) "saved") ((eq sec :open) "open") (t ""))))
+                            (when (equal ssid picked) (glass:fb-rect fb 12 y (- width 24) 21 #x1f2937))
+                            (bars 18 (+ y 4) (getf n :rssi) ink)
+                            (unless (eq sec :open) (padlock 44 (+ y 4) ink))
+                            (text 62 (+ y 4) (fit (getf n :name) 12 (- width 62 24 (glass:text-width note :size 11))) :size 12 :color ink)
+                            (text (- width 18 (glass:text-width note :size 11)) (+ y 5) note :size 11 :color +t4s-dim+)
+                            (push (list (list :pick ssid) 12 y (- width 24) 22) hits)
+                            (incf y 22)))
+                 (when (< (- (length nets) top) rows)
+                   (when (eq picked :other) (glass:fb-rect fb 12 y (- width 24) 21 #x1f2937))
+                   (text 62 (+ y 4) "Another network..." :size 12 :color +t4s-dim+)
+                   (push (list (list :pick :other) 12 y (- width 24) 22) hits))
+                 (when (> (1+ (length nets)) rows)
+                   ;; more than fit: the wheel, or these
+                   (button (- width 34) (- foot 1) 22 20 "v" (list :scroll rows) :size 11)
+                   (button (- width 60) (- foot 1) 22 20 "^" (list :scroll (- rows)) :size 11))
+                 (glass:fb-rect fb 12 (- foot 2) (- width 80) 1 #x21262d)
+                 (setq y (+ foot 8))
+                 (cond
+                   ((eq picked :other)
+                    (typing 12 y 180 :name (coerce name 'simple-string) "network name")
+                    (typing 198 y 164 :password (secret) "password (none if open)")
+                    (button 368 y 52 24 (if show "Hide" "Show") (list :show) :size 12)
+                    (button 426 y 50 24 "Join" (list :join) :size 12 :on (plusp (length name))))
+                   ((null pick)
+                    (text 12 (+ y 5) (if nets "Pick a network to join it." "") :size 12 :color +t4s-dim+))
+                   ((getf pick :joined)
+                    (button 12 y 90 24 "Disconnect" (list :leave) :size 12)
+                    (button 108 y 62 24 "Forget" (list :forget) :size 12)
+                    (if (eq (getf v :first) :wifi)
+                        (button 176 y 120 24 "Use the cable first" (list :first :cable) :size 11)
+                        (unless (getf v :has-stack) (button 176 y 120 24 "Use Wi-Fi now" (list :first :wifi) :size 12))))
+                   ((%t4s-wk 'wk-cannot (getf pick :security))
+                    (text 12 (+ y 5) (fit (format nil "This desk cannot join it: ~A." (%t4s-wk 'wk-cannot (getf pick :security))) 12 (- width 24))
+                          :size 12 :color +t4s-dim+))
+                   ((and (getf pick :saved) (not (equal retype picked)))
+                    (button 12 y 50 24 "Join" (list :join) :size 12 :on t)
+                    (button 68 y 62 24 "Forget" (list :forget) :size 12)
+                    (button 136 y 130 24 "Another password" (list :retype) :size 12))
+                   ((eq (getf pick :security) :open)
+                    (button 12 y 50 24 "Join" (list :join) :size 12 :on t)
+                    (text 72 (+ y 5) "No password: others can read what is not encrypted." :size 11 :color +t4s-dim+))
+                   (t
+                    (typing 12 y 290 :password (secret) "password")
+                    (button 308 y 52 24 (if show "Hide" "Show") (list :show) :size 12)
+                    (button 366 y 50 24 "Join" (list :join) :size 12 :on (<= 8 (length typed) 63))))
+                 (text 12 (+ y 32) (cond (said said)
+                                         ((not (getf v :kept)) "Joined networks are remembered until this machine restarts: nothing here keeps settings.")
+                                         ((or (eq picked :other) (and pick (not (getf pick :joined))))
+                                          "Remembered once joined, and joined by itself from then on.")
+                                         (t ""))
+                       :size 11 :color +t4s-dim+)))
+             (pick (what)
+               (wipe) (setf (fill-pointer name) 0)
+               (setf picked what said nil show nil retype nil into (if (eq what :other) :name :password)))
+             (join ()
+               (let* ((hidden (eq picked :other)) (net (find picked (getf (%t4s-wk 'wk-view) :networks) :key (lambda (n) (getf n :ssid)) :test #'equal))
+                      (ssid (cond (hidden (%t4s-wk 'wk-ssid (coerce name 'simple-string))) ((stringp picked) picked)))
+                      (n (length typed)))
+                 (cond ((or (null ssid) (zerop (length ssid))) (setf said "Type the network's name."))
+                       ((and (plusp n) (not (<= 8 n 63))) (setf said "A password has 8 to 63 characters."))
+                       ((and net (zerop n) (eq (getf net :security) :wpa2) (not (getf net :saved))) (setf said "Type its password."))
+                       (t (let ((p (and (plusp n) (copy-seq (coerce typed 'simple-string)))))
+                            (%t4s-wk 'wk-join ssid p)
+                            (when p (fill p #\Nul)))
+                          (wipe) (setf said nil show nil retype nil into :password)
+                          (when hidden (setf picked ssid top 0) (setf (fill-pointer name) 0))))))
+             (network-key (ks)
+               (let ((s (if (eq into :name) name typed)))
+                 (cond ((= ks #xff0d) (if (and (eq picked :other) (eq into :name)) (setf into :password) (join)))
+                       ((= ks #xff09) (when (eq picked :other) (setf into (if (eq into :name) :password :name))))
+                       ((= ks #xff08) (when (plusp (fill-pointer s))
+                                        (setf (char s (1- (fill-pointer s))) #\Nul) (decf (fill-pointer s))))
+                       ((= ks #xff1b) (pick nil))
+                       (t (let ((c (%t4s-keysym-char ks)))
+                            (when (and c (< (fill-pointer s) (if (eq into :name) 32 64))) (vector-push-extend c s)))))))
              (field (y key label)
                ;; a setting: what it is, or what is being typed (an nsec shown only as dots)
                (let* ((on (eq editing key)) (v (if on nil (t4-remote-setting key)))
@@ -310,6 +398,7 @@
                          (setf busy nil dirty t))
                        *kiln-frame-queue*)))
              (key (down ks)
+               (when (and down (eq tab :network) picked) (network-key ks) (setf dirty t))
                (when (and down (eq tab :remote) editing (not busy))
                  (cond ((= ks #xff0d) (save))
                        ((= ks #xff08) (when (plusp (fill-pointer typed))
@@ -327,7 +416,19 @@
                  (when h
                    (let ((k (first h)))
                      (case (first k)
-                       (:tab (setf tab (second k)))
+                       (:tab (wipe) (setf (fill-pointer name) 0)
+                        (setf tab (second k) editing nil picked nil said nil))
+                       (:wifi (%t4s-wk 'wk-on (second k)) (pick nil))
+                       (:look (%t4s-wk 'wk-scan))
+                       (:pick (unless (equal picked (second k)) (pick (second k))))
+                       (:into (setf into (second k)))
+                       (:show (setf show (not show)))
+                       (:retype (wipe) (setf into :password show nil retype picked))
+                       (:scroll (setf top (max 0 (+ top (second k)))))
+                       (:join (join))
+                       (:leave (%t4s-wk 'wk-leave))
+                       (:forget (%t4s-wk 'wk-forget picked) (pick nil))
+                       (:first (%t4s-wk 'wk-first (second k)))
                        (:field (unless (or busy (eq editing (second k))) (wipe) (setf editing (second k) said nil)))
                        (:save (save))
                        (:switch
@@ -352,25 +453,38 @@
                    (setf dirty t)))))
       (values (lambda (down keysym) (key down keysym))
               (lambda (mask x y)
+                ;; the wheel (buttons 4 and 5) moves the list
+                (when (and (eq tab :network) (logtest mask 24))
+                  (setf top (max 0 (+ top (if (logbitp 3 mask) -1 1))) dirty t))
                 (let ((now (logbitp 0 mask)))
                   (when (and now (not was)) (press x y))
                   (setf was now)))
               (lambda ()
-                ;; the Network tab follows the link: redrawn each second while shown
+                ;; Network and Remote follow what they show: redrawn while shown
                 (when (and (member tab '(:network :remote))
-                           (> (- (get-internal-real-time) drawn-at) internal-time-units-per-second))
+                           (> (- (get-internal-real-time) drawn-at)
+                              (if (eq tab :network) (floor internal-time-units-per-second 3) internal-time-units-per-second)))
                   (setf dirty t))
+                ;; what is in range, asked when the tab is opened and each 20 s until a network is joined
+                (when (and (eq tab :network)
+                           (or (null asked-at) (> (- (get-internal-real-time) asked-at) (* 20 internal-time-units-per-second)))
+                           (eq (getf (%t4s-wk 'wk-view) :phase) :idle))
+                  (setf asked-at (get-internal-real-time))
+                  (%t4s-wk 'wk-scan))
                 (when dirty
                   (setf dirty nil drawn-at (get-internal-real-time))
                   (redraw)
                   t))
               nil nil
-              (lambda (w h) (glass:fb-resize fb w h +t4s-bg+) (setf dirty t))
+              (lambda (w h) (glass:fb-resize fb w h +t4s-bg+) (setf width w height h dirty t))
               t))))
 
+(defun %t4s-network-app (fb) (t420-settings-app fb :network))
 (defun %t4s-on-desk (desk dw dh)
-  "app.lisp's desk-setup hook: Settings on the root menu."
+  "app.lisp's desk-setup hook: Settings on the root menu, and Network, which is its Network tab."
   (%kiln-desk-register-app desk "Settings" #'t420-settings-app
+                           :width (min dw 560) :height (min (- dh 60) 400))
+  (%kiln-desk-register-app desk "Network" #'%t4s-network-app
                            :width (min dw 560) :height (min (- dh 60) 400)))
 
 (pushnew '%t4s-on-desk *kiln-desk-setup-hooks*)
