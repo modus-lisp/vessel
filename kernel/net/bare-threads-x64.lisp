@@ -383,6 +383,9 @@
     0))
 
 (defun %rt-enter-sized (bytes) (declare (ignore bytes)) (%rt-enter))
+;; ... and none to carve: bare-threads.lisp's found no room at the top of a sized heap, and
+;; since modus e90422d8 MAKE-THREAD refuses when this says 0 -- no gateway, no SSH.
+(defun %rt-arena-carve () 1)
 (defun %rt-arena-refill-check () 0)
 (defun %gc-collect-region-0 ()
   "A stop-the-world collection of region 0, now (every thread's heap)."

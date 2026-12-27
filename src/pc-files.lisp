@@ -104,6 +104,9 @@
                ((string-equal v "no") (setf (symbol-value '*t4-dvi*) nil) "a second screen is left alone")))
         ((string= name "peas")
          (cond ((string-equal v "yes") "installed") ((string-equal v "no") "left alone")))
+        ((string= name "ssh")                   ; pc-update.lisp reads these two
+         (cond ((string-equal v "yes") "a server, for the keys named here") ((string-equal v "no") "off")))
+        ((string= name "ssh-key") (if (search "ssh-ed25519 " v) "a key that may come in" nil))
         ((rassoc name *t4r-names* :test #'string=)      ; t420-remote.lisp reads them
          (let ((k (car (rassoc name *t4r-names* :test #'string=))))
            (when (%t4r-parse k v) (if (eq k :remote) (if (string-equal v "yes") "on" "off") "for remote access"))))

@@ -919,6 +919,7 @@
                     (%gc-write64 (+ (%rt-arena-words) #x20) 256)))))))))
   0)
 
+(declaim (overridable %rt-arena-carve))   ; bare-threads-x64.lisp has none to carve
 (defun %rt-arena-carve ()
   "The lock arena: the top %RT-ARENA-BYTES of region 0's semispaces, once (after a
    collection when the frontier is in the way).  1 = ready."
