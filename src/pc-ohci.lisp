@@ -19,10 +19,11 @@
 ;;;; MEMORY.  The controller reads its schedules by physical address (32 bits): each controller
 ;;;; has 16 KB of the xHCI block (pc-xhci.lisp, #x0F400000) after the xHCI's own page tables,
 ;;;; +#x50000 + 16 KB * k, four controllers at most.  RAM is identity-mapped on x64 (VA = PA).
-;;;;   +#x000 HCCA          +#x100 control ED     +#x110 / +#x120 keyboard / mouse EDs
-;;;;   +#x200 control TDs (setup, data, status, dummy)
-;;;;   +#x300 interrupt TDs: two each, alternating      +#x400 setup packet
-;;;;   +#x800 / +#x840 keyboard / mouse reports         +#x1000 control data (4 KB)
+;;;;   +#x000 HCCA          +#x100 control ED
+;;;;   +#x200 control TDs (setup, data, status, dummy)  +#x400 setup packet
+;;;;   +#x1000 control data (4 KB)
+;;;; and for each of the eight keyboards and mice bound at once:
+;;;;   +#x2000 EDs          +#x2100 interrupt TDs, two each, alternating      +#x2800 reports
 
 (in-package :cl-user)
 
@@ -56,11 +57,11 @@
 (defun %po-at (c off) (+ (getf c :area) off))
 (defun %po-hcca (c) (%po-at c #x000))
 (defun %po-ctl-ed (c) (%po-at c #x100))
-(defun %po-int-ed (c k) (%po-at c (+ #x110 (* k #x10))))
+(defun %po-int-ed (c k) (%po-at c (+ #x2000 (* k #x10))))
 (defun %po-ctl-td (c i) (%po-at c (+ #x200 (* i #x10))))
-(defun %po-int-td (c k i) (%po-at c (+ #x300 (* k #x20) (* i #x10))))
+(defun %po-int-td (c k i) (%po-at c (+ #x2100 (* k #x20) (* i #x10))))
 (defun %po-setup (c) (%po-at c #x400))
-(defun %po-report-buf (c k) (%po-at c (+ #x800 (* k #x40))))
+(defun %po-report-buf (c k) (%po-at c (+ #x2800 (* k #x40))))
 (defun %po-data (c) (%po-at c #x1000))
 
 ;;; ---- finding and taking ------------------------------------------------------------------------
@@ -85,8 +86,8 @@
   (modus-int::pci-config-write bus dev fn 4 (logior (modus-int::pci-config-read bus dev fn 4) 6))
   (let* ((bar (logand (modus-int::pci-config-read bus dev fn #x10) (lognot #xFFF)))
          (c (list :bdf (list bus dev fn) :base (modus-int::pc-mmio-map bar #x1000)
-                  :area (+ #x0F450000 (* k #x4000)) :devices nil :hid (vector nil nil) :next 1
-                  :cur (vector 0 0) :reports (vector 0 0) :errors (vector 0 0))))
+                  :area (+ #x0F450000 (* k #x4000)) :devices nil :hid (%t4u-no-hid) :lost nil :next 1
+                  :cur (%t4u-counts) :reports (%t4u-counts) :errors (%t4u-counts))))
     ;; the firmware's: SMM's (InterruptRouting) -- ask for it (OwnershipChangeRequest) -- and the
     ;; legacy keyboard emulation off
     (when (logbitp 8 (%po-rr c 4))
@@ -101,7 +102,7 @@
         (%po-say "~X:~X.~X: reset did not finish" bus dev fn)
         (return-from %po-take nil))
       ;; within 2 ms of the reset: the schedules, then operational
-      (%po-clear (getf c :area) #x2000)
+      (%po-clear (getf c :area) #x3000)
       (let ((ed (%po-ctl-ed c)))
         (%po-w ed (ash 1 14))                           ; skipped until a transfer
         (%po-w (+ ed 4) (%po-ctl-td c 3)) (%po-w (+ ed 8) (%po-ctl-td c 3)))
@@ -170,9 +171,9 @@
   (%po-control c dev #x80 6 (logior (ash type 8) index) 0 len))
 
 ;;; ---- devices and hubs --------------------------------------------------------------------------
-(defun %po-address (c low where)
+(defun %po-address (c low where parent port)
   "The device just reset at address 0 (LOW: low speed), given the next address: its plist, or NIL."
-  (let ((dev (list :addr 0 :low low :mps0 8 :where where)))
+  (let ((dev (list :addr 0 :low low :mps0 8 :where where :parent parent :port port :class 0 :hub-ports 0 :depth 0)))
     (unless (>= (or (%po-get-descriptor c dev 1 0 8) 0) 8) (return-from %po-address nil))
     (let ((mps0 (max 8 (%po-byte (%po-data c) 7))) (a (getf c :next)))
       (setf (getf dev :mps0) mps0)
@@ -186,8 +187,9 @@
                  where (getf dev :id) (getf dev :class) low a)
         dev))))
 
-(defun %po-device (c low where depth)
-  (let ((dev (ignore-errors (%po-address c low where))))
+(defun %po-device (c low where depth parent port)
+  "Address the device just reset on PORT of the hub at address PARENT (0: the root hub); walk or bind it."
+  (let ((dev (ignore-errors (%po-address c low where parent port))))
     (when dev
       (push dev (getf c :devices))
       (if (= (getf dev :class) 9)
@@ -204,19 +206,25 @@
     (%po-say "~A: a hub, ~D ports" (getf hub :where) ports)
     (loop for p from 1 to ports do (%po-control c hub #x23 3 8 p 0))   ; PORT_POWER
     (%po-sleep (+ good 100))
-    (flet ((status (p) (when (eql (%po-control c hub #xA3 0 0 p 4) 4)
-                         (cons (%po-u16 (%po-data c) 0) (%po-u16 (%po-data c) 2)))))
-      (loop for p from 1 to (min ports 15)
-            do (let ((st (status p)))
-                 (when (and st (logbitp 0 (car st)))
-                   (%po-control c hub #x23 3 4 p 0)                    ; PORT_RESET
-                   (%po-wait (lambda () (let ((s (status p))) (and s (logbitp 4 (cdr s))))) 500)
-                   (%po-sleep 20)
-                   (setq st (status p))
-                   (dolist (f '(20 16 17)) (%po-control c hub #x23 1 f p 0))
-                   (when (and st (logbitp 1 (car st)))
-                     (%po-device c (logbitp 9 (car st))
-                                 (format nil "~A.~D" (getf hub :where) p) (+ depth 1)))))))))
+    (setf (getf hub :hub-ports) (min ports 15) (getf hub :depth) depth)
+    (loop for p from 1 to (min ports 15)
+          do (when (logbitp 0 (or (%po-hub-status c hub p) 0)) (%po-hub-port c hub p)))))
+
+(defun %po-hub-status (c hub p)
+  "Port P of HUB: its status, and what changed << 16; or NIL."
+  (when (eql (%po-control c hub #xA3 0 0 p 4) 4)
+    (logior (%po-u16 (%po-data c) 0) (ash (%po-u16 (%po-data c) 2) 16))))
+
+(defun %po-hub-port (c hub p)
+  "Reset port P of HUB; address what is behind it."
+  (%po-control c hub #x23 3 4 p 0)                             ; PORT_RESET
+  (%po-wait (lambda () (logbitp 20 (or (%po-hub-status c hub p) 0))) 500)
+  (%po-sleep 20)
+  (let ((st (or (%po-hub-status c hub p) 0)))
+    (dolist (f '(20 16 17)) (%po-control c hub #x23 1 f p 0))
+    (when (logbitp 1 st)
+      (%po-device c (logbitp 9 st) (format nil "~A.~D" (getf hub :where) p) (+ (getf hub :depth) 1)
+                  (getf hub :addr) p))))
 
 (defun %po-root-port (c p)
   "Reset root port P; address what is behind it."
@@ -230,7 +238,7 @@
         (%po-device c (logbitp 9 (%po-r ps))
                     (format nil "~X:~X.~X port ~D" (first (getf c :bdf)) (second (getf c :bdf))
                             (third (getf c :bdf)) p)
-                    0)))))
+                    0 0 p)))))
 
 ;;; ---- HID ---------------------------------------------------------------------------------------
 (defun %po-hid-scan (c dev)
@@ -265,38 +273,38 @@
     (%po-w (+ ed 4) next)))
 
 (defun %po-int-chain (c)
-  "The interrupt table: every entry -> the keyboard's ED -> the mouse's ED."
+  "The interrupt table: every entry -> the first bound ED -> the next ..."
   (let ((chain 0))
-    (loop for k from 1 downto 0
+    (loop for k from (- *t4u-hids* 1) downto 0
           do (when (aref (getf c :hid) k)
                (%po-w (+ (%po-int-ed c k) 12) chain)
                (setq chain (%po-int-ed c k))))
     (dotimes (i 32) (%po-w (+ (%po-hcca c) (* 4 i)) chain))))
 
 (defun %po-bind (c dev)
-  "Bind DEV's boot keyboard and boot mouse interfaces, where this controller has none yet."
+  "Bind DEV's boot keyboard and boot mouse interfaces."
   (let ((configured nil))
     (dolist (i (ignore-errors (%po-hid-scan c dev)))
       (destructuring-bind (proto iface ep mps cfg) i
-        (let ((k (- proto 1)))
-          (unless (aref (getf c :hid) k)
+        (let ((kind (- proto 1)) (k (position nil (getf c :hid))))
+          (when k
             (unless configured (%po-control c dev #x00 9 cfg 0 0) (setq configured t))
             (%po-control c dev #x21 #x0B 0 iface 0)              ; SET_PROTOCOL: boot
             (%po-control c dev #x21 #x0A 0 iface 0)              ; SET_IDLE: report on change
             (let ((ed (%po-int-ed c k)) (td (%po-int-td c k 0)))
-              (setf (aref (getf c :hid) k) (list dev ep (min 64 mps)) (aref (getf c :cur) k) 0)
+              (setf (aref (getf c :hid) k) (list dev ep (min 64 mps) iface kind (make-array 8 :initial-element 0)) (aref (getf c :cur) k) 0)
               (%po-clear (%po-int-td c k 0) 32)
               (%po-w (+ ed 4) td) (%po-w (+ ed 8) td)
               (%po-w ed (logior (getf dev :addr) (ash ep 7) (if (getf dev :low) (ash 1 13) 0)
                                 (ash (min 64 mps) 16)))
               (%po-arm c k)
               (%po-int-chain c))
-            (%po-say "~[keyboard~;mouse~]: ~A, endpoint ~D" k (getf dev :where) ep)))))))
+            (%po-say "~[keyboard~;mouse~]: ~A, endpoint ~D" kind (getf dev :where) ep)))))))
 
 (defun %po-events (c)
-  "C's keyboard's and mouse's reports since the last call, as desk events."
+  "C's keyboards' and mice's reports since the last call, as desk events."
   (%po-rw c #xC 2)                                       ; WritebackDoneHead, acknowledged
-  (dotimes (k 2)
+  (dotimes (k *t4u-hids*)
     (let ((h (aref (getf c :hid) k)))
       (when h
         (let* ((ed (%po-int-ed c k)) (head (%po-r (+ ed 8))))
@@ -311,16 +319,75 @@
                             (n (if (zerop cbp) (third h) (- cbp b))))
                        (incf (aref (getf c :reports) k))
                        (when (plusp n)
-                         (if (= k 0)
-                             (%t4u-kbd-report b)
+                         (if (= (fifth h) 0)
+                             (let ((*t4u-keys-down* (sixth h))) (%t4u-kbd-report b))
                              (when (>= n 3) (%t4u-mouse-report b n))))))
                    (setf (aref (getf c :cur) k) (- 1 i))
                    (%po-arm c k)))))))))
 
+;;; ---- devices that come and go: t420-usb.lisp's rules ---------------------------------------------
+(defun %po-dev (c addr) (find addr (getf c :devices) :key (lambda (d) (getf d :addr))))
+(defun %po-dev-at (c parent p)
+  (find-if (lambda (d) (and (eql (getf d :parent) parent) (eql (getf d :port) p))) (getf c :devices)))
+
+(defun %po-forget (c dev)
+  "DEV, and what is behind it if a hub, off the list, their keyboards and mice let go."
+  (dolist (d (getf c :devices))
+    (when (eql (getf d :parent) (getf dev :addr)) (%po-forget c d)))
+  (setf (getf c :devices) (remove dev (getf c :devices)))
+  (let ((hid (getf c :hid)))
+    (dotimes (k *t4u-hids*)
+      (when (and (aref hid k) (eq dev (first (aref hid k))))
+        (setf (aref hid k) nil)
+        (%po-int-chain c)
+        (setq *t4u-repeat* nil))))
+  (%po-sleep 2))                                                  ; the frame it was in goes by
+
+(defun %po-port-state (c parent p)
+  (if (zerop parent)
+      (let ((v (%po-r (%po-port c p)))) (values (logbitp 0 v) (logbitp 16 v) t))
+      (let* ((hub (%po-dev c parent)) (v (and hub (%po-hub-status c hub p))))
+        (if v (values (logbitp 0 v) (logbitp 16 v) t) (values nil nil nil)))))
+
+(defun %po-look-at (c parent p)
+  (multiple-value-bind (on changed said) (%po-port-state c parent p)
+    (when said
+      (let ((dev (%po-dev-at c parent p)))
+        (setf (getf c :lost)
+              (%t4u-looked (getf c :lost) (list parent p) on changed dev
+                           (lambda ()
+                             (if (zerop parent)
+                                 (%po-w (%po-port c p) (ash 1 16))
+                                 (%po-control c (%po-dev c parent) #x23 1 16 p 0)))
+                           (lambda () (%po-say "~A: unplugged" (getf dev :where)) (%po-forget c dev))))))))
+
+(defun %po-look (c)
+  "C's round of looking at ports: its root ports, one hub port, and those due to be asked again."
+  (dotimes (i (getf c :ports)) (%po-look-at c 0 (+ i 1)))
+  (let ((n (reduce #'+ (getf c :devices) :key (lambda (d) (getf d :hub-ports)))))
+    (when (plusp n)
+      (let ((i (mod *t4u-watch-n* n)))
+        (dolist (d (getf c :devices))
+          (let ((ports (getf d :hub-ports)))
+            (when (< i ports) (%po-look-at c (getf d :addr) (+ i 1)) (return))
+            (decf i ports))))))
+  (setf (getf c :lost)
+        (%t4u-lost-due (getf c :lost)
+                       (lambda (key)
+                         (destructuring-bind (parent p) key
+                           (or (not (values (%po-port-state c parent p)))
+                               (%po-dev-at c parent p)
+                               (progn
+                                 (setf (getf c :next)              ; after every address in use
+                                       (1+ (reduce #'max (getf c :devices) :key (lambda (d) (getf d :addr))
+                                                                           :initial-value 0)))
+                                 (if (zerop parent) (%po-root-port c p) (%po-hub-port c (%po-dev c parent) p))
+                                 (%po-dev-at c parent p))))))))
+
 ;;; ---- the desk's calls --------------------------------------------------------------------------
 (defun po-start ()
-  "Take the OHCI controllers, address what is on their ports, bind each one's first keyboard and
-   mouse.  The number of devices found."
+  "Take the OHCI controllers, address what is on their ports, bind their keyboards and
+   mice.  The number of devices found."
   (setq *po-log* nil *po-ctls* nil)
   (let ((k 0))
     (dolist (bdf (%po-find))
@@ -334,4 +401,6 @@
   (reduce #'+ *po-ctls* :key (lambda (c) (length (getf c :devices)))))
 
 (defun po-poll ()
-  (dolist (c *po-ctls*) (%po-events c)))
+  (dolist (c *po-ctls*)
+    (%po-events c)
+    (when *t4u-watch-due* (%po-look c))))

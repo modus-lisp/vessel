@@ -60,7 +60,7 @@
 (defvar *t4u-more* nil
   "The controllers after the first (a PC can have several with keyboards and mice on them: a
    Mac's internal keyboard is on one, a USB mouse on another), each a plist (:ctl :area :devices
-   :hid :keys :reports :errors) -- the first is *T4-USB* and its globals, as on the T420.")
+   :hid :reports :errors :halts :lost) -- the first is *T4-USB* and its globals, as on the T420.")
 (defvar *t4-usb-devices* nil
   "The bus, as enumerated: plists (:addr :parent :port :speed :tthub :ttport :id :class :name
    :mps0 :hub-ports).  Speed 0 full, 1 low, 2 high (EHCI's EPS encoding).")
@@ -94,8 +94,9 @@
 (defun %t4u-head-qh () (%t4u-va #x1000))           ; the async ring's head
 (defun %t4u-ctl-qh () (%t4u-va #x1080))
 (defun %t4u-ctl-td (k) (%t4u-va (+ #x1100 (* k 64))))   ; setup, data, status
-(defun %t4u-int-qh (k) (%t4u-va (+ #x1200 (* k 128))))  ; 0 keyboard, 1 mouse
-(defun %t4u-int-td (k) (%t4u-va (+ #x1300 (* k 64))))
+(defparameter *t4u-hids* 8 "Keyboards and mice a controller can have bound at once.")
+(defun %t4u-int-qh (k) (%t4u-va (+ #x3400 (* k 128))))  ; one for each keyboard or mouse bound
+(defun %t4u-int-td (k) (%t4u-va (+ #x3800 (* k 64))))
 (defun %t4u-setup-buf () (%t4u-va #x1400))
 (defun %t4u-data-buf () (%t4u-va #x2000))           ; one page: control data
 (defun %t4u-int-buf (k) (%t4u-va (+ #x3000 (* k 64))))
@@ -375,9 +376,17 @@
             (%t4u-w sc (logior (logand (%t4u-r sc) (lognot #x2E)) (ash 1 13)))
             (%t4u-say "root port ~D: not high speed, to the companion controller" p))))))
 
-;;; ---- HID: the first boot keyboard and mouse ------------------------------------------------------
+;;; ---- HID: every boot keyboard and mouse ----------------------------------------------------------
+;;; All of them, not the first of each: a receiver for a keyboard and mouse left in a port held both
+;;; places, and the keyboard and mouse the user then plugged in and typed on did nothing (2026-12-27).
 
-(defvar *t4u-hid* (vector nil nil) "Bound keyboard and mouse: (dev ep mps iface), or NIL.")
+(defun %t4u-no-hid () (make-array *t4u-hids* :initial-element nil))
+(defvar *t4u-hid* (%t4u-no-hid)
+  "The keyboards and mice bound: (dev ep mps iface kind keys) each, KIND 0 a keyboard and 1 a mouse, KEYS a
+   keyboard's last report; or NIL.")
+(defun %t4u-hid-any (hid &optional kind)
+  "HID's first keyboard (KIND 0) or mouse (1), or either; or NIL."
+  (find-if (lambda (h) (and h (or (null kind) (= (fifth h) kind)))) hid))
 
 (defun %t4u-hid-scan (dev)
   "DEV's boot keyboard / mouse interfaces: ((proto iface ep mps cfg) ...)."
@@ -402,7 +411,7 @@
         (nreverse out)))))
 
 (defun %t4u-arm (k)
-  "Arm interrupt qTD K (0 keyboard, 1 mouse) for one report and hang it on its QH."
+  "Arm interrupt qTD K for one report and hang it on its QH."
   (let ((h (aref *t4u-hid* k)) (td (%t4u-int-td k)) (qh (%t4u-int-qh k)))
     (%t4u-td td nil nil (min 64 (third h)) 1 (%t4u-int-buf k))
     ;; a halted transfer leaves the QH's overlay halted, and the controller then skips the QH:
@@ -454,37 +463,57 @@
           (and (equal (at #x90001) '(0 1))                         ; button 1: bit 0
                (equal (at #x10030) '(8 8)) (equal (at #x10031) '(16 8)) (equal (at #x10038) '(24 8))))))))
 
-(defun %t4u-hid-bind ()
-  "Bind the first boot keyboard and boot mouse; build the periodic schedule for them."
-  (setf *t4u-hid* (vector nil nil))
-  (dolist (dev *t4-usb-devices*)
-    (unless (= (getf dev :class) 9)
-      (dolist (i (ignore-errors (%t4u-hid-scan dev)))
-        (destructuring-bind (proto iface ep mps cfg) i
-          (let ((k (- proto 1)))
-            (unless (aref *t4u-hid* k)
-              (%t4u-configure dev cfg)
-              ;; SET_PROTOCOL: boot, or report for a mouse whose own report carries its wheel
-              (let ((wheel (and (= k 1) (%t4u-wheel-layout-p dev iface))))
-                (%t4u-ctl dev #x21 #x0B (if wheel 1 0) iface 0)
-                (%t4u-ctl dev #x21 #x0A 0 iface 0)               ; SET_IDLE: report on change
-                (setf (aref *t4u-hid* k) (list dev ep mps iface))
-                (%t4u-say "~[keyboard~;mouse~]: ~A (address ~D, endpoint ~D~:[~;, its wheel~])" k
-                          (or (getf dev :name) "?") (getf dev :addr) ep wheel))))))))
-  ;; the periodic schedule: every frame -> keyboard QH -> mouse QH
+(defun %t4u-hid-links (fn)
+  "FN of each bound QH's address and the link it should have, the last one's first; the first one's link."
   (let ((chain 1))
-    (loop for k from 1 downto 0
-          do (let ((h (aref *t4u-hid* k)) (qh (%t4u-int-qh k)))
-               (when h
-                 (let* ((dev (first h)) (split (/= (getf dev :speed) 2)))
-                   (%t4u-clear qh 128)
-                   (%t4u-w qh chain)
-                   (%t4u-w (+ qh 4) (%t4u-qh-chars (getf dev :addr) (second h) (third h) (getf dev :speed)))
-                   (%t4u-w (+ qh 8) (%t4u-qh-caps (getf dev :tthub) (getf dev :ttport) 1 (if split #x1C 0)))
-                   (%t4u-w (+ qh 20) 1)
-                   (%t4u-arm k)
-                   (setq chain (logior (%t4u-pa qh) 2))))))
+    (loop for k from (- *t4u-hids* 1) downto 0
+          do (when (aref *t4u-hid* k)
+               (let ((qh (%t4u-int-qh k)))
+                 (funcall fn qh chain)
+                 (setq chain (logior (%t4u-pa qh) 2)))))
+    chain))
+
+(defun %t4u-hid-schedule ()
+  "The periodic schedule: every frame -> the first bound QH -> the next ...  A QH taken out is the
+   controller's no more once the frame it is in has gone by."
+  (let ((chain (%t4u-hid-links #'%t4u-w)))
     (dotimes (i 1024) (%t4u-w (+ (%t4u-frame-list) (* 4 i)) chain)))
+  (%t4u-sleep 2))
+
+(defun %t4u-hid-bind-dev (dev)
+  "Bind DEV's boot keyboards and mice (%T4U-HID-SCHEDULE then has them polled)."
+  (unless (= (getf dev :class) 9)
+    (dolist (i (ignore-errors (%t4u-hid-scan dev)))
+      (destructuring-bind (proto iface ep mps cfg) i
+        (let ((kind (- proto 1)) (k (position nil *t4u-hid*)))
+          (if (null k)
+              (%t4u-say "~A: no place for one more keyboard or mouse" (or (getf dev :name) "?"))
+              (progn
+                (%t4u-configure dev cfg)
+                ;; SET_PROTOCOL: boot, or report for a mouse whose own report carries its wheel
+                (let ((wheel (and (= kind 1) (%t4u-wheel-layout-p dev iface)))
+                      (split (/= (getf dev :speed) 2)) (qh (%t4u-int-qh k)))
+                  (%t4u-ctl dev #x21 #x0B (if wheel 1 0) iface 0)
+                  (%t4u-ctl dev #x21 #x0A 0 iface 0)               ; SET_IDLE: report on change
+                  (setf (aref *t4u-hid* k) (list dev ep mps iface kind (make-array 8 :initial-element 0)))
+                  (%t4u-clear qh 128)
+                  (%t4u-w qh 1)
+                  (%t4u-w (+ qh 4) (%t4u-qh-chars (getf dev :addr) ep mps (getf dev :speed)))
+                  ;; each starts in one of the frame's first four microframes: a hub's translator has
+                  ;; one full-speed frame for all behind it, and a split must end inside it
+                  (%t4u-w (+ qh 8) (%t4u-qh-caps (getf dev :tthub) (getf dev :ttport) (ash 1 (logand k 3))
+                                                 (if split (ash #x1C (logand k 3)) 0)))
+                  (%t4u-w (+ qh 20) 1)
+                  (%t4u-arm k)
+                  (%t4u-say "~[keyboard~;mouse~]: ~A (address ~D, endpoint ~D~:[~;, its wheel~])" kind
+                            (or (getf dev :name) "?") (getf dev :addr) ep wheel)))))))))
+
+(defun %t4u-hid-bind ()
+  "Bind every boot keyboard and mouse of the bus; build the periodic schedule for them."
+  (setf *t4u-hid* (%t4u-no-hid))
+  (%t4u-hid-schedule)                                       ; empty: what a last binding left is let go
+  (dolist (dev *t4-usb-devices*) (%t4u-hid-bind-dev dev))
+  (%t4u-hid-schedule)
   *t4u-hid*)
 
 ;;; ---- reports into events -----------------------------------------------------------------------
@@ -515,7 +544,7 @@
                 ;; Ctrl and a letter: the control code, as the PS/2 keyboard (t420.lisp) gives it
                 (if (and (logtest mods #x11) (<= 97 (car e) 122)) (- (car e) 96) c)))))))
 
-(defvar *t4u-keys-down* (make-array 8 :initial-element 0))
+(defvar *t4u-keys-down* (make-array 8 :initial-element 0) "The last report of the keyboard being heard.")
 (defvar *t4u-repeat* nil "(keysym . next-time) of the key that repeats, or NIL.")
 (defparameter *t4u-repeat-delay-ms* 500)
 (defparameter *t4u-repeat-period-ms* 33)
@@ -581,37 +610,37 @@
   (%t4u-pointer (%t4u-s8 (%t4u-byte b 1)) (%t4u-s8 (%t4u-byte b 2)) (%t4u-byte b 0)
                 (if (> n 3) (%t4u-s8 (%t4u-byte b 3)) 0)))
 
-(defvar *t4u-reports* (vector 0 0) "Reports taken from the keyboard and the mouse.")
-(defvar *t4u-errors* (vector 0 0) "Interrupt transfers that ended halted.")
+(defun %t4u-counts () (make-array *t4u-hids* :initial-element 0))
+(defvar *t4u-reports* (%t4u-counts) "Reports taken from each keyboard and mouse (*T4U-HID*'s places).")
+(defvar *t4u-errors* (%t4u-counts) "Interrupt transfers that ended halted.")
 (defvar *t4u-link-repairs* 0)
 
 (defun %t4u-check-links ()
   "The periodic schedule's links as %T4U-HID-BIND made them.  A QH whose link reads 0 sends
    the controller to physical address 0 -- the real-mode interrupt table and the BIOS's data,
    which INT 13h then runs on -- and that was seen once (cause not found): repair and log."
-  (let ((m (aref *t4u-hid* 1)) (k (aref *t4u-hid* 0)))
-    (flet ((want (va v)
-             (let ((now (%t4u-r va)))
-               (unless (= now v)
-                 (incf *t4u-link-repairs*)
-                 (%t4u-say "periodic link at ~8,'0X was ~8,'0X, not ~8,'0X: repaired" va now v)
-                 (%t4u-w va v)))))
-      (when m (want (%t4u-int-qh 1) 1))
-      (when k (want (%t4u-int-qh 0) (if m (logior (%t4u-pa (%t4u-int-qh 1)) 2) 1))))))
+  (%t4u-hid-links
+   (lambda (va v)
+     (let ((now (%t4u-r va)))
+       (unless (= now v)
+         (incf *t4u-link-repairs*)
+         (%t4u-say "periodic link at ~8,'0X was ~8,'0X, not ~8,'0X: repaired" va now v)
+         (%t4u-w va v))))))
 
 (defparameter +t4u-halts-to-reset+ 50)
-(defvar *t4u-halt-runs* (vector 0 0) "Consecutive halted transfers of the bound keyboard and mouse.")
+(defvar *t4u-halt-runs* (%t4u-counts) "Consecutive halted transfers of each bound keyboard and mouse.")
 (defvar *t4u-lost* nil
-  "Ports whose keyboard or mouse stopped answering and is being looked for: a list of
-   (hub-addr port next-ms tries), hub-addr 0 for a root port.")
+  "Ports with something on them to enumerate: a list of ((hub-addr port) next-ms tries), hub-addr 0
+   for a root port.")
 
-(defvar *t4u-watch-next* 0 "When (ms) to look at the bound devices' ports again.")
-(defvar *t4u-watch-due* nil "Whether this round of T4-USB-POLL looks at the ports (every controller's).")
+(defvar *t4u-watch-next* 0 "When (ms) to look at the ports again.")
+(defvar *t4u-watch-due* nil "Whether this round of T4-USB-POLL looks at ports (every controller's).")
+(defvar *t4u-watch-n* 0 "The rounds that did.  Root ports are looked at in each, a hub's one a round.")
 
 (defmacro with-t4u-ctx ((c) &body body)
   "BODY with the EHCI code's globals bound to the controller plist C (*T4U-MORE*'s)."
   `(let ((*t4-usb* (getf ,c :ctl)) (*t4u-area* (getf ,c :area)) (*t4-usb-devices* (getf ,c :devices))
-         (*t4u-hid* (getf ,c :hid)) (*t4u-keys-down* (getf ,c :keys))
+         (*t4u-hid* (getf ,c :hid))
          (*t4u-reports* (getf ,c :reports)) (*t4u-errors* (getf ,c :errors))
          (*t4u-halt-runs* (getf ,c :halts)) (*t4u-lost* (getf ,c :lost)))
      ,@body))
@@ -619,15 +648,14 @@
 (defun %t4u-ctx-now (&optional (hid *t4u-hid*))
   "The controller being worked, as a plist for *T4U-MORE*."
   (list :ctl *t4-usb* :area *t4u-area* :devices *t4-usb-devices* :hid hid
-        :keys (make-array 8 :initial-element 0) :reports (vector 0 0) :errors (vector 0 0)
-        :halts (vector 0 0) :lost nil))
+        :reports (%t4u-counts) :errors (%t4u-counts) :halts (%t4u-counts) :lost nil))
 
 (defun t4-usb-poll ()
   "Collect what the bound keyboards and mice reported since the last call, as desk events: the
    controllers', and the boot disk's (t420-usb-disk.lisp T4D-HID-POLL: the rig's Zero)."
   (let ((now (%t4u-now-ms)))
     (setq *t4u-watch-due* (>= now *t4u-watch-next*))
-    (when *t4u-watch-due* (setq *t4u-watch-next* (+ now 1000))))
+    (when *t4u-watch-due* (setq *t4u-watch-next* (+ now 100)) (incf *t4u-watch-n*)))
   (when *t4-usb* (%t4u-poll-hid))
   ;; the context keeps what recovery changes (%T4U-REENUMERATE: the tree, the bound devices)
   (dolist (c *t4u-more*)
@@ -642,9 +670,9 @@
   (%t4u-repeat-tick))
 
 (defun %t4u-poll-hid ()
-  "One controller's keyboard and mouse (*T4-USB*, *T4U-AREA*, *T4U-HID* bound to it)."
+  "One controller's keyboards and mice (*T4-USB*, *T4U-AREA*, *T4U-HID* bound to it), and its ports."
   (%t4u-check-links)
-  (dotimes (k 2)
+  (dotimes (k *t4u-hids*)
     (let ((h (aref *t4u-hid* k)))
       (when h
         (let ((tok (%t4u-r (+ (%t4u-int-td k) 8))))
@@ -654,11 +682,11 @@
             (unless (logbitp 6 tok)                                 ; not halted
               (let ((n (- (min 64 (third h)) (logand (ash tok -16) #x7FFF))))
                 (when (plusp n)
-                  (if (= k 0)
-                      (%t4u-kbd-report (%t4u-int-buf 0))
-                      (when (>= n 3) (%t4u-mouse-report (%t4u-int-buf 1) n))))))
+                  (if (= (fifth h) 0)
+                      (let ((*t4u-keys-down* (sixth h))) (%t4u-kbd-report (%t4u-int-buf k)))
+                      (when (>= n 3) (%t4u-mouse-report (%t4u-int-buf k) n))))))
             (%t4u-arm k))))))
-  (%t4u-recover-due))
+  (when *t4u-watch-due* (%t4u-look)))
 
 ;;; ---- a device that stopped answering --------------------------------------------------------------
 ;;; The user's Microsoft mouse, low speed behind the Anker hub's transaction translator, answered 1119
@@ -672,105 +700,148 @@
 (defun %t4u-note-halt (k halted)
   (if halted
       (when (= (incf (aref *t4u-halt-runs* k)) +t4u-halts-to-reset+)
-        (let ((dev (first (aref *t4u-hid* k))))
-          (when dev
+        (let* ((h (aref *t4u-hid* k)) (dev (first h)) (key (list (getf dev :parent) (getf dev :port))))
+          (unless (%t4u-owned-p dev)
             (%t4u-say "~[keyboard~;mouse~] ~A stopped answering (~D halts): its port again"
-                      k (or (getf dev :name) "?") +t4u-halts-to-reset+)
-            (pushnew (list (getf dev :parent) (getf dev :port) 0 0) *t4u-lost*
-                     :test (lambda (a b) (and (eql (first a) (first b)) (eql (second a) (second b))))))))
+                      (fifth h) (or (getf dev :name) "?") +t4u-halts-to-reset+)
+            (unless (find key *t4u-lost* :key #'first :test #'equal)
+              (push (list key 0 0) *t4u-lost*)))))
       (setf (aref *t4u-halt-runs* k) 0)))
 
-(defun %t4u-port-connected-p (hub-addr port)
-  "Whether something is plugged into PORT of the hub at HUB-ADDR (0: the root port)."
+;;; ---- devices that come and go ----------------------------------------------------------------------
+;;; Every controller's driver (this, pc-xhci.lisp, pc-ohci.lisp, pc-uhci.lisp) looks at its ports ten times
+;;; a second: its root ports, which are registers, and one port of its hubs, which is a request.  What was
+;;; there and is not is forgotten; what is there and was not is enumerated, and bound if a keyboard or mouse.
+;;; What does not answer is asked again later and later.  LOST is a driver's list of the ports to ask, as
+;;; *T4U-LOST*: (KEY next-ms tries).
+
+(defun %t4u-looked (lost key on changed dev clear forget)
+  "LOST after a look at the port KEY: ON something there, CHANGED since the last look (CLEAR forgets that),
+   DEV what the driver has there (FORGET lets it go)."
+  (when changed (funcall clear))
+  (when (and dev (or changed (not on))) (funcall forget) (setq dev nil))
+  (cond ((not on) (if lost (remove key lost :key #'first :test #'equal) lost))
+        ((or dev (find key lost :key #'first :test #'equal)) lost)
+        (t (cons (list key (+ (%t4u-now-ms) 200) 0) lost))))     ; 200 ms: the plug settles
+
+(defun %t4u-lost-due (lost try)
+  "LOST after TRY of each key whose time has come.  TRY's true answer: nothing more to do there."
+  (when lost
+    (dolist (l lost)
+      (when (>= (%t4u-now-ms) (second l))
+        (if (ignore-errors (funcall try (first l)))
+            (setq lost (remove l lost))
+            (setf (second l) (+ (%t4u-now-ms) (if (< (third l) 10) 3000 30000))
+                  (third l) (1+ (third l)))))))
+  lost)
+
+(defun %t4u-at (hub-addr port)
+  (find-if (lambda (d) (and (eql (getf d :parent) hub-addr) (eql (getf d :port) port))) *t4-usb-devices*))
+
+(defun %t4u-owned-p (dev)
+  "Whether DEV, or something behind it, is a driver's that looks after it itself: the boot disk (the rig's
+   Zero is a disk, a keyboard and a mouse, and its port reset re-addressed it under the disk's feet -- the
+   T420 lost its disk 36 s after the desk came up, 2026-12-18), an open USB Ethernet adapter."
+  (or (and (boundp '*t4d*) (symbol-value '*t4d*) (eq dev (getf (symbol-value '*t4d*) :dev)))
+      (and (boundp '*pun*) (symbol-value '*pun*) (eq dev (getf (symbol-value '*pun*) :dev)))
+      (and (= (getf dev :class) 9)
+           (some (lambda (d) (and (eql (getf d :parent) (getf dev :addr)) (%t4u-owned-p d))) *t4-usb-devices*))))
+
+(defun %t4u-port-state (hub-addr port)
+  "Of PORT of the hub at HUB-ADDR (0: the root port): whether something is plugged in, whether that changed
+   since it was last cleared, and whether the port said."
   (if (zerop hub-addr)
-      (logbitp 0 (%t4u-r (%t4u-portsc port)))
+      (let ((v (%t4u-r (%t4u-portsc port))))                    ; bit 13: a companion controller has it
+        (values (and (logbitp 0 v) (not (logbitp 13 v))) (logbitp 1 v) t))
       (let ((hub (%t4u-dev hub-addr)))
-        (and hub (> (%t4u-ctl hub #xA3 0 0 port 4) 0)
-             (logbitp 0 (%t4u-byte (%t4u-data-buf) 0))))))
+        (if (and hub (> (%t4u-ctl hub #xA3 0 0 port 4) 0))
+            (values (logbitp 0 (%t4u-byte (%t4u-data-buf) 0)) (logbitp 0 (%t4u-byte (%t4u-data-buf) 2)) t)
+            (values nil nil nil)))))
+
+(defun %t4u-port-connected-p (hub-addr port) (values (%t4u-port-state hub-addr port)))
+
+(defun %t4u-clear-change (hub-addr port)
+  (if (zerop hub-addr)
+      (let* ((sc (%t4u-portsc port)) (v (%t4u-r sc)))
+        (%t4u-w sc (logior (logand v (lognot #x2A)) #x02)))     ; write 1 to clear it, PE kept
+      (let ((hub (%t4u-dev hub-addr))) (when hub (%t4u-ctl hub #x23 1 16 port 0)))))
+
+(defun %t4u-forget (dev)
+  "DEV, and what is behind it if a hub, out of the tree, their keyboards and mice let go."
+  (dolist (d *t4-usb-devices*)
+    (when (eql (getf d :parent) (getf dev :addr)) (%t4u-forget d)))
+  (setf *t4-usb-devices* (remove dev *t4-usb-devices*))
+  (when (find dev *t4u-hid* :key #'first)
+    (dotimes (k *t4u-hids*)
+      (when (eq dev (first (aref *t4u-hid* k)))
+        (setf (aref *t4u-hid* k) nil (aref *t4u-halt-runs* k) 0)))
+    (setq *t4u-repeat* nil)                                     ; a key held as it went
+    (%t4u-hid-schedule)))
 
 (defun %t4u-reenumerate (hub-addr port)
-  "Reset PORT of the hub at HUB-ADDR, enumerate what is there, bind the keyboard and mouse again.
+  "Reset PORT of the hub at HUB-ADDR, enumerate what is there, bind its keyboards and mice.
    Whether a device answered on it."
-  (let ((old (find-if (lambda (d) (and (eql (getf d :parent) hub-addr) (eql (getf d :port) port)))
-                      *t4-usb-devices*)))
-    ;; out of the tree first: the binding below must not pick the dead one again
-    (when old (setf *t4-usb-devices* (remove old *t4-usb-devices*)))
-    (let ((n (length *t4-usb-devices*))
+  (let ((old (%t4u-at hub-addr port)))
+    (when old (%t4u-forget old))
+    (let ((had *t4-usb-devices*)
           ;; the next address after every one in use (the bring-up's counter was its own binding)
           (*t4u-next-addr* (1+ (reduce #'max *t4-usb-devices* :key (lambda (d) (getf d :addr))
                                        :initial-value 0))))
       (if (zerop hub-addr)
           (%t4u-root-port port)
           (let ((hub (%t4u-dev hub-addr))) (when hub (%t4u-port hub port))))
-      (let ((hid *t4u-hid*))
-        ;; %T4U-HID-BIND makes a new vector: keep this controller's (its context holds it)
-        (%t4u-hid-bind)
-        (replace hid *t4u-hid*)
-        (setq *t4u-hid* hid))
-      (fill *t4u-halt-runs* 0)
-      (> (length *t4-usb-devices*) n))))
+      (let ((new (remove-if (lambda (d) (member d had)) *t4-usb-devices*)))
+        (when new
+          (mapc #'%t4u-hid-bind-dev new)
+          (%t4u-hid-schedule)
+          t)))))
 
+(defun %t4u-look-at (hub-addr port)
+  (multiple-value-bind (on changed said) (%t4u-port-state hub-addr port)
+    (when said
+      (let ((dev (%t4u-at hub-addr port)))
+        (unless (and dev (%t4u-owned-p dev))
+          (setq *t4u-lost*
+                (%t4u-looked *t4u-lost* (list hub-addr port) on changed dev
+                             (lambda () (%t4u-clear-change hub-addr port))
+                             (lambda () (%t4u-say "~A: unplugged" (or (getf dev :name) (getf dev :addr)))
+                               (%t4u-forget dev)))))))))
 
-(defun %t4u-connection-changed-p (hub-addr port)
-  "Whether PORT of the hub at HUB-ADDR (0: the root port) saw its device go or come since the last
-   look -- and clear that, so the next look sees only what happens after this one."
-  (if (zerop hub-addr)
-      (let* ((sc (%t4u-portsc port)) (v (%t4u-r sc)))
-        (when (logbitp 1 v)                                     ; connect status change
-          (%t4u-w sc (logior (logand v (lognot #x2A)) #x02))   ; write 1 to clear it, PE kept
-          t))
-      (let ((hub (%t4u-dev hub-addr)))
-        (when (and hub (> (%t4u-ctl hub #xA3 0 0 port 4) 0)
-                   (logbitp 0 (%t4u-byte (%t4u-data-buf) 2)))   ; C_PORT_CONNECTION
-          (%t4u-ctl hub #x23 1 16 port 0)
-          t))))
-
-(defun %t4u-watch-ports ()
-  "Once a second: a bound keyboard or mouse whose port saw a disconnect is lost (unplugged, or the
-   hub dropped it) -- an unplugged device's transfers do not halt, they wait for ever."
-  (when *t4u-watch-due*
-      (dotimes (k 2)
-        (let ((dev (first (aref *t4u-hid* k))))
-          (when (and dev (ignore-errors (%t4u-connection-changed-p (getf dev :parent) (getf dev :port))))
-            (%t4u-say "~[keyboard~;mouse~] ~A: its port saw a disconnect" k (or (getf dev :name) "?"))
-            (pushnew (list (getf dev :parent) (getf dev :port) 0 0) *t4u-lost*
-                     :test (lambda (a b) (and (eql (first a) (first b)) (eql (second a) (second b))))))))))
-
-(defun %t4u-recover-due ()
-  "Look again at each lost port whose time has come: re-enumerate it if something is plugged in."
-  (%t4u-watch-ports)
-  (when *t4u-lost*
-    (let ((now (%t4u-now-ms)))
-      (dolist (l *t4u-lost*)
-        (destructuring-bind (hub-addr port next tries) l
-          (when (>= now next)
-            (let ((back (ignore-errors (and (%t4u-port-connected-p hub-addr port)
-                                            (%t4u-reenumerate hub-addr port)))))
-              (if back
-                  (progn (%t4u-say "port ~D of ~D: back" port hub-addr)
-                         (setf *t4u-lost* (remove l *t4u-lost*)))
-                  ;; nothing there, or it did not answer: again in 3 s (30 s after ten tries)
-                  (setf (third l) (+ (%t4u-now-ms) (if (< tries 10) 3000 30000))
-                        (fourth l) (1+ tries))))))))))
+(defun %t4u-look ()
+  "This controller's round of looking at ports, and the ports due to be asked again."
+  (loop for p from 1 to (or (getf *t4-usb* :ports) 0) do (%t4u-look-at 0 p))
+  (let ((n (reduce #'+ *t4-usb-devices* :key (lambda (d) (or (getf d :hub-ports) 0)))))
+    (when (plusp n)
+      (let ((i (mod *t4u-watch-n* n)))
+        (dolist (d *t4-usb-devices*)
+          (let ((ports (or (getf d :hub-ports) 0)))
+            (when (< i ports) (%t4u-look-at (getf d :addr) (+ i 1)) (return))
+            (decf i ports))))))
+  (setq *t4u-lost*
+        (%t4u-lost-due *t4u-lost*
+                       (lambda (key)
+                         (destructuring-bind (hub-addr port) key
+                           (or (not (%t4u-port-connected-p hub-addr port))
+                               (%t4u-reenumerate hub-addr port)))))))
 
 ;;; ---- bring-up -----------------------------------------------------------------------------------
 
 (defun t4-usb-start ()
-  "Take the controllers (%T4U-CONTROLLERS), enumerate each one's bus, bind the first keyboard
-   and mouse on each.  The first is *T4-USB* and its globals; the rest go on *T4U-MORE*, each with
+  "Take the controllers (%T4U-CONTROLLERS), enumerate each one's bus, bind the keyboards
+   and mice on each.  The first is *T4-USB* and its globals; the rest go on *T4U-MORE*, each with
    its own 64 KB of schedules after the first's.  The devices found."
   ;; the boot disk's controller is there already, when it had a keyboard or a mouse and no disk of
   ;; the desk's (t420-usb-disk.lisp %T4D-ADOPT-HID): kept, after the others
   (let ((k 0) (n 0)
         (kept (and (boundp '*t4d-area*)
                    (remove (symbol-value '*t4d-area*) *t4u-more* :test-not #'eql :key (lambda (c) (getf c :area))))))
-    (setf *t4-usb* nil *t4-usb-devices* nil *t4u-next-addr* 1 *t4u-more* nil *t4u-hid* (vector nil nil))
+    (setf *t4-usb* nil *t4-usb-devices* nil *t4u-next-addr* 1 *t4u-more* nil *t4u-hid* (%t4u-no-hid))
     (dolist (bdf (%t4u-controllers))
       ;; 64 KB each from #x0F300000, not USB audio's (#x0F320000, t420-usb-audio.lisp) nor the
       ;; boot disk's (#x0F380000)
       (when (< k (length *t4u-areas*))
         (let ((*t4u-area* (nth k *t4u-areas*)) (*t4-usb-devices* nil) (*t4u-next-addr* 1)
-              (*t4u-hid* (vector nil nil)) (*t4-usb* nil))
+              (*t4u-hid* (%t4u-no-hid)) (*t4-usb* nil))
           ;; %T4U-TAKE binds *T4-USB* while it works and answers the plist: it is set here
           (when (setq *t4-usb* (ignore-errors (apply #'%t4u-take bdf)))
             (dotimes (p (getf *t4-usb* :ports))

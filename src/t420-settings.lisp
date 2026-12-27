@@ -144,8 +144,10 @@
                (if (null *t4-usb-devices*)
                    (progn (text 24 y "none found" :size 12 :color +t4s-dim+) (incf y 18))
                    (dolist (d *t4-usb-devices*)
-                     (let* ((role (cond ((and (aref *t4u-hid* 0) (eq d (first (aref *t4u-hid* 0)))) "keyboard")
-                                        ((and (aref *t4u-hid* 1) (eq d (first (aref *t4u-hid* 1)))) "mouse")
+                     (let* ((role (cond ((find d *t4u-hid* :key #'first)
+                                         (let ((kinds (loop for h across *t4u-hid* when (and h (eq d (first h))) collect (fifth h))))
+                                           (format nil "~:[~;keyboard~]~:[~; and ~]~:[~;mouse~]" (member 0 kinds)
+                                                   (and (member 0 kinds) (member 1 kinds)) (member 1 kinds))))
                                         ((= (getf d :class) 9) (format nil "hub, ~D ports" (or (getf d :hub-ports) 0)))
                                         (t nil))))
                        (text (+ 24 (* 16 (%t4s-depth d))) y
@@ -164,7 +166,8 @@
                      :size 12)
                (incf y 20)
                (text 12 y "PS/2" :size 13 :bold t)
-               (text 112 y (format nil "keyboard; TrackPoint / touchpad ~:[not answering~;on~]" *t4-mouse-ok*)
+               (text 112 y (format nil "keyboard ~:[not answering~;on~]; TrackPoint / touchpad ~:[not answering~;on~]"
+                                   *t4-kbd-ok* *t4-mouse-ok*)
                      :size 12))
              (row (y label value &key (color +t4s-ink+))
                (text 12 y label :size 13 :bold t)

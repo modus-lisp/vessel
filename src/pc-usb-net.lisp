@@ -508,6 +508,9 @@
                    (%t4u-say "USB Ethernet: ~A stopped answering: looking again"
                              (%pun-where (getf *pun* :dev)))
                    (when *pun-net-on* (setq *pun-keep-ip* t))
+                   (when (%pun-xp)                             ; its pipes are nobody's (%PX-OWNED-P)
+                     (let ((*px* (%px-of (getf *pun* :dev))) (slot (%pun-xp)))
+                       (setf (%px-ep-handlers) (remove slot (%px-ep-handlers) :key #'caar))))
                    (setq *pun* nil *pun-net-on* nil *pun-dhcp* nil *pun-keep-fails* 0 *pun-keep-wait* 0))))
             (t
              (let ((p (or (ignore-errors (%pun-attempt)) (ignore-errors (%pun-attempt-x)))))

@@ -241,20 +241,18 @@
 ;;; ---- the keyboard and mouse beside the disk ----------------------------------------------------
 
 (defun t4d-hid-poll ()
-  "What the keyboard and mouse on the boot disk's bus reported (T4D-TAKE bound them: the rig's
+  "What the keyboards and mice on the boot disk's bus reported (T4D-TAKE bound them: the rig's
    Zero is a disk, a keyboard and a mouse), as desk events -- the same path as t420-usb.lisp's
-   own controller, with this bus's schedules and its own held keys and counters."
-  (let ((d *t4d*))
-    (when (and d (getf d :hid) (or (aref (getf d :hid) 0) (aref (getf d :hid) 1)))
-      (with-t4d-bus
-        (let ((*t4u-hid* (getf d :hid)) (*t4u-keys-down* (getf d :keys))
-              (*t4u-reports* (getf d :hid-reports)) (*t4u-errors* (getf d :hid-errors))
-              ;; no recovery here (t420-usb.lisp %T4U-RECOVER-DUE): the keyboard and mouse share
-              ;; the device with the disk, and resetting their port re-addressed the Zero under
-              ;; the disk's feet -- the T420 lost its disk 36 s after the desk came up
-              ;; (2026-12-18), and every command poll then waited out its 2 s timeouts
-              (*t4u-watch-due* nil) (*t4u-lost* nil) (*t4u-halt-runs* (vector 0 0)))
-          (%t4u-poll-hid))))))
+   own controllers, with this bus's schedules and counters.  Its other ports are looked at too; the
+   disk's own device is left alone (%T4U-OWNED-P)."
+  (when (getf *t4d* :hid)                                       ; a disk that is not on EHCI has none
+    (with-t4d-bus
+      (let ((*t4u-hid* (getf *t4d* :hid)) (*t4u-reports* (getf *t4d* :hid-reports))
+            (*t4u-errors* (getf *t4d* :hid-errors)) (*t4u-halt-runs* (getf *t4d* :hid-halts))
+            (*t4u-lost* (getf *t4d* :hid-lost)))
+        (%t4u-poll-hid)
+        (when *t4u-watch-due*
+          (setf (getf *t4d* :devices) *t4-usb-devices* (getf *t4d* :hid-lost) *t4u-lost*))))))
 
 ;;; ---- taking it ---------------------------------------------------------------------------------
 
@@ -282,11 +280,11 @@
       (%t4d-ring)
       (setq *t4d* (list :ctl *t4-usb* :devices *t4-usb-devices* :dev dev :iface iface
                         :in in :out out :mps mps :tag 0 :ok 0 :errors 0
-                        :hid (or hid (vector nil nil)) :keys (make-array 8 :initial-element 0)
-                        :hid-reports (vector 0 0) :hid-errors (vector 0 0)))
+                        :hid (or hid (%t4u-no-hid)) :hid-reports (%t4u-counts) :hid-errors (%t4u-counts)
+                        :hid-halts (%t4u-counts) :hid-lost nil))
       (%t4u-say "disk: ~A (address ~D, bulk ~D/~D, ~D bytes); on its bus a keyboard ~:[no~;yes~], a mouse ~:[no~;yes~]"
                 (or (getf dev :name) "?") (getf dev :addr) in out mps
-                (and hid (aref hid 0)) (and hid (aref hid 1))))))
+                (%t4u-hid-any hid 0) (%t4u-hid-any hid 1)))))
 
 (defun %t4d-check (mbr)
   "Whether the disk just opened is the desk's; if so its reads and writes go there from now on."
@@ -403,13 +401,13 @@
     (and *t4-disk-own* *t4d*)))
 
 (defun %t4d-adopt-hid ()
-  "The boot disk's controller with no disk on it (*T4D-WALK*, its last walk): bind its first
-   keyboard and mouse and poll them with the other controllers' (t420-usb.lisp *T4U-MORE*)."
+  "The boot disk's controller with no disk on it (*T4D-WALK*, its last walk): bind its
+   keyboards and mice and poll them with the other controllers' (t420-usb.lisp *T4U-MORE*)."
   (destructuring-bind (&optional ctl devices) *t4d-walk*
     (when ctl
-      (let ((*t4-usb* ctl) (*t4u-area* *t4d-area*) (*t4-usb-devices* devices) (*t4u-hid* (vector nil nil)))
+      (let ((*t4-usb* ctl) (*t4u-area* *t4d-area*) (*t4-usb-devices* devices) (*t4u-hid* (%t4u-no-hid)))
         (%t4u-hid-bind)
-        (when (or (aref *t4u-hid* 0) (aref *t4u-hid* 1))
+        (when (%t4u-hid-any *t4u-hid*)
           (setq *t4u-more* (append *t4u-more* (list (%t4u-ctx-now))))
           (%t4u-say "~X:~X.~X has no disk: its keyboard and mouse are the desk's"
                     (first (getf ctl :bdf)) (second (getf ctl :bdf)) (third (getf ctl :bdf))))))))
