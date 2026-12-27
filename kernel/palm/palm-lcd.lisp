@@ -24,7 +24,10 @@
 ;;; glass's framebuffer, as much of it as the station clock uses (psion-lcd.lisp's shims)
 (defun psfb-make (w h &optional (bg 0))
   (vector w h (make-array (* w h) :element-type '(unsigned-byte 32) :initial-element bg)))
-(defun psfb-make-framebuffer (w h &optional (bg 0)) (psfb-make w h bg))
+;; glass's framebuffers have a pixel format since; these have one, and never that of a video plane
+(defun psfb-make-framebuffer (w h &optional (bg 0) format) (declare (ignore format)) (psfb-make w h bg))
+(defun psfb-fb-format (fb) (declare (ignore fb)) :xrgb)
+(defun psfb-fb-xrgb-rect-i420 (&rest args) (declare (ignore args)) nil)
 (defun psfb-fb-width (fb) (svref fb 0))
 (defun psfb-fb-height (fb) (svref fb 1))
 (defun psfb-fb-pixels (fb) (svref fb 2))
