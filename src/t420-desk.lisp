@@ -231,6 +231,22 @@
            (t4-log "kiln t420: ps/2 from the idle loop: ~A" (%t4-ps2-said))
            (t4-log-flush)))))
 
+(defvar *t4-clock-retry-at* '(10 60 300 1800) "Seconds after the start to ask for the time again.")
+(defun %t4-clock-retry ()
+  "An idle hook: a desk whose clock no server has set asks again, a few times."
+  (when (and *t4-clock-retry-at*
+             (>= (get-internal-real-time) (* (first *t4-clock-retry-at*) internal-time-units-per-second)))
+    (cond ((or (eq *t4-clock-source* :sntp) (null *t4-ntp-server*)) (setq *t4-clock-retry-at* nil))
+          ((not (integerp (first *t4-ip*))) (pop *t4-clock-retry-at*))
+          (t (pop *t4-clock-retry-at*) (t4-set-clock t)))))
+
+(defun %t4-net-idle ()
+  "An idle hook: what the wired NIC received, through the stack -- ARP and ping answered, and no ring left
+   to fill up while nothing here has asked for a frame."
+  (if (fboundp 'modus-int::net-pump)
+      (funcall 'modus-int::net-pump 16)
+      (dotimes (i 16) (when (zerop (modus-int::net-receive)) (return)))))
+
 (defun %t4-media-p ()
   "Whether this image has warp's media player (not only t420.lisp's stand-in packages)."
   (let ((mk (and (find-package "WARP-MEDIA") (find-symbol "MAKE-LIBRARY" "WARP-MEDIA"))))
@@ -324,6 +340,8 @@
       (setq *t4-mouse-retry-at*
             (mapcar (lambda (s) (+ now (* s internal-time-units-per-second))) '(15 45 120))))
     (pushnew '%t4-mouse-retry *t4-idle-hooks*))
+  (when *t4-ntp-server* (pushnew '%t4-clock-retry *t4-idle-hooks*))
+  (when (and *t4-wired* (integerp (first *t4-ip*))) (pushnew '%t4-net-idle *t4-idle-hooks*))
   ;; a USB Ethernet adapter, kept open from the idle loop (pc-usb-net.lisp); the stack moves to it
   ;; only when the wired NIC got no address
   (when (fboundp 'pc-usb-net-keep)

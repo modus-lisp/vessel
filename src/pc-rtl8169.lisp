@@ -15,7 +15,7 @@
 ;;;;   the 8125            the G's ways, its interrupt and "look at the TX ring" registers elsewhere
 ;;;; Which one it is, bits 20 and up of TxConfig say (%RTG-SORT; the numbers are those of Linux's r8169).
 ;;;; Polled, no interrupts.  Checked against qemu-pc's model of the family (rtl8168, chip=c f g h 8106
-;;;; 8125b); NOT YET RUN ON A REAL CHIP.  Linux also loads tuning for each PHY, which this does not.
+;;;; 8125b) and run on an 8168E-VL (an ASUS P8H61-I).  Linux also loads tuning for each PHY, which this does not.
 ;;;;
 ;;;; MEMORY: #x0F560000: the RX ring (64 descriptors), +#x400 the TX ring (16), +#x1000 sixteen 2 KB TX
 ;;;; buffers, +#x10000 sixty-four 2 KB RX buffers.
@@ -203,11 +203,20 @@
                          (:8125 (if (= (logand xid #x7CF) #x609) #x40000000 #x40000800))))))
 
 ;;; ---- MODUS.NET's NIC functions ----
+;; A ring that filled up (nobody reading for some seconds) leaves "no descriptor" in the interrupt status,
+;; and the chip then holds every later frame in its FIFO until that is written back, free descriptors or not:
+;; an 8168E-VL took no frame more, for good (an ASUS P8H61-I, 2026-12-27; QEMU's model goes on by itself).
+(defun %rtg-acknowledge ()
+  "What the chip says has happened, told it is known."
+  (if (eq *rtg-sort* :8125)
+      (let ((v (%rtg-r #x3C))) (unless (zerop v) (%rtg-w #x3C v)))
+      (let ((v (%rtg-r16 #x3E))) (unless (zerop v) (%rtg-w16 #x3E v)))))
+
 (defun pc-rtl8169-receive ()
   "The length of the next frame received, or 0; its octets at PC-RTL8169-RX-BUF until the next call."
   (loop
     (let* ((i *rtg-rx*) (w (modus-int::%mmio-read32 (+ +rtg-rx+ (* 16 i)))))
-      (when (logbitp 31 w) (return 0))
+      (when (logbitp 31 w) (%rtg-acknowledge) (return 0))
       ;; the frame before this one has been read by now: its descriptor is the chip's again
       (%rtg-rx-arm (if (zerop i) (- +rtg-nrx+ 1) (- i 1)))
       (setq *rtg-rx* (if (= i (- +rtg-nrx+ 1)) 0 (+ i 1)))

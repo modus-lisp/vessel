@@ -923,9 +923,15 @@
               (setf (aref q 0) #x23)                               ; LI 0, VN 4, mode 3
               (dotimes (k tries (progn (t4-log "sntp: no answer from ~A" server) nil))
                 (funcall send ip 123 12399 q 48)
-                (let ((got (funcall recv 2000)))
-                  (when (and got (>= got 48)
-                             (= (mem-ref (+ (funcall base) #x74) :u16) 123))   ; from port 123
+                ;; a second by the clock: RECV counts polls, 2000 of them 25 ms on a fast PC, and an
+                ;; answer from the Internet took 58
+                (let* ((end (+ (get-internal-real-time) internal-time-units-per-second))
+                       (got (loop (let ((n (funcall recv 200)))
+                                    (cond ((and n (>= n 48)
+                                                (= (mem-ref (+ (funcall base) #x74) :u16) 123))   ; from port 123
+                                           (return n))
+                                          ((> (get-internal-real-time) end) (return nil)))))))
+                  (when got
                     (let ((ut (logior (ash (funcall ref 40) 24) (ash (funcall ref 41) 16)
                                       (ash (funcall ref 42) 8) (funcall ref 43))))
                       (when (> ut 3900000000) (return ut))))))))))))
