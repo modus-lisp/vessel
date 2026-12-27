@@ -712,9 +712,11 @@
         (when *t4g-cursor* (t4g-cursor-on *t4-px* *t4-py*))))))
 
 (defun %t4d-on-desk (desk dw dh)
-  "app.lisp's desk-setup hook: the demo on the root menu."
+  "app.lisp's desk-setup hook: the demo on the root menu, on a machine whose blitter started
+   (the T420's own graphics; on any other the item could only fail)."
   (declare (ignore dw dh))
-  (%kiln-desk-register-action desk "GPU demo"
-                              (lambda () (let ((r (t4g-demo))) (t4-log "gpu demo: ~D frames in ~,1F s" (first r) (second r))))))
+  (when *t4g-blt*
+    (%kiln-desk-register-action desk "GPU demo"
+                                (lambda () (let ((r (t4g-demo))) (t4-log "gpu demo: ~D frames in ~,1F s" (first r) (second r)))))))
 
 (pushnew '%t4d-on-desk *kiln-desk-setup-hooks*)

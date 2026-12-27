@@ -159,8 +159,8 @@ dead:
 # S+0x600 FAULT: #GP/#PF/#UD once threads are up.  The boot ISR's recovery, but
 # reading and popping THIS thread's handler state (FS-relative: the fault keeps the
 # interrupted thread's FS base; main's is 0, so on main it is the same words) and
-# never storing the faulting RIP: the boot ISR keeps it at #x10000C30, which with
-# the binding gate open is main's self slot.  It records the pending fault the boot
+# storing the faulting RIP at #x10000CD8: the boot ISR kept it at #x10000C30, main's
+# self slot (until modus put it at CD8 too, 2026-12-27).  It records the pending fault the boot
 # ISR leaves out, so the handler gets a MEMORY-FAULT-ERROR / ILLEGAL-INSTRUCTION-ERROR
 # and not whatever *CURRENT-CONDITION* last held.  With no handler armed: the boot ISR
 # (its rescue, or its halt).
@@ -192,7 +192,9 @@ recover_ec:                            # %TAKE-PENDING-FAULT's word (absolute: o
 	jmp recover
 recover_ud:
 	mov dword ptr [0x10000CB0], 4      # SIGILL: ILLEGAL-INSTRUCTION-ERROR
-recover:
+recover:                               # where it was, for the desk's log (modus :X64-BARE-FAULT-RIP)
+	mov r11, [rsp]
+	mov [0x10000CD8], r11
 	mov rax, fs:[0x10000180]
 	mov rbp, fs:[0x10000188]
 	mov rdx, fs:[0x10000190]

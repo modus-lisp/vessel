@@ -47,6 +47,20 @@
    millisecond at most -- the keyboard and mice are polled each time it ends."
   (sti-hlt))
 
+;;; A CAUGHT FAULT IS SAID.  A hardware fault inside a HANDLER-CASE is a Lisp error, and code that
+;;; ignores errors goes on without a word; where it was is in the word the fault handler leaves
+;;; (modus :X64-BARE-FAULT-RIP), for the log.
+(defvar *t4-faults-said* 0)
+(defun %t4-fault-watch ()
+  "An idle hook: the last caught fault's address into the log, the first twenty of them."
+  (let ((lo (mem-ref #x10000CD8 :u32)) (hi (mem-ref #x10000CDC :u32)))
+    (unless (and (eql lo 0) (eql hi 0))
+      (setf (mem-ref #x10000CD8 :u32) 0 (mem-ref #x10000CDC :u32) 0)
+      (when (< *t4-faults-said* 20)
+        (incf *t4-faults-said*)
+        (t4-log "kiln t420: a fault was caught at ~X" (+ (* hi 4294967296) lo))
+        (t4-log-flush)))))
+
 ;;; BOOT SQUARES: the UEFI stub draws white ones along the top of GOP's screen and the restore
 ;;; green ones (modus boot-uefi-x64.lisp EMIT-UEFI-SQUARE, build-cl-repl-common's restore); each
 ;;; desk phase (%T4-PHASE) adds a blue one after them, until the desk draws over them all.  A
