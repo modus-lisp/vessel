@@ -12,10 +12,10 @@ index f1817734..e7088851 100644
  arm_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
 diff --git a/hw/arm/palmte2.c b/hw/arm/palmte2.c
 new file mode 100644
-index 00000000..1d147b98
+index 00000000..8e6a1a5d
 --- /dev/null
 +++ b/hw/arm/palmte2.c
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,558 @@
 +/*
 + * Palm Tungsten|E2 (2005): Intel PXA255, 320x320 16 bpp LCD on the PXA's own controller, SD on the
 + * PXA MMC controller, GPIO keys, and a Wolfson WM9712 touch digitiser on the AC97 link.
@@ -31,6 +31,7 @@ index 00000000..1d147b98
 + *     pressure, or COO; the sample in DIGITISER_RD: PEN_DOWN, ADCSEL, 12 bits), fed by an
 + *     absolute pointer (QMP input-send-event abs/btn, or a display's tablet);
 + *   - 8 MB of ROM at 0, as tosa's (a payload is loaded there);
++ *   - sleep (PWRMODE 3) and the ROM's way back from it (palm_sleep below);
 + *   - the PXA25x USB device controller at #x40600000 (pxa25x_udc.c), IRQ 11, its D+ pull-up on
 + *     GPIO 53 and VBUS detect on GPIO 35 (active low), with a scriptable USB host behind a chardev:
 + *     -chardev socket,id=udc,path=udc.sock,server=on,wait=off -global pxa25x-udc.chardev=udc
@@ -51,9 +52,16 @@ index 00000000..1d147b98
 +#include "exec/address-spaces.h"
 +#include "ui/input.h"
 +#include "qemu/units.h"
++#include "qemu/error-report.h"
++#include "cpu.h"
++#include "exec/exec-all.h"
++#include "hw/loader.h"
 +#include "qom/object.h"
 +
 +#define PALMTE2_ROM     (8 * MiB)
++#define PALMTE2_RAM     (16 * MiB)
++
++static bool palm_rom_given;     /* PALM_ROM: see palm_sleep */
 +
 +/* ---- the AC97 controller and the WM9712 ------------------------------------------------------- */
 +
@@ -165,6 +173,9 @@ index 00000000..1d147b98
 +    PalmAC97State *s = opaque;
 +    switch (addr) {
 +    case 0x0c:
++        if ((value & ~s->gcr) & GCR_COLD_RST) {
++            memset(s->codec, 0, sizeof(s->codec));  /* nACRESET let go: the codec as at power-up */
++        }
 +        s->gcr = value;
 +        if (value & GCR_COLD_RST) {
 +            s->gsr |= GSR_PCR;                      /* out of reset: the codec is ready */
@@ -244,6 +255,181 @@ index 00000000..1d147b98
 +    .class_init    = palm_ac97_class_init,
 +};
 +
++/* ---- sleep ---------------------------------------------------------------------------------- */
++
++/*
++ * PWRMODE 3, as the chip: every block but the RTC and the power manager is reset, the SDRAM keeps
++ * its content, and the CPU is off until an edge PWER lets through (PRER, PFER) -- then it starts at
++ * the ROM's first instruction, with RCSR's SMR and PEDR's bit set.  The way back into what slept is
++ * the ROM's: PALM_ROM=FILE runs a dump of a Palm's own (its first 30 KB have the whole path; not
++ * ours to ship), else the words below do what it was seen to do -- its table at PA 0xA0004000, of
++ * which it writes entries 0 and 0x8C0 and reads 0x200 and 0x90F; the word at 0xA0000050; and in the
++ * end a jump through the word PSPR points at.
++ *
++ * The SDRAM answers nothing from the wake until its banks are enabled again (MDCNFG): what the ROM
++ * stores before that is lost.  (It clears 0xA0030000..0xA00F8000 there at every start.)
++ * PALM_SLEEP_CLEAR=1: those stores count, for what software does about it.
++ */
++static const uint32_t palm_wake_rom[] = {
++    0xe3a00101,   /* mov  r0, #0x40000000: the power manager */
++    0xe380060f,   /* orr  r0, r0, #0xF00000 */
++    0xe5901030,   /* ldr  r1, [r0, #0x30]: RCSR */
++    0xe3a0200f,   /* mov  r2, #15 */
++    0xe5802030,   /* str  r2, [r0, #0x30]: cleared */
++    0xe311000b,   /* tst  r1, #0xB: a reset, not a wake? */
++    0x1a00002e,   /* bne  dead */
++    0xe5901018,   /* ldr  r1, [r0, #0x18]: PEDR */
++    0xe3110002,   /* tst  r1, #2: the reset button? */
++    0x1a00002b,   /* bne  dead */
++    0xe3a02007,   /* mov  r2, #7 */
++    0xe5802004,   /* str  r2, [r0, #4]: PSSR */
++    0xe3a02030,   /* mov  r2, #0x30 */
++    0xe5802004,   /* str  r2, [r0, #4]: the pins let go */
++    0xe3a03448,   /* mov  r3, #0x48000000 */
++    0xe3a02001,   /* mov  r2, #1 */
++    0xe5832000,   /* str  r2, [r3]: MDCNFG, the SDRAM back */
++    0xe3a0420a,   /* mov  r4, #0xA0000000 */
++    0xe5842050,   /* str  r2, [r4, #0x50] */
++    0xe2845901,   /* add  r5, r4, #0x4000: the table */
++    0xe3a02b02,   /* mov  r2, #0x800 */
++    0xe382200a,   /* orr  r2, r2, #0xA */
++    0xe5852000,   /* str  r2, [r5]: VA 0 = the ROM */
++    0xe382620a,   /* orr  r6, r2, #0xA0000000 */
++    0xe2857c23,   /* add  r7, r5, #0x2300 */
++    0xe5876000,   /* str  r6, [r7]: VA 0x8C0 = the SDRAM */
++    0xee025f10,   /* mcr  p15, 0, r5, c2, c0, 0: TTBR */
++    0xee085f17,   /* mcr  p15, 0, r5, c8, c7, 0 */
++    0xe3a020d1,   /* mov  r2, #0xD1 */
++    0xee032f10,   /* mcr  p15, 0, r2, c3, c0, 0: DACR */
++    0xe3a02f9e,   /* mov  r2, #0x278 */
++    0xe3822003,   /* orr  r2, r2, #3 */
++    0xee012f10,   /* mcr  p15, 0, r2, c1, c0, 0: the MMU on */
++    0xe1a00000,   /* nop */
++    0xe1a00000,   /* nop */
++    0xe28ff202,   /* add  pc, pc, #0x20000000: on at VA 0x200 */
++    0xe1a00000,   /* nop */
++    0xe3822a01,   /* orr  r2, r2, #0x1000 */
++    0xe3822004,   /* orr  r2, r2, #4 */
++    0xee012f10,   /* mcr  p15, 0, r2, c1, c0, 0: the caches on */
++    0xe3a0748c,   /* mov  r7, #0x8C000000 */
++    0xe2877901,   /* add  r7, r7, #0x4000 */
++    0xe3866b01,   /* orr  r6, r6, #0x400 */
++    0xe5876000,   /* str  r6, [r7]: VA 0 = the SDRAM */
++    0xee086f17,   /* mcr  p15, 0, r6, c8, c7, 0 */
++    0xe3a07901,   /* mov  r7, #0x4000 */
++    0xe2877c23,   /* add  r7, r7, #0x2300 */
++    0xe3a02000,   /* mov  r2, #0 */
++    0xe5872000,   /* str  r2, [r7] */
++    0xee082f17,   /* mcr  p15, 0, r2, c8, c7, 0 */
++    0xe3a00209,   /* mov  r0, #0x90000000 */
++    0xe380060f,   /* orr  r0, r0, #0xF00000 */
++    0xe5903008,   /* ldr  r3, [r0, #8]: PSPR */
++    0xe593f000,   /* ldr  pc, [r3] */
++    0xeafffffe,   /* dead: b dead */
++};
++
++static uint8_t *palm_sleep_ram;
++
++static QEMUTimer *palm_alarm;
++
++static void palm_mdcnfg(PXA2xxState *s, uint32_t value)
++{
++    if (palm_sleep_ram && (value & 3)) {
++        uint32_t w = 0x55aa55aa;                    /* the ROM's test of 0xA1000000: an alias on 16 MB */
++        if (!getenv("PALM_SLEEP_CLEAR")) {
++            address_space_write(&address_space_memory, PXA2XX_SDRAM_BASE, MEMTXATTRS_UNSPECIFIED,
++                                palm_sleep_ram, PALMTE2_RAM);
++        }
++        address_space_write(&address_space_memory, PXA2XX_SDRAM_BASE, MEMTXATTRS_UNSPECIFIED, &w, 4);
++        g_free(palm_sleep_ram);
++        palm_sleep_ram = NULL;
++    }
++}
++
++static void palm_sleep(PXA2xxState *s)
++{
++    static const struct { hwaddr a; uint32_t v; } regs[] = {
++        { 0x40e00024, ~0u }, { 0x40e00028, ~0u }, { 0x40e0002c, ~0u },          /* GPIO: GPCR */
++        { 0x40e0000c, 0 }, { 0x40e00010, 0 }, { 0x40e00014, 0 },                /* GPDR */
++        { 0x40e00030, 0 }, { 0x40e00034, 0 }, { 0x40e00038, 0 },                /* GRER */
++        { 0x40e0003c, 0 }, { 0x40e00040, 0 }, { 0x40e00044, 0 },                /* GFER */
++        { 0x40e00048, ~0u }, { 0x40e0004c, ~0u }, { 0x40e00050, ~0u },          /* GEDR */
++        { 0x40e00054, 0 }, { 0x40e00058, 0 }, { 0x40e0005c, 0 }, { 0x40e00060, 0 },
++        { 0x40e00064, 0 }, { 0x40e00068, 0 },                                   /* GAFR */
++        { 0x40d00004, 0 }, { 0x40d00008, 0 }, { 0x40d00014, 0 },                /* interrupts */
++        { 0x40a0001c, 0 }, { 0x40a00014, 15 }, { 0x40a00010, 0 },               /* OS timer */
++        { 0x40100004, 0 }, { 0x4010000c, 0 }, { 0x40100010, 0 },                /* FFUART */
++        { 0x41600004, 0 }, { 0x4160000c, 0 }, { 0x41600010, 0 },                /* HWUART */
++        { 0x44000000, 0 }, { 0x44000200, 0 }, { 0x4050000c, 0 },                /* LCD, AC97 */
++        { 0x40600000, 0 }, { 0x41300000, 0x121 }, { 0x41300004, 0x17def },      /* UDC, clocks */
++        { 0x48000000, 0 },                                                      /* MDCNFG */
++    };
++    CPUState *cs = CPU(s->cpu);
++    uint32_t w[64], v;
++    int i;
++
++    for (i = 0; i < 64; i++) {
++        w[i] = s->pm_regs[i];
++    }
++    address_space_read(&address_space_memory, 0x40e00004, MEMTXATTRS_UNSPECIFIED, &v, 4);
++    fprintf(stderr, "sleep: PSPR %08x PWER %08x PRER %08x PFER %08x PGSR %08x %08x %08x CKEN %08x"
++            " LCCR0 %08x GPLR1 %08x\n", w[2], w[3], w[4], w[5], w[8], w[9], w[10], s->cm_regs[1],
++            address_space_ldl(&address_space_memory, 0x44000000, MEMTXATTRS_UNSPECIFIED, NULL), v);
++    for (i = 0; i < ARRAY_SIZE(regs); i++) {
++        address_space_stl(&address_space_memory, regs[i].a, regs[i].v, MEMTXATTRS_UNSPECIFIED, NULL);
++    }
++    if (!palm_rom_given) {
++        address_space_write_rom(&address_space_memory, 0, MEMTXATTRS_UNSPECIFIED,
++                                palm_wake_rom, sizeof(palm_wake_rom));
++    }
++    s->pm_regs[1] |= 0x31;                           /* PSSR: SSS, PH, RDH */
++    s->pm_regs[6] = 0;                               /* PEDR */
++    pxa2xx_asleep = true;
++    timer_mod(palm_alarm, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 100);
++    cpu_reset(cs);
++    cs->halted = 1;
++    cs->exception_index = EXCP_HLT;
++    cpu_loop_exit(cs);
++}
++
++static void palm_wake_by(PXA2xxState *s, uint32_t bit)
++{
++    fprintf(stderr, "sleep: woken, PEDR %08x\n", bit);
++    palm_sleep_ram = g_malloc(PALMTE2_RAM);
++    address_space_read(&address_space_memory, PXA2XX_SDRAM_BASE, MEMTXATTRS_UNSPECIFIED,
++                       palm_sleep_ram, PALMTE2_RAM);
++    s->pm_regs[6] |= bit;
++    s->pm_regs[0x30 >> 2] |= 4;                      /* RCSR: SMR */
++    pxa2xx_asleep = false;
++    cpu_interrupt(CPU(s->cpu), CPU_INTERRUPT_EXITTB);
++}
++
++/* GPIO N changed to LEVEL while asleep: a wake, if the power manager was told of that edge */
++static void palm_wake(PXA2xxState *s, int n, bool level)
++{
++    uint32_t bit = 1u << n;
++
++    if (n < 16 && (s->pm_regs[3] & bit) && (s->pm_regs[level ? 4 : 5] & bit)) {
++        palm_wake_by(s, bit);
++    }
++}
++
++/* the RTC's alarm, looked for ten times a second while asleep (RTSR AL; PWER WERTC) */
++static void palm_alarm_look(void *opaque)
++{
++    PXA2xxState *s = opaque;
++
++    if (!pxa2xx_asleep) {
++        return;
++    }
++    if ((s->pm_regs[3] & 0x80000000u) &&
++        (address_space_ldl(&address_space_memory, 0x40900008, MEMTXATTRS_UNSPECIFIED, NULL) & 1)) {
++        palm_wake_by(s, 0x80000000u);
++        return;
++    }
++    timer_mod(palm_alarm, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 100);
++}
++
 +/* ---- the keys ------------------------------------------------------------------------------- */
 +
 +typedef struct {
@@ -299,8 +485,11 @@ index 00000000..1d147b98
 +    InputKeyEvent *key = evt->u.key.data;
 +    int n = palm_key_gpio(qemu_input_key_value_to_qcode(key->key));
 +    if (n >= 0) {
-+        qemu_set_irq(qdev_get_gpio_in(palm_keys.mpu->gpio, n),
-+                     n == 2 ? key->down : !key->down);   /* power active high, the rest low */
++        bool level = n == 2 ? key->down : !key->down;   /* power active high, the rest low */
++        qemu_set_irq(qdev_get_gpio_in(palm_keys.mpu->gpio, n), level);
++        if (pxa2xx_asleep) {
++            palm_wake(palm_keys.mpu, n, level);
++        }
 +    }
 +}
 +
@@ -330,6 +519,17 @@ index 00000000..1d147b98
 +
 +    memory_region_init_rom(rom, NULL, "palmte2.rom", PALMTE2_ROM, &error_fatal);
 +    memory_region_add_subregion(address_space_mem, 0, rom);
++    if (getenv("PALM_ROM")) {
++        ssize_t n = load_image_size(getenv("PALM_ROM"), memory_region_get_ram_ptr(rom), PALMTE2_ROM);
++        if (n <= 0) {
++            error_report("palmte2: PALM_ROM=%s: cannot read it", getenv("PALM_ROM"));
++            exit(1);
++        }
++        palm_rom_given = true;
++    }
++    pxa2xx_sleep_hook = palm_sleep;
++    palm_alarm = timer_new_ms(QEMU_CLOCK_REALTIME, palm_alarm_look, mpu);
++    pxa2xx_mdcnfg_hook = palm_mdcnfg;
 +
 +    sysbus_create_simple(TYPE_PALMTE2_AC97, 0x40500000, NULL);
 +
@@ -1599,6 +1799,75 @@ index 00000000..a587f2e9
 +}
 +
 +type_init(udc_register_types)
+diff --git a/hw/arm/pxa2xx.c b/hw/arm/pxa2xx.c
+index 15a247ef..5c0c8417 100644
+--- a/hw/arm/pxa2xx.c
++++ b/hw/arm/pxa2xx.c
+@@ -139,6 +139,7 @@ static void pxa2xx_pm_write(void *opaque, hwaddr addr,
+         break;
+ 
+     case PSSR:	/* Read-clean registers */
++    case PEDR:
+     case RCSR:
+     case PKSR:
+         s->pm_regs[addr >> 2] &= ~value;
+@@ -260,6 +261,10 @@ static void pxa2xx_clkcfg_write(CPUARMState *env, const ARMCPRegInfo *ri,
+     }
+ }
+ 
++void (*pxa2xx_sleep_hook)(PXA2xxState *s);
++void (*pxa2xx_mdcnfg_hook)(PXA2xxState *s, uint32_t value);
++bool pxa2xx_asleep;
++
+ static void pxa2xx_pwrmode_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                  uint64_t value)
+ {
+@@ -292,6 +297,9 @@ static void pxa2xx_pwrmode_write(CPUARMState *env, const ARMCPRegInfo *ri,
+         goto message;
+ 
+     case 3:
++        if (pxa2xx_sleep_hook) {
++            pxa2xx_sleep_hook(s);
++        }
+         s->cpu->env.uncached_cpsr = ARM_CPU_MODE_SVC;
+         s->cpu->env.daif = PSTATE_A | PSTATE_F | PSTATE_I;
+         s->cpu->env.cp15.sctlr_ns = 0;
+@@ -443,6 +451,9 @@ static void pxa2xx_mm_write(void *opaque, hwaddr addr,
+     case MDCNFG ... SA1110:
+         if ((addr & 3) == 0) {
+             s->mm_regs[addr >> 2] = value;
++            if (addr == MDCNFG && pxa2xx_mdcnfg_hook) {
++                pxa2xx_mdcnfg_hook(s, value);
++            }
+             break;
+         }
+         /* fallthrough */
+diff --git a/hw/arm/pxa2xx_gpio.c b/hw/arm/pxa2xx_gpio.c
+index e7c3d992..e04429ee 100644
+--- a/hw/arm/pxa2xx_gpio.c
++++ b/hw/arm/pxa2xx_gpio.c
+@@ -131,7 +131,7 @@ static void pxa2xx_gpio_set(void *opaque, int line, int level)
+         pxa2xx_gpio_irq_update(s);
+ 
+     /* Wake-up GPIOs */
+-    if (cpu->halted && (mask & ~s->dir[bank] & pxa2xx_gpio_wake[bank])) {
++    if (cpu->halted && !pxa2xx_asleep && (mask & ~s->dir[bank] & pxa2xx_gpio_wake[bank])) {
+         cpu_interrupt(cpu, CPU_INTERRUPT_EXITTB);
+     }
+ }
+diff --git a/hw/arm/pxa2xx_pic.c b/hw/arm/pxa2xx_pic.c
+index ed032fed..33df88f2 100644
+--- a/hw/arm/pxa2xx_pic.c
++++ b/hw/arm/pxa2xx_pic.c
+@@ -60,7 +60,7 @@ static void pxa2xx_pic_update(void *opaque)
+     PXA2xxPICState *s = (PXA2xxPICState *) opaque;
+     CPUState *cpu = CPU(s->cpu);
+ 
+-    if (cpu->halted) {
++    if (cpu->halted && !pxa2xx_asleep) {
+         mask[0] = s->int_pending[0] & (s->int_enabled[0] | s->int_idle);
+         mask[1] = s->int_pending[1] & (s->int_enabled[1] | s->int_idle);
+         if (mask[0] || mask[1]) {
 diff --git a/hw/sd/pxa2xx_mmci.c b/hw/sd/pxa2xx_mmci.c
 index 124fbf8b..adb0f522 100644
 --- a/hw/sd/pxa2xx_mmci.c
@@ -1652,3 +1921,21 @@ index 124fbf8b..adb0f522 100644
              s->status &= ~STAT_CLK_EN;
              s->intreq |= INT_CLK_OFF;
              s->active = 0;
+diff --git a/include/hw/arm/pxa.h b/include/hw/arm/pxa.h
+index 1095504b..9b384579 100644
+--- a/include/hw/arm/pxa.h
++++ b/include/hw/arm/pxa.h
+@@ -197,4 +197,13 @@ PXA2xxState *pxa270_init(MemoryRegion *address_space, unsigned int sdram_size,
+                          const char *revision);
+ PXA2xxState *pxa255_init(MemoryRegion *address_space, unsigned int sdram_size);
+ 
++/*
++ * A machine whose firmware is there to come back through: PWRMODE 3 (sleep) calls SLEEP, which does
++ * not return, instead of going to PSPR's address; while pxa2xx_asleep, no GPIO or interrupt wakes
++ * the CPU but the machine's own code.  MDCNFG is called at each write of the SDRAM's configuration.
++ */
++extern void (*pxa2xx_sleep_hook)(PXA2xxState *s);
++extern void (*pxa2xx_mdcnfg_hook)(PXA2xxState *s, uint32_t value);
++extern bool pxa2xx_asleep;
++
+ #endif /* PXA_H */

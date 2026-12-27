@@ -961,6 +961,8 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
 
 (defvar *pd-info-y* 0)
 
+(defvar *pd-sleep-mv* nil "The battery, mV, before and after the last sleep, or NIL: not slept yet.")
+
 (defun pd-info-open ()
   (let ((y 28) (lh 22))
     (flet ((line (s &optional (fg *pd-ink*)) (pd-text 8 y s :fg fg) (incf y lh)))
@@ -977,6 +979,9 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
         (multiple-value-bind (s m h) (decode-universal-time *pd-saved* 0)
           (declare (ignore s))
           (line (format nil "Saved at ~A:~A" (%pd-2 h) (%pd-2 m)))))
+      (when *pd-sleep-mv*
+        (line (format nil "Slept ~D:~A, ~D to ~D mV" (floor *pm-slept* 3600) (%pd-2 (mod (floor *pm-slept* 60) 60))
+                      (or (first *pd-sleep-mv*) "?") (or (second *pd-sleep-mv*) "?"))))
       (incf y 8)
       (setq *pd-info-y* y)
       (line "Up:") (line "GPIO:"))))
@@ -1400,12 +1405,43 @@ by since the last press (the button bounces)."
                 (setq *pd-pwr-at* (get-internal-real-time)))
       (setq *pd-pwr-last* l))))
 
-(defun pd-sleep ()
+(defvar *pd-deep-sleep* t "Asleep is the PXA's sleep mode (PM-SLEEP); NIL: the core idling, the screen dark.")
+
+(defun pd-released ()
+  "Once the power button has been up for a twentieth of a second (ten seconds at most): its bounce would
+   wake the Palm again at once."
+  (let* ((unit internal-time-units-per-second) (end (+ (get-internal-real-time) (* 10 unit)))
+         (up (get-internal-real-time)))
+    (loop
+      (let ((now (get-internal-real-time)))
+        (unless (= (pm-power-level) *pd-pwr-idle*) (setq up now))
+        (when (or (> (- now up) (floor unit 20)) (> now end)) (return))))))
+
+(defun pd-sleep (&optional seconds)
+  "The Palm off until a button is pressed (or, asleep in earnest, SECONDS have gone): the memos on the
+   card, the radio, USB and the screen off, then PM-SLEEP, which returns once it is awake again."
   (setq *pd-asleep* t *pd-pen* nil *pd-pressed* nil *pd-silk* nil)
-  (pm-display-off))
+  (pm-display-off)
+  (when *pd-deep-sleep*
+    (let ((usb *usb-console*) (card *sd-file*) (mv (pd-battery-mv)))
+      (handler-case (pd-store-save) (t () nil))
+      (bt-power nil)
+      (when *bt-on* (%bt-lost) (setq *bt-on* nil))
+      (usb-console-off)
+      (pd-released)
+      (when (pm-sleep seconds)
+        ;; the card was without power, and may be another one now: found again from the start
+        (setq *sd-ok* nil *sd-vol* nil)
+        (handler-case (pm-touch-init) (t () (setq *pm-touch-ok* nil)))
+        (setq *pd-sleep-mv* (list mv (pd-battery-mv)))
+        (pd-wake)
+        (when card (handler-case (sd-open-file) (t () (setq *sd-file* nil)))))
+      (when usb (handler-case (usb-console-on) (t () nil))))))
 
 (defun pd-wake ()
-  (setq *pd-asleep* nil *pd-keys* (pm-keys))
+  (setq *pd-asleep* nil *pd-keys* (pm-keys)
+        ;; the press that woke it is not another one
+        *pd-pwr-last* (pm-power-level) *pd-pwr-at* (get-internal-real-time))
   (pm-display-on))
 
 (defun pd-poll ()
