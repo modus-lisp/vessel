@@ -5,7 +5,7 @@
 ;;;;
 ;;;; The core's own state, and the way back through the Palm's ROM, are the boot stub's :PALM-SLEEP
 ;;;; routine (modus boot/boot-arm32-cl.lisp).  Here: the peripherals.  Their registers are lost, so those
-;;;; nobody sets up again (the pins, the clocks, the timer, the interrupts, the console's UART) are read
+;;;; nobody sets up again (the pins, the clocks, the backlight's PWM, the timer, the interrupts, the console's UART) are read
 ;;;; before and written after; the rest -- the screen, the pen's codec, the card, USB -- start afresh, and
 ;;;; the radio stays off until something asks for it (the Signer dials again by itself).
 
@@ -13,6 +13,11 @@
   "VA of the power manager, PA #x40F00000: PSSR +4, PWER +#xC, PRER +#x10, PFER +#x14, PEDR +#x18, PGSR0-2 +#x20.")
 (defconstant +pm-rtc+ #x30200000
   "VA of the RTC, PA #x40900000 (the board's third device section): RCNR +0, RTAR +4, RTSR +8.")
+
+(defconstant +pm-pwm0+ #x0C400000
+  "VA of PWM 0, PA #x40B00000: control +0, duty +4, period +8.  The backlight's brightness (GPIO 16); Palm OS
+   sets it and we never do, so what it was is all we know.")
+(defconstant +pm-pwm1+ #x0C500000 "VA of PWM 1, PA #x40C00000.")
 
 (defvar *pm-sleeps* 0 "How many times the Palm has slept since it started.")
 (defvar *pm-woken-by* 0 "PEDR after the last sleep: the bit of the GPIO that woke it (31: the alarm).")
@@ -57,6 +62,7 @@
              (dirs (%pm-regs +pm-gpio+ '(#x0C #x10 #x14)))
              (gpio (%pm-regs +pm-gpio+ '(#x30 #x34 #x38 #x3C #x40 #x44 #x54 #x58 #x5C #x60 #x64 #x68)))
              (clocks (%pm-regs +pm-clk+ '(4)))
+             (pwm (append (%pm-regs +pm-pwm0+ '(0 8 4)) (%pm-regs +pm-pwm1+ '(0 8 4))))
              (timer (%pm-regs +pm-ost+ '(0 4 8 #xC #x1C)))
              (intc (%pm-regs +pm-intc+ '(8 #x14 4)))
              (div (%pm-uart-divisor))
@@ -87,6 +93,7 @@
                  (%ip-out32 (+ l #x24) (logand (lognot level) dir)))    ; GPCR
         (%pm-regs-set gpio) (%pm-regs-set dirs)
         (%pm-regs-set clocks)
+        (%pm-regs-set pwm)                                   ; after their clocks
         (%ip-out32 (+ +ip-uart+ #xC) (logior lcr #x80))
         (%ip-out32 +ip-uart+ (first div)) (%ip-out32 (+ +ip-uart+ 4) (second div))
         (%ip-out32 (+ +ip-uart+ #xC) lcr)

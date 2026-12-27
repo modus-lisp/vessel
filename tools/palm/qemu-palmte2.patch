@@ -12,10 +12,10 @@ index f1817734..e7088851 100644
  arm_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
 diff --git a/hw/arm/palmte2.c b/hw/arm/palmte2.c
 new file mode 100644
-index 00000000..8e6a1a5d
+index 00000000..94a383f3
 --- /dev/null
 +++ b/hw/arm/palmte2.c
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,591 @@
 +/*
 + * Palm Tungsten|E2 (2005): Intel PXA255, 320x320 16 bpp LCD on the PXA's own controller, SD on the
 + * PXA MMC controller, GPIO keys, and a Wolfson WM9712 touch digitiser on the AC97 link.
@@ -330,6 +330,30 @@ index 00000000..8e6a1a5d
 +
 +static uint8_t *palm_sleep_ram;
 +
++/*
++ * PWM 0 (the backlight's brightness, GPIO 16) and 1: their registers, which Palm OS has set by the time
++ * anything else runs, and which sleep resets -- a light left at 0 is a dark panel nobody sees in a screendump.
++ */
++static uint32_t palm_pwm[2][3] = { { 0, 0x80, 0xff }, { 0, 0, 4 } };   /* control, duty, period */
++
++static uint64_t palm_pwm_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return addr < 12 ? ((uint32_t *)opaque)[addr >> 2] : 0;
++}
++
++static void palm_pwm_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    if (addr < 12) {
++        ((uint32_t *)opaque)[addr >> 2] = value;
++    }
++}
++
++static const MemoryRegionOps palm_pwm_ops = {
++    .read = palm_pwm_read,
++    .write = palm_pwm_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++};
++
 +static QEMUTimer *palm_alarm;
 +
 +static void palm_mdcnfg(PXA2xxState *s, uint32_t value)
@@ -375,6 +399,10 @@ index 00000000..8e6a1a5d
 +    fprintf(stderr, "sleep: PSPR %08x PWER %08x PRER %08x PFER %08x PGSR %08x %08x %08x CKEN %08x"
 +            " LCCR0 %08x GPLR1 %08x\n", w[2], w[3], w[4], w[5], w[8], w[9], w[10], s->cm_regs[1],
 +            address_space_ldl(&address_space_memory, 0x44000000, MEMTXATTRS_UNSPECIFIED, NULL), v);
++    for (i = 0; i < 2; i++) {
++        palm_pwm[i][0] = palm_pwm[i][1] = 0;
++        palm_pwm[i][2] = 4;
++    }
 +    for (i = 0; i < ARRAY_SIZE(regs); i++) {
 +        address_space_stl(&address_space_memory, regs[i].a, regs[i].v, MEMTXATTRS_UNSPECIFIED, NULL);
 +    }
@@ -526,6 +554,11 @@ index 00000000..8e6a1a5d
 +            exit(1);
 +        }
 +        palm_rom_given = true;
++    }
++    for (i = 0; i < 2; i++) {
++        MemoryRegion *pwm = g_new(MemoryRegion, 1);
++        memory_region_init_io(pwm, NULL, &palm_pwm_ops, palm_pwm[i], "palmte2.pwm", 0x1000);
++        memory_region_add_subregion(address_space_mem, 0x40b00000 + i * 0x100000, pwm);
 +    }
 +    pxa2xx_sleep_hook = palm_sleep;
 +    palm_alarm = timer_new_ms(QEMU_CLOCK_REALTIME, palm_alarm_look, mpu);

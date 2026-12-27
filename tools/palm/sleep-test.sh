@@ -1,6 +1,7 @@
 #!/bin/bash
 # sleep-test.sh IMAGE LOADER OUT-DIR: the Palm asleep and awake again, in QEMU: by the power button, by an
-# application button, by the RTC's alarm (ten times running), then the pen, the card and the clock looked at.
+# application button, by the RTC's alarm (ten times running), then the pen, the card, the backlight
+# and the clock looked at.
 # PALM_QEMU: a qemu-system-arm with qemu-palmte2.patch.  PALM_ROM=FILE: a dump of a Palm's own ROM (its first
 # 30 KB do), whose code then brings it back instead of the machine's stand-in.  MB: its RAM (16).
 # PALM_SLEEP_CLEAR=1: what the ROM clears as it starts is lost: passes if the Palm notices and starts anew.
@@ -17,10 +18,11 @@ python3 "$P/desk-run.py" "$IMAGE" "$R" --loader "$LOADER" --mb "${MB:-16}" --wai
   "shot:before" "key:power" "wait:6" "shot:asleep" "key:power" "wait:4" "$(say one)" "until:(:ONE " "shot:awake" \
   "key:power" "wait:4" "key:calendar" "wait:4" "$(say two)" "until:(:TWO " \
   "send:(progn (dotimes (i 10) (pd-sleep 2)) (print (list :many *pm-sleeps* *pm-woken-by* *pm-slept* *pm-touch-ok* (length *sd-file*) *pd-asleep*)))" "until:(:MANY " \
+  "send:(print (list :light (%ip-in32 #x0C400000) (%ip-in32 #x0C400004) (%ip-in32 #x0C400008) (ldb (byte 1 24) (%ip-in32 #x0E200004))))" "until:(:LIGHT " \
   "send:(progn (gc) (print (list :clock (- (get-universal-time) *ut0*) (floor (- (get-internal-real-time) *it0*) internal-time-units-per-second))))" "until:(:CLOCK " \
   "send:(pd-go \"Info\")" "wait:3" "shot:info" "send:(pd-go \"Modus\")" "wait:2" "tap:60,120" "wait:3" "shot:tapped" \
   "send:(print (list :end *pd-ticks*))" "until:(:END " > "$R/desk.out" 2>&1; rc=$?
 tr -d '\r' < "$R/console.txt" | grep -a "^(:"; grep "sleep:" "$R/qemu.err" | sort | uniq -c
 ok() { tr -d '\r' < "$R/console.txt" | grep -aq "$1" || { echo "missing: $1"; rc=1; }; }
-ok "^(:ONE 1 4 [0-9]* T [1-9][0-9]* NIL)"; ok "^(:TWO 2 2048 [0-9]* T [1-9][0-9]* NIL)"; ok "^(:MANY 12 2147483648 [12] T [1-9][0-9]* NIL)"; ok "^(:END "
+ok "^(:ONE 1 4 [0-9]* T [1-9][0-9]* NIL)"; ok "^(:TWO 2 2048 [0-9]* T [1-9][0-9]* NIL)"; ok "^(:MANY 12 2147483648 [12] T [1-9][0-9]* NIL)"; ok "^(:LIGHT 0 128 255 1)"; ok "^(:END "
 [ $rc = 0 ] && echo PASS || { echo FAIL; tail -n 3 "$R/desk.out"; exit 1; }
