@@ -802,10 +802,15 @@
 (defvar *t4-gpu-va* nil)          ; the first 1 MB of BAR0, mapped once
 
 (defun %t4-gpu-va ()
+  "The registers' address.  An error where there is no Intel graphics: with nothing at 0:2.0 its
+   BAR reads all ones, and a register write went to an address that is not there (the GPU demo on
+   a PC with an NVIDIA card, 2026-12-27)."
   (or *t4-gpu-va*
-      (setq *t4-gpu-va*
-            (modus-int::pc-mmio-map (logand (modus-int::pci-config-read 0 2 0 #x10) (lognot 15))
-                                    #x100000))))
+      (if (= (logand (modus-int::pci-config-read 0 2 0 0) #xFFFF) #x8086)
+          (setq *t4-gpu-va*
+                (modus-int::pc-mmio-map (logand (modus-int::pci-config-read 0 2 0 #x10) (lognot 15))
+                                        #x100000))
+          (error "no Intel graphics on this machine"))))
 (defun t4-gpu-reg (off) (modus-int::%mmio-read32 (+ (%t4-gpu-va) off)))
 (defvar *t4-mirror* nil "What also gets every T4-GPU-SET, (OFF V): a second screen (t420-dvi.lisp), or NIL.")
 (defun t4-gpu-set (off v)
