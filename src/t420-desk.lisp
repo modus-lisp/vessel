@@ -341,6 +341,7 @@
             (mapcar (lambda (s) (+ now (* s internal-time-units-per-second))) '(15 45 120))))
     (pushnew '%t4-mouse-retry *t4-idle-hooks*))
   (when *t4-ntp-server* (pushnew '%t4-clock-retry *t4-idle-hooks*))
+  (when (fboundp 't4-ssh-tick) (pushnew 't4-ssh-tick *t4-idle-hooks*))   ; SSH, updates (pc-update.lisp)
   (when (and *t4-wired* (integerp (first *t4-ip*))) (pushnew '%t4-net-idle *t4-idle-hooks*))
   ;; a USB Ethernet adapter, kept open from the idle loop (pc-usb-net.lisp); the stack moves to it
   ;; only when the wired NIC got no address

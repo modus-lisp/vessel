@@ -43,11 +43,13 @@
   (and *pcd* (<= 0 lba) (<= 1 nsec 64) (<= (+ lba nsec) (getf *pcd* :sectors))
        (funcall (getf *pcd* :read) lba nsec)))
 
+(defvar *pcd-also* nil "((LBA SECTORS) ...): what an update may write while it runs (pc-update.lisp), else NIL.")
 (defun %pcd-ours-p (lba nsec)
   "Whether the NSEC sectors at LBA are all inside one of the files the desk may write."
-  (some (lambda (x) (and (member (first x) '(:log :seed :data)) (<= (second x) lba)
-                         (<= (+ lba nsec) (+ (second x) (third x)))))
-        *pcf-extents*))
+  (or (some (lambda (x) (and (member (first x) '(:log :seed :data)) (<= (second x) lba)
+                             (<= (+ lba nsec) (+ (second x) (third x)))))
+            *pcf-extents*)
+      (some (lambda (x) (and (<= (first x) lba) (<= (+ lba nsec) (+ (first x) (second x))))) *pcd-also*)))
 
 (defun %pcd-give-up (what)
   (unless (getf *pcd* :read-only)
