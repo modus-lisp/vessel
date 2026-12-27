@@ -231,6 +231,7 @@
            (t4-log "kiln t420: ps/2 from the idle loop: ~A" (%t4-ps2-said))
            (t4-log-flush)))))
 
+(defvar *t4-nvidia* t "Take an NVIDIA card (pc-kepler-desk.lisp) to its monitor's own size?  CONFIG.TXT: nvidia = no.")
 (defvar *t4-clock-retry-at* '(10 60 300 1800) "Seconds after the start to ask for the time again.")
 (defun %t4-clock-retry ()
   "An idle hook: a desk whose clock no server has set asks again, a few times."
@@ -292,6 +293,16 @@
   (let ((native (and *t4-native* (%t4-native-panel))))
     (setf *t4-native-on* (and native t))
     (t4-log "kiln t420: screen ~Dx~D~:[ (VBE)~; (native, the panel fitter off)~]" *t4-w* *t4-h* native))
+  ;; a card whose firmware left a small picture scaled up: the monitor's own size (pc-kepler-desk.lisp)
+  (when (and *t4-nvidia* (fboundp 'nvk-screen))
+    (let ((s (handler-case (funcall 'nvk-screen) (error (c) (t4-log "nv: ~A" c) nil))))
+      (when s
+        (destructuring-bind (base w h pitch) s
+          (setf *t4-base* base *t4-w* w *t4-h* h *t4-pitch* pitch
+                ;; the stub's words, for its console and the crash report
+                (mem-ref #x1B000 :u64) base (mem-ref #x1B008 :u32) (floor pitch 4)
+                (mem-ref #x1B024 :u32) w (mem-ref #x1B028 :u32) h))
+        (t4-log "kiln t420: screen ~Dx~D (the NVIDIA card's own mode)" *t4-w* *t4-h*))))
   (%t4-phase "native panel")
   (setf *t4-wc-pages* (%t4-write-combining))
   (t4-log "kiln t420: screen write-combining (~D pages)" *t4-wc-pages*)

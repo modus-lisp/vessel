@@ -99,6 +99,9 @@
          (cond ((string-equal v "auto") (setq *t4-scale-asked* nil) "by the panel")
                ((member v '("1" "2" "3") :test #'string=)
                 (setq *t4-scale-asked* (parse-integer v)) "screen pixels to a point of the desk")))
+        ((string= name "nvidia")                ; pc-kepler-desk.lisp
+         (cond ((string-equal v "yes") (setf (symbol-value '*t4-nvidia*) t) "an NVIDIA card's own driver")
+               ((string-equal v "no") (setf (symbol-value '*t4-nvidia*) nil) "the screen as the firmware left it")))
         ((string= name "monitor")               ; t420-dvi.lisp
          (cond ((string-equal v "yes") (setf (symbol-value '*t4-dvi*) t) "a second screen shows the desk too")
                ((string-equal v "no") (setf (symbol-value '*t4-dvi*) nil) "a second screen is left alone")))
