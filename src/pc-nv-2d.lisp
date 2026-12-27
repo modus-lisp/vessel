@@ -65,9 +65,9 @@ SYSMEM), mapped in the channel's VA space; not cleared."
             (nv-mthd 4 #x300 +nv-launch-fill+))))
 
 (defun %nv-copy-words (src-va src-pitch dst-va dst-pitch bytes lines)
-  (append (nv-mthd 4 #x400 (%nvc-hi src-va) (%nvc-lo src-va) (%nvc-hi dst-va) (%nvc-lo dst-va)
-                   src-pitch dst-pitch bytes lines)
-          (nv-mthd 4 #x300 +nv-launch-copy+)))
+  (nconc (nv-mthd 4 #x400 (%nvc-hi src-va) (%nvc-lo src-va) (%nvc-hi dst-va) (%nvc-lo dst-va)
+                  src-pitch dst-pitch bytes lines)
+         (nv-mthd 4 #x300 +nv-launch-copy+)))
 
 (defun nv-copy-words (src sx sy dst dx dy w h)
   "The methods for a copy of the W x H rectangle at SX,SY of SRC to DX,DY of DST.  Where the two

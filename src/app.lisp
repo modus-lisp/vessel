@@ -272,6 +272,7 @@
   (%kiln-sys 1011 (+ (modus-int::%gc-word-of frame (modus-int::%conv-addr #x100050A0)) 7) (length frame) 0))
 
 (defvar *kiln-phase* :input "Which step of the main loop is running: an error names it.")
+(defvar *kiln-audio-frame* nil "The frame last written to the speaker, filled again for the next.")
 (defun %kiln-pump-audio (mixer sink)
   "Mix and queue until the device holds *KILN-CUSHION* samples; at most a few ticks a call,
    so a long pause costs one cushion's catching-up and not a stall of the picture."
@@ -280,8 +281,8 @@
       (setq q (%kiln-sys 1012 0 0 0))
       (when (>= q *kiln-cushion*) (return))
       (glass:mixer-tick mixer)
-      (let ((f (glass:sink-next-frame sink)))
-        (when f (%kiln-audio-write f))))
+      (let ((f (glass:sink-next-frame sink *kiln-audio-frame*)))
+        (when f (%kiln-audio-write (setf *kiln-audio-frame* f)))))
     ;; what the speaker holds is not heard yet: a player timing its picture by the samples it
     ;; handed the mixer takes this off (glass MIXER-OUTPUT-LATENCY; warp's Media ran 0.4 s early)
     (when (fboundp 'glass::mixer-output-latency)
