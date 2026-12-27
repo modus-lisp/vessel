@@ -101,9 +101,29 @@
   (loop for o from 32 below 52 by 4 do (%t4u-w (+ td o) 0))
   (%t4u-w (+ td 8) (logior (ash bytes 16) (ash 3 10) (ash pid 8) #x80)))
 
+;;; A DISK THAT WAS PULLED OUT.  Each transfer then waits its whole time, several to a command, and the desk
+;;; asks for a command a second: it stood still (the rig's PC with its Zero moved away, 2026-12-27).  So a
+;;; transfer that failed, or is slow, asks the port, and with nothing there the disk is gone: said once, every
+;;; later read and write answers NIL at once, and its port is the hot-plug code's again (%T4U-OWNED-P).
+(defun %t4d-there-p (&optional (dev (getf *t4d* :dev)))
+  "Whether DEV is still plugged in, by its port; when its hub does not say, by the hub's own port, and so on."
+  (multiple-value-bind (on changed said) (%t4u-port-state (getf dev :parent) (getf dev :port))
+    (declare (ignore changed))
+    (if said
+        on
+        (let ((hub (%t4u-dev (getf dev :parent)))) (or (null hub) (%t4d-there-p hub))))))
+(defun %t4d-look ()
+  "Whether the disk is there; when it is not, it is given up."
+  (or (and (not (getf *t4d* :gone)) (%t4d-there-p))
+      (progn (unless (getf *t4d* :gone)
+               (setf (getf *t4d* :gone) t)
+               (t4-log "disk: ~A was unplugged: nothing more is read or written until a restart" (getf (getf *t4d* :dev) :name)))
+             nil)))
+
 (defun %t4d-bulk (dir pa bytes)
   "Move BYTES (<= 32 KB, PA page-aligned past the first 16 KB) on the bulk pipe DIR.  The bytes
    moved, or NIL (halted or timed out)."
+  (when (getf *t4d* :gone) (return-from %t4d-bulk nil))
   (let* ((qh (%t4d-qh dir)) (pid (if (eq dir :in) 1 0))
          (two (> bytes 16384))
          (t0 (%t4d-td (if (eq dir :in) 0 2))) (t1 (%t4d-td (if (eq dir :in) 1 3))))
@@ -114,19 +134,22 @@
     (when (logbitp 6 (%t4u-r (+ qh 24))) (%t4u-w (+ qh 24) 0))         ; a halted overlay: clear
     (%t4u-w (+ qh 16) (%t4u-pa t0))
     (let* ((last (if two t1 t0))
-           (done (%t4u-wait (lambda () (let ((a (%t4u-r (+ t0 8))) (b (%t4u-r (+ last 8))))
-                                         (or (not (logbitp 7 b)) (logbitp 6 a) (logbitp 6 b))))
-                            2000))
+           (done (loop repeat 8                               ; 2 s, the port asked each quarter
+                       thereis (%t4u-wait (lambda () (let ((a (%t4u-r (+ t0 8))) (b (%t4u-r (+ last 8))))
+                                                       (or (not (logbitp 7 b)) (logbitp 6 a) (logbitp 6 b))))
+                                          250)
+                       while (%t4d-look)))
            (tds (if two (list t0 t1) (list t0))))
       (unless (and done (notany (lambda (td) (logbitp 6 (%t4u-r (+ td 8)))) tds))
         (setf (getf *t4d* :why) (list dir bytes (if done :halted :no-answer)          ; for %T4D-MOVE's line
                                       (%t4u-r (+ t0 8)) (%t4u-r (+ qh 24)) (%t4u-opr 4))))
       (cond ((not done) (%t4u-w (+ qh 16) 1) nil)
-            ((some (lambda (td) (logbitp 6 (%t4u-r (+ td 8)))) tds) nil)
+            ((some (lambda (td) (logbitp 6 (%t4u-r (+ td 8)))) tds) (%t4d-look) nil)
             (t (- bytes (reduce #'+ (mapcar (lambda (td) (logand (ash (%t4u-r (+ td 8)) -16) #x7FFF)) tds))))))))
 
 (defun %t4d-clear-halt (dir)
   (let ((d *t4d*))
+    (when (getf d :gone) (return-from %t4d-clear-halt nil))
     (%t4u-ctl (getf d :dev) #x02 1 0 (if (eq dir :in) (logior #x80 (getf d :in)) (getf d :out)) 0)
     (%t4u-w (+ (%t4d-qh dir) 24) 0)                                      ; toggle back to 0
     (%t4d-ring)))
@@ -172,6 +195,7 @@
 ;;; So: the Bulk-Only reset recovery, and the command again.  Reads and writes are both safe to repeat.
 (defun %t4d-recover ()
   "Bulk-Only Mass Storage Reset, then both pipes cleared: the device waits for a new command."
+  (when (getf *t4d* :gone) (return-from %t4d-recover nil))
   (dolist (dir '(:in :out))                       ; nothing left for the controller on either pipe
     (%t4u-w (+ (%t4d-qh dir) 16) 1) (%t4u-w (+ (%t4d-qh dir) 24) 0))
   (%t4u-ctl (getf *t4d* :dev) #x21 #xFF 0 (getf *t4d* :iface) 0)
@@ -180,7 +204,7 @@
 (defun %t4d-move (op dir lun lba nsec)
   (multiple-value-bind (unit at) (%t4d-place lun lba nsec)
     (%t4d-count
-     (and unit
+     (and unit (not (getf *t4d* :gone))
           (with-t4d-bus
             ;; a disk that is gone costs its timeouts once, not three times, for each later call
             (dotimes (k (if (getf *t4d* :lost) 1 3) (progn (setf (getf *t4d* :lost) t) nil))
@@ -188,6 +212,7 @@
               (when (%t4d-scsi (%t4d-rw10 op at nsec) dir (* 512 nsec) unit)
                 (setf (getf *t4d* :lost) nil)
                 (return t))
+              (when (getf *t4d* :gone) (return nil))
               (when (<= (incf (getf *t4d* :retries 0)) 10)
                 (t4-log "disk: ~:[write~;read~] of ~D at ~D failed, try ~D: ~{~A ~D ~A, TD ~8,'0X QH ~8,'0X STS ~8,'0X~}~:[ status ~{~8,'0X~^ ~}~;~]"
                         (eq dir :in) nsec at (1+ k) (getf *t4d* :why) (getf *t4d* :why)

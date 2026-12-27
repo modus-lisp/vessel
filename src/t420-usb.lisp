@@ -742,7 +742,8 @@
   "Whether DEV, or something behind it, is a driver's that looks after it itself: the boot disk (the rig's
    Zero is a disk, a keyboard and a mouse, and its port reset re-addressed it under the disk's feet -- the
    T420 lost its disk 36 s after the desk came up, 2026-12-18), an open USB Ethernet adapter."
-  (or (and (boundp '*t4d*) (symbol-value '*t4d*) (eq dev (getf (symbol-value '*t4d*) :dev)))
+  (or (and (boundp '*t4d*) (symbol-value '*t4d*) (eq dev (getf (symbol-value '*t4d*) :dev))
+           (not (getf (symbol-value '*t4d*) :gone)))
       (and (boundp '*pun*) (symbol-value '*pun*) (eq dev (getf (symbol-value '*pun*) :dev)))
       (and (= (getf dev :class) 9)
            (some (lambda (d) (and (eql (getf d :parent) (getf dev :addr)) (%t4u-owned-p d))) *t4-usb-devices*))))

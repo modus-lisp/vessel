@@ -46,17 +46,39 @@
                        (incf pos len)))
             (and iface in out (list iface (car in) (car out) (cdr in) (cdr out) cfg))))))))
 
+;;; Pulled out, a stick answers nothing, and each command waited three times five seconds: the desk asks its
+;;; port, as t420-usb-disk.lisp's does (%T4D-LOOK), and gives the stick up.
+(defun %pxd-there-p (dev)
+  "Whether DEV is still plugged in, by its port; when its hub does not say, by the hub's own port, and so on."
+  (let ((hub (%px-hub-of dev)))
+    (multiple-value-bind (on changed said)
+        (%px-port-state hub (if hub (logand (ash (getf dev :route 0) (* -4 (- (getf dev :depth) 1))) 15) (getf dev :root)))
+      (declare (ignore changed))
+      (if said on (or (null hub) (%pxd-there-p hub))))))
+(defun %pxd-look (d)
+  "Whether the stick is there; when it is not, it is given up: its port is the hot-plug code's again."
+  (cond ((eq (svref d 8) :gone) nil)
+        ((%pxd-there-p (svref d 0)) t)
+        (t (setf (svref d 8) :gone)
+           (setf (%px-ep-handlers) (remove (getf (svref d 0) :slot) (%px-ep-handlers) :key #'caar))
+           (%pcd-say "the USB disk was unplugged: nothing more is read or written until a restart")
+           nil)))
+
 (defun %pxd-bulk (d in pa bytes ms)
   "Move BYTES (at most 32 KB, not across a 64 KB line) at PA on the stick's IN or OUT pipe.  The octets
    moved, or NIL: the pipe halted, or MS passed."
+  (when (eq (svref d 8) :gone) (return-from %pxd-bulk nil))
   (let ((k (if in 6 7)))
     (setf (svref d k) -1)
     (px-transfer (svref d 0) (%pxd-dci d in) (%pxd-ring d in) pa bytes in)
-    (%px-wait (lambda () (%px-events) (>= (svref d k) 0)) ms)
+    (loop repeat (ceiling ms 250)                             ; the port asked each quarter of a second
+          until (%px-wait (lambda () (%px-events) (>= (svref d k) 0)) 250)
+          while (%pxd-look d))
     (let ((s (svref d k)))
-      (cond ((< s 0) (setf (svref d 8) :timeout) nil)
+      (cond ((eq (svref d 8) :gone) nil)
+            ((< s 0) (setf (svref d 8) :timeout) nil)
             ((member (ash s -24) '(1 13)) (- bytes (logand s #xFFFFFF)))
-            (t (setf (svref d 8) (ash s -24)) nil)))))
+            (t (setf (svref d 8) (ash s -24)) (%pxd-look d) nil)))))
 
 (defun %pxd-unhalt (d in)
   "The pipe going again, at both ends: whatever was on it is given up."
@@ -68,8 +90,9 @@
 
 (defun %pxd-recover (d)
   "After a command that went wrong: Bulk-Only Mass Storage Reset, then both pipes."
-  (%px-control (getf (svref d 0) :slot) #x21 #xFF 0 (svref d 1) 0)
-  (%pxd-unhalt d t) (%pxd-unhalt d nil))
+  (unless (eq (svref d 8) :gone)
+    (%px-control (getf (svref d 0) :slot) #x21 #xFF 0 (svref d 1) 0)
+    (%pxd-unhalt d t) (%pxd-unhalt d nil)))
 
 (defun %pxd-scsi (d lun cdb in bytes &optional (ms 10000))
   "One command to unit LUN, BYTES of data at #x30000.  T when the stick says it went well; NIL when it says
@@ -86,10 +109,10 @@
           (when (plusp bytes)                                 ; a halted data phase: the status says why
             (setq moved (%pxd-bulk d in #x30000 bytes ms))
             (unless moved
-              (when (eq (svref d 8) :timeout) (return-from %pxd-scsi :broken))
+              (when (member (svref d 8) '(:timeout :gone)) (return-from %pxd-scsi :broken))
               (%pxd-unhalt d in)))
           (if (not (or (eql (%pxd-bulk d t s 13 ms) 13)
-                       (and (not (eq (svref d 8) :timeout)) (progn (%pxd-unhalt d t) (eql (%pxd-bulk d t s 13 ms) 13)))))
+                       (and (not (member (svref d 8) '(:timeout :gone))) (progn (%pxd-unhalt d t) (eql (%pxd-bulk d t s 13 ms) 13)))))
               :broken
               (cond ((or (/= (%px-r s) #x53425355) (/= (%px-r (+ s 4)) tag) (= (mem-ref (+ s 12) :u8) 2)) (setf (svref d 8) :phase) :broken)
                     ;; what moved, not the status block's residue: some sticks get that wrong
