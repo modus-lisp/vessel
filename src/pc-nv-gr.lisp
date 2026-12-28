@@ -200,11 +200,12 @@
     (dotimes (i (length v)) (nv-vram-w32 (+ (first code) at (* 4 i)) (svref v i)))
     (nv-vram-r32 (first code))
     (setf (getf *nvq* :next) (* 256 (ceiling (+ at (* 4 (length v)) 128) 256)))             ; nothing within the 128 bytes it fetches ahead
-    (list (+ (second code) at) registers)))
+    (list (+ (second code) at) registers nil)))                ; NVR-JOB keeps the words of a job of it here
 
-(defun nvr-job (at kernel groups threads buffers &optional (shared 0))
-  "KERNEL by GROUPS (x y z) of THREADS (x y z) each, with the constant BUFFERS, (index address bytes) each, and SHARED
-   bytes of memory a group: its 64 words at AT (QMD version 3.0, Mesa's nak/qmd.rs)."
+;;; The words of a job (QMD version 3.0, Mesa's nak/qmd.rs) are mostly the same for each of a kernel: they are worked out
+;;; once and kept with it.  What differs: the groups are words 12 to 14, constant buffer I's address and size words 32 + 2I
+;;; and 33 + 2I, and bit I of word 20 says it is there.
+(defun %nvr-job-words (kernel threads shared)
   (let ((q (make-array 64 :initial-element 0)) (shared (* 256 (ceiling shared 256))))
     (flet ((put (lo size v)
              (dotimes (k size) (when (logbitp k v) (let ((b (+ lo k))) (setf (svref q (ash b -5)) (logior (svref q (ash b -5)) (ash 1 (logand b 31))))))))
@@ -213,14 +214,24 @@
       (put 378 1 1) (put 134 1 1)                                                            ; no limit to calls; memory cached near the processors
       (dolist (b '(186 187 188 189 190 191)) (put b 1 1))                                    ; caches emptied before
       (put 368 2 1)                                                                          ; all it wrote seen by everybody after
-      (put 384 32 (first groups)) (put 416 16 (second groups)) (put 448 16 (third groups))
       (put 592 16 (first threads)) (put 608 16 (second threads)) (put 624 16 (third threads))
       (put 648 9 (max 4 (+ 2 (second kernel)))) (put 763 5 1)                                ; two registers more for where it is; one barrier
       (put 544 18 shared) (put 562 6 (carved shared)) (put 657 6 (carved shared)) (put 569 6 58)
-      (put 1536 32 (%nvc-lo (first kernel))) (put 1568 17 (%nvc-hi (first kernel)))
-      (loop for (i va bytes) in buffers
-            do (put (+ 640 i) 1 1) (put (+ 1024 (* 64 i)) 32 (%nvc-lo va)) (put (+ 1056 (* 64 i)) 17 (%nvc-hi va)) (put (+ 1075 (* 64 i)) 13 (ceiling bytes 16))))
-    (dotimes (i 64) (%nvg-w32 (+ at (* 4 i)) (svref q i)))))
+      (put 1536 32 (%nvc-lo (first kernel))) (put 1568 17 (%nvc-hi (first kernel))))
+    q))
+
+(defun nvr-job (at kernel groups threads buffers &optional (shared 0))
+  "KERNEL by GROUPS (x y z) of THREADS (x y z) each, with the constant BUFFERS, (index address bytes) each, and SHARED
+   bytes of memory a group: its 64 words at AT."
+  (let* ((known (third kernel)) (q (if (and known (equal (car known) threads) (eql (cadr known) shared)) (cddr known)
+                                       (let ((q (%nvr-job-words kernel threads shared))) (setf (third kernel) (list* threads shared q)) q)))
+         (there (svref q 20)))
+    (dotimes (i 64) (%nvg-w32 (+ at (* 4 i)) (svref q i)))
+    (loop for n in groups for i from 12 do (%nvg-w32 (+ at (* 4 i)) n))
+    (loop for (i va bytes) in buffers
+          do (setq there (logior there (ash 1 i)))
+             (%nvg-w32 (+ at 128 (* 8 i)) (%nvc-lo va)) (%nvg-w32 (+ at 132 (* 8 i)) (logior (%nvc-hi va) (ash (ceiling bytes 16) 19))))
+    (%nvg-w32 (+ at 80) there)))
 
 (defun nvr-start (va &optional (wait t))
   "What to submit to run the job whose words are at VA; WAIT: and that nothing after it starts before it is done."

@@ -150,3 +150,19 @@
              (best "memory copy, both ways" (%gb-kernel "copy" 'kiln-shader::%bench-copy) (list from to) (ash n -10) (* 2.0 n) "GB/s"))
         (dolist (b (list from to little)) (kiln-gpu:gpu-free b))))
     (reverse out)))
+
+(defparameter *gb-published*
+  '(("RTX 4060"  :fluid 1614 :fp32 15110 :memory 272)
+    ("RTX 3090"  :fluid 5418 :fp32 39050 :memory 936)
+    ("GTX 660"   :fluid 505  :fp32 1980  :memory 144))
+  "FluidX3D's README (2026-12): what it measures with NVIDIA's driver, and what each card can do by its data sheet.")
+
+(defun gpu-bench (&optional (card (cond (*nvq* (if (nv-ada-p) "RTX 4060" "RTX 3090")) (t "GTX 660"))))
+  "Everything measured, and beside each what CARD is published to do: a line each."
+  (let ((known (cdr (assoc card *gb-published* :test #'string=))) (lines nil))
+    (flet ((line (what value unit published whose)
+             (push (format nil "~24A ~8,1F ~6A~@[   ~A~]~@[ ~A~]~@[ (~D%)~]" what value unit published whose (and published (round (* 100 value) published))) lines)))
+      (line "fluid, 256^3 cells" (gpu-bench-fluid) "MLUPs" (getf known :fluid) "with NVIDIA's driver")
+      (loop for (what value unit) in (gpu-bench-raw)
+            do (line what value unit (cond ((string= what "FP32") (getf known :fp32)) ((search "memory" what) (getf known :memory))) "on the data sheet"))
+      (reverse lines))))
