@@ -55,8 +55,8 @@
     (kiln-gpu:gpu-view-remove view)
     (or (reverse wrong) :ok)))
 
-(defun kepler-compute-check ()
-  "The kernels of kernel-cases.lisp on the card; then more bytes than a frame holds there and back."
+(defun kepler-compute-check (&optional (cases (kiln-shader::kernel-cases)))
+  "The kernels of CASES (kernel-cases.lisp) on the card; then more bytes than a frame holds there and back."
   (flet ((octets (numbers)
            (let ((v (make-array (* 4 (length numbers)) :element-type '(unsigned-byte 8))) (i 0))
              (map nil (lambda (x) (let ((b (if (floatp x) (nvk-f32 x) x))) (dotimes (k 4) (setf (aref v i) (ldb (byte 8 (* 8 k)) b)) (incf i)))) numbers)
@@ -66,7 +66,7 @@
                                             (* 1.0e-5 (max 1.0 (abs w))))
                          (= b (logand w #xFFFFFFFF)))))
     (let ((wrong nil))
-      (loop for (name function threads groups words buffers wanted) in (kiln-shader::kernel-cases)
+      (loop for (name function threads groups words buffers wanted) in cases
             do (let ((kernel (kiln-gpu:gpu-compute (list (list* name threads function)) name)) (on-card (mapcar (lambda (b) (kiln-gpu:gpu-storage (octets b))) buffers)))
                  (kiln-gpu:with-gpu-compute (p)
                    (kiln-gpu:gpu-use p kernel)

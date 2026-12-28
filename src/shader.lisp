@@ -13,7 +13,7 @@
 (defpackage #:kiln-shader
   (:use #:cl)
   (:shadow #:+ #:- #:* #:/ #:min #:max #:abs #:floor #:sqrt #:sin #:cos #:< #:> #:<= #:>=)
-  (:export #:+ #:- #:* #:/ #:min #:max #:abs #:floor #:sqrt #:sin #:cos #:< #:> #:<= #:>= #:power #:dot #:cross #:normalize
+  (:export #:+ #:- #:* #:/ #:min #:max #:abs #:floor #:sqrt #:sin #:cos #:< #:> #:<= #:>= #:power #:exponential #:dot #:cross #:normalize
            #:magnitude #:mix #:clamp #:smoothstep #:choose #:both #:either #:opposite #:vec #:part #:transform #:quotient #:remainder
            #:to-float #:to-integer #:is #:uniform #:fetch #:sample #:varying #:vertex-number #:front-facing #:with-shader #:shader-value #:node
            #:node-op #:node-args #:node-kind #:node-id
@@ -87,6 +87,8 @@
 (defun cos (a) (%each (%unary :cos #'cl:cos) a))
 (defun sqrt (a) (%each (lambda (a) (if (numberp a) (cl:sqrt a) (%rcp (%rsq a)))) a))
 (defun power (a b) "A to the B; A not below zero." (%each (lambda (a b) (if (and (numberp a) (numberp b)) (expt a b) (%make :f :exp2 (%mul (%make :f :log2 (%f a)) (%f b))))) a b))
+
+(defun exponential (a) "e to the A." (%each (%unary :exp2 (lambda (k) (expt 2.0 k))) (* a 1.442695)))
 
 (defun dot (a b) (reduce #'%add (mapcar #'%mul a b)))
 (defun cross (a b)
