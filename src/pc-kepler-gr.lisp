@@ -270,7 +270,7 @@
 
 (defun nvg-up (&key (chid 2) (entries 1024))
   "The graphics engine on and a channel on it, in the copy engine's address space.  After NVK-CE-UP."
-  (let* ((gr (or (find 0 (nvk-engines) :key #'first) (error "nv: no graphics engine"))) (rl (third gr))
+  (let* ((gr (or (find 0 (nvk-engines) :key #'first) (error "nv: no graphics engine")))
          (gated (%nvg-power)))
     (nv-mask #x200 (ash 1 (fourth gr)) 0) (nv-r #x200) (nv-mask #x200 0 (ash 1 (fourth gr))) (nv-r #x200)
     ;; the memory controller's side: two pages faults go to, the level 2 cache told of big pages
@@ -290,23 +290,26 @@
               (getf *nvg* :bundle) (nvk-map* vas #x6010000 (nv-vram-alloc #x3000) #x3000 2)
               (getf *nvg* :attrib) (nvk-map* vas #x6100000 (nv-vram-alloc n #x1000 nil) n 0)
               (getf *nvg* :golden) (%nvg-golden inst vas size))
-        ;; the channel's own context: the golden one, and the list of its buffers
-        (let* ((bytes (* #x1000 (ceiling size #x1000))) (ctx (nv-vram-alloc bytes)) (list (nv-vram-alloc #x1000)) (k 0)
-               (va (nvk-map* vas #x7100000 ctx bytes 2)) (lva (nvk-map* vas #x7200000 list #x1000 2)))
-          (loop for w across (getf *nvg* :golden) for o from 0 by 4 do (nv-vram-w32 (+ ctx o) w))
-          (%nvg-buffers (lambda (r v) (nv-vram-w32 (+ list (* 4 k)) r) (nv-vram-w32 (+ list (* 4 k) 4) v) (incf k 2)))
-          (nv-vram-w32 ctx (ash k -1)) (nv-vram-w32 (+ ctx 4) (ash lva -8))
-          (nv-vram-w32 (+ inst #x210) (logior va 4)) (nv-vram-w32 (+ inst #x214) (ash va -32)) (nv-vram-r32 inst))
-        ;; its queue
-        (let* ((userd (+ (- (getf *nvc* :userd) (* #x200 1)) (* #x200 chid))) (runl (nv-vram-alloc #x1000))
-               (pb (nv-dma-alloc #x40000)) (gp (nv-dma-alloc (* 8 entries))) (sem (nv-dma-alloc #x1000))
-               (pbva (nvk-map vas (+ +nv-va+ #x40000) pb #x40000 t)) (gpva (nvk-map vas (+ +nv-va+ #x30000) gp (* 8 entries) t))
-               (semva (nvk-map vas (+ +nv-va+ #x34000) sem #x1000 t)))
-          (nvk-flush vas)
-          (%nvk-channel chid inst userd gpva entries runl rl)
-          (setf (getf *nvg* :pb) (list pb pbva #x40000) (getf *nvg* :gpfifo) (list gp entries) (getf *nvg* :sem) (list sem semva)
-                (getf *nvg* :userd) (+ (- (getf *nvc* :bar1-userd) #x200) (* #x200 chid)) (getf *nvg* :put) 0 (getf *nvg* :off) 0 (getf *nvg* :seq) 0)
-          (list :size size :units u))))))
+        (setf (getf *nvg* :context-bytes) size)
+        (setq *nvg* (append (nvg-channel chid :inst inst :entries entries) *nvg*))
+        (list :size size :units u)))))
+
+(defun nvg-channel (chid &key (inst (nv-vram-alloc #x1000)) (entries 1024) others)
+  "Channel CHID on the engine, beside the OTHERS: a context, the golden one and the list of its buffers, and a queue.  What
+*NVG* has of the channel that is being drawn on: more than one of them take turns by it being bound."
+  (let* ((vas (getf *nvc* :vas)) (bytes (* #x1000 (ceiling (getf *nvg* :context-bytes) #x1000))) (ctx (nv-vram-alloc bytes)) (list (nv-vram-alloc #x1000)) (k 0)
+         (va (nvk-map* vas (+ #x7100000 (* chid #x200000)) ctx bytes 2)) (lva (nvk-map* vas (+ #x7200000 (* chid #x200000)) list #x1000 2))
+         (pb (nv-vas-alloc #x40000 :sysmem t)) (gp (nv-vas-alloc (* 8 entries) :sysmem t)) (sem (nv-vas-alloc #x1000 :sysmem t)) (chan (* #x200 (- chid 1))))
+    (nv-vram-w64 (+ inst #x200) (car vas)) (nv-vram-w64 (+ inst #x208) (- (ash 1 40) 1))
+    (loop for w across (getf *nvg* :golden) for o from 0 by 4 do (nv-vram-w32 (+ ctx o) w))
+    (%nvg-buffers (lambda (r v) (nv-vram-w32 (+ list (* 4 k)) r) (nv-vram-w32 (+ list (* 4 k) 4) v) (incf k 2)))
+    (nv-vram-w32 ctx (ash k -1)) (nv-vram-w32 (+ ctx 4) (ash lva -8))
+    (nv-vram-w32 (+ inst #x210) (logior va 4)) (nv-vram-w32 (+ inst #x214) (ash va -32)) (nv-vram-r32 inst)
+    (nvk-flush vas)
+    ;; the places in USERD count from channel 1, the copy engine's
+    (%nvk-channel chid inst (+ (getf *nvc* :userd) chan) (second gp) entries (nv-vram-alloc #x1000) (third (find 0 (nvk-engines) :key #'first)) others)
+    (list :pb (append pb (list #x40000)) :gpfifo (list (first gp) entries) :sem sem :userd (+ (getf *nvc* :bar1-userd) chan) :put 0 :off 0 :seq 0
+          :inst inst :context ctx)))
 
 (defun nvg-done-p (seq)
   (< (logand (- (%nvg-r32 (first (getf *nvg* :sem))) seq) #xFFFFFFFF) #x80000000))
