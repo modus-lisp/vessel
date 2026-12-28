@@ -104,6 +104,11 @@
     (unless (%nv-wait (lambda () (not (logbitp 20 (nv-r (+ #x2284 (* 8 rl)))))) 2000)
       (%nv-say "run list ~D was not taken" rl))))
 
+(defun nvk-vram-top ()
+  "The end of the memory that is in one piece from address 0: what each partition has as much as the smallest, less the
+   last megabyte, the firmware's (gf100_ram_oneinit)."
+  (- (ash (* (nv-r #x22438) (loop for i below (nv-r #x22438) minimize (nv-r (+ #x11020C (* i #x1000))))) 20) #x100000))
+
 (defun nvk-ce-up (&key (gpfifo-entries 1024) (chid 1))
   "After NV-TAKE and NV-DMA-ARENA: PFIFO on, BAR1 virtual with the channel's USERD in it, one
 channel on a copy engine's own run list.  *NVC*."
@@ -111,8 +116,7 @@ channel on a copy engine's own run list.  *NVC*."
   (let* ((ces (remove-if-not (lambda (e) (member (first e) '(1 2))) (nvk-engines)))
          (ce (or (first ces) (error "nv: no copy engine with its own run list")))
          (bar1 (first (getf *nv* :bar1))))
-    ;; the first 1 GB is in one piece on every Kepler card; the firmware's screen is at the bottom
-    (setq *nvc* (list :kepler t :window nil :vram-top #x30000000 :vram-floor #x08000000
+    (setq *nvc* (list :kepler t :window nil :vram-top (nvk-vram-top) :vram-floor #x08000000   ; the firmware's screen is at the bottom
                       :va-next #x200000 :engine (second ce) :ce-base (+ #x104000 (* #x1000 (- (first ce) 1)))))
     (nv-mask #x100C80 1 0)                                 ; big pages of 128 KB: the tables' shape (the firmware left 64)
     ;; the page the card's flushes of system memory go to; PFIFO reset, the copy engine on
