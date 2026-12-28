@@ -18,7 +18,7 @@
 (defun %nvt-expand (code)
   "CODE in this chip's own instructions, each (PREDICATE OP . OPERANDS), and labels."
   (let ((out nil) (loops nil) (depth 0))
-    (flet ((immediate (x) (if (and (consp x) (eq (car x) :i)) (second x) (error "nvt-asm: which bits must be a constant, not ~S" x))))
+    (flet ((immediate (x) (if (and (consp x) (eq (car x) :i)) (second x) (error "nvt-asm: how many bits must be a constant, not ~S" x))))
       (dolist (i code)
         (if (symbolp i)
             (progn (push i out)
@@ -30,8 +30,9 @@
                   (declare (ignorable u))
                   (case op
                     ((:bfe :bfs)
-                     (let* ((v (immediate z)) (from (logand v 255)) (n (ash v -8)) (signed (eq op :bfs)))
-                       (cond ((>= (+ from n) 32) (is (if signed :sar :shr) x y (list :i from)))
+                     (let* ((there (and (consp z) (eq (car z) :i))) (from (if there (logand (second z) 255) 0)) (n (if there (ash (second z) -8) (immediate u))) (signed (eq op :bfs)))
+                       (cond ((not there) (is :shr-5 x y z) (is (if signed :widen-signed :widen) x x (list :i n)))
+                             ((>= (+ from n) 32) (is (if signed :sar :shr) x y (list :i from)))
                              (t (unless (zerop from) (is :shr x y (list :i from)))
                                 (is (if signed :widen-signed :widen) x (if (zerop from) y x) (list :i n))))))
                     (:range-sin (is :fmul x y 0.15915494))        ; the sine is of whole turns
@@ -97,6 +98,7 @@
           (:imad (logior (form #x24 x y z u) (ash 1 73) (ash 7 81)))
           ((:and :or :xor) (logior (form #x12 x y z :z) free (ash (ecase op (:and #xC0) (:or #xFC) (:xor #x3C)) 72) (ash 7 81)))
           (:shl (logior (form #x19 x y z :z) (ash 3 73)))
+          (:shr-5 (logior (%nvt-one :shr args at labels) (ash 1 75)))                               ; by the low five bits of a number
           ((:shr :sar) (logior (form #x19 x :z z y) (ash (if (eq op :shr) 3 2) 73) (ash 1 76) (ash 1 80)))
           (:widen (form #x1A x y z)) (:widen-signed (logior (form #x1A x y z) (ash 1 73)))
           (:f2i (logior (form #x105 x nil y) (ash 1 72) (rounded 3 2 2)))
@@ -135,7 +137,7 @@
   "How OP's time is known: :WHOLE and :FLOAT take a fixed one, the units' names are those that raise flags, NIL has no result."
   (case op
     ((:fadd :fmul :fma :fsat :fadd-sat :fmul-sat :fma-sat :imul :imad) :float)
-    ((:mov :iadd :iaddc :iaddx :and :or :xor :shl :shr :sar :widen :widen-signed :fmin :fmax :sel :fcmp :icmp) :whole)
+    ((:mov :iadd :iaddc :iaddx :and :or :xor :shl :shr :shr-5 :sar :widen :widen-signed :fmin :fmax :sel :fcmp :icmp) :whole)
     ((:part :meet :bra :exit :nop :kill :barrier :membar) nil)
     (t :flag)))
 

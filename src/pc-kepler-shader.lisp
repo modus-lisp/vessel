@@ -168,7 +168,10 @@
                      (:fmul (two :fmul n t)) (:iadd (two :iadd n t)) (:imul (two :imul n))
                      (:fmin (two :fmin n)) (:fmax (two :fmax n))
                      ((:and :or :xor) (two (op n) n t))
-                     ((:shl :shr :bfe :bfs)
+                     ((:bfe :bfs)                                       ; how many is said apart too: the cards from Turing on need it
+                      (let ((x (reg (operand a))) (y (second-place (operand b))) (r (new)))
+                        (emit (op n) r x y (list :i (ash (nth-value 1 (apart b)) -8))) r))
+                     ((:shl :shr)
                       (let ((x (reg (operand a))) (y (second-place (operand b))) (r (new))) (emit (op n) r x y) r))
                      ((:round :from-half :to-half) (let ((x (reg (operand a))) (r (new))) (emit (op n) r x) r))
                      (:bits (plain (operand a)))

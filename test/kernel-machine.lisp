@@ -11,6 +11,7 @@
 (defun signed-32 (n) (let ((n (logand n #xFFFFFFFF))) (if (logbitp 31 n) (- n (ash 1 32)) n)))
 
 (defvar *memory*) (defvar *words*) (defvar *shared*)
+(defvar *nv-words* nil "Run the program as a card from Turing on would, from its words (nv-machine.lisp)?")
 
 (defun run-thread (code thread group &optional (row 0))
   "A closure that runs CODE for the thread to its next barrier: true while there is more to do.  Its registers hold
@@ -60,14 +61,14 @@
   "The kernel FUNCTION over GROUPS (x y z), of them x and y are run, with the constants WORDS: what BUFFERS, vectors of
    numbers, hold in the end, as 32 bits each; and the number of instructions and registers."
   (multiple-value-bind (code top shared) (nvs-kernel function threads)
-    (nvk-asm code)                                          ; every instruction has an encoding
+    (if *nv-words* (setq code (nvt-asm code)) (nvk-asm code))       ; every instruction has an encoding
     (setq *memory* (mapcar (lambda (b) (map 'vector #'number-bits b)) buffers) *words* words)
     (dotimes (row (second groups))
       (dotimes (g (first groups))
         (setq *shared* (make-array (floor shared 4) :initial-element #x5EAD0003))
-        (let ((threads (loop for k below (first threads) collect (run-thread code k g row))))
+        (let ((threads (loop for k below (first threads) collect (funcall (if *nv-words* 'nv-run-thread 'run-thread) code k g row))))
           (loop while threads do (setq threads (loop for x in threads when (funcall x) collect x))))))
-    (values *memory* (length code) top)))
+    (values *memory* (if *nv-words* (floor (length code) 4) (length code)) top)))
 
 (defun kernel-check (cases)
   "Runs CASES (kernel-cases.lisp says what one is) and prints a line on each: how many came out wrong."
