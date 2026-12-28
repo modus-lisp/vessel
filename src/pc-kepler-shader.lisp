@@ -279,9 +279,10 @@
     (values (append code '((:exit))) (max top 4) (loop for i in code thereis (and (eq (car i) :in) (eql (third i) #x2FC))))))
 
 (defun nvs-kernel (function threads)
-  "The kernel FUNCTION writes (shader.lisp), THREADS (x y z) a group, as a program; its registers and the bytes of the
-   group's memory it uses."
+  "The kernel FUNCTION writes (shader.lisp), THREADS (x y z) a group, as a program; its registers, the bytes of the
+   group's memory it uses, and the numbers of the buffers it reads and of those it writes."
   (kiln-shader:with-shader ()
     (let ((k (kiln-shader:kernel function threads)))
       (multiple-value-bind (code top) (%nvs-registers (nvs-instructions (kiln-shader::kernel-effects k) :kernel) 0)
-        (values (append code '((:exit))) (max top 4) (* 4 (kiln-shader::kernel-shared k)))))))
+        (values (append code '((:exit))) (max top 4) (* 4 (kiln-shader::kernel-shared k))
+                (kiln-shader::kernel-read k) (kiln-shader::kernel-written k))))))

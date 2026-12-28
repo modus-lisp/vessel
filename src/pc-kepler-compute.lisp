@@ -43,9 +43,10 @@
             do (put (+ 640 i) 1 1) (put (+ 928 (* 64 i)) 32 (%nv3-lo va)) (put (+ 960 (* 64 i)) 8 (%nv3-hi va)) (put (+ 975 (* 64 i)) 17 bytes)))
     (dotimes (i 64) (%nvg-w32 (+ at (* 4 i)) (svref q i)))))
 
-(defun nvx-start (va)
-  "What to submit to run the job whose words are at VA, everything before it done."
-  (append (nvx-m #x02B4 (ash va -8)) (nvx-m #x02BC 3) (nvx-m #x0110 0)))
+(defun nvx-wait () "What to submit to wait until every job is done." (nvx-m #x0110 0))
+(defun nvx-start (va &optional (wait t))
+  "What to submit to run the job whose words are at VA; WAIT: and that nothing after it starts before it is done."
+  (append (nvx-m #x02B4 (ash va -8)) (nvx-m #x02BC 3) (when wait (nvx-wait))))
 
 (defun nvx-run (kernel groups threads buffers)
   "A job in one of 256 slots: what to submit."

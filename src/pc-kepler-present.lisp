@@ -56,7 +56,7 @@
 
 (defun %nvk-wait-due ()
   (loop for left = (- *t4-present-due* (get-internal-real-time)) while (plusp left)
-        do (if (> left (floor internal-time-units-per-second 800)) (%t4-idle-pause) (modus-int::io-in-byte #x80))))
+        do (cond ((> left (floor internal-time-units-per-second 800)) (%t4-waiting) (%t4-idle-pause)) (t (modus-int::io-in-byte #x80)))))
 
 (defun nvk-present (x0 y0 x1 y1)
   "Show the desk's box X0,Y0..X1,Y1 (*T4-PRESENT*): the copy engine brings the surface nothing shows up to

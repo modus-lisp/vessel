@@ -33,10 +33,12 @@
 (defvar *regions* nil "The loops being written, the innermost first.")
 (defvar *effects* nil "What is stored, waited for or left in the loop being written, or in the kernel: the newest first.")
 (defvar *reads* nil "The fetches, and the loops with one in them, not yet known to be done.")
+(defvar *read* nil "The numbers of the storage buffers read from.")
+(defvar *written* nil "... and of those stored into.")
 (defvar *shared* 0 "The words of the group's memory the kernel uses.")
 
 (defmacro with-shader (() &body body)
-  `(let ((*nodes* (make-hash-table :test 'equal)) (*count* 0) (*epoch* 0) (*regions* nil) (*effects* nil) (*reads* nil) (*shared* 0)) ,@body))
+  `(let ((*nodes* (make-hash-table :test 'equal)) (*count* 0) (*epoch* 0) (*regions* nil) (*effects* nil) (*reads* nil) (*read* nil) (*written* nil) (*shared* 0)) ,@body))
 
 (defun %key (x) (if (node-p x) (node-id x) x))
 (defun %make (kind op &rest args)
@@ -44,7 +46,7 @@
          (key (list* op kind (if read *epoch* 0) (mapcar (lambda (a) (if (node-p a) (list (node-id a)) a)) args))))
     (or (gethash key *nodes*)
         (let ((n (%node op args kind (incf *count*) (when read *regions*))))
-          (when read (push n *reads*))
+          (when read (push n *reads*) (unless (eq op :kept) (pushnew (car args) *read*)))
           (setf (gethash key *nodes*) n)))))
 
 (defun %integer-p (x) (or (integerp x) (and (node-p x) (eq (node-kind x) :i))))
@@ -173,12 +175,12 @@
 (defun front-facing () (%make :p :front-facing))
 
 ;;; Kernels
-(defstruct (kernel (:constructor %kernel (threads effects shared))) threads effects shared)
+(defstruct (kernel (:constructor %kernel (threads effects shared read written))) threads effects shared read written)
 
 (defun kernel (function &optional (threads '(64 1 1)))
   "The kernel FUNCTION writes, each group of it THREADS (x y z) strong: for a backend.  Inside WITH-SHADER."
   (funcall function)
-  (%kernel threads (reverse *effects*) *shared*))
+  (%kernel threads (reverse *effects*) *shared* *read* *written*))
 
 (defun thread (&optional (axis 0)) "The thread's number in its group." (%make :i :special (cl:+ #x21 axis)))
 (defun group (&optional (axis 0)) "The number of the thread's group." (%make :i :special (cl:+ #x25 axis)))
@@ -198,6 +200,7 @@
   "VALUE, or the parts of it, into the storage BUFFER from its WORD on, where TEST holds."
   (let ((test (%test test)))
     (when test
+      (pushnew buffer *written*)
       (loop for v in (if (consp value) value (list value)) for i from 0
             do (%effect :store (list buffer (%add word i) v test) (%done :fetch buffer)))
       (%later))))

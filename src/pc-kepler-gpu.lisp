@@ -273,8 +273,14 @@
     (cl-user::%nvw-reuse)
     (setf cl-user::*nvw-at* (first (first (getf w :frames))) cl-user::*nvw-end* (+ cl-user::*nvw-at* cl-user::+nvw-bytes+ -256) *open* t)))
 
+(defvar *running* nil "The addresses read and those written by the jobs that may still run: two lists.")
+(defun %settle ()
+  "The card waits here until the jobs before are done."
+  (when *running* (setq *running* nil) (cl-user::%nvw-list (cl-user::nvx-wait))))
+
 (defun %submit ()
   "The frame written goes to the card: its fence."
+  (%settle)
   (destructuring-bind ((now next) (last)) (list (getf cl-user::*nvw* :frames) (cdr (getf cl-user::*nvw* :seqs)))
     (let ((seq (cl-user::nvg-submit-at (second now) (floor (- cl-user::*nvw-at* (first now)) 4))))
       (dolist (b (getf cl-user::*nvw* :freed)) (push (cons seq b) (getf cl-user::*nvw* :old)))
@@ -284,6 +290,7 @@
 (defun gpu-pass-begin (view &key (clear 0))
   (when (gview-open view)
     (unless *open* (%frame))
+    (%settle)
     (let ((c (gview-color view)))
       (cl-user::%nvw-list (cl-user::nv3-draw-on c (gview-depth view)))
       (cl-user::%nvw-m #x021C #x1011) (cl-user::%nvw-m #x142C 0) (cl-user::%nvw-m #x1338 0)          ; buffers and textures may be new
@@ -377,13 +384,13 @@
 
 ;;; ---- compute -------------------------------------------------------------------------------------------------
 
-(defstruct (gkernel (:constructor %gkernel (program threads shared))) program threads shared)
+(defstruct (gkernel (:constructor %gkernel (program threads shared read written))) program threads shared read written)
 
 (defun %kernel-of (function threads)
   (unless cl-user::*nvw* (cl-user::nvw-up))
   (unless cl-user::*nvx* (cl-user::nvx-up))
-  (multiple-value-bind (code registers shared) (cl-user::nvs-kernel function threads)
-    (%gkernel (cl-user::nvx-kernel code :registers registers) threads shared)))
+  (multiple-value-bind (code registers shared read written) (cl-user::nvs-kernel function threads)
+    (%gkernel (cl-user::nvx-kernel code :registers registers) threads shared read written)))
 
 (defun gpu-compute (shader kernel)
   "SHADER's KERNEL, ready to run."
@@ -397,6 +404,16 @@
 (defmacro with-gpu-compute ((pass) &body body)
   `(let ((,pass (gpu-compute-begin))) (unwind-protect (progn ,@body) (gpu-compute-end ,pass))))
 
+(defun %in-turn (kernel buffers)
+  "Jobs run beside each other, but one that reads what another writes, or writes what it reads or writes, waits for all."
+  (let ((running (or *running* (list nil))) (read (gkernel-read kernel)) (written (gkernel-written kernel)))
+    (when (or (dolist (n read) (when (member (svref buffers n) (cdr running)) (return t)))
+              (dolist (n written) (let ((b (svref buffers n))) (when (or (member b (cdr running)) (member b (car running))) (return t)))))
+      (%settle) (setq running (list nil)))
+    (dolist (n read) (push (svref buffers n) (car running)))
+    (dolist (n written) (push (svref buffers n) (cdr running)))
+    (setq *running* running)))
+
 (defun %dispatch (kernel groups buffers constants)
   "KERNEL over GROUPS (x y z), BUFFERS a vector of the card's addresses, CONSTANTS one of vectors: into the frame."
   (let* ((sizes (loop for c across constants collect (if c (* 256 (ceiling (%bytes c) 256)) 0))))
@@ -408,7 +425,8 @@
         (loop for c across constants for size in sizes for i from 0
               when c do (cl-user::%nvw-copy (+ pa at) c) (push (list i (+ va at) size) bound) (incf at size))
         (cl-user::nvx-job pa (gkernel-program kernel) groups (gkernel-threads kernel) bound (gkernel-shared kernel))
-        (cl-user::%nvw-list (cl-user::nvx-start va))))))
+        (%in-turn kernel buffers)
+        (cl-user::%nvw-list (cl-user::nvx-start va nil))))))
 
 (defun gpu-dispatch (pass x &optional (y 1) (z 1))
   (%dispatch (cpass-kernel pass) (list x y z) (cpass-buffers pass) (cpass-constants pass)))
@@ -425,9 +443,12 @@
 (defparameter *copying* '(("copy" (64 1 1) . %copy-words) ("clear" (64 1 1) . %clear-words)))
 
 (defun %move (kernel from to bytes)
-  (let ((n (ceiling bytes 4)) (words (make-array 4 :element-type '(unsigned-byte 8))))
-    (dotimes (i 4) (setf (aref words i) (ldb (byte 8 (* 8 i)) n)))
-    (%dispatch (gpu-compute *copying* kernel) (list (ceiling n 64) 1 1) (vector from to) (vector nil words))))
+  (%settle)                                                 ; FROM and TO may lie inside of buffers
+  (loop for o from 0 below bytes by #x800000                ; 32768 groups at most
+        do (let ((n (ceiling (min #x800000 (- bytes o)) 4)) (words (make-array 4 :element-type '(unsigned-byte 8))))
+             (dotimes (i 4) (setf (aref words i) (ldb (byte 8 (* 8 i)) n)))
+             (%dispatch (gpu-compute *copying* kernel) (list (ceiling n 64) 1 1) (vector (and from (+ from o)) (+ to o)) (vector nil words))))
+  (%settle))
 
 (defun %upload (buffer offset data)
   (loop with n = (%bytes data) for o from 0 below n by #x40000 for bytes = (min #x40000 (- n o))

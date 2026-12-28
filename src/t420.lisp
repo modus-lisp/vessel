@@ -638,6 +638,11 @@
   "Show what was drawn since the last time."
   (when *t4-damage* (apply *t4-present* (shiftf *t4-damage* nil))))
 
+(defvar *t4-wait-hooks* nil
+  "Functions of no arguments called every millisecond or so of the wait for the next frame: what goes on with work as
+   soon as a card has done its part of it.  Quick to say that there is nothing yet.")
+(defun %t4-waiting () (dolist (h *t4-wait-hooks*) (ignore-errors (funcall h))))
+
 (defun %kiln-frame-wait (ms)
   "Sleep out the rest of a frame, polling the keyboard and mouse meanwhile; the log goes to
    the disk from here when it has news.
@@ -657,6 +662,7 @@
          (end (if (< now *t4-present-due*) *t4-present-due* (+ now (* ms unit))))   ; the display sets the pace
          (threads (%t4-threads-p)))
     (loop (%t4-poll)
+          (%t4-waiting)
           (let ((ran (and threads (funcall 'modus-int::bt-yield))) (now (get-internal-real-time)))
             ;; NOT SOONER FOR INPUT: the app loop draws a frame whenever its queue is empty, so a
             ;; wait that ended at each event drew a frame per mouse report -- 220 a second while
