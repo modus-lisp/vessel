@@ -215,10 +215,10 @@ a snapshot and GSP's logs.  The last stage that worked, and the failure's text o
         (%nv-line "gr: up in ~D ms; ~S" (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second) (nvr-gr-test)))
     (serious-condition (e) (%nv-line "gr: FAILED: ~A" e))))
 
-(defun %nv-desk-up ()
+(defun %nv-desk-up (&key fresh)
   "The desk on the card: on a framebuffer of its own through the display engine (CONFIG.TXT
 nvidia-mode = WxH sets that mode; else the firmware's stays), or, when that fails, copied to the
-firmware's console."
+firmware's console.  FRESH: as NV-DESK-START's."
   (handler-case
       (progn (%nv-disp-ask)
              (let* ((want (pc-config "nvidia-mode"))
@@ -226,7 +226,7 @@ firmware's console."
                     (mode (and x (nv-disp-find-mode (or (parse-integer want :end x :junk-allowed t) 0)
                                                     (or (parse-integer want :start (+ x 1) :junk-allowed t) 0)))))
                (when (and want (null mode)) (%nv-line "nvidia-mode = ~A: not a mode of the panel's" want))
-               (%nv-line "display: ~A" (nv-desk-start :mode mode))))
+               (%nv-line "display: ~A" (nv-desk-start :mode mode :fresh fresh))))
     (serious-condition (e)
       (%nv-line "display: FAILED: ~A; mirroring to the console instead" e)
       (nv-desk-stop)
@@ -262,15 +262,27 @@ firmware's console."
   "Is the first NVIDIA card on the bus one of those this driver is for: Ampere's or Ada's, by its device number?"
   (let ((found (first (nv-find)))) (and found (<= #x2200 (ash (fourth found) -16) #x28FF))))
 
+(defun nvr-screen ()
+  "CONFIG.TXT nvidia = desk: the card up before there is a desk, which is then laid out in the size the
+monitor is sent.  Once GSP-RM is up nobody reads the firmware's screen (BAR1 is RM's): a desk drawn there
+before cannot be taken over.  (address w h pitch), or NIL where the screen is another's."
+  (when (and (equalp (pc-config "nvidia") "desk") (nv-gsp-card-p)
+             (eq (nv-bringup :through :2d :send-rom nil) :2d))
+    (%nv-gr-up)
+    (%nv-desk-up :fresh t)
+    (when *nv-desk* (list *t4-base* *t4-w* *t4-h* *t4-pitch*))))
+
 (defun %nv-on-desk (desk dw dh)
-  "CONFIG.TXT nvidia = rom | boot | ce | bringup | disp | desk: run NV-BRINGUP that far as the desk starts."
+  "CONFIG.TXT nvidia = rom | boot | ce | bringup | disp: run NV-BRINGUP that far as the desk starts; desk is done
+before it (NVR-SCREEN), and again here only where that failed."
   (let* ((v (and (fboundp 'pc-config) (pc-config "nvidia")))
          (through (cond ((or (null v) (not (nv-gsp-card-p))) nil)     ; an older card is pc-kepler.lisp's, or nobody's
                         ((string-equal v "rom") :rom) ((string-equal v "boot") :boot)
                         ((string-equal v "ce") :ce) ((string-equal v "bringup") :2d)
                         ((string-equal v "disp") :disp) ((string-equal v "desk") :2d))))
     (when through
-      (when (member (nv-bringup :through through :send-rom (eq through :rom)) '(:2d :disp))
+      (when (and (not *nv-desk*) (not (and *nvgsp* (string-equal v "desk")))
+                 (member (nv-bringup :through through :send-rom (eq through :rom)) '(:2d :disp)))
         (%nv-gr-up)
         (when (string-equal v "desk")
           (%nv-desk-up)                                     ; and what is only there with such a card, in the menu

@@ -581,17 +581,31 @@ still to come: the next frame carries what this one had."
             (setf (getf *nv-desk* :back) (getf d :front) (getf *nv-desk* :front) back)
             (incf (getf *nv-desk* :frames)))))))
 
-(defun nv-desk-start (&key mode)
+(defun %nv-desk-blank (w h)
+  "A black screen of W x H in system memory, which the desk draws in from now on: the surface."
+  (let* ((src (nv-surface w h :sysmem t)) (at (getf src :pa)) (row (getf src :pitch)))
+    (dotimes (i (floor (* row h) 8)) (setf (mem-ref (+ at (* 8 i)) :u64) 0))
+    (setq *t4-base* at *t4-pitch* row *t4-w* w *t4-h* h)
+    src))
+
+(defun nv-desk-start (&key mode fresh)
   "The desk on the card's display: it draws in system memory, each frame is copied to a buffer in
-video memory and flipped to.  MODE: a mode to set, else the firmware's."
+video memory and flipped to.  MODE: a mode to set, else the firmware's.  FRESH, before there is a
+desk: its screen is black and the size of the raster, whatever the firmware's was."
   (nv-disp-channels)
-  (let* ((w *t4-w*) (h *t4-h*) (src (nv-desk-to-sysmem)) (a (nv-surface w h)) (b (nv-surface w h)))
-    (nv-copy-rect src 0 0 a 0 0 w h)
-    (nvr-ce-sync)
-    (let ((s (nv-disp-show a :mode mode)))
-      (setq *nv-desk* (list :src src :front a :back b :frames 0 :skipped 0))
-      (pushnew 'nv-desk-frame *kiln-frame-hooks*)
-      (format nil "desk ~A~@[, mode ~A~]" s (and mode (nv-mode-name mode))))))
+  (let ((src (if fresh
+                 (multiple-value-bind (rw rh) (if mode (values (getf mode :w) (getf mode :h)) (%nvd-raster (%nvd-get :head)))
+                   (if (and (<= 640 rw 4096) (<= 480 rh 2400))
+                       (%nv-desk-blank rw rh)
+                       (%nv-desk-blank *t4-w* *t4-h*)))
+                 (nv-desk-to-sysmem))))
+    (let* ((w *t4-w*) (h *t4-h*) (a (nv-surface w h)) (b (nv-surface w h)))
+      (nv-copy-rect src 0 0 a 0 0 w h)
+      (nvr-ce-sync)
+      (let ((s (nv-disp-show a :mode mode)))
+        (setq *nv-desk* (list :src src :front a :back b :frames 0 :skipped 0))
+        (pushnew 'nv-desk-frame *kiln-frame-hooks*)
+        (format nil "desk ~A~@[, mode ~A~]" s (and mode (nv-mode-name mode)))))))
 
 (defun nv-desk-stop ()
   "The desk no longer sent to the card (it keeps drawing in system memory)."

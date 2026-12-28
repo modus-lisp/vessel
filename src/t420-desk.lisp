@@ -315,9 +315,18 @@
                 (mem-ref #x1B024 :u32) w (mem-ref #x1B028 :u32) h
                 (mem-ref #x1B0D0 :u32) (floor pitch 4)))      ; the row as it measured GOP's: the report goes by this
         (t4-log "kiln t420: screen ~Dx~D (the NVIDIA card's own mode)" *t4-w* *t4-h*))))
-  (%t4-phase "native panel")
-  (setf *t4-wc-pages* (%t4-write-combining))
-  (t4-log "kiln t420: screen write-combining (~D pages)" *t4-wc-pages*)
+  ;; ... or one its own firmware runs (pc-nv-run.lisp): the screen is then ordinary memory, copied to the card
+  (let ((s (and *t4-nvidia* (fboundp 'nvr-screen)
+                (handler-case (funcall 'nvr-screen) (error (c) (t4-log "nv: ~A" c) nil)))))
+    (when s
+      (destructuring-bind (base w h pitch) s
+        (setf (mem-ref #x1B000 :u64) base (mem-ref #x1B008 :u32) (floor pitch 4)
+              (mem-ref #x1B024 :u32) w (mem-ref #x1B028 :u32) h (mem-ref #x1B0D0 :u32) (floor pitch 4)))
+      (t4-log "kiln t420: screen ~Dx~D (the NVIDIA card's, through its firmware)" *t4-w* *t4-h*))
+    (%t4-phase "native panel")
+    (unless s
+      (setf *t4-wc-pages* (%t4-write-combining))
+      (t4-log "kiln t420: screen write-combining (~D pages)" *t4-wc-pages*)))
   (%t4-phase "write-combining")
   (%t4-mouse-init)
   (when (%t4-8042-p) (t4-log "kiln t420: ps/2: ~A" (%t4-ps2-said)))
