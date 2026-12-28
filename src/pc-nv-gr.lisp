@@ -120,7 +120,8 @@
   "Free the graphics engine's channel: before NV-CE-DOWN."
   (when *nvq*
     (let ((channel (getf *nvq* :channel)) (client (getf *nvc* :client)))
-      (setq *nvq* nil)
+      (when (getf *nvq* :drawing) (nv-rm-free client #x2D000003) (nv-rm-free client #x97000003))
+      (setq *nvq* nil *nv3* nil *nvw* nil *nvx* nil)
       (nv-rm-free client #xC0000003)
       (nv-rm-free client channel))))
 
@@ -147,12 +148,13 @@
       (setf (getf *nvq* :put) (mod (+ put 1) entries))
       (nvr-gr-submit nil))))
 
-(defun nvr-memory (bytes &key sysmem)
-  "Fresh memory for programs: (address-in-memory address-for-the-engine).  The card's own in pages of 2 MB from that size on."
+(defun nvr-memory (bytes &key sysmem (kind 0))
+  "Fresh memory for programs: (address-in-memory address-for-the-engine).  The card's own in pages of 2 MB
+   from that size on, and those of the KIND asked for."
   (if (or sysmem (< bytes #x200000)) (nvr-vas-alloc bytes :sysmem sysmem)
       (let* ((n (* #x200000 (ceiling bytes #x200000))) (pa (nv-vram-alloc n #x200000 nil)) (off (%nvq-place n #x200000)))
         (loop for o from 0 below n by #x200000                                               ; an entry of PD0 that is a page itself
-              do (let ((at (%nv-vas-pd0 (ash (+ off o) -21)))) (nv-vram-w64 (+ at 8) 0) (nv-vram-w64 at (%nv-pte-vid (+ pa o)))))
+              do (let ((at (%nv-vas-pd0 (ash (+ off o) -21)))) (nv-vram-w64 (+ at 8) 0) (nv-vram-w64 at (logior (ash kind 56) (%nv-pte-vid (+ pa o))))))
         (nv-mmu-invalidate)
         (list pa (+ +nv-va+ off)))))
 

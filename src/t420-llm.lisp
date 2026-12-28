@@ -250,7 +250,7 @@
 
 (defun %t4-chat-on-desk (desk dw dh)
   (declare (ignore dw dh))
-  (when *nvk-screen* (%kiln-desk-register-app desk "Chat" '%llm-chat-app :width 720 :height 760)))
+  (when (nvw-screen) (%kiln-desk-register-app desk "Chat" '%llm-chat-app :width 720 :height 760)))
 
 (pushnew '%t4-chat-on-desk *kiln-desk-setup-hooks*)
 (pushnew '%llm-ahead *t4-wait-hooks*)

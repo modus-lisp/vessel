@@ -44,7 +44,7 @@
       (dotimes (x 256)
         (%nvg-w32 (+ (getf raw :pa) (* y (getf raw :pitch)) (* 4 x))
                   (cond ((or (< x 8) (< y 8) (>= x 248) (>= y 248)) #xFFFFFF) ((evenp (+ (ash x -5) (ash y -5))) #xE8A030) (t (logior #x2050 (ash x 16) (ash y -1)))))))
-    (nv3-texture 0 (or *nvk-screen* raw)) (nv3-texture 1 check) (nv3-sampler 0 :clamp t) (nv3-sampler 1)
+    (nv3-texture 0 (or (nvw-screen) raw)) (nv3-texture 1 check) (nv3-sampler 0 :clamp t) (nv3-sampler 1)
     (nvg-submit (append (nv3-bring raw check) (nv3-tables-changed) (nv3-pictures-changed)))
     (nvg-sync)
     (setq *nv3-demo* (list :c c :z z :vb vb :w w :h h :program (nv3-program '%nv3-cube-vertex '%nv3-cube-fragment)))))
@@ -65,12 +65,18 @@
 (defvar *nv3-screens* nil "The three pictures the demo shows in turn: one on the screen, one that is next, one drawn on.")
 
 (defun %nv3-show (s)
-  (nvd-core (list (list #x460 (ash (getf s :pa) -8)) '(#x80 0))))
+  "Show the surface S, the screen's size, or with NIL the desk again."
+  (cond (*nvq* (if s (nvr-window-show s) (nvr-window-give)))
+        (t (let ((s (or s (if *t4-present* (first *nvk-shown*) *nvk-screen*)))) (nvd-core (list (list #x460 (ash (getf s :pa) -8)) '(#x80 0)))))))
+
+(defun %nv3-until-shown ()
+  "Clock units until what was last shown is on the screen; on cards where showing waits for that itself, none."
+  (if *nvq* 0 (%nvk-until-blank)))
 
 (defun nv3-demo (&key seconds (flip t))
   "The demo until a key or a button (or for SECONDS), then the desk again: (frames seconds).  Without FLIP it draws as
    fast as the card can and shows nothing."
-  (unless *nvg* (nvg-up))
+  (unless (or *nvq* *nvg*) (nvg-up))
   (unless *nv3-demo* (nv3-demo-up *t4-w* *t4-h*))
   (unless *nv3-screens* (setq *nv3-screens* (loop repeat 3 collect (nv-surface *t4-w* *t4-h*))))
   (let* ((t0 (get-internal-real-time)) (hz internal-time-units-per-second) (frames 0) (due 0) (pointer *t4-hw-pointer*))
@@ -85,15 +91,15 @@
                (when flip
                  (loop while (plusp (- due (get-internal-real-time))) do (modus-int::io-in-byte #x80))
                  (%nv3-show back)
-                 (setq due (+ (get-internal-real-time) (%nvk-until-blank))))
+                 (setq due (+ (get-internal-real-time) (%nv3-until-shown))))
                (incf frames))))
       (when pointer (setf *t4-hw-pointer* pointer) (funcall pointer *t4-px* *t4-py*))
-      (%nv3-show (if *t4-present* (first *nvk-shown*) *nvk-screen*)))))
+      (%nv3-show nil))))
 
 (defun %nv3-on-desk (desk dw dh)
   "app.lisp's desk-setup hook: the demo on the root menu, on a machine whose screen is this driver's."
   (declare (ignore dw dh))
-  (when *nvk-screen*
+  (when (nvw-screen)
     (%kiln-desk-register-action desk "GPU demo"
                                 (lambda ()
                                   (handler-case (let ((r (nv3-demo))) (t4-log "gpu demo: ~D frames in ~,1F s" (first r) (second r)))

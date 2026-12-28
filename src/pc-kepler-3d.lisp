@@ -20,7 +20,7 @@
   "Fresh memory the engine reaches: (address-in-memory address-for-the-engine).  What NV-VRAM-W32 writes and the engine
    reads must be SMALL: big pages lie across the memory's channels in an order the register window does not know."
   (cond
-    (*nvq* (nvr-memory bytes :sysmem sysmem))
+    (*nvq* (if (zerop kind) (nvr-memory bytes :sysmem sysmem) (nvr-picture bytes)))
     (sysmem (nv-vas-alloc bytes :sysmem t))
     (t (let* ((n (* #x20000 (ceiling bytes #x20000))) (pa (nv-vram-alloc n #x20000 nil)) (off (* #x20000 (ceiling (getf *nvc* :va-next) #x20000))))
         (setf (getf *nvc* :va-next) (+ off n))
@@ -36,6 +36,7 @@
   "The program CODE (pc-kepler-asm.lisp's) of KIND, :VERTEX or :FRAGMENT, put in the card: (start registers).
    IN counts the words it reads from address #x80 on, OUT those a vertex shader writes there besides the position;
    NUMBER: it reads the vertex's number, MEMORY: it reads memory by address."
+  (when *nvq* (return-from nv3-shader (nvr-shader kind code :in in :out out :gprs gprs :number number :memory memory)))
   (let* ((v (nvk-asm code)) (at (+ (* 128 (ceiling (getf *nv3* :code-next) 128)) #x30)) (pa (+ (first (getf *nv3* :code)) at))
          (h (make-array 20 :initial-element 0)))
     (if (eq kind :vertex)
@@ -67,6 +68,7 @@
             (list (logior (ash 5 29) (ash 3 16) (ash #x238C -2)) (+ +nvs-bases+ (* 8 buffer)) (%nv3-lo va) (%nv3-hi va)))))
 
 (defun nv3-use-shaders (vs fs)
+  (when *nvq* (return-from nv3-use-shaders (nvr-use-shaders vs fs)))
   (append (nv3-m #x2040 #x11 (first vs)) (nv3-m #x204C (second vs))
           (nv3-m #x2140 #x51 (first fs)) (nv3-m #x214C (second fs))
           (nv3-m #x0360 #x20164010 #x20) (nv3-m #x196C 0)
@@ -74,6 +76,7 @@
 
 (defun nv3-up ()
   "The 3D class on the channel, its buffers and the state no drawing changes."
+  (when *nvq* (return-from nv3-up (nvr-3d-up)))
   (setq *nv3* (list :code-next 0))
   (let ((code (nv3-memory #x80000 :small t)) (temp (nv3-memory #x100000)) (poly (nv3-memory #x100000)) (tex (nv3-memory #x20000 :sysmem t)) (cb (nv3-memory #x10000 :sysmem t)))
     (setf (getf *nv3* :code) code (getf *nv3* :tex) tex (getf *nv3* :cb) cb)
@@ -134,7 +137,7 @@
                 for o = 0 then (+ o (* 4 last)) for last = n
                 append (nv3-m (+ #x1160 (* 4 i)) (logior (ash o 7) (ash 7 27) (ecase n (4 #x200000) (3 #x400000) (2 #x800000) (1 #x2400000)))))
           (nv3-m #x1C00 (logior #x1000 stride) (%nv3-hi va) (%nv3-lo va) 0)
-          (nv3-m #x1F00 (%nv3-hi (+ va bytes -1)) (%nv3-lo (+ va bytes -1)))))
+          (if *nvq* (nv3-m #x0600 (%nv3-hi bytes) (%nv3-lo bytes)) (nv3-m #x1F00 (%nv3-hi (+ va bytes -1)) (%nv3-lo (+ va bytes -1))))))
 
 (defun nv3-draw (first count &optional (primitive 4))
   (append (nv3-m #x1618 primitive) (nv3-m #x0D74 first count) (nv3-m #x1614 0)))
@@ -153,11 +156,11 @@
 (defun nv3-texture (i s)
   "Entry I of the pictures' table: the surface S (an NV3-TARGET, or an NV-SURFACE, whose rows lie one after another)."
   (let ((at (+ (first (getf *nv3* :tex)) (* 32 i))) (va (getf s :va)) (w (getf s :w)) (h (getf s :h)))
-    (loop for x in (list* (logior 8 (* #b1001001001 (ash 2 6)) (ash 4 18) (ash 3 21) (ash 2 24) (ash 7 27))    ; bytes B G R x
+    (loop for x in (if *nvq* (nvr-texture-words s :order '(4 3 2 7)) (list* (logior 8 (* #b1001001001 (ash 2 6)) (ash 4 18) (ash 3 21) (ash 2 24) (ash 7 27))    ; bytes B G R x
                           (%nv3-lo va)
                           (if (getf s :blocks)
                               (list (logior #xC0001000 #x4000 (ash 4 22) (%nv3-hi va)) #x00300000 (logior (ash 1 31) w) (logior (ash 1 16) h) #x03000000 0)
-                              (list (logior #xC0001000 #x5C000 (%nv3-hi va)) (getf s :pitch) w (logior (ash 1 16) h) 0 0)))
+                              (list (logior #xC0001000 #x5C000 (%nv3-hi va)) (getf s :pitch) w (logior (ash 1 16) h) 0 0))))
           for a from at by 4 do (%nvg-w32 a x))
     i))
 

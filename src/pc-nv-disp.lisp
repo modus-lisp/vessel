@@ -541,7 +541,7 @@ first mode set from its EDID; flips timed in each; the console put back.  Each s
   "A frame hook: the desk's frame to the back buffer, then flip.  Skipped while the last flip is
 still to come: the next frame carries what this one had."
   (let ((d *nv-desk*))
-    (when d
+    (when (and d (not (getf d :held)))                      ; not while a view has the whole screen
       (if (not (nv-disp-flipped-p))
           (incf (getf *nv-desk* :skipped))
           (let ((src (getf d :src)) (back (getf d :back)))

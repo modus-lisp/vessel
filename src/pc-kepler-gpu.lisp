@@ -96,23 +96,31 @@
                      (if free (push b (cdr free)) (push (list size b) (getf *nvw* :free))))
               else collect (cons seq b))))
 
+(defun nvw-screen ()
+  "The surface the desk draws on, where it is on a card KILN-GPU works on, or NIL."
+  (if *nvq* (nvr-desk-surface) *nvk-screen*))
+
 (defun nvw-up ()
   "The 3D engine with what KILN-GPU needs beside it: the constants' buffers, the samplers, the frames' words."
-  (when *nvq*                                               ; a card its own firmware runs: compute, so far
-    (return-from nvw-up
-      (setq *nvw* (list :frames (list (nv3-memory +nvw-bytes+ :sysmem t) (nv3-memory +nvw-bytes+ :sysmem t)) :seqs (list 0 0)))))
-  (unless *nvg* (nvg-up))
+  (unless (or *nvq* *nvg*) (nvg-up))
+  (setq *nvw* (list :frames (list (nv3-memory +nvw-bytes+ :sysmem t) (nv3-memory +nvw-bytes+ :sysmem t)) :seqs (list 0 0)))
+  (unless *nvq* (nvw-draw-up)))                             ; a card its own firmware runs computes without a thing drawn
+
+(defun nvw-draw-up ()
+  "What drawing needs besides, once."
+  (unless *nvw* (nvw-up))
+  (when (getf *nvw* :constants) (return-from nvw-draw-up nil))
   (unless *nv3* (nv3-up))
   (let ((cb (second (nv3-memory #x10000 :sysmem t))))
-    (setq *nvw* (list :frames (list (nv3-memory +nvw-bytes+ :sysmem t) (nv3-memory +nvw-bytes+ :sysmem t)) :seqs (list 0 0)
-                      :constants cb :texture 16 :programs nil))
+    (setf (getf *nvw* :texture) 16)
     ;; the samplers 16 on: linear (between levels too) or nearest, repeating or held at the edge
     (dotimes (k 4) (nv3-sampler (+ 16 k) :nearest (logbitp 0 k) :clamp (logbitp 1 k) :levels t))
     (nvg-submit
      (append (loop for i from 1 to 14 append (nv3-m #x2380 #x1000 (%nv3-hi cb) (%nv3-lo (+ cb (* i #x1000))))
                                       append (loop for stage in '(0 4) append (nv3-m (+ #x2410 (* #x20 stage)) (logior 1 (ash i 4)))))
              (nv3-m #x133C 1) (nv3-m #x1340 #x8006) (nv3-m #x134C #x8006) (nv3-m #x191C #x901) (nv3-tables-changed)))
-    (nvg-sync)))
+    (nvg-sync)
+    (setf (getf *nvw* :constants) cb)))
 
 ;;; ---- textures ------------------------------------------------------------------------------------------------
 
@@ -159,9 +167,9 @@
       (nvg-submit (append (%nvw-scale (list :rows t :va (second raw) :pitch pitch :w w :h h) (first levels))
                           (loop for (a b) on levels while b append (%nvw-scale a b))))
       (let ((at (+ (first (getf *nv3* :tex)) (* 32 n))) (l (first levels)) (last (- (length levels) 1)))
-        (loop for x in (list (logior 8 (* #b1001001001 (ash 2 6)) (ash 2 18) (ash 3 21) (ash 4 24) (ash 5 27)) (%nv3-lo (getf l :va))
+        (loop for x in (if *nvq* (nvr-texture-words l :order '(2 3 4 5) :levels (length levels)) (list (logior 8 (* #b1001001001 (ash 2 6)) (ash 2 18) (ash 3 21) (ash 4 24) (ash 5 27)) (%nv3-lo (getf l :va))
                              (logior #xC0001000 #x4000 (ash (getf l :tile) 18) (%nv3-hi (getf l :va)))
-                             #x00300000 (logior (ash 1 31) w) (logior (ash last 28) (ash 1 16) h) #x03000000 (ash last 4))
+                             #x00300000 (logior (ash 1 31) w) (logior (ash last 28) (ash 1 16) h) #x03000000 (ash last 4)))
               for a from at by 4 do (%nvg-w32 a x)))
       (nvg-submit (append (nv3-tables-changed) (nv3-pictures-changed)))
       (nvg-sync)
@@ -194,9 +202,10 @@
 
 (defun gpu-view (x y w h)
   "A view W x H at X, Y of the screen, or the whole of it (0 0 0 0), which is the view's until GPU-VIEW-REMOVE."
-  (unless cl-user::*nvw* (cl-user::nvw-up))
+  (cl-user::nvw-draw-up)
   (let* ((full (and (zerop w) (zerop h))) (w (if full cl-user::*t4-w* w)) (h (if full cl-user::*t4-h* h)))
-    (when full
+    (when (and full cl-user::*nvq*) (cl-user::nvr-window-take))
+    (when (and full cl-user::*t4-hw-pointer*)
       (setf cl-user::*t4-hw-pointer* (progn (funcall cl-user::*t4-hw-pointer* w h) (lambda (x y) (declare (ignore x y)) nil))))
     (%gview x y w h (%target w h nil) (%target w h t)
             (when full
@@ -213,9 +222,10 @@
     (dolist (f (list (list nil (gview-color view)) (list t (gview-depth view))))
       (push (list (list (gview-w view) (gview-h view) (first f)) (second f)) (getf cl-user::*nvw* :targets)))
     (when (gview-screens view)
-      (setf cl-user::*t4-hw-pointer* 'cl-user::nvk-pointer-move)
-      (funcall cl-user::*t4-hw-pointer* cl-user::*t4-px* cl-user::*t4-py*)
-      (cl-user::%nv3-show (if cl-user::*t4-present* (first cl-user::*nvk-shown*) cl-user::*nvk-screen*)))))
+      (when cl-user::*t4-hw-pointer*
+        (setf cl-user::*t4-hw-pointer* 'cl-user::nvk-pointer-move)
+        (funcall cl-user::*t4-hw-pointer* cl-user::*t4-px* cl-user::*t4-py*))
+      (cl-user::%nv3-show nil))))
 
 (defun gpu-view-wait (view)
   "Until the picture last shown is on the screen."
@@ -224,6 +234,7 @@
 (defun gpu-shader (source) source)
 
 (defun gpu-pipeline (shader vertex-fn fragment-fn &key (blend :alpha))
+  (cl-user::nvw-draw-up)
   (let* ((key (list shader vertex-fn fragment-fn)) (known (assoc key (getf cl-user::*nvw* :programs) :test (lambda (a b) (every #'equal a b)))))
     (flet ((f (name) (or (cdr (assoc name shader :test #'equal)) (error "kiln-gpu: the shader has no ~A" name))))
       (unless known
@@ -264,6 +275,7 @@
 
 (defun gpu-texture (rgba width height)
   (assert (>= (length rgba) (* 4 width height)))
+  (cl-user::nvw-draw-up)
   (cl-user::%nvw-texture (coerce rgba '(simple-array (unsigned-byte 8) (*))) width height))
 
 ;;; A pass
@@ -296,7 +308,7 @@
     (%settle)
     (let ((c (gview-color view)))
       (cl-user::%nvw-list (cl-user::nv3-draw-on c (gview-depth view)))
-      (cl-user::%nvw-m #x021C #x1011) (cl-user::%nvw-m #x142C 0) (cl-user::%nvw-m #x1338 0)          ; buffers and textures may be new
+      (cl-user::%nvw-m #x021C #x1011) (unless cl-user::*nvq* (cl-user::%nvw-m #x142C 0)) (cl-user::%nvw-m #x1338 0)          ; buffers and textures may be new
       (gpu-viewport nil 0 0 (gview-w view) (gview-h view))
       (cl-user::%nvw-m #x12E8 1)
       (flet ((byte8 (n) (cl-user::t4g-f32 (/ (ldb (byte 8 n) clear) 255.0))))
@@ -307,7 +319,7 @@
 
 (defun gpu-pass-end (pass &key (present t))
   (when present
-    (let* ((view (gpass-view pass)) (screens (gview-screens view)) (to (if screens (nth (gview-shown view) screens) cl-user::*nvk-screen*)))
+    (let* ((view (gpass-view pass)) (screens (gview-screens view)) (to (if screens (nth (gview-shown view) screens) (cl-user::nvw-screen))))
       (cl-user::%nvw-list (if screens (cl-user::nv3-resolve (gview-color view) to) (cl-user::nv3-resolve (gview-color view) to (gview-x view) (gview-y view))))
       (let ((seq (%submit)) (t0 (get-internal-real-time)))
         (cl-user::nvg-sync seq)
@@ -315,7 +327,7 @@
       (cond (screens
              (gpu-view-wait view)                         ; the one before is on the screen, so the one before that is free
              (cl-user::%nv3-show to)
-             (setf (gview-due view) (+ (get-internal-real-time) (cl-user::%nvk-until-blank)) (gview-shown view) (mod (+ 1 (gview-shown view)) 3)))
+             (setf (gview-due view) (+ (get-internal-real-time) (cl-user::%nv3-until-shown)) (gview-shown view) (mod (+ 1 (gview-shown view)) 3)))
             (t (cl-user::%t4-drawn (gview-x view) (gview-y view) (gview-w view) (gview-h view)))))))
 
 (defmacro with-gpu-pass ((pass view &key (clear 0) (present t)) &body body)
@@ -381,8 +393,12 @@
 (defun gpu-draw-indexed (pass indices count &key (first 0) (primitive :triangles))
   (declare (ignore pass))
   (let* ((va (cl-user::nvw-buffer-va indices)) (end (+ va (cl-user::nvw-buffer-size indices) -1)))
-    (cl-user::%nvw-m #x17C8 (cl-user::%nv3-hi va) (cl-user::%nv3-lo va) (cl-user::%nv3-hi end) (cl-user::%nv3-lo end)
-                     (if (= 32 (cl-user::nvw-buffer-bits indices)) 2 1))
+    (if cl-user::*nvq*                                      ; its size, not its end
+        (let ((n (cl-user::nvw-buffer-size indices)))
+          (cl-user::%nvw-m #x17C8 (cl-user::%nv3-hi va) (cl-user::%nv3-lo va)) (cl-user::%nvw-m #x0238 (cl-user::%nv3-hi n) (cl-user::%nv3-lo n))
+          (cl-user::%nvw-m #x17D8 (if (= 32 (cl-user::nvw-buffer-bits indices)) 2 1)))
+        (cl-user::%nvw-m #x17C8 (cl-user::%nv3-hi va) (cl-user::%nv3-lo va) (cl-user::%nv3-hi end) (cl-user::%nv3-lo end)
+                         (if (= 32 (cl-user::nvw-buffer-bits indices)) 2 1)))
     (cl-user::%nvw-m #x1618 (%primitive primitive)) (cl-user::%nvw-m #x17DC first count) (cl-user::%nvw-m #x1614 0)))
 
 ;;; ---- compute -------------------------------------------------------------------------------------------------

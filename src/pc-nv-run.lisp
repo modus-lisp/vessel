@@ -260,7 +260,6 @@ firmware's console."
 
 (defun %nv-on-desk (desk dw dh)
   "CONFIG.TXT nvidia = rom | boot | ce | bringup | disp | desk: run NV-BRINGUP that far as the desk starts."
-  (declare (ignore desk dw dh))
   (let* ((v (and (fboundp 'pc-config) (pc-config "nvidia")))
          (through (cond ((null v) nil)
                         ((string-equal v "rom") :rom) ((string-equal v "boot") :boot)
@@ -269,7 +268,9 @@ firmware's console."
     (when through
       (when (member (nv-bringup :through through :send-rom (eq through :rom)) '(:2d :disp))
         (%nv-gr-up)
-        (when (string-equal v "desk") (%nv-desk-up)))
+        (when (string-equal v "desk")
+          (%nv-desk-up)                                     ; and what is only there with such a card, in the menu
+          (dolist (f '(%nv3-on-desk %t4-stage-on-desk %t4-chat-on-desk)) (when (fboundp f) (funcall f desk dw dh)))))
       (let ((secs (ignore-errors (parse-integer (or (pc-config "nvidia-down") "") :junk-allowed t))))
         (when secs
           (%nv-line "down in ~D s" secs)

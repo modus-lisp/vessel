@@ -13,7 +13,7 @@
 
 (defun %t4-stage-on-desk (desk dw dh)
   (declare (ignore dw dh))
-  (when *nvk-screen*
+  (when (nvw-screen)
     (%kiln-desk-register-action desk "Playground" (lambda () (play-on-desk 'stage-demo:make-playground)))))
 
 (pushnew '%t4-stage-on-desk *kiln-desk-setup-hooks*)
