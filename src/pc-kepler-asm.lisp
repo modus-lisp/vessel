@@ -176,32 +176,61 @@
   (case op ((:imul :imad) '(:product)) ((:rcp :rsq :sin :cos :exp2 :log2) '(:special))
     (:load '(:load :store)) (:store '(:store :load)) (:kept '(:kept :keep)) (:keep '(:keep :kept)) ((:tex :texl) '(:texture))))
 
+(defvar *nvka-pairs* t "Start two instructions at once where the chip can?")
+
+(defun %nvka-class (op)
+  "The kind of OP, for what may start with what."
+  (case op
+    ((:mov :fadd :fmul :fma) :quick) ((:iadd :iaddx :and :or :xor :fmin :fmax :sel) :plain) ((:fcmp :icmp) :compare)
+    ((:shl :shr :sar :bfe :bfs :imul :imad :f2i :i2f :floor :round :from-half :to-half :range-sin :range-exp
+      :rcp :rsq :sin :cos :exp2 :log2 :interp :flat) :slow)))
+
+;;; Measured on a GTX 660, sixteen kinds after one another, instructions a clock of a processor with and without the
+;;; pairing (3.6 without): a float sum or a move second gives 4.5 to 5.6 after anything; a comparison second 4 after
+;;; those; a whole-number sum, logic, a minimum or a choice second LOSES, 2.3; two of the slow units' likewise, 0.6 for 1.
+;;; The order matters, which nouveau's canDualIssue does not say.
+(defun %nvka-pair-p (op args w r op2 args2 w2 r2)
+  "May OP2 start with OP, the one before it?  W and R are what each writes and reads."
+  (let ((one (%nvka-class op)) (two (%nvka-class op2)))
+    (and one two
+         (not (intersection w w2)) (not (intersection w r2)) (not (intersection r w2))
+         (ecase two (:quick t) (:compare (or (eq one :quick) (member op '(:imul :imad :f2i :i2f :rcp :rsq))))
+           (:plain (eq one :slow)) (:slow (not (eq one :slow))))
+         ;; one sixteen bytes of constants for both (envytools)
+         (flet ((constant (args) (loop for a in args for x = (%nvka-mods a) when (and (consp x) (eq (car x) :c)) return (list (second x) (floor (third x) 16)))))
+           (let ((c (constant args)) (d (constant args2))) (or (null c) (null d) (equal c d)))))))
+
 (defun %nvka-holds (code)
   "How long each instruction of CODE is held back before the next: the byte the group's word has for it."
-  (let ((ready (make-array 80 :initial-element 0)) (free nil) (now 0) (last nil) (worst 0) (issue nil) (out nil))
+  (let ((ready (make-array 80 :initial-element 0)) (free nil) (now 0) (last nil) (worst 0) (issue nil) (out nil) (before nil))      ; BEFORE: the instruction one may start with
     ;; when each may start, a label meaning everything before it is done
     (dolist (i code)
-      (if (symbolp i) (setq now (max now worst))
-          (let* ((pred (when (eq (car i) :if) (second i))) (op (if pred (third i) (first i))) (args (if pred (cdddr i) (rest i))))
+      (if (symbolp i) (setq now (max now worst) before nil)
+          (let* ((pred (when (eq (car i) :if) (second i))) (op (if pred (third i) (first i))) (args (if pred (cdddr i) (rest i))) (paired nil))
             (multiple-value-bind (w r) (%nvka-uses op args)
               (when pred (setq r (append (nth-value 1 (%nvka-uses :mov (list :z pred))) r)))
               (when (member op '(:bra :join :brk :ssy :pbk :barrier :membar)) (setq now (max now worst)))
-              (dolist (x r) (setq now (max now (aref ready x))))
-              (dolist (x w) (setq now (max now (aref ready x))))
               (destructuring-bind (&optional unit other) (%nvka-unit op)
-                (setq now (max now (if unit (getf free unit 0) 0) (if (eq unit :texture) 0 (getf free :texture 0))))
+                (flet ((able (at)
+                         (dolist (x r) (setq at (max at (aref ready x))))
+                         (dolist (x w) (setq at (max at (aref ready x))))
+                         (max at (if unit (getf free unit 0) 0) (if (eq unit :texture) 0 (getf free :texture 0)))))
+                  (if (and *nvka-pairs* before (= now (+ last 1)) (= last (able last)) (apply #'%nvka-pair-p (append before (list op args w r))))
+                      (setq now last paired t)
+                      (setq now (able now))))
                 (when unit (setf (getf free unit) (max (getf free unit 0) (+ now (if (eq unit :texture) 18 4)))))
                 (when other (setf (getf free other) (max (getf free other 0) (+ now (%nvka-latency op))))))
               (push (list op now) issue)
               (let ((done (+ now (%nvka-latency op))))
                 (dolist (x w) (setf (aref ready x) done))
-                (setq worst (max worst done))))
+                (setq worst (max worst done)))
+              (setq before (if (or paired pred) nil (list op args w r))))
             (setq last now now (+ now 1)))))
     (setq last nil)
     (loop for (this next) on (reverse issue)
-          for hold = (max 1 (min 32 (if next (- (second next) (second this)) 16)))
+          for hold = (max 0 (min 32 (if next (- (second next) (second this)) 16)))
           do (push (case (first this) (:texwait #xC2) (:join 0)
-                     (t (logior (if (eq last :out) #x40 #x20) (- hold 1))))
+                     (t (if (zerop hold) #x04 (logior (if (eq last :out) #x40 #x20) (- hold 1)))))
                    out)
              (setq last (first this)))
     (nreverse out)))
