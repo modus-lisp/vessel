@@ -267,5 +267,23 @@
       (check "a silent access point is noted, once, after 20 s" (and (= n 0) (= (notes) 1))))
     (loop for i from 0 for x in mac do (setf (gethash (+ +sg-net+ #x28 i) *mem*) x)))
   (setf (fdefinition 'sg-go-online) old *bt-bnep-state* state))
+;; dialling: at the Signer's opening, by each paired access point in turn, until one gives an address
+(let ((rows #'pd-bt-rows) (fns *bt-net-fns*) (state *bt-bnep-state*) (asked '()) (up nil))
+  (flet ((due () (- *sg-redial-at* (ws-now))))
+    (setf (fdefinition 'pd-bt-rows) (lambda () '((1 "kbd" :keys t) (2 "phone" :net t) (3 "pi" :net t) (4 "stranger" :net nil)))
+          (fdefinition 'pd-bt-radio) (lambda () t))
+    (setq *bt-net-fns* (list (lambda (a n) (declare (ignore n)) (push a asked) (when (eql a up) "10.0.0.9"))) *bt-bnep-state* nil
+          *sg-redial-at* nil *sg-dial* 0 *sg-was-online* nil *sg-editing* nil *pd-bt-link* nil)
+    (sg-dial-soon)
+    (check "opened offline: dialled soon, not at once" (and *sg-redial-at* (<= 1000 (due) 1500) (null asked)))
+    (setq *sg-redial-at* 0) (sg-relays-tick)
+    (check "no network by the first: the second in 3 s" (and (equal asked '(2)) (<= 2000 (due) 3000)))
+    (setq *sg-redial-at* 0) (sg-relays-tick)
+    (check "nor by that: the first again in 30 s" (and (equal asked '(3 2)) (<= 25000 (due) 30000)))
+    (setq *sg-redial-at* 0 up 2) (sg-relays-tick)
+    (check "an address: no more dialling, and the same one next time"
+           (and (equal asked '(2 3 2)) (null *sg-redial-at*) (= *sg-dial* 0) (equal *pd-bt-link* '("phone" :net)))))
+  (setf (fdefinition 'pd-bt-rows) rows)
+  (setq *bt-net-fns* fns *bt-bnep-state* state *sg-redial-at* nil *pd-bt-link* nil))
 (format t "~D checks, ~D failed~%" *checks* *fails*)
 (sb-ext:exit :code (if (zerop *fails*) 0 1))

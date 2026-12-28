@@ -14,12 +14,14 @@ UPS=1; if [ -n "$NAP" ]; then UPS=2; NAP=("until:LOG up: " "wait:3" "key:power" 
   # and at the end: ten minutes of that are enough, a request in the last of them or not
   LAST=("send:(setq *pd-idle-s* (- (* 60 *pd-auto-off*) 2))" "wait:5" "send:(progn (print (list :dark2 *pd-dark*)) (setq *pd-idle-s* (- (* 60 (+ *pd-auto-off* *pd-stay-minutes*)) 4)) (pd-wanted) (print (list :lit *pd-dark*)))" "wait:8" "key:power" "wait:4" "send:(print (list :ended *pd-dark* *pd-asleep* *pm-sleeps* *pm-woken-by*))" "until:(:ENDED NIL NIL 1 4)")
 else NAP=(); fi
+# DIAL=1: the link is put down before the Signer opens, which has to go online by itself.
+[ -n "$DIAL" ] && DOWN=("send:(progn (pd-bt-disconnect) (print (list :down *bt-handle*)))" "until:(:DOWN ")
 rm -f "$R"/{bt.sock,console.txt,uri}; : > "$R/client.out"
 (cd "$R" && exec $RELAY) > "$R/relay.log" 2>&1 & B=$!
 for i in $(seq 150); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 0.2; done
 python3 "$P/desk-run.py" "$IMAGE" "$R" --loader "$LOADER" --mb 16 --wait 200 --probe --bt "$R/bt.sock" \
   "wait:10" "send:(in-package :modus.mvm)" "wait:2" \
-  "send:(progn (setq *sg-echo* t) (bt-init) (print (list :net (funcall (first *bt-net-fns*) (list #x13 #x71 #xda #x7d #x1a 0) \"modulator\"))))" "until:(:NET " "wait:2" \
+  "send:(progn (setq *sg-echo* t) (bt-init) (print (list :net (funcall (first *bt-net-fns*) (list #x13 #x71 #xda #x7d #x1a 0) \"modulator\"))))" "until:(:NET " "wait:2" "${DOWN[@]}" \
   "send:(pd-go \"Signer\")" "wait:4" "tapuntil:160,255,$R/console.txt,a new key" "wait:2" \
   "send:(progn (sg-relays-set (list \"ws://10.77.0.1:$PORT\")) (setq *sg-editing* nil *pd-kbd-sink* nil) (pd-go \"Signer\"))" \
   "${NAP[@]}" "until:connect: waiting for you" "wait:3" "shot:ask" "tapuntil:240,255,$R/client.out,<- connect" "until:sign_event: waiting for you" "wait:3" "shot:sign" \

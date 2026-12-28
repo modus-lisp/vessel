@@ -246,7 +246,7 @@ funcall a relay)."
 
 ;;; ---- the link lost -----------------------------------------------------------------------------
 
-(defvar *sg-redial-at* nil "When to dial the access point again (WS-NOW), or NIL: not lost.")
+(defvar *sg-redial-at* nil "When to dial an access point (again) (WS-NOW), or NIL: online, or never asked to be.")
 
 (defun sg-link-lost ()
   "The link went: the radio's state noted (what the bytes held through a long tick came to, the
@@ -378,24 +378,39 @@ while that goes on.  Later, refilled when no handshake is under way."
 
 (defun sg-relays-draw () (pd-text-area 4 56 38 6 *sg-text* :cursor t))
 
+(defvar *sg-dial* 0 "Which of the paired access points is next: one that did not answer gives way to the one after it.")
+
+(defun sg-access-points ()
+  (remove-if-not (lambda (r) (and (fourth r) (eq (third r) :net))) (pd-bt-rows)))
+
 (defun sg-access-point ()
   "The paired access point to go online by, when we are not."
   (and *sg-direct* *bt-net-fns* (not (sg-online-p))
-       (find-if (lambda (r) (and (fourth r) (eq (third r) :net))) (pd-bt-rows))))
+       (let ((l (sg-access-points))) (and l (nth (mod *sg-dial* (length l)) l)))))
+
+(defun sg-dial-soon ()
+  "The Signer opened, and not online: it goes online by itself, once its screen has been seen."
+  (when (and (null *sg-redial-at*) (sg-access-point)
+             (not (and *bt-handle* (eq (second *pd-bt-link*) :keys))))      ; one link: a keyboard's stays
+    (setq *sg-redial-at* (+ (ws-now) 1500))))
 
 (defun sg-go-online ()
+  "Dial.  No network: the next access point in 3 s, or once each has been tried, the first again in 30."
   (let ((r (sg-access-point)))
     (when r
       (sg-status (format nil "Connecting to ~A..." (second r)))
       (let ((ip (and (pd-bt-radio)
                      (handler-case (funcall (first *bt-net-fns*) (first r) (second r)) (error () nil)))))
-        (when ip (setq *pd-bt-link* (list (second r) :net) *pd-bt-status* "Online."))
+        (if ip
+            (setq *pd-bt-link* (list (second r) :net) *pd-bt-status* "Online." *sg-redial-at* nil)
+            (setq *sg-dial* (mod (1+ *sg-dial*) (length (sg-access-points)))
+                  *sg-redial-at* (+ (ws-now) (if (zerop *sg-dial*) 30000 3000))))
         (sg-note (if ip "online: ~A" "no network: ~A") (or ip (first *bt-log*) "no answer")))))
   (sg-draw))
 
 (dolist (f '(sg-random sg-mem32 sg-local-ip sg-tcp-out sg-dotted sg-resolve sg-link-p sg-online-p sg-ask-gateway sg-arp-in sg-net-frame sg-net-poll sg-net-poll-and-prepare
              sg-relays-set sg-relays-close sg-relays-up sg-relay-opened sg-relay-names sg-http-date sg-relay-message
              sg-relays-publish sg-relays-tick sg-relays-key sg-relays-status sg-words sg-relays-screen sg-relays-draw
-             sg-access-point sg-go-online sg-radio-hold sg-link-lost sg-redial sg-note-silent))
+             sg-access-points sg-access-point sg-dial-soon sg-go-online sg-radio-hold sg-link-lost sg-redial sg-note-silent))
   (compile f))
 (setq *sg-relays-p* t)

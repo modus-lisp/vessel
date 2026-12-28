@@ -343,6 +343,9 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
        (when (sg-access-point) (pd-button 144 282 94 30 "Go online" #'sg-go-online))
        (pd-button 244 282 68 30 "Relays" #'sg-relays-screen)))))
 
+(defvar *sg-relays-p* nil
+  "True once relays.lisp is in: SG-TICK's look at it every tick, without FBOUNDP's lookup by name.")
+
 (defun sg-open ()
   (setq *sg-stat* nil *sg-editing* nil)
   (unless *sg-line* (setq *sg-line* (make-array 256 :element-type 'character :fill-pointer 0 :adjustable t)))
@@ -352,6 +355,7 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
   (usb-console-on)
   (setq *pd-usb-owner* :signer *pd-stay* t)
   (when *usb-dtr* (sg-announce))           ; a bridge already listening (the port was ours before)
+  (when *sg-relays-p* (sg-dial-soon))
   (sg-draw))
 
 (defvar *sg-stat* nil
@@ -413,9 +417,6 @@ frames, the relays, the screen (milliseconds).")
   (let ((now (sg-ms)))
     (incf (svref *sg-spent* i) (- now t0))
     now))
-
-(defvar *sg-relays-p* nil
-  "True once relays.lisp is in: SG-TICK's look at it every tick, without FBOUNDP's lookup by name.")
 
 (defun sg-tick ()
   (sg-stat)
