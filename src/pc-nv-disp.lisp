@@ -191,19 +191,22 @@
                                           (mapcar #'nv-mode-name (getf p :modes)))))))))
 
 ;;; ------------------------------------------------------------------
-;;; Channels: #(name chid user-area pushbuffer put)
+;;; Channels: #(name chid user-area pushbuffer put exception-found-there)
 
 (defun %nvd-chan-chid (c) (svref c 1))
 (defun %nvd-chan-user (c) (svref c 2))
 
 (defun %nvd-ctxdma (chan handle target start limit)
-  "Name [START, LIMIT] of memory TARGET (1 VRAM, 2 coherent system memory) HANDLE for CHAN: a
+  "Name [START, LIMIT] of memory TARGET (1 VRAM, 3 system memory, snooped) HANDLE for CHAN: a
 24-byte object in instance memory, and its entry in the hash table at instance memory's start."
   (let* ((inst (%nvd-get :inst)) (off (%nvd-get :inst-next)) (o (+ inst off)) (chid (%nvd-chan-chid chan))
-         (slot (logxor (let ((h 0)) (loop for x = handle then (ash x -10) until (zerop x)
-                                          do (setq h (logxor h (logand x #x3FF))))
-                         h)
-                       (logand (ash chid 6) #x3FF))))
+         (client (logand (getf *nvc* :client) #x3FFF))
+         ;; the engine's hash (instmemHashFunc_v03_00) takes the client in too; an entry elsewhere is
+         ;; not found, and nothing says so: the notifier just stays empty
+         (slot (logand #x3FF (logxor handle (ash handle -10) (ash handle -20)
+                                     (logior (ash (logand client #xFF) 2) (ash handle -30))
+                                     (logior (ash (logand chid 15) 6) (ash client -8))
+                                     (ash chid -4)))))
     (setf (getf *nvrd* :inst-next) (+ off 32) (getf *nvc* :window) nil)
     (nv-vram-w32 o (logior #x44 target))                    ; read-write, small pages, pitch
     (nv-vram-w64 (+ o 4) (ash start -8))
@@ -212,7 +215,7 @@
           do (setq slot (logand (+ slot 1) #x3FF)))
     (nv-vram-w32 (+ inst (* 8 slot)) handle)
     (nv-vram-w32 (+ inst (* 8 slot) 4)
-                 (logior (ash chid 25) (ash off 9) (logand (getf *nvc* :client) #x3FFF)))
+                 (logior (ash chid 25) (ash off 9) client))
     (nv-vram-r32 (+ inst (* 8 slot) 4))                     ; flush
     handle))
 
@@ -222,17 +225,23 @@ context DMAs it uses."
   (let ((pb (nv-dma-alloc #x1000)) (client (getf *nvc* :client)))
     (%nvd-internal #x20800A58 #x38 (list 0 1) (list 8 pb 8) (list #x10 #xFFF 8) (list #x18 1 1) (list #x1C class)
                    (list #x20 inst) (list #x24 1 1) (list #x28 3) (list #x30 1))
-    (let ((handle (logior (ash class 16) inst)) (c (vector name chid user pb 0)))
+    (let ((handle (logior (ash class 16) inst)) (c (vector name chid user pb 0 nil)))
       (nv-rm-alloc client +nvd-root+ handle class (%nvc-params #x28 (list 0 inst) (list #x20 1)))
+      (setf (svref c 5) (%nvd-exception-words chid))
       (push handle (getf *nvrd* :chan-handles))
-      (%nvd-ctxdma c +nvd-sync+ 2 (%nvd-get :sync) (+ (%nvd-get :sync) #xFFF))
+      (%nvd-ctxdma c +nvd-sync+ 3 (%nvd-get :sync) (+ (%nvd-get :sync) #xFFF))
       (%nvd-ctxdma c +nvrd-vram+ 1 0 (- (ash (nv-r #x1183A4) 20) 1))    ; VRAM's size in MB
       c)))
 
+(defun %nvd-exception-words (chid)
+  "CHID's latched exception: (reason data code)."
+  (let ((r (+ #x611020 (* 12 chid)))) (list (ldb (byte 3 12) (nv-r r)) (nv-r (+ r 4)) (nv-r (+ r 8)))))
+
 (defun nv-disp-exception (chan)
-  "CHAN's exception as the display engine latched it, or NIL."
+  "CHAN's exception as the display engine latched it, or NIL.  The card's own firmware leaves one
+behind, which stays; that one is not ours."
   (let* ((r (+ #x611020 (* 12 (%nvd-chan-chid chan)))) (stat (nv-r r)))
-    (when (plusp (ldb (byte 3 12) stat))
+    (when (and (plusp (ldb (byte 3 12) stat)) (not (equal (%nvd-exception-words (%nvd-chan-chid chan)) (svref chan 5))))
       (format nil "~A: ~A at method ~4,'0X, data ~8,'0X, code ~X" (svref chan 0)
               (nth (ldb (byte 3 12) stat) '("none" "pushbuffer error" "trap" "reserved method" "invalid argument"
                                             "invalid state" "6" "unresolvable handle"))
@@ -268,7 +277,9 @@ the channel has caught up."
 
 (defun nv-disp-channels ()
   "NVDisplay, its core channel, and the window channel of the lit head's window; the windows'
-usage bounds, in an update of the core alone.  Does nothing when they are up."
+usage bounds, in an update of the core alone.  The core channel starts out with nothing set, so
+that update has the firmware's mode in it too, or it would turn the head off.  Does nothing when
+they are up."
   (unless (%nvd-get :core)
     (let* ((client (getf *nvc* :client)) (head (or (car (first (%nvd-get :active))) 0))
            ;; the window the firmware gave this head, or the one GV100's fixed mapping would
@@ -287,8 +298,8 @@ usage bounds, in an update of the core alone.  Does nothing when they are up."
                      append (%nvd-m (+ #x1004 (* w #x80)) #xF 0)            ; RGB formats; none rotated
                      append (%nvd-m (+ #x1010 (* w #x80)) #x00117FFF))      ; any width, input LUT, 2 taps
                ;; owners only change in an update not interlocked with the window
-               (unless (= (logand (nv-r (+ #x689000 (* win #x80))) 15) head)
-                 (%nvd-m (+ #x1000 (* win #x80)) head)))
+               (%nvd-m (+ #x1000 (* win #x80)) head)
+               (when (%nvd-get :active) (%nvd-firmware-mode-words head)))
        0)))
   *nvrd*)
 
@@ -406,7 +417,7 @@ STRETCH."
 
 (defun %nvd-head-off (head)
   "Take HEAD's window and its SOR away: dark, its clocks free for another mode."
-  (let ((sor (loop for o below 4 when (logtest (ash 1 head) (logand (nv-r (+ #x688300 (* o #x20))) #xFF)) return o)))
+  (let ((sor (%nvd-head-sor head)))
     (when sor
       (%nvd-window-update (append (%nvd-m #x308 0) (%nvd-m #x21C 0) (%nvd-m #x240 0)) t)
       (setf (getf *nvrd* :flip) nil)
@@ -433,6 +444,25 @@ STRETCH."
                     1)
             (%nvd-m (+ b #x218) #x00010002)                    ; as the firmware leaves it
             (%nvd-m (+ b #x288) 0))))                          ; no output LUT
+
+(defun %nvd-head-sor (head)
+  "The SOR armed for HEAD, or NIL."
+  (loop for o below 4 when (logtest (ash 1 head) (logand (nv-r (+ #x688300 (* o #x20))) #xFF)) return o))
+
+(defun %nvd-armed-mode (head)
+  "The mode HEAD shows, from its armed registers."
+  (flet ((xy (m) (let ((v (nv-r (+ #x688000 m (* head #x400))))) (list (logand v #x7FFF) (logand (ash v -16) #x7FFF)))))
+    (destructuring-bind ((ht vt) (hs vs) (hbe vbe) (hbs vbs)) (mapcar #'xy '(#x2064 #x2068 #x206C #x2070))
+      (let ((pol (nv-r (+ #x68A004 (* head #x400)))) (w (- hbs hbe)) (h (- vbs vbe)))
+        (list :w w :hfp (- ht 1 hbs) :hsw (+ hs 1) :hbp (- hbe hs)
+              :h h :vfp (- vt 1 vbs) :vsw (+ vs 1) :vbp (- vbe vs)
+              :hz (nv-r (+ #x68A00C (* head #x400))) :hpos (not (logbitp 2 pol)) :vpos (not (logbitp 3 pol)))))))
+
+(defun %nvd-firmware-mode-words (head)
+  "The core methods that keep HEAD as the firmware lit it, its console's viewport too."
+  (let ((sor (%nvd-head-sor head)) (output (nv-disp-output)) (size (nv-r (+ #x68A04C (* head #x400)))))
+    (when (and sor output)
+      (%nvd-mode-words head sor output (%nvd-armed-mode head) (logand size #x7FFF) (logand (ash size -16) #x7FFF) t))))
 
 (defun nv-disp-show (surf &key mode output stretch)
   "Show SURF (VRAM, 4 bytes a pixel) on the lit head, scaled up to its raster.  With no MODE the

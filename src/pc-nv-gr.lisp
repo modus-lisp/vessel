@@ -61,10 +61,28 @@
       (nv-rm-control (getf *nvc* :client) (fourth (getf *nvc* :handles)) #x2080012B p))
     kept))
 
-(defun %nvq-channel (chid engine gpfifo-va entries admin)
-  "A channel on ENGINE: its handle, its USERD's place."
-  (destructuring-bind (copy channel vas subdevice device client) (getf *nvc* :handles)
-    (declare (ignore copy channel))
+(defconstant +nvq-first-vas+ #x90F10001)
+
+(defun %nvq-first-vas ()
+  "A VA space over the same page tables for the context all others start from.  GSP-RM makes that one itself, and maps
+   things of its own while it does: this space is not externally owned as the channels' is, and 512 MB at 4 GB are RM's,
+   which puts its page tables there in ours (nouveau's r535_mmu_vaspace_new).  Without it: INVALID_ARGUMENT for the main
+   buffer."
+  (let* ((client (getf *nvc* :client)) (pd3 (getf *nvc* :pd3)) (pd1 (getf *nvc* :pd1))
+         (pd2 (ash (logand (nv-vram-r64 pd3) (- (ash 1 48) #x100)) 4)))
+    (nv-rm-alloc client (fifth (getf *nvc* :handles)) +nvq-first-vas+ #x90F1 (%nvc-params #x30))
+    (nv-rm-control client +nvq-first-vas+ #x90F10106           ; COPY_SERVER_RESERVED_PDES: address, bytes, VRAM, shift a level
+                   (%nvc-params #xB8 (list #x08 #x20000000 8) (list #x10 #x100000000 8) (list #x18 #x11FFFFFFF 8) (list #x20 3)
+                                (list #x28 pd3 8) (list #x30 32 8) (list #x38 1) (list #x3C 47)
+                                (list #x40 pd2 8) (list #x48 #x1000 8) (list #x50 1) (list #x54 38)
+                                (list #x58 pd1 8) (list #x60 #x1000 8) (list #x68 1) (list #x6C 29)))
+    (nv-mmu-invalidate)
+    +nvq-first-vas+))
+
+(defun %nvq-channel (chid engine gpfifo-va entries admin &optional (vas (third (getf *nvc* :handles))))
+  "A channel on ENGINE in the VA space VAS: its handle, its USERD's place."
+  (destructuring-bind (copy channel own subdevice device client) (getf *nvc* :handles)
+    (declare (ignore copy channel own))
     (let* ((h (logior #xF1F00000 chid)) (size (%nvf-u32 (nv-rm-control client subdevice #x20802A08 (%nvc-params 4)) 0))
            (inst (nv-vram-alloc #x1000)) (userd (nv-vram-alloc #x1000)) (mthd (nv-dma-alloc (max #x1000 (* #x1000 (ceiling size #x1000)))))
            (pdb (logior (getf *nvc* :pd3) (ash 1 10) (ash 1 11))))
@@ -93,11 +111,12 @@
          (gpfifo (nvr-vas-alloc (* 8 gpfifo-entries) :sysmem t)) (pb (nvr-vas-alloc #x10000 :sysmem t)) (sem (nvr-vas-alloc #x1000 :sysmem t)))
     (%nv-say "graphics context: ~{~{~D:~D KB~}~^, ~}" (mapcar (lambda (b) (list (first b) (ash (second b) -10))) list))
     ;; the context all others start from
-    (let ((first (%nvq-channel 2 1 (second gpfifo) gpfifo-entries t)))
+    (let ((first (%nvq-channel 2 1 (second gpfifo) gpfifo-entries t (%nvq-first-vas))))
       (setq shared (%nvq-promote first list nil))
       (nv-rm-alloc client first #x97000002 (first classes) (%nvc-octets 0))
       (nv-rm-free client #x97000002)
-      (nv-rm-free client first))
+      (nv-rm-free client first)
+      (nv-rm-free client +nvq-first-vas+))
     ;; the channel
     (multiple-value-bind (channel userd) (%nvq-channel 3 1 (second gpfifo) gpfifo-entries nil)
       (%nvq-promote channel list shared)

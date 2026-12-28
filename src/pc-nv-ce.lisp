@@ -70,7 +70,12 @@ returns, or an error naming RM's status."
     (%nvf-put32 v 0 client) (%nvf-put32 v 4 object) (%nvf-put32 v 8 cmd)
     (%nvf-put32 v #x10 (length params))
     (replace v params :start1 #x18)
-    (let* ((r (nv-gsp-rpc 76 v)) (status (%nvf-u32 r #xC)))
+    ;; a reply that comes after its caller gave up waiting is not this one's
+    (let* ((r (loop for r = (nv-gsp-rpc 76 v 10000) then (nv-gsp-wait 76)
+                    until (loop for o from 0 below 12 always (= (aref r o) (aref v o)))
+                    do (%nv-say "a late answer to RM_CONTROL ~X, dropped" (%nvf-u32 r 8))
+                    finally (return r)))
+           (status (%nvf-u32 r #xC)))
       (unless (zerop status)
         (error "nv: RM_CONTROL ~X on ~X: ~A" cmd object (nv-status-name status)))
       (subseq r #x18))))
