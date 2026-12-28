@@ -196,6 +196,7 @@
 ;;; ---- the SSH server --------------------------------------------------------------------------------------
 (defvar *t4h* nil "The server's thread, :OFF, :FAILED or NIL (not looked at yet).")
 (defvar *t4h-at* 0 "When the desk was first idle.")
+(defvar *t4h-tried* 0 "The second (from *T4H-AT*) of the last try to start it.")
 (defvar *t4h-port* 22)
 
 (defun %t4h-setting (key name)
@@ -284,14 +285,29 @@
     (error (e) (ignore-errors (%t4h-say chan "error: ~A~%" e)) 1)))
 
 (defun %t4h-serve-connections (host keys)
-  (let ((listen (conch::tcp-listen *t4h-port*)))
-    (loop
-      (let ((conn (conch::accept-conn listen)))
-        (sb-thread:make-thread
-         (lambda () (handler-case (conch::serve-connection conn (first host) (second host) :authorized-keys keys
-                                                           :handler '%t4h-session :allow-forwarding nil)
-                      (error (e) (t4-log "ssh: a connection ended: ~A" e))))
-         :name "ssh connection")))))
+  "Connections taken for as long as the desk runs.  One that cannot be taken (gone before it was looked at, no
+   thread free for it) is not the end of the server; after five of those in a row it listens anew."
+  (loop
+    (let ((listen (conch::tcp-listen *t4h-port*)) (bad 0))
+      (loop while (< bad 5)
+            do (let ((conn nil))
+                 (handler-case
+                     (progn
+                       (setq conn (conch::accept-conn listen))
+                       (let ((conn conn))
+                         (sb-thread:make-thread
+                          (lambda () (handler-case (conch::serve-connection conn (first host) (second host) :authorized-keys keys
+                                                                            :handler '%t4h-session :allow-forwarding nil)
+                                       (error (e) (t4-log "ssh: a connection ended: ~A" e))))
+                          :name "ssh connection"))
+                       (setq bad 0))
+                   (error (e)
+                     (incf bad)
+                     (t4-log "ssh: a connection was not taken: ~A" e)
+                     (when conn (ignore-errors (sb-bsd-sockets:socket-close (conch::ssh-conn-socket conn))))
+                     (sleep 1)))))
+      (ignore-errors (sb-bsd-sockets:socket-close listen))
+      (sleep 5))))
 
 (defun t4-ssh-tick ()
   "An idle hook: the server started once the desk has a network and its randomness; the desk's thread
@@ -301,7 +317,12 @@
   (let ((up (floor (- (get-internal-real-time) *t4h-at*) internal-time-units-per-second)))
     (when (and (not *pcu-kept*) (> up 60))
       (handler-case (%pcu-keep) (error (e) (t4-log "update: ~A" e))))
+    ;; a server that ended (its port could not be had, say) is tried again a minute later
+    (when (and (or (eq *t4h* :failed) (and (typep *t4h* 'sb-thread:thread) (not (sb-thread:thread-alive-p *t4h*))))
+               (> (- up *t4h-tried*) 60))
+      (setq *t4h* nil))
     (when (and (null *t4h*) (> up 5) (integerp (first *t4-ip*)))
+      (setq *t4h-tried* up)
       (cond ((not (%t4h-wanted-p)) (setq *t4h* :off))
             ((< (t4-entropy-ready) 100))                ; asked again
             (t (handler-case
