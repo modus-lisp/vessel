@@ -1,7 +1,7 @@
 ;;;; pc-gpu-bench.lisp -- the card measured by programs whose numbers are published for many cards under Windows and
 ;;;; Linux with NVIDIA's driver, so that ours can be put beside them.  Through KILN-GPU's compute, kernels in Lisp.
 ;;;;
-;;;;   (gpu-bench)          all of it, a line each: (name value unit published)
+;;;;   (gpu-bench)          all of it, a line each; "GPU Benchmark" on the desk's menu shows the same in a window
 ;;;;
 ;;;; FLUID: the lattice Boltzmann method, D3Q19 with one relaxation time, 256^3 cells in single precision, periodic,
 ;;;; no walls: what FluidX3D's benchmark runs (github.com/ProjectPhysX/FluidX3D, its README has the table), in
@@ -137,19 +137,35 @@
            (list (/ (* 2.0 sum) (* size 0.01)) (exp (- (* nu k k steps)))))
       (kiln-gpu:gpu-free f) (kiln-gpu:gpu-free flags))))
 
-(defun gpu-bench-raw ()
-  "The processors and the memory: ((what value unit) ...), the best of five each."
-  (let* ((n (ash 1 30)) (from (kiln-gpu:gpu-storage n)) (to (kiln-gpu:gpu-storage n)) (little (kiln-gpu:gpu-storage 4096)) (one (%gb-words 1.2345)) (out nil))
-    (flet ((best (what kernel buffers groups work unit)
-             (push (list what (/ (* 1.0e-9 work) (loop repeat 5 minimize (%gb-run kernel buffers one groups 1))) unit) out)))
-      (unwind-protect
-           (let ((g (ash 1 19)))
-             (best "FP32" (%gb-kernel "flops" 'kiln-shader::%bench-flops) (list little) g (* g 64 8192.0) "GFLOPS")
-             (best "INT32" (%gb-kernel "ints" 'kiln-shader::%bench-ints) (list little) (ash g -1) (* g 32 8192.0) "GIOPS")
-             (best "memory read" (%gb-kernel "read" 'kiln-shader::%bench-read) (list from little) (ash n -13) n "GB/s")
-             (best "memory copy, both ways" (%gb-kernel "copy" 'kiln-shader::%bench-copy) (list from to) (ash n -10) (* 2.0 n) "GB/s"))
-        (dolist (b (list from to little)) (kiln-gpu:gpu-free b))))
-    (reverse out)))
+;;; The processors and the memory, the best of five each; each answers (value unit).
+
+(defun %gb-best (kernel buffers groups work)
+  "WORK of a run, in thousand millions a second."
+  (/ (* 1.0e-9 work) (loop with one = (%gb-words 1.2345) repeat 5 minimize (%gb-run kernel buffers one groups 1))))
+
+(defun %gb-with-storage (sizes function)
+  "FUNCTION on a buffer of each of the SIZES in bytes, which are given back after."
+  (let ((buffers nil))
+    (unwind-protect
+         (progn (dolist (n sizes) (push (kiln-gpu:gpu-storage n) buffers))
+                (apply function (reverse buffers)))
+      (dolist (b buffers) (kiln-gpu:gpu-free b)))))
+
+(defun %gb-reach () "Bytes of the memory measured: 1 GB; 256 MB on Kepler, whose cards have 2 GB or less." (ash 1 (if *nvq* 30 28)))
+
+(defun gpu-bench-fp32 ()
+  (let ((g (ash 1 19)))
+    (list (%gb-with-storage '(4096) (lambda (b) (%gb-best (%gb-kernel "flops" 'kiln-shader::%bench-flops) (list b) g (* g 64 8192.0)))) "GFLOPS")))
+(defun gpu-bench-int32 ()
+  (let ((g (ash 1 18)))
+    (list (%gb-with-storage '(4096) (lambda (b) (%gb-best (%gb-kernel "ints" 'kiln-shader::%bench-ints) (list b) g (* g 64 8192.0)))) "GIOPS")))
+(defun gpu-bench-read ()
+  (let ((n (%gb-reach)))
+    (list (%gb-with-storage (list n 4096) (lambda (from b) (%gb-best (%gb-kernel "read" 'kiln-shader::%bench-read) (list from b) (ash n -13) n))) "GB/s")))
+(defun gpu-bench-copy ()
+  "Read and written bytes together."
+  (let ((n (%gb-reach)))
+    (list (%gb-with-storage (list n n) (lambda (from to) (%gb-best (%gb-kernel "copy" 'kiln-shader::%bench-copy) (list from to) (ash n -10) (* 2.0 n)))) "GB/s")))
 
 (defparameter *gb-published*
   '(("RTX 4060"  :fluid 1614 :fp32 15110 :memory 272)
@@ -157,12 +173,68 @@
     ("GTX 660"   :fluid 505  :fp32 1980  :memory 144))
   "FluidX3D's README (2026-12): what it measures with NVIDIA's driver, and what each card can do by its data sheet.")
 
-(defun gpu-bench (&optional (card (cond (*nvq* (if (nv-ada-p) "RTX 4060" "RTX 3090")) (t "GTX 660"))))
+(defun %gb-card () (cond (*nvq* (if (nv-ada-p) "RTX 4060" "RTX 3090")) (t "GTX 660")))
+
+(defun %gb-steps ()
+  "What is measured: (what function published whose) each."
+  `(("Fluid, 256^3 cells"  ,(lambda () (list (gpu-bench-fluid) "MLUPs")) :fluid "NVIDIA's driver")
+    ("FP32 multiply-add"   gpu-bench-fp32  :fp32 "data sheet")
+    ("INT32 multiply-add"  gpu-bench-int32 nil nil)
+    ("Memory, read"        gpu-bench-read  :memory "data sheet")
+    ("Memory, copy"        gpu-bench-copy  :memory "data sheet")))
+
+(defun %gb-measure (step card)
+  "(what value unit published whose) of STEP; the value is a text when it could not be measured."
+  (destructuring-bind (what function key whose) step
+    (destructuring-bind (value unit) (handler-case (funcall function) (error (c) (list (format nil "~A" c) "")))
+      (list what value unit (and key (getf (cdr (assoc card *gb-published* :test #'string=)) key)) whose))))
+
+(defun gpu-bench (&optional (card (%gb-card)))
   "Everything measured, and beside each what CARD is published to do: a line each."
-  (let ((known (cdr (assoc card *gb-published* :test #'string=))) (lines nil))
-    (flet ((line (what value unit published whose)
-             (push (format nil "~24A ~8,1F ~6A~@[   ~A~]~@[ ~A~]~@[ (~D%)~]" what value unit published whose (and published (round (* 100 value) published))) lines)))
-      (line "fluid, 256^3 cells" (gpu-bench-fluid) "MLUPs" (getf known :fluid) "with NVIDIA's driver")
-      (loop for (what value unit) in (gpu-bench-raw)
-            do (line what value unit (cond ((string= what "FP32") (getf known :fp32)) ((search "memory" what) (getf known :memory))) "on the data sheet"))
-      (reverse lines))))
+  (loop for step in (%gb-steps)
+        collect (destructuring-bind (what value unit published whose) (%gb-measure step card)
+                  (if (stringp value)
+                      (format nil "~20A ~A" what value)
+                      (format nil "~20A ~8,1F ~6A~@[ ~A~]~@[ ~A~]~@[ (~D%)~]" what value unit published whose (and published (round (* 100 value) published)))))))
+
+;;; ---- the window ----------------------------------------------------------------------------------------------
+
+(defun %gb-window (fb)
+  "One measurement each time the desk asks for the picture, so the desk moves on between them; a key or a click, when
+   all is measured, measures again."
+  (let* ((card (%gb-card)) (left nil) (done nil) (dirty t) (shown nil))
+    (labels ((start () (setq left (%gb-steps) done nil dirty t shown nil))
+             (text (x y s &optional (color #xe8ecf0)) (glass:fb-text fb x y s :size 13 :color color))
+             (draw ()
+               (glass:fb-fill fb #x10141a)
+               (glass:fb-text fb 16 14 card :size 17 :color #xffffff)
+               (text 200 44 "here" #x8a94a0) (text 330 44 "published" #x8a94a0)
+               (let ((y 68))
+                 (dolist (r (reverse done))
+                   (destructuring-bind (what value unit published whose) r
+                     (text 16 y what)
+                     (cond ((stringp value) (text 200 y value #xff9080))
+                           (t (text 200 y (format nil "~D ~A" (round value) unit))
+                              (when published
+                                (text 330 y (format nil "~D ~A" published whose) #xb0b8c0)
+                                (text 510 y (format nil "~D%" (round (* 100 value) published)))))))
+                   (incf y 24))
+                 (if left (text 16 y (format nil "~A ..." (first (first left))) #x8a94a0)
+                     (text 16 (+ y 12) "Click to measure again." #x8a94a0))))
+             (again () (unless left (start)) nil))
+      (start)
+      (values (lambda (code down) (declare (ignore code)) (when down (again)) nil)
+              (lambda (mask x y) (declare (ignore x y)) (when (logtest mask 1) (again)) nil)
+              (lambda ()
+                (cond (dirty (setq dirty nil shown (and left t)) (draw) t)
+                      ;; its name has been on the screen: now measure it
+                      (shown (setq shown nil)
+                             (let ((r (%gb-measure (pop left) card)))
+                               (t4-log "gpu bench: ~A ~A ~A" (first r) (second r) (third r))
+                               (push r done) (setq dirty t) nil))))))))
+
+(defun %gb-on-desk (desk dw dh)
+  (declare (ignore dw dh))
+  (when (nvw-screen) (%kiln-desk-register-app desk "GPU Benchmark" #'%gb-window :width 570 :height 236)))
+
+(pushnew '%gb-on-desk *kiln-desk-setup-hooks*)
