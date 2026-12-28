@@ -30,6 +30,7 @@ In a `kiln sync` workspace, with sbcl, python3 and qemu-system-arm:
 - `desk-run.py`: the whole thing; presses, types, takes pictures. `bt-radio.py` is its Bluetooth
   neighbourhood (a phone, an access point), `udc-host.py` its USB host.
 - `signer-test.sh`: the Signer end to end, with a relay and a client: pairing, and two signatures that verify.
+  `NAP=1` puts the Palm to sleep first, `DARK=1` lets its screen turn itself off.
 - `apps-test.sh IMAGE LOADER OUT`: every application opened, a picture of each, no error signalled.
 - `sleep-test.sh IMAGE LOADER OUT`: asleep and awake again by the power button, an application button and
   the clock's alarm, with the pen, the card and the clock right after.  `PALM_ROM=FILE` has a dump of a

@@ -12,7 +12,7 @@
 ;;;;   Calc       a four-function calculator in exact rationals
 ;;;;   Sketch     ink under the pen
 ;;;;   Lisp       a REPL: the transcript, the line, the keyboard with a symbol layer
-;;;;   Prefs      the date and the time, set by hand; the pen's calibration; back to Palm OS
+;;;;   Prefs      the date and the time, set by hand; when to turn itself off; the pen's calibration; back to Palm OS
 ;;;;   Info       the machine: RAM, the pen's chip, the battery, the uptime
 ;;;;   Digitizer  two targets to tap: the pen's calibration (kernel/palm/palm-input.lisp PM-CAL)
 ;;;;
@@ -888,14 +888,18 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   (pd-text 8 28 "Date and time")
   (pd-fill 8 48 304 1 *pd-grey*)
   (let ((fields '(("Hour" 2 0 23) ("Minute" 1 0 59) ("Day" 3 1 31) ("Month" 4 1 12) ("Year" 5 2000 2099)))
-        (y 56))
+        (y 54))
     (dolist (f fields)
       (let ((f f) (y y))
-        (pd-text 12 (+ y 4) (first f))
-        (pd-button 150 y 40 28 "-" (lambda () (pd-prefs-step f -1)) nil)
-        (pd-button 270 y 40 28 "+" (lambda () (pd-prefs-step f 1)) nil)
+        (pd-text 12 (+ y 3) (first f))
+        (pd-button 150 y 40 26 "-" (lambda () (pd-prefs-step f -1)) nil)
+        (pd-button 270 y 40 26 "+" (lambda () (pd-prefs-step f 1)) nil)
         (pd-prefs-field f y))
-      (incf y 34)))
+      (incf y 29))
+    (pd-text 12 (+ y 3) "Auto-off")
+    (pd-button 150 y 40 26 "-" (lambda () (pd-auto-off-step -1)) nil)
+    (pd-button 270 y 40 26 "+" (lambda () (pd-auto-off-step 1)) nil)
+    (pd-auto-off-field))
   (pd-button 8 230 100 30 "Set" #'pd-prefs-set :solid)
   (pd-button 160 230 152 30 "Calibrate pen" (lambda () (pd-go "Digitizer")) nil)
   (pd-button 8 266 304 30 "Back to Palm OS" #'pd-palm-os-ask nil)
@@ -931,14 +935,27 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
         (pd-text 8 300 "No way back: an older boot stub" :fg *pd-accent*))))
 
 (defun pd-prefs-field (f y)
-  (pd-fill 194 y 72 28 *pd-paper*)
-  (pd-text-c 194 72 (+ y 4) (format nil "~D" (nth (second f) *pd-set*))))
+  (pd-fill 194 y 72 26 *pd-paper*)
+  (pd-text-c 194 72 (+ y 3) (format nil "~D" (nth (second f) *pd-set*))))
+
+(defvar *pd-auto-off* 3 "Minutes without a touch after which the Palm turns itself off (PD-IDLE-SECOND), or NIL: never.")
+
+(defun pd-auto-off-field ()
+  (pd-fill 194 199 72 26 *pd-paper*)
+  (pd-text-c 194 72 202 (if *pd-auto-off* (format nil "~D min" *pd-auto-off*) "never")))
+
+(defun pd-auto-off-step (k)
+  "Set at once, not by the Set button, which is the clock's."
+  (let ((all '(1 2 3 5 10 nil)))
+    (setq *pd-auto-off* (nth (mod (+ k (or (position *pd-auto-off* all) 2)) 6) all)))
+  (pd-auto-off-field)
+  (handler-case (pd-store-save) (t () nil)))
 
 (defun pd-prefs-step (f k)
   (destructuring-bind (name i lo hi) f
     (let ((v (+ k (nth i *pd-set*))))
       (setf (nth i *pd-set*) (cond ((< v lo) hi) ((> v hi) lo) (t v))))
-    (pd-prefs-field f (+ 56 (* 34 (position name '("Hour" "Minute" "Day" "Month" "Year")
+    (pd-prefs-field f (+ 54 (* 29 (position name '("Hour" "Minute" "Day" "Month" "Year")
                                               :test #'string=))))))
 
 (defun pd-prefs-set ()
@@ -1070,6 +1087,8 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
                      (when (pm-cal-ok-p (getf pl :cal)) (setq *pm-cal* (getf pl :cal)))
                      (let ((c (getf pl :console :absent)))
                        (unless (eq c :absent) (setq *pd-console-at-boot* (and c t))))
+                     (let ((m (getf pl :auto-off :absent)))
+                       (when (or (null m) (and (integerp m) (<= 1 m 60))) (setq *pd-auto-off* m)))
                      (let ((bt (getf pl :bt)))
                        (when bt (setq *bt-paired* (first bt) *pd-bt-kind* (second bt) *bt-own-addr* (third bt)))))
                    (when sketch
@@ -1088,7 +1107,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
   (when *sd-file*
     (handler-case
         (let* ((text (prin1-to-string (list :memos *pd-memos* :cal *pm-cal* :bt (list *bt-paired* *pd-bt-kind* *bt-own-addr*)
-                                      :console *pd-console-at-boot*)))
+                                      :console *pd-console-at-boot* :auto-off *pd-auto-off*)))
                (n (min (length text) (* 63 512)))
                (b (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
           (dotimes (i 8) (setf (aref b i) (char-code (char "MODUSDAT" i))))
@@ -1297,6 +1316,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
 
 (defun pd-bt-key (k)
   "A Bluetooth keyboard's key: to the text field on the screen, if there is one."
+  (pd-active)
   (when *pd-kbd-sink* (funcall *pd-kbd-sink* k)))
 
 (defun pd-usb-start ()
@@ -1407,6 +1427,46 @@ by since the last press (the button bounces)."
 
 (defvar *pd-deep-sleep* t "Asleep is the PXA's sleep mode (PM-SLEEP); NIL: the core idling, the screen dark.")
 
+(defvar *pd-idle-s* 0 "Seconds since its user touched the Palm: a button, the pen, a keyboard, the console.")
+(defvar *pd-lit-s* 0 "What *PD-IDLE-S* was when a request last had the screen on.")
+(defvar *pd-dark* nil "The screen turned off by itself, everything else running on.")
+(defvar *pd-stay* nil "True while an application works without its user (the Signer): it gets *PD-STAY-MINUTES* more.")
+(defvar *pd-stay-minutes* 10 "From the screen's going dark to sleep, for *PD-STAY*, whatever is asked of it meanwhile.")
+(defvar *pd-low-mv* 3500 "The battery, mV, under which nothing but the cable keeps the Palm on.")
+
+(defun pd-light ()
+  (when *pd-dark* (setq *pd-dark* nil) (pm-display-on)))
+
+(defun pd-active ()
+  "Its user is here: the auto-off begins again, a dark screen comes back."
+  (setq *pd-idle-s* 0)
+  (pd-light))
+
+(defun pd-wanted ()
+  "Something asks for its user: the screen comes back, but sleep is no further off -- others' requests
+   are not to run the battery down."
+  (setq *pd-lit-s* *pd-idle-s*)
+  (pd-light))
+(defvar *pd-wanted* 'pd-wanted "Named at top level: kept through MODUS_SHAKE for the Signer, its only caller.")
+
+(defun pd-idle-second ()
+  "Once a second: after *PD-AUTO-OFF* minutes alone the Palm turns itself off; with a cable in (whose console
+   would go) only its screen, and with the Signer waiting for requests over the radio the screen first, the
+   rest *PD-STAY-MINUTES* later.  A low battery, looked at once a minute, ends it all (*PD-AUTO-OFF*'s
+   \"never\" too): asleep, what is in RAM lasts for days yet."
+  (incf *pd-idle-s*)
+  (when (> *pd-lit-s* *pd-idle-s*) (setq *pd-lit-s* 0))      ; touched since
+  (let* ((cable (usb-cable-p)) (stay (and *pd-stay* *bt-on*)) (off (and *pd-auto-off* (* 60 *pd-auto-off*))))
+    (cond ((and (not cable) (zerop (mod *pd-idle-s* 60))
+                (let ((mv (pd-battery-mv))) (and mv (< mv *pd-low-mv*))))
+           (pd-sleep))
+          ((or (null off) (< *pd-idle-s* off)))
+          ((not (or cable (and stay (< *pd-idle-s* (+ off (* 60 *pd-stay-minutes*))))))
+           (pd-sleep))
+          ((and (not *pd-dark*) (>= (- *pd-idle-s* *pd-lit-s*) off))
+           (setq *pd-dark* t *pd-pen* nil *pd-pressed* nil *pd-silk* nil)
+           (pm-display-off)))))
+
 (defun pd-released ()
   "Once the power button has been up for a twentieth of a second (ten seconds at most): its bounce would
    wake the Palm again at once."
@@ -1420,7 +1480,7 @@ by since the last press (the button bounces)."
 (defun pd-sleep (&optional seconds)
   "The Palm off until a button is pressed (or, asleep in earnest, SECONDS have gone): the memos on the
    card, the radio, USB and the screen off, then PM-SLEEP, which returns once it is awake again."
-  (setq *pd-asleep* t *pd-pen* nil *pd-pressed* nil *pd-silk* nil)
+  (setq *pd-asleep* t *pd-dark* nil *pd-pen* nil *pd-pressed* nil *pd-silk* nil)
   (pm-display-off)
   (when *pd-deep-sleep*
     (let ((usb *usb-console*) (card *sd-file*) (mv (pd-battery-mv)))
@@ -1439,7 +1499,7 @@ by since the last press (the button bounces)."
       (when usb (handler-case (usb-console-on) (t () nil))))))
 
 (defun pd-wake ()
-  (setq *pd-asleep* nil *pd-keys* (pm-keys)
+  (setq *pd-asleep* nil *pd-idle-s* 0 *pd-keys* (pm-keys)
         ;; the press that woke it is not another one
         *pd-pwr-last* (pm-power-level) *pd-pwr-at* (get-internal-real-time))
   (pm-display-on))
@@ -1455,8 +1515,16 @@ dispatched.  Asleep (the display off), only the power button or an application b
           (pd-wake))
         (setq *pd-keys* k))
       (return-from pd-poll))
+    ;; dark, a button only brings the screen back, and the pen does nothing (a pocket's touch)
+    (when *pd-dark*
+      (let ((k (pm-keys)))
+        (when (or power (logtest k (lognot *pd-keys*))) (pd-active))
+        (setq *pd-keys* k))
+      (return-from pd-poll))
     (when power (pd-sleep) (return-from pd-poll)))
   (let* ((k (pm-keys)) (new (logand k (lognot *pd-keys*))))
+    ;; (a change, not a button down: one stuck, or QEMU's GPIO 15, would keep the Palm on for ever)
+    (unless (= k *pd-keys*) (setq *pd-idle-s* 0))
     (setq *pd-keys* k)
     (unless (zerop new)
       (dotimes (bit 23) (when (logbitp bit new) (pd-dispatch (list :key bit))))))
@@ -1465,7 +1533,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (multiple-value-bind (rx ry) (pm-pen-raw)
     (cond ((eq rx :unsure) (setq *pd-pen-ups* 0))
           (rx
-           (setq *pd-pen-ups* 0)
+           (setq *pd-pen-ups* 0 *pd-idle-s* 0)
            (destructuring-bind (x0 x1 y0 y1) *pm-cal*
              (let ((x (pm-cal-map rx x0 x1 +ip-w+)) (y (pm-cal-map ry y0 y1 +ip-h+)))
                (cond ((null *pd-pen*) (setq *pd-pen* (list x y rx ry)) (pd-dispatch (list :down x y rx ry)))
@@ -1488,6 +1556,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (let ((s (let ((hz (cntfrq))) (if (and (integerp hz) (> hz 0)) (floor (rdtsc) hz) -1))))
     (unless (and (eql s *pd-second*) (>= s 0))
       (setq *pd-second* s)
+      (pd-idle-second)
       (let ((m (floor (get-universal-time) 60)))
         (unless (eql m *pd-minute*) (setq *pd-minute* m) (pd-title-time))))))
 
@@ -1506,7 +1575,7 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (setq *pd-pad* nil *pd-pad-shown* nil *pd-pad-box* nil *pd-pad-pts* '() *pd-pad-shift* nil *pd-silk* nil
         *pd-pad-help* nil *pd-text-redraw* nil)
   (setq *bt-key-hook* #'pd-bt-key *bt-paired-hook* #'pd-bt-paired)
-  (setq *pd-pen-ups* 0 *pd-asleep* nil *pd-pwr-idle* (pm-power-level) *pd-pwr-last* (pm-power-level) *pd-pwr-at* 0)
+  (setq *pd-pen-ups* 0 *pd-asleep* nil *pd-dark* nil *pd-stay* nil *pd-idle-s* 0 *pd-pwr-idle* (pm-power-level) *pd-pwr-last* (pm-power-level) *pd-pwr-at* 0)
   (setq *pd-apps* (pd-apps) *pd-app* nil *pd-keys* (pm-keys) *pd-pen* nil *pd-minute* -1 *pd-second* -1
         *pd-boot-ut* (get-universal-time) *pd-ticks* 0 *pd-home-sel* 0
         ;; Home is reached by name (PD-FIND-APP), not in its own grid
@@ -1537,8 +1606,9 @@ dispatched.  Asleep (the display off), only the power button or an application b
   (loop
     (when (logtest (%ip-in32 (+ +ip-uart+ #x14)) 1)
       (let ((c (logand (%ip-in32 +ip-uart+) #xFF)))
+        (setq *pd-idle-s* 0)
         (return (if (= c 13) 10 c))))
     (when (and *usb-console* (not *pd-usb-owner*))
       (let ((c (handler-case (usb-console-read) (t () nil))))
-        (when c (return (if (= c 13) 10 c)))))
+        (when c (setq *pd-idle-s* 0) (return (if (= c 13) 10 c)))))
     (when *pd-on* (handler-case (pd-tick) (t () nil)))))

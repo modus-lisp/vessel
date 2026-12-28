@@ -12,10 +12,10 @@ index f1817734..e7088851 100644
  arm_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
 diff --git a/hw/arm/palmte2.c b/hw/arm/palmte2.c
 new file mode 100644
-index 00000000..94a383f3
+index 00000000..b8b3f2e7
 --- /dev/null
 +++ b/hw/arm/palmte2.c
-@@ -0,0 +1,591 @@
+@@ -0,0 +1,594 @@
 +/*
 + * Palm Tungsten|E2 (2005): Intel PXA255, 320x320 16 bpp LCD on the PXA's own controller, SD on the
 + * PXA MMC controller, GPIO keys, and a Wolfson WM9712 touch digitiser on the AC97 link.
@@ -35,7 +35,7 @@ index 00000000..94a383f3
 + *   - the PXA25x USB device controller at #x40600000 (pxa25x_udc.c), IRQ 11, its D+ pull-up on
 + *     GPIO 53 and VBUS detect on GPIO 35 (active low), with a scriptable USB host behind a chardev:
 + *     -chardev socket,id=udc,path=udc.sock,server=on,wait=off -global pxa25x-udc.chardev=udc
-+ *     (tools/palm/udc-host.py drives it).  Without a chardev GPIO 35 is left alone.
++ *     (tools/palm/udc-host.py drives it).  Without a chardev GPIO 35 is high: no cable.
 + * The digitiser's raw range: X #x0F0 (left) .. #xF10 (right), Y #xF10 (top) .. #x0F0 (bottom) --
 + * like a real panel, not the screen's pixels; software calibrates.  RAM: -m, 16 MB by default (the
 + * device's).
@@ -583,6 +583,9 @@ index 00000000..94a383f3
 +    }
 +    qemu_set_irq(qdev_get_gpio_in(mpu->gpio, 2), 0);              /* power button up */
 +    qemu_set_irq(qdev_get_gpio_in(mpu->gpio, 10), 0);             /* SD card present */
++    if (!object_property_get_str(OBJECT(udc), "chardev", NULL)[0]) {
++        qemu_set_irq(qdev_get_gpio_in(mpu->gpio, 35), 1);         /* no cable */
++    }
 +    qemu_input_handler_activate(qemu_input_handler_register(NULL, &palm_key_handler));
 +
 +    palmte2_binfo.ram_size = machine->ram_size;

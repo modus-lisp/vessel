@@ -5,10 +5,15 @@
 # PALM_QEMU: a qemu-system-arm with qemu-palmte2.patch.  RELAY: a command that serves a relay on
 # 127.0.0.1:$PORT (exported) until it is killed.  WS: the libraries (default: this vessel's siblings).
 # NAP=1: the Palm is put to sleep once it is connected, and has to find its own way back before the client comes.
+# DARK=1: the Palm is left alone until its screen turns itself off; the client's request has to bring it back; ten minutes of that, and it sleeps.
 IMAGE=$(realpath "${1:?usage: signer-test.sh IMAGE LOADER OUT-DIR}"); LOADER=$(realpath "$2"); mkdir -p "$3"; R=$(realpath "$3")
 P=$(cd "$(dirname "$0")" && pwd); WS=$(realpath "${WS:-$P/../../..}"); export PORT=$((21000 + RANDOM % 9000))
 : "${PALM_QEMU:?}" "${RELAY:?a command that serves a relay on port \$PORT}"
-UPS=1; if [ -n "$NAP" ]; then UPS=2; NAP=("until:LOG up: " "wait:3" "key:power" "wait:6" "key:power"); else NAP=(); fi
+UPS=1; if [ -n "$NAP" ]; then UPS=2; NAP=("until:LOG up: " "wait:3" "key:power" "wait:6" "key:power"); elif [ -n "$DARK" ]; then
+  NAP=("until:LOG up: " "wait:3" "send:(setq *pd-idle-s* (- (* 60 *pd-auto-off*) 2))" "wait:5" "send:(print (list :dark *pd-dark* *pd-asleep* *pm-sleeps*))" "until:(:DARK T NIL 0)" "shot:dark")
+  # and at the end: ten minutes of that are enough, a request in the last of them or not
+  LAST=("send:(setq *pd-idle-s* (- (* 60 *pd-auto-off*) 2))" "wait:5" "send:(progn (print (list :dark2 *pd-dark*)) (setq *pd-idle-s* (- (* 60 (+ *pd-auto-off* *pd-stay-minutes*)) 4)) (pd-wanted) (print (list :lit *pd-dark*)))" "wait:8" "key:power" "wait:4" "send:(print (list :ended *pd-dark* *pd-asleep* *pm-sleeps* *pm-woken-by*))" "until:(:ENDED NIL NIL 1 4)")
+else NAP=(); fi
 rm -f "$R"/{bt.sock,console.txt,uri}; : > "$R/client.out"
 (cd "$R" && exec $RELAY) > "$R/relay.log" 2>&1 & B=$!
 for i in $(seq 150); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 0.2; done
@@ -18,15 +23,16 @@ python3 "$P/desk-run.py" "$IMAGE" "$R" --loader "$LOADER" --mb 16 --wait 200 --p
   "send:(pd-go \"Signer\")" "wait:4" "tapuntil:160,255,$R/console.txt,a new key" "wait:2" \
   "send:(progn (sg-relays-set (list \"ws://10.77.0.1:$PORT\")) (setq *sg-editing* nil *pd-kbd-sink* nil) (pd-go \"Signer\"))" \
   "${NAP[@]}" "until:connect: waiting for you" "wait:3" "shot:ask" "tapuntil:240,255,$R/client.out,<- connect" "until:sign_event: waiting for you" "wait:3" "shot:sign" \
-  "tapuntil:240,255,$R/client.out,20 BYTES SIGNED" "wait:15" "shot:sign2" "tapuntil:240,255,$R/client.out,9000 BYTES SIGNED" "wait:2" > "$R/desk.out" 2>&1 & DESK=$!
+  "tapuntil:240,255,$R/client.out,20 BYTES SIGNED" "wait:15" "shot:sign2" "tapuntil:240,255,$R/client.out,9000 BYTES SIGNED" "wait:2" "${LAST[@]}" > "$R/desk.out" 2>&1 & DESK=$!
 up() { kill -0 $DESK 2>/dev/null; }
 until [ -S "$R/bt.sock" ] || ! up; do sleep 0.5; done
 python3 -u "$P/bt-radio.py" "$R/bt.sock" --forward --internet > "$R/radio.out" 2>&1 & RADIO=$!
 until [ "$(grep -ac "LOG up: " "$R/console.txt" 2>/dev/null)" -ge $UPS ] || ! up; do sleep 1; done; sleep 3
+[ -z "$DARK" ] || until tr -d '\r' < "$R/console.txt" | grep -aq "^(:DARK T " || ! up; do sleep 0.5; done   # dark before the client comes
 tr -d '\r' < "$R/console.txt" | grep -ao "bunker://[^ ]*" | grep "$PORT" | tail -1 > "$R/uri"
 timeout 300 sbcl --script "$P/signer/client.lisp" "$R/uri" "ws://127.0.0.1:$PORT" "$WS/" > "$R/client.out" 2>&1 & C=$!
 while up && kill -0 $C 2>/dev/null; do sleep 0.5; done   # a client that fails ends the test
-for i in 1 2 3 4 5 6 7 8 9 10; do up || break; sleep 0.5; done
+for i in $(seq ${DARK:+1}20); do up || break; sleep 0.5; done
 kill $DESK $C $RADIO $B 2>/dev/null; wait 2>/dev/null
 sed 's/secret=[^& ]*/secret=REDACTED/g' "$R/client.out" | cut -c1-110 | head -20; grep -a "HEAP\|heap ex" "$R/console.txt"
-[ "$(grep -c "BYTES SIGNED VALID: T" "$R/client.out")" = 2 ] && echo PASS || { echo FAIL; tail -n 3 "$R/desk.out"; exit 1; }
+[ "$(grep -c "BYTES SIGNED VALID: T" "$R/client.out")" = 2 ] && { [ -z "$DARK" ] || tr -d '\r' < "$R/console.txt" | grep -aq "^(:ENDED NIL NIL 1 4)"; } && echo PASS || { echo FAIL; tail -n 3 "$R/desk.out"; exit 1; }

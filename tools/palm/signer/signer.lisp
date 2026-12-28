@@ -194,6 +194,7 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
             (:refuse (sg-publish (cl-nostr.nip46:signer-reply *sg-signer* r nil why))
                      (sg-note "~A: refused (~A)" (cl-nostr.nip46:request-method r) why))
             (:ask (setq *sg-queue* (append *sg-queue* (list r)))
+                  (pd-wanted)                                ; the screen, should it have turned itself off
                   (sg-note "~A: waiting for you" (cl-nostr.nip46:request-method r))))))
     (sg-draw)))
 
@@ -349,7 +350,7 @@ bridge listening (no DTR) what waits is dropped: the bridge asks again (HELLO) w
   (unless *sg-signer* (sg-load-signer))
   (setq *sg-console-was* *usb-console* *sg-linked* nil *sg-shown* nil)
   (usb-console-on)
-  (setq *pd-usb-owner* :signer)
+  (setq *pd-usb-owner* :signer *pd-stay* t)
   (when *usb-dtr* (sg-announce))           ; a bridge already listening (the port was ours before)
   (sg-draw))
 
@@ -432,7 +433,7 @@ frames, the relays, the screen (milliseconds).")
     (sg-spent 3 t0)))
 
 (defun sg-close ()
-  (setq *pd-usb-owner* nil)
+  (setq *pd-usb-owner* nil *pd-stay* nil)
   (when (fboundp 'sg-relays-close) (sg-relays-close))
   (unless *sg-console-was* (usb-console-off)))
 
