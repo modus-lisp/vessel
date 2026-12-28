@@ -101,7 +101,18 @@
                 (setq *t4-scale-asked* (parse-integer v)) "screen pixels to a point of the desk")))
         ((string= name "nvidia")                ; pc-kepler-desk.lisp
          (cond ((string-equal v "yes") (setf (symbol-value '*t4-nvidia*) t) "an NVIDIA card's own driver")
-               ((string-equal v "no") (setf (symbol-value '*t4-nvidia*) nil) "the screen as the firmware left it")))
+               ((string-equal v "no") (setf (symbol-value '*t4-nvidia*) nil) "the screen as the firmware left it")
+               ;; a card from Turing on, which NVIDIA's own firmware runs (pc-nv-run.lisp), as far as
+               ((string-equal v "rom") "find the card, read and send its ROM")
+               ((string-equal v "boot") "boot GSP-RM")
+               ((string-equal v "ce") "boot GSP-RM and test the copy engine")
+               ((string-equal v "bringup") "boot GSP-RM, test the copy engine and its 2D")
+               ((string-equal v "disp") "boot GSP-RM, test 2D and the display's modes")
+               ((string-equal v "desk") "boot GSP-RM, test 2D, show the desk on the card's screen")))
+        ((string= name "nvidia-mode")          ; pc-nv-run.lisp: a mode to set, else the firmware's
+         (and (position #\x v :test #'char-equal) (format nil "the card's screen in ~A" v)))
+        ((string= name "nvidia-down")          ; pc-nv-run.lisp: NV-DOWN that long after bring-up
+         (and (ignore-errors (parse-integer v)) (format nil "the card shut down ~A s after bring-up" v)))
         ((string= name "monitor")               ; t420-dvi.lisp
          (cond ((string-equal v "yes") (setf (symbol-value '*t4-dvi*) t) "a second screen shows the desk too")
                ((string-equal v "no") (setf (symbol-value '*t4-dvi*) nil) "a second screen is left alone")))

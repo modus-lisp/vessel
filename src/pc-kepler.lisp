@@ -157,9 +157,11 @@ channel on a copy engine's own run list.  *NVC*."
                chid (- (first ce) 1) (third ce) n (getf *nvc* :pbdmas))
       *nvc*)))
 
-;;; What pc-nv-2d.lisp needs of a driver
+;;; What pc-nv-2d.lisp needs of a driver: this one's, or, for a card NVIDIA's own firmware runs (*NVC*'s :RM),
+;;; pc-nv-ce.lisp's
 (defun nv-vas-alloc (bytes &key sysmem (align #x1000))
   "BYTES of fresh memory (VRAM in big pages, not zeroed, or the DMA arena when SYSMEM) at the next free VA: (pa va)."
+  (when (getf *nvc* :rm) (return-from nv-vas-alloc (funcall 'nvr-vas-alloc bytes :sysmem sysmem :align align)))
   (let* ((n (if sysmem bytes (* #x20000 (ceiling bytes #x20000))))
          (pa (if sysmem (nv-dma-alloc n align) (nv-vram-alloc n #x20000 nil)))
          (off (* #x20000 (ceiling (getf *nvc* :va-next) #x20000))))
@@ -167,10 +169,12 @@ channel on a copy engine's own run list.  *NVC*."
     (list pa (nv-vas-map off pa n sysmem))))
 
 (defun nv-vas-map (offset pa bytes sysmem)
+  (when (getf *nvc* :rm) (return-from nv-vas-map (funcall 'nvr-vas-map offset pa bytes sysmem)))
   (prog1 (nvk-map (getf *nvc* :vas) (+ +nv-va+ offset) pa bytes sysmem)
     (nvk-flush (getf *nvc* :vas))))
 
 (defun nv-ce-kick (words)
+  (when (getf *nvc* :rm) (return-from nv-ce-kick (funcall 'nvr-ce-kick words)))
   (destructuring-bind (pb pb-va) (getf *nvc* :pb)
     (destructuring-bind (gp gp-va n) (getf *nvc* :gpfifo)
       (declare (ignore gp-va))
@@ -189,6 +193,7 @@ channel on a copy engine's own run list.  *NVC*."
 
 (defun nv-ce-submit (words)
   "WORDS and a fence (a host semaphore release once the engine is idle, nvc0_fence_emit32): its value."
+  (when (getf *nvc* :rm) (return-from nv-ce-submit (funcall 'nvr-ce-submit words)))
   (let* ((seq (logand (+ (or (getf *nvc* :seq) 0) 1) #xFFFFFFFF))
          (fva (+ (second (getf *nvc* :sem)) #x10)))
     (nv-ce-kick (append (unless (getf *nvc* :ce-bound) (setf (getf *nvc* :ce-bound) t)
@@ -198,6 +203,7 @@ channel on a copy engine's own run list.  *NVC*."
     (setf (getf *nvc* :seq) seq)))
 
 (defun nv-ce-sync (&optional (seq (getf *nvc* :seq)) (ms 2000))
+  (when (getf *nvc* :rm) (return-from nv-ce-sync (funcall 'nvr-ce-sync seq ms)))
   (when (and seq (not (nv-ce-done-p seq)))
     (unless (%nv-wait (lambda () (nv-ce-done-p seq)) ms)
       (error "nv: fence stuck at ~D, waiting for ~D: ~S" (%nvg-r32 (%nv-fence-pa)) seq (nvk-state))))
