@@ -111,6 +111,14 @@
               (:f2i (logior (%nvka-form 4 5 x nil a) #x80 (ash 2 20) (ash 2 23) (ash 3 49) (if aa #x40 0) (if na #x100 0)))     ; toward zero
               (:i2f (logior (%nvka-form 4 6 x nil a) #x200 (ash 2 20) (ash 2 23)))
               (:floor (logior (%nvka-form 4 4 x nil a) #x80 (ash 2 20) (ash 2 23) (ash 1 49) (if aa #x40 0) (if na #x100 0)))
+              (:round (logior (%nvka-form 4 4 x nil a) #x80 (ash 2 20) (ash 2 23) (if aa #x40 0) (if na #x100 0)))      ; half to even
+              (:from-half (logior (%nvka-form 4 4 x nil a) (ash 2 20) (ash 1 23)))
+              (:to-half (logior (%nvka-form 4 4 x nil a) (ash 1 20) (ash 2 23) (if aa #x40 0) (if na #x100 0)))
+              (:bfe (%nvka-form 3 #x1C x a b)) (:bfs (logior (%nvka-form 3 #x1C x a b) #x20))       ; dst src (first bit, 256 * how many)
+              (:keep (logior 5 (ash #x32 58) (ash 4 5) (ash (%nvka-reg x) 14) (ash (%nvka-reg y) 20) (ash (logand z #xFFFFFF) 26) (ash 1 56)))
+              (:kept (logior 5 (ash #x30 58) (ash 4 5) (ash (%nvka-reg x) 14) (ash (%nvka-reg y) 20) (ash (logand z #xFFFFFF) 26) (ash 1 56)))
+              (:barrier (logior 4 (ash #x14 58) (ash 63 20) (ash 63 26) (ash 7 49) (ash 7 53)))
+              (:membar (logior 5 (ash #x38 58) (ash (or x 0) 5)))                                    ; 0: for the group, 1: the card
               (:sreg (logior 4 (ash #xB 58) (ash (%nvka-reg x) 14) (ash y 26)))
               (:in (logior 6 (ash 1 58) (ash (- z 1) 5) (ash (%nvka-reg x) 14) (ash 63 20) (ash 63 26) (ash y 32)))          ; dst address count
               (:out (logior 6 (ash 2 58) (ash (- z 1) 5) (ash 63 20) (ash (%nvka-reg y) 26) (ash x 32) (ash 63 49)))         ; address src count
@@ -151,13 +159,14 @@
         ((:tex :texl) (writes (first args) 4) (reads (second args) 2) (when (fourth args) (reads (fourth args))))
         (:load (writes (first args) (or (fourth args) 1)) (reads (second args) 2))
         (:store (reads (first args) (or (fourth args) 1)) (reads (second args) 2))
-        ((:bra :ssy :pbk :join :brk :kill :nop :texwait))
+        (:keep (reads (first args)) (reads (second args)))
+        ((:bra :ssy :pbk :join :brk :kill :nop :texwait :barrier :membar))
         (:exit (dotimes (i 64) (push i r)))                 ; the last values are the shader's result
         (t (when args (writes (first args)) (dolist (a (rest args)) (reads a)))))
       (values w r))))
 
 (defun %nvka-latency (op)
-  (case op ((:interp :flat :imul) 15) ((:in :load :sreg) 24) ((:tex :texl) 17) ((:fcmp :icmp :iaddc) 13) ((:rcp :rsq :sin :cos :exp2 :log2) 17) (t 9)))
+  (case op ((:interp :flat :imul) 15) ((:in :load :kept :sreg) 24) ((:tex :texl) 17) ((:fcmp :icmp :iaddc) 13) ((:rcp :rsq :sin :cos :exp2 :log2) 17) (t 9)))
 
 (defun %nvka-holds (code)
   "How long each instruction of CODE is held back before the next: the byte the group's word has for it."
@@ -168,7 +177,7 @@
           (let* ((pred (when (eq (car i) :if) (second i))) (op (if pred (third i) (first i))) (args (if pred (cdddr i) (rest i))))
             (multiple-value-bind (w r) (%nvka-uses op args)
               (when pred (setq r (append (nth-value 1 (%nvka-uses :mov (list :z pred))) r)))
-              (when (member op '(:bra :join :brk :ssy :pbk)) (setq now (max now worst)))
+              (when (member op '(:bra :join :brk :ssy :pbk :barrier :membar)) (setq now (max now worst)))
               (dolist (x r) (setq now (max now (aref ready x))))
               (dolist (x w) (setq now (max now (aref ready x))))
               (push (list op now) issue)

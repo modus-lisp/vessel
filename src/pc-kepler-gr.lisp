@@ -194,10 +194,10 @@
 (defun nvg-state ()
   "The registers that say why the graphics engine stopped."
   (flet ((r (o) (format nil "~X=~8,'0X" o (nv-r o))))
-    (list :intr (r #x400100) :trap (r #x400108) :at (r #x400704) (r #x400708) :busy (r #x40060C) (r #x400700)
-          :fifo (r #x2640) (r #x2100) (r #x256C) (r #x254C) (r #x252C)
-          :hub (r #x409C18) (r #x409128) (r #x409800) (r #x409804) (r #x409814) (r #x409818) (r #x409B00) (r #x409B04)
-          :gpc (r #x502128) (r #x502800) (r #x502C18)
+    (list :intr (r #x400100) :trap (r #x400108) :at (list (r #x400704) (r #x400708)) :busy (list (r #x40060C) (r #x400700))
+          :fifo (list (r #x2640) (r #x2100) (r #x256C) (r #x254C) (r #x252C))
+          :hub (list (r #x409C18) (r #x409128) (r #x409800) (r #x409804) (r #x409814) (r #x409818) (r #x409B00) (r #x409B04))
+          :gpc (list (r #x502128) (r #x502800) (r #x502C18))
           :traps (loop for (n o) in '((:fe #x404000) (:memfmt #x404600) (:scc #x408030) (:macro #x404490) (:ds #x405840)
                                       (:ccache #x40601C) (:pd #x406018) (:sked #x407020) (:gpc #x400118))
                        for v = (nv-r o) unless (zerop (logand v #x3FFFFFFF)) collect (list n (format nil "~8,'0X" v))))))
@@ -347,12 +347,19 @@
                (%nv-wait (lambda () (plusp (nv-r #x400100))) 2)))
     (nreverse new)))
 
+(defun nvx-refused (bits)
+  "What the scheduler of compute jobs did not like in one (nouveau's gk104_sked_error)."
+  (loop for (b n) in '((7 "constant buffer size") (9 "local memory size") (10 "local memory size") (11 "call stack size") (12 "local memory in all")
+                       (13 "registers") (18 "threads in all") (20 "program offset") (21 "shared memory size") (23 "no threads") (24 "memory windows overlap")
+                       (25 "shared configuration too small") (26 "registers in all"))
+        when (logbitp b bits) collect n))
+
 (defun nvg-traps ()
   "What the units say of a trap, and the traps taken away."
   (let ((out nil) (trap (nv-r #x400108)))
     (flet ((clear (r v) (nv-w r v)))
       (loop for (bit reg n) in '((0 #x404000 :dispatch) (1 #x404600 :m2mf) (3 #x408030 :ccache) (4 #x405840 :shader-header) (6 #x40601C :unk6) (7 #x404490 :macro) (8 #x407020 :sked))
-            when (logbitp bit trap) do (push (list n (format nil "~8,'0X" (nv-r reg))) out) (clear reg #xC0000000) (clear #x400108 (ash 1 bit)))
+            when (logbitp bit trap) do (push (list* n (format nil "~8,'0X" (nv-r reg)) (when (eq n :sked) (nvx-refused (nv-r reg)))) out) (clear reg #xC0000000) (clear #x400108 (ash 1 bit)))
       (when (logbitp 24 trap)
         (dotimes (g (getf (getf *nvg* :units) :gpcs))
           (let ((s (nv-r (%nvg-gpc g #x2C90))))

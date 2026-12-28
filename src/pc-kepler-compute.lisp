@@ -28,21 +28,32 @@
     (setf (getf *nvx* :next) (* 128 (ceiling (+ at (* 4 (length v)) 128) 128)))
     (list at registers)))
 
-(defun nvx-run (kernel groups threads buffers)
-  "KERNEL by GROUPS (x y z) of THREADS (x y z) each, with the constant BUFFERS, (index address bytes) each: what to submit."
-  (let* ((n (getf *nvx* :job)) (at (+ (first (getf *nvx* :jobs)) (* 256 n))) (va (+ (second (getf *nvx* :jobs)) (* 256 n))) (q (make-array 64 :initial-element 0)))
-    (when (zerop n) (nvg-sync))                             ; the slots go round: what they said is done
-    (setf (getf *nvx* :job) (mod (+ n 1) 256))
+(defun nvx-job (at kernel groups threads buffers &optional (shared 0))
+  "KERNEL by GROUPS (x y z) of THREADS (x y z) each, with the constant BUFFERS, (index address bytes) each, and SHARED
+   bytes of memory a group: its 64 words at AT."
+  (let ((q (make-array 64 :initial-element 0)))
     (flet ((put (lo size v) (let ((i (ash lo -5))) (setf (svref q i) (logior (svref q i) (ash (ldb (byte size 0) v) (logand lo 31)))))))
       (dolist (b '(250 251 252 253 254 255 366 368 378)) (put b 1 1))           ; caches emptied before, writes seen after
       (put 1528 8 #x30) (put 576 4 6) (put 256 32 (first kernel)) (put 1496 8 (second kernel))
       (put 384 32 (first groups)) (put 416 16 (second groups)) (put 432 16 (third groups))
       (put 592 16 (first threads)) (put 608 16 (second threads)) (put 624 16 (third threads))
-      (put 1504 24 #x800) (put 669 3 1)
+      (put 1504 24 #x800) (put 669 3 (cond ((<= shared #x4000) 1) ((<= shared #x8000) 2) (t 3)))
+      (put 544 18 (* 256 (ceiling shared 256))) (put 1467 5 1)                   ; one barrier
       (loop for (i va bytes) in buffers
             do (put (+ 640 i) 1 1) (put (+ 928 (* 64 i)) 32 (%nv3-lo va)) (put (+ 960 (* 64 i)) 8 (%nv3-hi va)) (put (+ 975 (* 64 i)) 17 bytes)))
-    (dotimes (i 64) (%nvg-w32 (+ at (* 4 i)) (svref q i)))
-    (append (nvx-m #x02B4 (ash va -8)) (nvx-m #x02BC 3) (nvx-m #x0110 0))))
+    (dotimes (i 64) (%nvg-w32 (+ at (* 4 i)) (svref q i)))))
+
+(defun nvx-start (va)
+  "What to submit to run the job whose words are at VA, everything before it done."
+  (append (nvx-m #x02B4 (ash va -8)) (nvx-m #x02BC 3) (nvx-m #x0110 0)))
+
+(defun nvx-run (kernel groups threads buffers)
+  "A job in one of 256 slots: what to submit."
+  (let* ((n (getf *nvx* :job)) (jobs (getf *nvx* :jobs)))
+    (when (zerop n) (nvg-sync))                             ; the slots go round: what they said is done
+    (setf (getf *nvx* :job) (mod (+ n 1) 256))
+    (nvx-job (+ (first jobs) (* 256 n)) kernel groups threads buffers)
+    (nvx-start (+ (second jobs) (* 256 n)))))
 
 (defparameter *nvx-squares*
   '((:sreg 0 #x21) (:sreg 1 #x25) (:imad 0 1 (:i 64) 0) (:shl 2 0 (:i 2)) (:iadd 4 2 (:c 0 0)) (:mov 5 (:c 0 4))

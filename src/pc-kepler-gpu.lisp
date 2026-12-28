@@ -9,6 +9,9 @@
 ;;;; A frame is written as the card's own words straight into memory it reads, one stretch of memory a frame, two in
 ;;;; turn; it is submitted when a pass ends with :PRESENT.  A view of the whole screen is shown in three pictures
 ;;;; in turn; one of a part of it is copied onto the desk's picture.
+;;;;
+;;;; COMPUTE: a kernel in the module is (NAME THREADS . FUNCTION), THREADS (x y z) a group's.  Its buffers are at
+;;;; their indices (0 to 15) for FETCH and STORE, its constants at 1 to 7.  A GPU-STORAGE lies in the card's own memory.
 
 (defpackage #:kiln-gpu
   (:use #:cl)
@@ -16,7 +19,8 @@
            #:gpu-pass-begin #:gpu-pass-end #:with-gpu-pass #:gpu-use #:gpu-bind #:gpu-draw #:floats
            #:gpu-view-size #:gpu-depth #:gpu-cull #:gpu-constants #:gpu-texture #:gpu-bind-texture
            #:gpu-indices #:gpu-draw-indexed #:gpu-free #:gpu-view-hdr #:gpu-headroom
-           #:gpu-language #:gpu-viewport #:gpu-scissor #:gpu-index-bits #:gpu-view-remove #:gpu-view-wait))
+           #:gpu-language #:gpu-viewport #:gpu-scissor #:gpu-index-bits #:gpu-view-remove #:gpu-view-wait
+           #:gpu-compute #:gpu-storage #:gpu-compute-begin #:gpu-compute-end #:with-gpu-compute #:gpu-dispatch #:gpu-read))
 
 (in-package :cl-user)
 
@@ -24,7 +28,8 @@
 
 (defvar *nvw* nil "KILN-GPU's things on this card: a plist.")
 (defvar *nvw-at* 0 "Where the next word goes.")
-(defvar *nvw-end* 0)
+(defvar *nvw-end* 0 "Where they must stop: what is kept beside them is put at the end, and moves this.")
+(defvar kiln-gpu::*open* nil "Whether a frame is being written.")
 (defconstant +nvw-bytes+ #x100000 "A frame's words.")
 
 (defmacro %nvw (&rest words) `(progn ,@(loop for w in words collect `(%nvw-word ,w))))
@@ -37,34 +42,50 @@
   `(%nvw ,(logior (ash 1 29) (ash (length data) 16) (ash method -2)) ,@data))
 (defun %nvw-list (words) (dolist (w words) (%nvw-word w)))
 
-(defun %nvw-copy (to data)
-  "The single floats or octets DATA into memory at TO, by 32-bit words."
+(defun %nvw-copy (to data &optional (start 0) (count (if (eq (array-element-type data) 'single-float) (* 4 (length data)) (length data))))
+  "COUNT bytes, or all, of the single floats or octets DATA from byte START on into memory at TO, by 32-bit words."
   ;; the vector's address is taken again for each word: a collection may move it
-  (dotimes (k (ceiling (if (eq (array-element-type data) 'single-float) (* 4 (length data)) (length data)) 4))
-    (modus-int::%mmio-write32 (+ to (* 4 k)) (mem-ref (+ (modus-int::%val->word data) 7 (* 4 k)) :u32))))
+  (dotimes (k (ceiling count 4))
+    (modus-int::%mmio-write32 (+ to (* 4 k)) (mem-ref (+ (modus-int::%val->word data) 7 start (* 4 k)) :u32))))
+
+(defun %nvw-copy-out (from data)
+  "DATA, single floats or octets, filled from the memory at FROM."
+  (multiple-value-bind (words rest) (floor (if (eq (array-element-type data) 'single-float) (* 4 (length data)) (length data)) 4)
+    (dotimes (k words) (setf (mem-ref (+ (modus-int::%val->word data) 7 (* 4 k)) :u32) (%nvg-r32 (+ from (* 4 k)))))
+    (dotimes (i rest) (setf (aref data (+ (* 4 words) i)) (ldb (byte 8 (* 8 i)) (%nvg-r32 (+ from (* 4 words))))))
+    data))
+
+(defun %nvw-take (bytes)
+  "BYTES at the end of the frame's memory: their address and the card's.  A frame they do not fit into is submitted first."
+  (let ((n (* 256 (ceiling bytes 256))))
+    (unless kiln-gpu::*open* (kiln-gpu::%frame))
+    (when (< (- *nvw-end* *nvw-at*) (+ n 256)) (kiln-gpu::%submit) (kiln-gpu::%frame))
+    (setq *nvw-end* (* 256 (floor (- *nvw-end* n) 256)))
+    (destructuring-bind (pa va) (first (getf *nvw* :frames)) (values *nvw-end* (+ va (- *nvw-end* pa))))))
 
 ;;; ---- memory --------------------------------------------------------------------------------------------------
-;;; Buffers lie in the machine's memory, in sizes of a power of two; one given back is kept until the frame that may
-;;; read it is done.
+;;; Buffers lie in the machine's memory, those kernels write in the card's, in sizes of a power of two (or, past a
+;;; megabyte, of 128 KB); one given back is kept until the frame that may read it is done.
 
-(defstruct (nvw-buffer (:constructor %nvw-buffer (pa va size bytes))) pa va size bytes (bits 16))
+(defstruct (nvw-buffer (:constructor %nvw-buffer (pa va size bytes card))) pa va size bytes card (bits 16))
 
-(defun %nvw-buffer-of (bytes)
-  (let* ((size (max 256 (ash 1 (integer-length (- (max 1 bytes) 1))))) (free (assoc size (getf *nvw* :free))))
+(defun %nvw-buffer-of (bytes &optional card)
+  (let* ((size (if (> bytes #x100000) (* #x20000 (ceiling bytes #x20000)) (max 256 (ash 1 (integer-length (- (max 1 bytes) 1)))))) (which (if card :card-chunk :chunk))
+         (free (assoc (if card (- size) size) (getf *nvw* :free))))
     (if (cdr free) (let ((b (pop (cdr free)))) (setf (nvw-buffer-bytes b) bytes (nvw-buffer-bits b) 16) b)
-        (let ((left (getf *nvw* :chunk)))                   ; (address, the card's address, bytes left)
+        (let ((left (getf *nvw* which)))                    ; (address, the card's address, bytes left)
           (when (or (null left) (< (third left) size))
-            (setq left (append (nv3-memory (max size #x100000) :sysmem t) (list (max size #x100000)))))
-          (setf (getf *nvw* :chunk) (list (+ (first left) size) (+ (second left) size) (- (third left) size)))
-          (%nvw-buffer (first left) (second left) size bytes)))))
+            (setq left (append (nv3-memory (max size #x100000) :sysmem (not card)) (list (max size #x100000)))))
+          (setf (getf *nvw* which) (list (+ (first left) size) (+ (second left) size) (- (third left) size)))
+          (%nvw-buffer (first left) (second left) size bytes card)))))
 
 (defun %nvw-reuse ()
   "Buffers given back before a frame that is done now may be handed out again."
   (setf (getf *nvw* :old)
         (loop for (seq . b) in (getf *nvw* :old)
               if (nvg-done-p seq)
-                do (let ((free (assoc (nvw-buffer-size b) (getf *nvw* :free))))
-                     (if free (push b (cdr free)) (push (list (nvw-buffer-size b) b) (getf *nvw* :free))))
+                do (let* ((size (if (nvw-buffer-card b) (- (nvw-buffer-size b)) (nvw-buffer-size b))) (free (assoc size (getf *nvw* :free))))
+                     (if free (push b (cdr free)) (push (list size b) (getf *nvw* :free))))
               else collect (cons seq b))))
 
 (defun nvw-up ()
@@ -143,6 +164,7 @@
 (defstruct (gview (:constructor %gview (x y w h color depth screens))) x y w h color depth screens (shown 0) (due 0) (open t))
 (defstruct (gpipeline (:constructor %gpipeline (program blend))) program blend)
 (defstruct (gpass (:constructor %gpass (view))) view)
+(defstruct (cpass (:constructor %cpass ())) kernel (buffers (make-array 16 :initial-element nil)) (constants (make-array 8 :initial-element nil)))
 
 (defun gpu-language () :lisp)
 (defun gpu-view-hdr (view &optional on) (declare (ignore view on)) nil)
@@ -211,7 +233,7 @@
     b))
 (defun gpu-write (buffer data &optional (offset 0))
   (when (<= (+ offset (%bytes data)) (cl-user::nvw-buffer-bytes buffer))
-    (cl-user::%nvw-copy (+ (cl-user::nvw-buffer-pa buffer) offset) data) 1))
+    (if (cl-user::nvw-buffer-card buffer) (%upload buffer offset data) (cl-user::%nvw-copy (+ (cl-user::nvw-buffer-pa buffer) offset) data)) 1))
 (defun gpu-free (buffer)
   (when (cl-user::nvw-buffer-p buffer) (push buffer (getf cl-user::*nvw* :freed)))        ; read by the next frame submitted, at the latest
   nil)
@@ -234,7 +256,6 @@
   (cl-user::%nvw-texture (coerce rgba '(simple-array (unsigned-byte 8) (*))) width height))
 
 ;;; A pass
-(defvar *open* nil "Whether a frame is being written.")
 (defvar *waited* 0 "Clock units spent waiting for the card to draw.")
 
 (defun %frame ()
@@ -295,7 +316,7 @@
   (cl-user::%nvw-m #x0E00 1 (logior (ash (+ x width) 16) x) (logior (ash (+ y height) 16) y)))
 
 (defun gpu-use (pass pipeline)
-  (declare (ignore pass))
+  (when (cpass-p pass) (setf (cpass-kernel pass) pipeline) (return-from gpu-use nil))
   (cl-user::%nvw-list (gpipeline-program pipeline))
   (let ((b (gpipeline-blend pipeline)))
     (cl-user::%nvw-m #x1360 (if b 1 0))
@@ -310,7 +331,7 @@
   (cl-user::%nvw-m #x1918 (if (eq mode :none) 0 1) #x901 (if (eq mode :front) #x404 #x405)))
 
 (defun gpu-bind (pass buffer index &key (stage :vertex))
-  (declare (ignore pass))
+  (when (cpass-p pass) (setf (svref (cpass-buffers pass) index) (cl-user::nvw-buffer-va buffer)) (return-from gpu-bind nil))
   (let ((cb (second (getf cl-user::*nv3* :cb))) (va (cl-user::nvw-buffer-va buffer)))
     (dolist (s (ecase stage (:vertex '(0)) (:fragment '(4)) (:both '(0 4))))
       (let ((at (+ cb (* s #x1000))))
@@ -318,7 +339,8 @@
         (cl-user::%nvw #xA00308E3 (+ cl-user::+nvs-bases+ (* 8 index)) (cl-user::%nv3-lo va) (cl-user::%nv3-hi va))))))
 
 (defun gpu-constants (pass data index &key (stage :both))
-  (declare (ignore pass stage))
+  (declare (ignore stage))
+  (when (cpass-p pass) (assert (<= 1 index 7)) (setf (svref (cpass-constants pass) index) (copy-seq data)) (return-from gpu-constants nil))
   (let* ((n (length data)) (at (+ (getf cl-user::*nvw* :constants) (* index #x1000))))
     (assert (<= 1 index 14))
     (cl-user::%nvw-m #x2380 #x1000 (cl-user::%nv3-hi at) (cl-user::%nv3-lo at))
@@ -346,3 +368,82 @@
     (cl-user::%nvw-m #x1618 (%primitive primitive)) (cl-user::%nvw-m #x17DC first count) (cl-user::%nvw-m #x1614 0)))
 
 (in-package :cl-user)
+
+;;; ---- compute -------------------------------------------------------------------------------------------------
+
+(defstruct (gkernel (:constructor %gkernel (program threads shared))) program threads shared)
+
+(defun %kernel-of (function threads)
+  (unless cl-user::*nvw* (cl-user::nvw-up))
+  (unless cl-user::*nvx* (cl-user::nvx-up))
+  (multiple-value-bind (code registers shared) (cl-user::nvs-kernel function threads)
+    (%gkernel (cl-user::nvx-kernel code :registers registers) threads shared)))
+
+(defun gpu-compute (shader kernel)
+  "SHADER's KERNEL, ready to run."
+  (let* ((key (list shader kernel)) (known (assoc key (getf cl-user::*nvw* :kernels) :test (lambda (a b) (every #'equal a b)))))
+    (or (cdr known)
+        (destructuring-bind (threads . function) (or (cdr (assoc kernel shader :test #'equal)) (error "kiln-gpu: the shader has no ~A" kernel))
+          (let ((k (%kernel-of function threads))) (push (cons key k) (getf cl-user::*nvw* :kernels)) k)))))
+
+(defun gpu-compute-begin () (%cpass))
+(defun gpu-compute-end (pass) (declare (ignore pass)) (when *open* (%submit)) nil)
+(defmacro with-gpu-compute ((pass) &body body)
+  `(let ((,pass (gpu-compute-begin))) (unwind-protect (progn ,@body) (gpu-compute-end ,pass))))
+
+(defun %dispatch (kernel groups buffers constants)
+  "KERNEL over GROUPS (x y z), BUFFERS a vector of the card's addresses, CONSTANTS one of vectors: into the frame."
+  (let* ((sizes (loop for c across constants collect (if c (* 256 (ceiling (%bytes c) 256)) 0))))
+    ;; the job's words, then the buffers' addresses as the end of constant buffer 0, then the constants: sizes in whole 256s
+    (multiple-value-bind (pa va) (cl-user::%nvw-take (+ 256 #x500 (reduce #'+ sizes)))
+      (let ((at #x600) (bound (list (list 0 (+ va 256) #x500))))
+        (loop for b across buffers for i from 0
+              when b do (cl-user::%nvg-w32 (+ pa 256 cl-user::+nvs-bases+ (* 8 i)) (cl-user::%nv3-lo b)) (cl-user::%nvg-w32 (+ pa 260 cl-user::+nvs-bases+ (* 8 i)) (cl-user::%nv3-hi b)))
+        (loop for c across constants for size in sizes for i from 0
+              when c do (cl-user::%nvw-copy (+ pa at) c) (push (list i (+ va at) size) bound) (incf at size))
+        (cl-user::nvx-job pa (gkernel-program kernel) groups (gkernel-threads kernel) bound (gkernel-shared kernel))
+        (cl-user::%nvw-list (cl-user::nvx-start va))))))
+
+(defun gpu-dispatch (pass x &optional (y 1) (z 1))
+  (%dispatch (cpass-kernel pass) (list x y z) (cpass-buffers pass) (cpass-constants pass)))
+
+;;; The card's own memory is written and read by the card: a kernel copies
+(defun %copy-words ()
+  (let ((i (kiln-shader:place 64)))
+    (kiln-shader:only-when (kiln-shader:< i (kiln-shader:uniform-whole 1 0)))
+    (kiln-shader:store 1 i (kiln-shader:fetch-whole 0 i))))
+(defun %clear-words ()
+  (let ((i (kiln-shader:place 64)))
+    (kiln-shader:only-when (kiln-shader:< i (kiln-shader:uniform-whole 1 0)))
+    (kiln-shader:store 1 i 0)))
+(defparameter *copying* '(("copy" (64 1 1) . %copy-words) ("clear" (64 1 1) . %clear-words)))
+
+(defun %move (kernel from to bytes)
+  (let ((n (ceiling bytes 4)) (words (make-array 4 :element-type '(unsigned-byte 8))))
+    (dotimes (i 4) (setf (aref words i) (ldb (byte 8 (* 8 i)) n)))
+    (%dispatch (gpu-compute *copying* kernel) (list (ceiling n 64) 1 1) (vector from to) (vector nil words))))
+
+(defun %upload (buffer offset data)
+  (loop with n = (%bytes data) for o from 0 below n by #x40000 for bytes = (min #x40000 (- n o))
+        do (multiple-value-bind (pa va) (cl-user::%nvw-take bytes)
+             (cl-user::%nvw-copy pa data o bytes)
+             (%move "copy" va (+ (cl-user::nvw-buffer-va buffer) offset o) bytes))))
+
+(defun gpu-storage (data)
+  "A buffer of the card's own memory with DATA, a vector, in it, or DATA zero bytes."
+  (unless cl-user::*nvw* (cl-user::nvw-up))
+  (let ((b (cl-user::%nvw-buffer-of (%bytes data) t)))
+    (if (integerp data) (%move "clear" nil (cl-user::nvw-buffer-va b) data) (%upload b 0 data))
+    b))
+
+(defun gpu-read (buffer into &optional (offset 0))
+  "INTO, single floats or octets, filled from BUFFER at byte OFFSET, everything submitted before done; INTO."
+  (let ((n (%bytes into)) (from (cl-user::nvw-buffer-pa buffer)))
+    (cond ((cl-user::nvw-buffer-card buffer)
+           (destructuring-bind (pa va size) (cl-user::%nvw-staging n)
+             (declare (ignore size))
+             (%move "copy" (+ (cl-user::nvw-buffer-va buffer) offset) va n) (setq from pa)))
+          (t (incf from offset)))
+    (when *open* (%submit))
+    (cl-user::nvg-sync)
+    (cl-user::%nvw-copy-out from into)))

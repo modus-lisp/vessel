@@ -5,6 +5,10 @@
 ;;;;
 ;;;; A value is a number, a NODE (one number the GPU will know), or a list of those: a vector.  Arithmetic goes part
 ;;;; by part, a single number with each part of a vector.  Both arms of (CHOOSE TEST A B) are worked out.
+;;;;
+;;;; A KERNEL is a function too, of no arguments, run by every thread of a grid of groups; it answers nothing but
+;;;; stores.  What it stores and where it waits for its group happen in the order written; a FETCH sees the stores
+;;;; written before it.  (REPEAT COUNT INITIAL-VALUES FUNCTION) is a loop left to the GPU.
 
 (defpackage #:kiln-shader
   (:use #:cl)
@@ -12,21 +16,36 @@
   (:export #:+ #:- #:* #:/ #:min #:max #:abs #:floor #:sqrt #:sin #:cos #:< #:> #:<= #:>= #:power #:dot #:cross #:normalize
            #:magnitude #:mix #:clamp #:smoothstep #:choose #:both #:either #:opposite #:vec #:part #:transform #:quotient #:remainder
            #:to-float #:to-integer #:is #:uniform #:fetch #:sample #:varying #:vertex-number #:front-facing #:with-shader #:shader-value #:node
-           #:node-op #:node-args #:node-kind #:node-id))
+           #:node-op #:node-args #:node-kind #:node-id
+           #:fetch-whole #:store #:thread #:group #:place #:barrier #:keep #:kept #:kept-whole #:only-when #:repeat #:kernel
+           #:both-bits #:either-bits #:shift-left #:shift-right #:bits-of #:nearest #:from-half #:to-half #:as-float #:as-whole #:uniform-whole))
 
 (in-package #:kiln-shader)
 
-(defstruct (node (:constructor %node (op args kind id))) op args kind id)      ; KIND :f, :i (32 bits) or :p (true or false)
+(defstruct (node (:constructor %node (op args kind id &optional regions after))) ; KIND :f, :i (32 bits) or :p (true or false)
+  op args kind id
+  regions                                                   ; the loops it must stay in, the innermost first
+  after)                                                    ; what must be done before it, though it does not use it
 (defvar *nodes* nil "The graph being made: what was asked for before is not made again.")
 (defvar *count* 0)
 
-(defmacro with-shader (() &body body) `(let ((*nodes* (make-hash-table :test 'equal)) (*count* 0)) ,@body))
+(defvar *epoch* 0 "Counts the places from which memory may hold something else: a FETCH before one is not one after it.")
+(defvar *regions* nil "The loops being written, the innermost first.")
+(defvar *effects* nil "What is stored, waited for or left in the loop being written, or in the kernel: the newest first.")
+(defvar *reads* nil "The fetches, and the loops with one in them, not yet known to be done.")
+(defvar *shared* 0 "The words of the group's memory the kernel uses.")
+
+(defmacro with-shader (() &body body)
+  `(let ((*nodes* (make-hash-table :test 'equal)) (*count* 0) (*epoch* 0) (*regions* nil) (*effects* nil) (*reads* nil) (*shared* 0)) ,@body))
 
 (defun %key (x) (if (node-p x) (node-id x) x))
 (defun %make (kind op &rest args)
-  (let ((key (list* op kind (mapcar (lambda (a) (if (node-p a) (list (node-id a)) a)) args))))
+  (let* ((read (member op '(:fetch :kept)))
+         (key (list* op kind (if read *epoch* 0) (mapcar (lambda (a) (if (node-p a) (list (node-id a)) a)) args))))
     (or (gethash key *nodes*)
-        (setf (gethash key *nodes*) (%node op args kind (incf *count*))))))
+        (let ((n (%node op args kind (incf *count*) (when read *regions*))))
+          (when read (push n *reads*))
+          (setf (gethash key *nodes*) n)))))
 
 (defun %integer-p (x) (or (integerp x) (and (node-p x) (eq (node-kind x) :i))))
 (defun %f (x) (cond ((integerp x) (float x 1.0)) ((numberp x) (coerce x 'single-float)) ((eq (node-kind x) :i) (to-float x)) (t x)))
@@ -112,6 +131,21 @@
 (defun quotient (a n) "The whole number A, from 0 to 2^22, over the number N." (to-integer (* (+ (to-float a) 0.5) (cl:/ 1.0 n))))
 (defun remainder (a n) (- a (* n (quotient a n))))
 
+;;; ... and their bits
+(defun %bits (op f) (lambda (a b) (if (and (integerp a) (integerp b)) (funcall f a b) (%make :i op a b))))
+(defun both-bits (a b) (%each (%bits :and #'logand) a b))
+(defun either-bits (a b) (%each (%bits :or #'logior) a b))
+(defun shift-left (a n) (%each (%bits :shl (lambda (a n) (logand (ash a n) #xFFFFFFFF))) a n))
+(defun shift-right (a n) "A, taken for a number not below zero, N bits down." (%each (%bits :shr (lambda (a n) (ash (logand a #xFFFFFFFF) (cl:- n)))) a n))
+(defun bits-of (a from count &optional signed)
+  "COUNT bits of the whole number A from bit FROM (a number or a node) on; SIGNED, the highest of them a sign."
+  (%make :i (if signed :bfs :bfe) a (if (integerp from) (logior from (ash count 8)) (%add from (ash count 8)))))
+(defun nearest (a) "The whole number nearest to A, the even one of two." (%make :i :f2i (%make :f :round (%f a))))
+(defun from-half (a) "The float whose 16 bits are the lower half of the whole number A." (%make :f :from-half a))
+(defun to-half (a) (%make :i :to-half (%f a)))
+(defun as-float (a) (%make :f :bits a))
+(defun as-whole (a) (%make :i :bits a))
+
 ;;; What comes from outside
 (defun uniform (buffer word &optional (count 1))
   "COUNT floats of constants BUFFER from its WORD on; COUNT :MATRIX, its four columns."
@@ -121,12 +155,82 @@
 (defun fetch (buffer word &optional (count 1))
   "COUNT floats of the storage BUFFER from its WORD, a whole number, on."
   (let ((all (loop for i below count collect (%make :f :fetch buffer (%add word i))))) (if (cdr all) all (car all))))
+(defun fetch-whole (buffer word &optional (count 1))
+  "... COUNT whole numbers."
+  (let ((all (loop for i below count collect (%make :i :fetch buffer (%add word i))))) (if (cdr all) all (car all))))
+(defun uniform-whole (buffer word) (%make :i :uniform buffer word))
 (defun sample (unit uv)
   (let ((all (%make :f :sample unit (%f (first uv)) (%f (second uv))))) (loop for i below 4 collect (%make :f :part all i))))
 (defun varying (first &optional (count 1))
   (let ((all (loop for i below count collect (%make :f :varying (cl:+ first i))))) (if (cdr all) all (car all))))
 (defun vertex-number () (%make :i :vertex-number))
 (defun front-facing () (%make :p :front-facing))
+
+;;; Kernels
+(defstruct (kernel (:constructor %kernel (threads effects shared))) threads effects shared)
+
+(defun kernel (function &optional (threads '(64 1 1)))
+  "The kernel FUNCTION writes, each group of it THREADS (x y z) strong: for a backend.  Inside WITH-SHADER."
+  (funcall function)
+  (%kernel threads (reverse *effects*) *shared*))
+
+(defun thread (&optional (axis 0)) "The thread's number in its group." (%make :i :special (cl:+ #x21 axis)))
+(defun group (&optional (axis 0)) "The number of the thread's group." (%make :i :special (cl:+ #x25 axis)))
+(defun place (threads &optional (axis 0)) "The thread's number in the whole grid, a group being THREADS wide." (+ (* (group axis) threads) (thread axis)))
+
+(defun %effect (op args after)
+  (let ((n (%node op args :effect (incf *count*) *regions* after))) (push n *effects*) n))
+(defun %later () (setq *epoch* (incf *count*)))
+(defun %done (op buffer)
+  "The reads that a store into BUFFER must not get ahead of."
+  (loop for n in *reads* when (or (eq (node-op n) :repeat) (and (eq (node-op n) op) (eql buffer (first (node-args n))))) collect n))
+(defun %test (test)
+  "TEST as one node."
+  (if (or (node-p test) (null test) (eq test t)) test (%compare :> (choose test 1 0) 0)))
+
+(defun store (buffer word value &optional (test t))
+  "VALUE, or the parts of it, into the storage BUFFER from its WORD on, where TEST holds."
+  (let ((test (%test test)))
+    (when test
+      (loop for v in (if (consp value) value (list value)) for i from 0
+            do (%effect :store (list buffer (%add word i) v test) (%done :fetch buffer)))
+      (%later))))
+(defun keep (word value &optional (test t))
+  "VALUE into the group's own memory at WORD, for all its threads after a BARRIER.  VALUE is worked out also where TEST
+   does not hold: what it reads must be there."
+  (let ((test (%test test))) (when test (%effect :keep (list 0 word value test) (%done :kept 0)) (%later))))
+(defun kept (word) (%make :f :kept 0 word))
+(defun kept-whole (word) (%make :i :kept 0 word))
+(defun barrier (words)
+  "Wait until every thread of the group is here.  WORDS: how much of the group's memory the kernel uses, in words."
+  (setq *shared* (cl:max *shared* words))
+  (%effect :barrier nil *reads*) (setq *reads* nil) (%later))
+(defun only-when (test)
+  "The thread goes on only where TEST holds."
+  (let ((test (%test test))) (unless (eq test t) (%effect :leave (list test) *reads*))))
+
+(defun %loop (count initial function kinds)
+  "The loop's node; does it read memory, does it store?"
+  (let* ((id (incf *count*)) (outer *regions*) (*regions* (cons id outer)) (before *reads*) (*reads* nil) (*effects* nil)
+         (new (progn (%later)
+                     (apply function (%make :i :index id) (loop for k in kinds for i from 0 collect (%make k :state id i))))))
+    (values (%node :repeat
+                   (list count (loop for v in initial for k in kinds collect (if (eq k :f) (%f v) v))
+                         (loop for v in new for k in kinds
+                               collect (cond ((eq k :f) (%f v)) ((%integer-p v) v) (t (error "shader: a whole number became a float in a REPEAT"))))
+                         (reverse *effects*) id)
+                   :loop id (when (or *reads* *effects*) outer) (when *effects* before))   ; it stores: what was read before is read first
+            *reads* *effects*)))
+
+(defun repeat (count initial function)
+  "FUNCTION called with 0, 1, ... below COUNT, a number or a node, and the values so far, the list INITIAL at first; it
+   answers the next values, a list.  The last ones."
+  (let ((kinds (mapcar (lambda (v) (if (%integer-p v) :i :f)) initial)))
+    (multiple-value-bind (loop reads stores) (%loop count initial function kinds)
+      (when reads (push loop *reads*))
+      (when stores (push loop *effects*))
+      (%later)
+      (loop for k in kinds for i from 0 collect (%make k :final loop i)))))
 
 ;;; The graph worked out here
 (defun shader-value (v outside)
