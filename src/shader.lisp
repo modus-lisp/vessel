@@ -17,8 +17,8 @@
            #:magnitude #:mix #:clamp #:smoothstep #:choose #:both #:either #:opposite #:vec #:part #:transform #:quotient #:remainder
            #:to-float #:to-integer #:is #:uniform #:fetch #:sample #:varying #:vertex-number #:front-facing #:with-shader #:shader-value #:node
            #:node-op #:node-args #:node-kind #:node-id
-           #:fetch-whole #:store #:thread #:group #:place #:barrier #:keep #:kept #:kept-whole #:only-when #:repeat #:kernel
-           #:both-bits #:either-bits #:shift-left #:shift-right #:bits-of #:nearest #:from-half #:to-half #:as-float #:as-whole #:uniform-whole))
+           #:fetch-whole #:fetch-four #:store #:thread #:group #:place #:barrier #:keep #:kept #:kept-whole #:only-when #:repeat #:kernel
+           #:both-bits #:either-bits #:differing-bits #:shift-left #:shift-right #:bits-of #:nearest #:from-half #:to-half #:as-float #:as-whole #:uniform-whole))
 
 (in-package #:kiln-shader)
 
@@ -40,7 +40,7 @@
 
 (defun %key (x) (if (node-p x) (node-id x) x))
 (defun %make (kind op &rest args)
-  (let* ((read (member op '(:fetch :kept)))
+  (let* ((read (member op '(:fetch :fetch-four :kept)))
          (key (list* op kind (if read *epoch* 0) (mapcar (lambda (a) (if (node-p a) (list (node-id a)) a)) args))))
     (or (gethash key *nodes*)
         (let ((n (%node op args kind (incf *count*) (when read *regions*))))
@@ -137,6 +137,7 @@
 (defun %bits (op f) (lambda (a b) (if (and (integerp a) (integerp b)) (funcall f a b) (%make :i op a b))))
 (defun both-bits (a b) (%each (%bits :and #'logand) a b))
 (defun either-bits (a b) (%each (%bits :or #'logior) a b))
+(defun differing-bits (a b) (%each (%bits :xor #'logxor) a b))
 (defun shift-left (a n) (%each (%bits :shl (lambda (a n) (logand (ash a n) #xFFFFFFFF))) a n))
 (defun shift-right (a n) "A, taken for a number not below zero, N bits down." (%each (%bits :shr (lambda (a n) (ash (logand a #xFFFFFFFF) (cl:- n)))) a n))
 (defun bits-of (a from count &optional signed)
@@ -160,6 +161,9 @@
 (defun fetch-whole (buffer word &optional (count 1))
   "... COUNT whole numbers."
   (let ((all (loop for i below count collect (%make :i :fetch buffer (%add word i))))) (if (cdr all) all (car all))))
+(defun fetch-four (buffer word &optional whole)
+  "Four floats (WHOLE: whole numbers) read as one, which is quicker: the buffer's WORD must be a multiple of four."
+  (let* ((kind (if whole :i :f)) (all (%make kind :fetch-four buffer word))) (loop for i below 4 collect (%make kind :part all i))))
 (defun uniform-whole (buffer word) (%make :i :uniform buffer word))
 (defun sample (unit uv)
   (let ((all (%make :f :sample unit (%f (first uv)) (%f (second uv))))) (loop for i below 4 collect (%make :f :part all i))))
@@ -185,7 +189,7 @@
 (defun %later () (setq *epoch* (incf *count*)))
 (defun %done (op buffer)
   "The reads that a store into BUFFER must not get ahead of."
-  (loop for n in *reads* when (or (eq (node-op n) :repeat) (and (eq (node-op n) op) (eql buffer (first (node-args n))))) collect n))
+  (loop for n in *reads* when (or (eq (node-op n) :repeat) (and (member (node-op n) (if (eq op :fetch) '(:fetch :fetch-four) (list op))) (eql buffer (first (node-args n))))) collect n))
 (defun %test (test)
   "TEST as one node."
   (if (or (node-p test) (null test) (eq test t)) test (%compare :> (choose test 1 0) 0)))

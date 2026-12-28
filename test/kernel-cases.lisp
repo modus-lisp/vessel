@@ -38,6 +38,11 @@
                            (nearest x) (to-half x) (both-bits w #x7F00FF00) (as-whole (- x))))
     (store 3 i (from-half (to-half (* x 1.001))))))
 
+(defun %case-four ()                                        ; four read at once, before and after a store among them
+  (let* ((i (thread)) (a (fetch-four 0 (* 4 i))) (w (fetch-four 1 (+ 4 (* 4 i)) t)))
+    (store 0 (+ 1 (* 4 i)) (dot a a))
+    (store 2 i (+ (reduce #'+ (fetch-four 0 (* 4 i))) (to-float (differing-bits (nth 2 w) (nth 3 w)))))))
+
 (defun kernel-cases ()
   (flet ((ramp (n f) (let ((v (make-array n))) (dotimes (i n v) (setf (aref v i) (funcall f i)))))
          (x (i) (cl:* 0.25 (cl:- (mod (cl:* i 37) 101) 50))))
@@ -54,6 +59,11 @@
                           (ramp 32 (lambda (i) (cl:+ i 55)))))
               (list :group '%case-group '(32 1 1) '(3 1 1) '(50) (list g (funcall zeros 96 0.0))
                     (list g (ramp 96 (lambda (j) (multiple-value-bind (k i) (cl:floor j 32) (cl:* (aref g (cl:+ (cl:* 50 k) i)) (sum (coerce (subseq g (cl:* 50 k) (cl:* 50 (cl:+ k 1))) 'list))))))))
+              (let* ((a (ramp 128 #'x)) (w (ramp 132 (lambda (i) (cl:* i 13)))) (end (copy-seq a)))
+                (dotimes (i 32) (setf (aref end (cl:+ 1 (cl:* 4 i))) (sum (loop for k below 4 collect (expt (aref a (cl:+ k (cl:* 4 i))) 2)))))
+                (list :four '%case-four '(32 1 1) '(1 1 1) '(0) (list a w (funcall zeros 32 0.0))
+                      (list end w (ramp 32 (lambda (i) (cl:+ (sum (loop for k below 4 collect (aref end (cl:+ k (cl:* 4 i)))))
+                                                             (float (logxor (aref w (cl:+ 6 (cl:* 4 i))) (aref w (cl:+ 7 (cl:* 4 i)))))))))))
               (list :bits '%case-bits '(32 1 1) '(1 1 1) '(0) (list words y (funcall zeros 256 0) (funcall zeros 32 0.0))
                     (list words y
                           (coerce (loop for i below 32 for w = (aref words i) for x = (aref y i)
