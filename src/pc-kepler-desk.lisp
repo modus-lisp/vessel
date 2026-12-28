@@ -19,13 +19,14 @@
 
 (defun nvk-screen ()
   "Take a Kepler card's display to the size its monitor is already sent: (address w h pitch), or NIL
-   where there is no such card or its firmware's mode is that size.  From NVK-CE-UP on the firmware's
+   where there is no such card.  Where the firmware's mode is that size too, for the engines: they and
+   the firmware's screen cannot both have BAR1.  From NVK-CE-UP on the firmware's
    screen is out of the CPU's reach (BAR1 is ours), so a failure after it gives BAR1 back."
   (let ((found (first (nv-find))))
     (when (and found (nv-take found) (nvk-kepler-p))
       (let* ((r (nvd-raster)) (w (getf r :w)) (h (getf r :h)) (bar1 (getf *nv* :bar1)) (was (nv-r #x1704)))
         (%nv-say "the monitor is sent ~Dx~D" w h)
-        (when (and (getf r :or) (<= 640 w 4096) (<= 480 h 2400) (or (> w *t4-w*) (> h *t4-h*))
+        (when (and (getf r :or) (<= 640 w 4096) (<= 480 h 2400) (>= w *t4-w*) (>= h *t4-h*)
                    bar1 (< (+ (first bar1) (second bar1)) (ash 1 32)) (nv-dma-arena))
           (handler-case
               (progn

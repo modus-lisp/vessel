@@ -117,7 +117,7 @@
               (:bfe (%nvka-form 3 #x1C x a b)) (:bfs (logior (%nvka-form 3 #x1C x a b) #x20))       ; dst src (first bit, 256 * how many)
               (:keep (logior 5 (ash #x32 58) (ash 4 5) (ash (%nvka-reg x) 14) (ash (%nvka-reg y) 20) (ash (logand z #xFFFFFF) 26) (ash 1 56)))
               (:kept (logior 5 (ash #x30 58) (ash 4 5) (ash (%nvka-reg x) 14) (ash (%nvka-reg y) 20) (ash (logand z #xFFFFFF) 26) (ash 1 56)))
-              (:barrier (logior 4 (ash #x14 58) (ash 63 20) (ash 63 26) (ash 7 49) (ash 7 53)))
+              (:barrier (logior 4 (ash #x14 58) (ash 63 14) (ash 3 46) (ash 7 49) (ash 7 53)))   ; number 0, all threads; its result is no register's, or it is $r0's
               (:membar (logior 5 (ash #x38 58) (ash (or x 0) 5)))                                    ; 0: for the group, 1: the card
               (:sreg (logior 4 (ash #xB 58) (ash (%nvka-reg x) 14) (ash y 26)))
               (:in (logior 6 (ash 1 58) (ash (- z 1) 5) (ash (%nvka-reg x) 14) (ash 63 20) (ash 63 26) (ash y 32)))          ; dst address count
