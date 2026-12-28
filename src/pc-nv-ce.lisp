@@ -190,7 +190,9 @@ the old entries: they are invalidated after.  BITS: more of each entry's (#x20 o
   "BYTES of fresh memory (VRAM, not zeroed, or the DMA arena when SYSMEM) mapped at the next
 free VA: (pa va)."
   (let* ((pa (if sysmem (nv-dma-alloc bytes align) (nv-vram-alloc bytes align nil)))
-         (off (* #x10000 (ceiling (getf *nvc* :va-next) #x10000))))
+         (off (* #x10000 (ceiling (getf *nvc* :va-next) #x10000))) (line (ash (+ +nv-va+ off) -32)))
+    ;; not across a multiple of 4 GB: a program adds to the lower half of an address only
+    (unless (= line (ash (+ +nv-va+ off bytes -1) -32)) (setq off (- (ash (+ line 1) 32) +nv-va+)))
     (setf (getf *nvc* :va-next) (+ off bytes))
     (list pa (nvr-vas-map off pa bytes sysmem))))
 

@@ -27,8 +27,11 @@
               and when (= id 10) collect (list 11 bytes page global empty read-only)))))
 
 (defun %nvq-place (bytes align)
-  "A range of the VA space, ALIGN-aligned: its offset."
-  (let ((at (* align (ceiling (getf *nvc* :va-next) align))))
+  "A range of the VA space, ALIGN-aligned: its offset.  Not across a multiple of 4 GB: a program adds to the lower half
+   of an address only."
+  (let* ((at (* align (ceiling (getf *nvc* :va-next) align))) (line (ash (+ +nv-va+ at) -32)))
+    (when (> bytes (ash 1 32)) (error "nv: ~D bytes are too many for one buffer" bytes))
+    (unless (= line (ash (+ +nv-va+ at bytes -1) -32)) (setq at (- (ash (+ line 1) 32) +nv-va+)))
     (setf (getf *nvc* :va-next) (+ at (* #x1000 (ceiling bytes #x1000))))
     at))
 
@@ -125,6 +128,7 @@
       (nv-rm-alloc client channel #xC0000003 (second classes) (%nvc-octets 0))
       (setq *nvq* (list :pb pb :gpfifo (append gpfifo (list gpfifo-entries)) :sem sem :userd userd :put 0 :pb-off 0 :seq 0 :window nil
                         :token (logior (ash runlist 16) 3) :channel channel :classes classes :next 0 :job 0)))
+    (setq *nvs-reach* (ash 1 23) *nvs-registers* 128)       ; what the shader compiler may use here
     ;; the class's own state (Mesa's nvk_cmd_dispatch.c)
     (let ((code (nvr-vas-alloc #x40000)) (jobs (nvr-vas-alloc #x10000 :sysmem t)))
       (setf (getf *nvq* :code) code (getf *nvq* :jobs) jobs)
@@ -140,7 +144,7 @@
   (when *nvq*
     (let ((channel (getf *nvq* :channel)) (client (getf *nvc* :client)))
       (when (getf *nvq* :drawing) (nv-rm-free client #x2D000003) (nv-rm-free client #x97000003))
-      (setq *nvq* nil *nv3* nil *nvw* nil *nvx* nil)
+      (setq *nvq* nil *nv3* nil *nvw* nil *nvx* nil *nvs-reach* (ash 1 31) *nvs-registers* 63)
       (nv-rm-free client #xC0000003)
       (nv-rm-free client channel))))
 

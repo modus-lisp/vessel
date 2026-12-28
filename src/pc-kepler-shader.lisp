@@ -7,6 +7,7 @@
 (defconstant +nvs-bases+ #x3C0 "Where in constant buffer 0 the storage buffers' addresses are, 8 bytes each.")
 
 (defvar *nvs-registers* 63 "The registers a program may use.")
+(defvar *nvs-reach* (ash 1 31) "How many bytes from its registers' address a load or store can go by itself: 2^23 on cards from Turing on.")
 (defvar *nvs-keep* 24 "For how many instructions a constant stays in its register, waiting to be asked for again.")
 
 (defun %nvs-order (roots)
@@ -101,14 +102,16 @@
                                 (t (return (values word more))))))
                (address (buffer word)                               ; a pair of registers and an offset; the pair serves again
                  (multiple-value-bind (word more) (apart word)
-                   (let* ((key (cons buffer (if word (id word) -1))) (base (list :c 0 (+ +nvs-bases+ (* 8 buffer)))))
+                   (let* ((step (ash *nvs-reach* -3)) (far (if (< -1 (* 4 more) *nvs-reach*) 0 (* step (floor more step))))  ; in words: what is too far goes into the registers
+                          (key (list buffer (if word (id word) -1) far)) (base (list :c 0 (+ +nvs-bases+ (* 8 buffer)))))
                      (values (or (gethash key bases)
                                  (let ((a (new 2)))
                                    (if word (let ((s (new))) (emit :shl s (reg (operand word)) '(:i 2)) (emit :iadd (list :r (second a) 1 0) s base))
                                        (emit :mov (list :r (second a) 1 0) base))
+                                   (unless (zerop far) (emit :iadd (list :r (second a) 1 0) (list :r (second a) 1 0) (reg (list :i (* 4 far)))))
                                    (emit :mov (list :r (second a) 1 1) (list :c 0 (+ +nvs-bases+ 4 (* 8 buffer))))
                                    (setf (gethash key bases) a)))
-                             (* 4 more)))))
+                             (* 4 (- more far))))))
                (shared-place (word)
                  (let ((k (operand word)))
                    (if (eq (car k) :i) (values :z (* 4 (second k))) (let ((s (new))) (emit :shl s (reg k) '(:i 2)) (values s 0)))))
@@ -270,7 +273,7 @@
 (defun %nvs-registers (code from)
   "CODE with registers FROM on given out: the program, and how many it takes."
   (multiple-value-bind (dead sizes) (%nvs-lives code)
-    (let ((given (make-hash-table)) (labels (make-hash-table)) (free (make-array 63 :initial-element t)) (pfree (make-array 7 :initial-element t)) (top 4) (out nil))
+    (let ((given (make-hash-table)) (labels (make-hash-table)) (free (make-array *nvs-registers* :initial-element t)) (pfree (make-array 7 :initial-element t)) (top 4) (out nil))
       (labels ((size (x) (or (third x) 1))
                (give (x)
                  (or (gethash (second x) given)
