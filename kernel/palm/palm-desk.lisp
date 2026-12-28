@@ -1449,15 +1449,15 @@ by since the last press (the button bounces)."
   (pd-light))
 (defvar *pd-wanted* 'pd-wanted "Named at top level: kept through MODUS_SHAKE for the Signer, its only caller.")
 
-(defun pd-idle-second ()
-  "Once a second: after *PD-AUTO-OFF* minutes alone the Palm turns itself off; with a cable in (whose console
+(defun pd-idle-second (n)
+  "Once a second (N of them, after something that held the desk up): after *PD-AUTO-OFF* minutes alone the Palm turns itself off; with a cable in (whose console
    would go) only its screen, and with the Signer waiting for requests over the radio the screen first, the
    rest *PD-STAY-MINUTES* later.  A low battery, looked at once a minute, ends it all (*PD-AUTO-OFF*'s
    \"never\" too): asleep, what is in RAM lasts for days yet."
-  (incf *pd-idle-s*)
+  (incf *pd-idle-s* n)
   (when (> *pd-lit-s* *pd-idle-s*) (setq *pd-lit-s* 0))      ; touched since
   (let* ((cable (usb-cable-p)) (stay (and *pd-stay* *bt-on*)) (off (and *pd-auto-off* (* 60 *pd-auto-off*))))
-    (cond ((and (not cable) (zerop (mod *pd-idle-s* 60))
+    (cond ((and (not cable) (< (mod *pd-idle-s* 60) n)
                 (let ((mv (pd-battery-mv))) (and mv (< mv *pd-low-mv*))))
            (pd-sleep))
           ((or (null off) (< *pd-idle-s* off)))
@@ -1555,8 +1555,9 @@ dispatched.  Asleep (the display off), only the power button or an application b
   ;; 32-bit board, and its FLOOR every tick was the idle loop's largest cost after paging (measured)
   (let ((s (let ((hz (cntfrq))) (if (and (integerp hz) (> hz 0)) (floor (rdtsc) hz) -1))))
     (unless (and (eql s *pd-second*) (>= s 0))
-      (setq *pd-second* s)
-      (pd-idle-second)
+      (let ((was *pd-second*))
+        (setq *pd-second* s)
+        (pd-idle-second (if (< was 0) 1 (max 1 (min 60 (- s was))))))
       (let ((m (floor (get-universal-time) 60)))
         (unless (eql m *pd-minute*) (setq *pd-minute* m) (pd-title-time))))))
 
