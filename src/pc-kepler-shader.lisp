@@ -29,8 +29,8 @@
   "The instructions working out the numbers ROOTS: (OP . OPERANDS) with (:R N) for registers still to be given out,
    and the operands the roots ended in."
   (multiple-value-bind (order uses) (%nvs-order roots)
-    (let ((code nil) (places (make-hash-table)) (next 0) (fused (make-hash-table)) (w nil))
-      (labels ((emit (&rest i) (push i code))
+    (let ((code nil) (count 0) (places (make-hash-table)) (tests (make-hash-table)) (next 0) (fused (make-hash-table)) (w nil))
+      (labels ((emit (&rest i) (incf count) (push i code))
                (new (&optional (size 1)) (list :r (incf next) size))
                (id (n) (kiln-shader:node-id n)) (op (n) (and (kiln-shader::node-p n) (kiln-shader:node-op n))) (args (n) (kiln-shader:node-args n))
                (operand (x)
@@ -57,6 +57,10 @@
                        when (and (eq (op p) :fmul) (= 1 (gethash (id p) uses))) do (return (values p c))
                        when (and (eq (op p) :neg) (eq (op (first (args p))) :fmul) (= 1 (gethash (id p) uses)) (= 1 (gethash (id (first (args p))) uses)))
                          do (return (values (first (args p)) c t))))
+               (test (n)                                            ; seven registers hold tests: one is made where it is asked for,
+                 (let ((there (gethash (id n) tests)))              ; and again when that was long ago
+                   (if (and there (< (- count (cdr there)) 12)) (car there)
+                       (let ((p (make n))) (setf (gethash (id n) tests) (cons p count)) p))))
                (inside () (or w (progn (let ((r (new))) (emit :interp r #x7C) (setq w (new)) (emit :rcp w r)) w)))
                (make (n)
                  (let ((a (first (args n))) (b (second (args n))))
@@ -82,7 +86,7 @@
                      (:f2i (let ((x (reg (operand a))) (r (new))) (emit :f2i r x) r))
                      ((:fcmp :icmp) (let ((x (reg (operand a))) (y (second-place (operand b))) (p (list :q (incf next)))) (emit (op n) p x y (third (args n))) p))
                      (:sel (let ((x (plain (operand a))) (y (let ((o (operand b))) (if (and (consp o) (eq (car o) :-)) (plain o) (if (floatp o) (reg o) (second-place o))))) (r (new)))
-                             (emit :sel r x y (operand (third (args n)))) r))
+                             (emit :sel r x y (test (third (args n)))) r))
                      (:fetch (let* ((k (operand b)) (o (if (eq (car k) :i) (* 4 (second k)) 0)) (address (new 2)) (r (new)) (base (list :c 0 (+ +nvs-bases+ (* 8 a)))))
                                (if (eq (car k) :i) (emit :mov (list :r (second address) 1 0) base)
                                    (let ((s (new))) (emit :shl s (reg k) '(:i 2)) (emit :iadd (list :r (second address) 1 0) s base)))
@@ -100,7 +104,7 @@
             (multiple-value-bind (p c minus) (fuse n)
               (when p (setf (gethash (id n) fused) (list p c minus) (gethash (id p) fused) :into)))))
         (dolist (n order)
-          (unless (or (member (op n) '(:neg :uniform :part)) (eq (gethash (id n) fused) :into))
+          (unless (or (member (op n) '(:neg :uniform :part :fcmp :icmp :front-facing)) (eq (gethash (id n) fused) :into))
             (setf (gethash (id n) places) (make n))))
         (let ((ends (mapcar #'operand roots)))
           (ecase stage

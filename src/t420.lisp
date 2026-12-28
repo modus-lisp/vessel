@@ -431,9 +431,23 @@
                  ;; Ctrl and a letter: the control code, as the Zero passes it
                  (if (and *t4-ctrl* (<= 97 (car e) 122)) (- (car e) 96) c))))))))
 
+(defvar *t4-raw-keys* nil
+  "True while something wants every key pressed (8) and let go (9), not what is typed: a game (pc-game.lisp).")
+
+(defun %t4-raw-key (ks up)
+  (+ (* (if up 9 8) 1099511627776) ks))
+
 (defun %t4-key-byte (b)
   "A byte from the keyboard: an event, or NIL."
   (cond ((= b #xE0) (setf *t4-e0* t) nil)
+        (*t4-raw-keys*
+         (let* ((up (>= b 128)) (code (logand b 127)) (*t4-shift* nil) (*t4-ctrl* nil)
+                (ks (case code
+                      (#x2A (if *t4-e0* nil #xffe1)) (#x36 (if *t4-e0* nil #xffe2))
+                      (#x1D (if *t4-e0* #xffe4 #xffe3)) (#x38 (if *t4-e0* #xffea #xffe9))
+                      (t (%t4-key-keysym code)))))
+           (setf *t4-e0* nil)
+           (and ks (%t4-raw-key ks up))))
         (t (let ((e0 *t4-e0*) (up (>= b 128)) (code (logand b 127)))
              (setf *t4-e0* nil)
              (cond ((member code '(#x2A #x36)) (unless e0 (setf *t4-shift* (not up))) nil)

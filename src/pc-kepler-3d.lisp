@@ -118,7 +118,7 @@
                 (append (nv3-m #x0FE0 (%nv3-hi (getf depth :va)) (%nv3-lo (getf depth :va)) #xA #x40 (ash (getf depth :size) -2))
                         (nv3-m #x1538 1) (nv3-m #x1228 (getf depth :w) (getf depth :h) #x10001) (nv3-m #x179C 0) (nv3-m #x12CC 1) (nv3-m #x12E8 1) (nv3-m #x130C #x201))
                 (append (nv3-m #x1538 0) (nv3-m #x12CC 0) (nv3-m #x12E8 0)))
-            (nv3-m #x121C (logior (ash #o76543210 4) 1)) (nv3-m #x15D0 0)
+            (nv3-m #x121C (logior (ash #o76543210 4) 1)) (nv3-m #x15D0 0) (nv3-m #x0E00 1 (ash w 16) (ash h 16)) (nv3-m #x1360 0) (nv3-m #x1918 0)
             (nv3-m #x0C00 (ash w 16) (ash h 16))
             (let ((x (nvk-f32 (/ w 2.0))) (y (/ h 2.0)))
               (nv3-m #x0A00 x (nvk-f32 (- y)) (nvk-f32 1.0) x (nvk-f32 y) 0)))))
@@ -159,9 +159,11 @@
           for a from at by 4 do (%nvg-w32 a x))
     i))
 
-(defun nv3-sampler (i &key clamp nearest)
+(defun nv3-sampler (i &key clamp nearest levels)
+  "Entry I of the samplers' table; LEVELS: it reads a picture's smaller levels too, up to 8 places of them along a slope."
   (let ((at (+ (first (getf *nv3* :tex)) #x10000 (* 32 i))))
-    (loop for x in (list (logior #x26000 (* (if clamp 2 0) #b1001001)) (if nearest #x51 #x62) 0 0 0 0 0 0) for a from at by 4 do (%nvg-w32 a x))
+    (loop for x in (list (logior #x26000 (* (if clamp 2 0) #b1001001) (if (and levels (not nearest)) (ash 4 20) 0)) (logior (if nearest #x11 #x22) (cond ((not levels) #x40) (nearest #x80) (t #xC0)))
+                        (if levels (ash #xFFF 12) 0) 0 0 0 0 0) for a from at by 4 do (%nvg-w32 a x))
     i))
 
 (defun nv3-tables-changed () (append (nv3-m #x1330 0) (nv3-m #x1334 0)))

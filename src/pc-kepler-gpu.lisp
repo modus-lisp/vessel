@@ -1,0 +1,348 @@
+;;;; pc-kepler-gpu.lisp -- KILN-GPU (gpu.lisp's calls) on the bare desk's Kepler card, so that what draws through it
+;;;; on a phone, a Mac or Windows draws here: stage's scenes.  After pc-kepler-3d.lisp and pc-kepler-demo.lisp.
+;;;;
+;;;; (gpu-language) is :LISP: a shader module is a list of (NAME . FUNCTION), the functions as shader.lisp has them
+;;;; -- a vertex shader takes the vertex's number and answers the position and what goes on, one number after
+;;;; another; a fragment shader takes those and answers a colour of four.  A buffer bound at INDEX is (FETCH INDEX
+;;;; word), constants at INDEX (1 to 14) are (UNIFORM INDEX word), a texture at INDEX (SAMPLE INDEX uv).
+;;;;
+;;;; A frame is written as the card's own words straight into memory it reads, one stretch of memory a frame, two in
+;;;; turn; it is submitted when a pass ends with :PRESENT.  A view of the whole screen is shown in three pictures
+;;;; in turn; one of a part of it is copied onto the desk's picture.
+
+(defpackage #:kiln-gpu
+  (:use #:cl)
+  (:export #:gpu-view #:gpu-shader #:gpu-pipeline #:gpu-buffer #:gpu-write
+           #:gpu-pass-begin #:gpu-pass-end #:with-gpu-pass #:gpu-use #:gpu-bind #:gpu-draw #:floats
+           #:gpu-view-size #:gpu-depth #:gpu-cull #:gpu-constants #:gpu-texture #:gpu-bind-texture
+           #:gpu-indices #:gpu-draw-indexed #:gpu-free #:gpu-view-hdr #:gpu-headroom
+           #:gpu-language #:gpu-viewport #:gpu-scissor #:gpu-index-bits #:gpu-view-remove #:gpu-view-wait))
+
+(in-package :cl-user)
+
+;;; ---- the frame's words ---------------------------------------------------------------------------------------
+
+(defvar *nvw* nil "KILN-GPU's things on this card: a plist.")
+(defvar *nvw-at* 0 "Where the next word goes.")
+(defvar *nvw-end* 0)
+(defconstant +nvw-bytes+ #x100000 "A frame's words.")
+
+(defmacro %nvw (&rest words) `(progn ,@(loop for w in words collect `(%nvw-word ,w))))
+(defun %nvw-word (w)
+  (when (>= *nvw-at* *nvw-end*) (error "kiln-gpu: more is drawn than a frame holds"))
+  (modus-int::%mmio-write32 *nvw-at* w)
+  (setq *nvw-at* (+ *nvw-at* 4)))
+(defmacro %nvw-m (method &rest data)
+  "METHOD of the 3D engine and its DATA into the frame."
+  `(%nvw ,(logior (ash 1 29) (ash (length data) 16) (ash method -2)) ,@data))
+(defun %nvw-list (words) (dolist (w words) (%nvw-word w)))
+
+(defun %nvw-copy (to data)
+  "The single floats or octets DATA into memory at TO, by 32-bit words."
+  ;; the vector's address is taken again for each word: a collection may move it
+  (dotimes (k (ceiling (if (eq (array-element-type data) 'single-float) (* 4 (length data)) (length data)) 4))
+    (modus-int::%mmio-write32 (+ to (* 4 k)) (mem-ref (+ (modus-int::%val->word data) 7 (* 4 k)) :u32))))
+
+;;; ---- memory --------------------------------------------------------------------------------------------------
+;;; Buffers lie in the machine's memory, in sizes of a power of two; one given back is kept until the frame that may
+;;; read it is done.
+
+(defstruct (nvw-buffer (:constructor %nvw-buffer (pa va size bytes))) pa va size bytes (bits 16))
+
+(defun %nvw-buffer-of (bytes)
+  (let* ((size (max 256 (ash 1 (integer-length (- (max 1 bytes) 1))))) (free (assoc size (getf *nvw* :free))))
+    (if (cdr free) (let ((b (pop (cdr free)))) (setf (nvw-buffer-bytes b) bytes (nvw-buffer-bits b) 16) b)
+        (let ((left (getf *nvw* :chunk)))                   ; (address, the card's address, bytes left)
+          (when (or (null left) (< (third left) size))
+            (setq left (append (nv3-memory (max size #x100000) :sysmem t) (list (max size #x100000)))))
+          (setf (getf *nvw* :chunk) (list (+ (first left) size) (+ (second left) size) (- (third left) size)))
+          (%nvw-buffer (first left) (second left) size bytes)))))
+
+(defun %nvw-reuse ()
+  "Buffers given back before a frame that is done now may be handed out again."
+  (setf (getf *nvw* :old)
+        (loop for (seq . b) in (getf *nvw* :old)
+              if (nvg-done-p seq)
+                do (let ((free (assoc (nvw-buffer-size b) (getf *nvw* :free))))
+                     (if free (push b (cdr free)) (push (list (nvw-buffer-size b) b) (getf *nvw* :free))))
+              else collect (cons seq b))))
+
+(defun nvw-up ()
+  "The 3D engine with what KILN-GPU needs beside it: the constants' buffers, the samplers, the frames' words."
+  (unless *nvg* (nvg-up))
+  (unless *nv3* (nv3-up))
+  (let ((cb (second (nv3-memory #x10000 :sysmem t))))
+    (setq *nvw* (list :frames (list (nv3-memory +nvw-bytes+ :sysmem t) (nv3-memory +nvw-bytes+ :sysmem t)) :seqs (list 0 0)
+                      :constants cb :texture 16 :programs nil))
+    ;; the samplers 16 on: linear (between levels too) or nearest, repeating or held at the edge
+    (dotimes (k 4) (nv3-sampler (+ 16 k) :nearest (logbitp 0 k) :clamp (logbitp 1 k) :levels t))
+    (nvg-submit
+     (append (loop for i from 1 to 14 append (nv3-m #x2380 #x1000 (%nv3-hi cb) (%nv3-lo (+ cb (* i #x1000))))
+                                      append (loop for stage in '(0 4) append (nv3-m (+ #x2410 (* #x20 stage)) (logior 1 (ash i 4)))))
+             (nv3-m #x133C 1) (nv3-m #x1340 #x8006) (nv3-m #x134C #x8006) (nv3-m #x191C #x901) (nv3-tables-changed)))
+    (nvg-sync)))
+
+;;; ---- textures ------------------------------------------------------------------------------------------------
+
+(defun %nvw-2d (base s)
+  "The 2D engine's surface at BASE (#x200 to, #x230 from) is S: a level of a texture, or rows in memory."
+  (append (nv-mthd 3 base #xD5 (if (getf s :rows) 1 0) (or (getf s :tile) 0) 1 0)
+          (nv-mthd 3 (+ base #x14) (getf s :pitch) (getf s :w) (getf s :h) (%nv3-hi (getf s :va)) (%nv3-lo (getf s :va)))))
+
+(defun %nvw-scale (from to)
+  "FROM over all of TO: a copy, or each pixel the mean of the four it stands for when TO is half as big."
+  (flet ((stride (a b) (let ((q (floor (ash a 32) b))) (list (logand q #xFFFFFFFF) (ash q -32)))))
+    (append (%nvw-2d #x230 from) (%nvw-2d #x200 to)
+            (nv-mthd 3 #x290 0) (nv-mthd 3 #x2AC 3) (nv-mthd 3 #x884 #x3F) (nv-mthd 3 #x888 1) (nv-mthd 3 #x88C (if (= (getf from :w) (getf to :w)) 0 #x11))
+            (apply #'nv-mthd 3 #x8B0 0 0 (getf to :w) (getf to :h)
+                   (append (stride (getf from :w) (getf to :w)) (stride (getf from :h) (getf to :h)) (list 0 0 0 0)))
+            (nv3-m #x0110 0))))
+
+(defun %nvw-levels (w h)
+  "The levels of a W x H texture: their surfaces, :VA counted from the first, and the bytes in all."
+  (let ((at 0) (out nil))
+    (loop
+      (let* ((tile (cond ((> h 64) #x40) ((> h 32) #x30) ((> h 16) #x20) ((> h 8) #x10) (t 0)))
+             (rows (ash 8 (ash tile -4))) (pitch (* 64 (ceiling (* 4 w) 64))))
+        (push (list :va at :pitch pitch :w w :h h :tile tile) out)
+        (incf at (* pitch rows (ceiling h rows)))
+        (when (= 1 w h) (return (values (nreverse out) at)))
+        (setq w (max 1 (ash w -1)) h (max 1 (ash h -1)))))))
+
+(defun %nvw-staging (bytes)
+  "Memory for a picture on its way to the card, kept for the next."
+  (let ((s (getf *nvw* :staging)))
+    (if (and s (>= (third s) bytes)) s
+        (setf (getf *nvw* :staging) (append (nv3-memory bytes :sysmem t) (list bytes))))))
+
+(defun %nvw-texture (rgba w h)
+  "The number of a new texture: RGBA's bytes and its smaller levels."
+  (multiple-value-bind (levels bytes) (%nvw-levels w h)
+    (let* ((n (getf *nvw* :texture)) (m (nv3-memory bytes :kind #xFE)) (pitch (* 256 (ceiling (* 4 w) 256))) (raw (%nvw-staging (* pitch h)))
+           (levels (loop for l in levels collect (list* :va (+ (second m) (getf l :va)) (cddr l)))) (k 0))
+      (when (>= n 2047) (error "kiln-gpu: no room for one more texture"))
+      (dotimes (y h)
+        (dotimes (x w)
+          (modus-int::%mmio-write32 (+ (first raw) (* y pitch) (* 4 x)) (mem-ref (+ (modus-int::%val->word rgba) 7 k) :u32)) (incf k 4)))
+      (nvg-submit (append (%nvw-scale (list :rows t :va (second raw) :pitch pitch :w w :h h) (first levels))
+                          (loop for (a b) on levels while b append (%nvw-scale a b))))
+      (let ((at (+ (first (getf *nv3* :tex)) (* 32 n))) (l (first levels)) (last (- (length levels) 1)))
+        (loop for x in (list (logior 8 (* #b1001001001 (ash 2 6)) (ash 2 18) (ash 3 21) (ash 4 24) (ash 5 27)) (%nv3-lo (getf l :va))
+                             (logior #xC0001000 #x4000 (ash (getf l :tile) 18) (%nv3-hi (getf l :va)))
+                             #x00300000 (logior (ash 1 31) w) (logior (ash last 28) (ash 1 16) h) #x03000000 (ash last 4))
+              for a from at by 4 do (%nvg-w32 a x)))
+      (nvg-submit (append (nv3-tables-changed) (nv3-pictures-changed)))
+      (nvg-sync)
+      (setf (getf *nvw* :texture) (+ n 1))
+      n)))
+
+;;; ---- the calls -----------------------------------------------------------------------------------------------
+
+(in-package #:kiln-gpu)
+
+(defstruct (gview (:constructor %gview (x y w h color depth screens))) x y w h color depth screens (shown 0) (due 0) (open t))
+(defstruct (gpipeline (:constructor %gpipeline (program blend))) program blend)
+(defstruct (gpass (:constructor %gpass (view))) view)
+
+(defun gpu-language () :lisp)
+(defun gpu-view-hdr (view &optional on) (declare (ignore view on)) nil)
+(defun gpu-headroom () 1.0)
+
+(defun floats (&rest xs)
+  (let ((v (make-array (length xs) :element-type 'single-float)))
+    (loop for x in xs for i from 0 do (setf (aref v i) (float x 1.0)))
+    v))
+
+(defun %target (w h depth)
+  "A picture to draw on, W x H: one a view gave back, or a new one."
+  (let ((free (find-if (lambda (f) (equal (first f) (list w h depth))) (getf cl-user::*nvw* :targets))))
+    (setf (getf cl-user::*nvw* :targets) (remove free (getf cl-user::*nvw* :targets)))
+    (if free (second free) (cl-user::nv3-target w h :depth depth))))
+
+(defun gpu-view (x y w h)
+  "A view W x H at X, Y of the screen, or the whole of it (0 0 0 0), which is the view's until GPU-VIEW-REMOVE."
+  (unless cl-user::*nvw* (cl-user::nvw-up))
+  (let* ((full (and (zerop w) (zerop h))) (w (if full cl-user::*t4-w* w)) (h (if full cl-user::*t4-h* h)))
+    (when full
+      (setf cl-user::*t4-hw-pointer* (progn (funcall cl-user::*t4-hw-pointer* w h) (lambda (x y) (declare (ignore x y)) nil))))
+    (%gview x y w h (%target w h nil) (%target w h t)
+            (when full
+              (or (getf cl-user::*nvw* :screens)
+                  (setf (getf cl-user::*nvw* :screens) (loop repeat 3 collect (cl-user::nv-surface w h))))))))
+
+(defun gpu-view-size (view) (if (gview-open view) (values (gview-w view) (gview-h view)) (values 0 0)))
+
+(defun gpu-view-remove (view)
+  "The screen is the desk's again."
+  (when (gview-open view)
+    (setf (gview-open view) nil)
+    (cl-user::nvg-sync)
+    (dolist (f (list (list nil (gview-color view)) (list t (gview-depth view))))
+      (push (list (list (gview-w view) (gview-h view) (first f)) (second f)) (getf cl-user::*nvw* :targets)))
+    (when (gview-screens view)
+      (setf cl-user::*t4-hw-pointer* 'cl-user::nvk-pointer-move)
+      (funcall cl-user::*t4-hw-pointer* cl-user::*t4-px* cl-user::*t4-py*)
+      (cl-user::%nv3-show (if cl-user::*t4-present* (first cl-user::*nvk-shown*) cl-user::*nvk-screen*)))))
+
+(defun gpu-view-wait (view)
+  "Until the picture last shown is on the screen."
+  (loop while (plusp (- (gview-due view) (get-internal-real-time))) do (cl-user::%t4-idle-pause)))
+
+(defun gpu-shader (source) source)
+
+(defun gpu-pipeline (shader vertex-fn fragment-fn &key (blend :alpha))
+  (let* ((key (list shader vertex-fn fragment-fn)) (known (assoc key (getf cl-user::*nvw* :programs) :test (lambda (a b) (every #'equal a b)))))
+    (flet ((f (name) (or (cdr (assoc name shader :test #'equal)) (error "kiln-gpu: the shader has no ~A" name))))
+      (unless known
+        (setq known (cons key (cl-user::nv3-program (f vertex-fn) (f fragment-fn))))
+        (push known (getf cl-user::*nvw* :programs))))
+    (%gpipeline (apply #'cl-user::nv3-use-shaders (cdr known))
+                (ecase blend (:none nil) (:alpha '(#x4302 #x4303 #x4001 #x4303)) ((:add :additive) '(#x4302 #x4001 #x4001 #x4001))
+                  (:premultiplied '(#x4001 #x4303 #x4001 #x4303))))))
+
+;;; Buffers
+(defun %bytes (data) (if (integerp data) data (if (eq (array-element-type data) 'single-float) (* 4 (length data)) (length data))))
+
+(defun gpu-buffer (data)
+  (let ((b (cl-user::%nvw-buffer-of (%bytes data))))
+    (if (integerp data)
+        (loop for o from 0 below data by 4 do (cl-user::%nvg-w32 (+ (cl-user::nvw-buffer-pa b) o) 0))
+        (cl-user::%nvw-copy (cl-user::nvw-buffer-pa b) data))
+    b))
+(defun gpu-write (buffer data &optional (offset 0))
+  (when (<= (+ offset (%bytes data)) (cl-user::nvw-buffer-bytes buffer))
+    (cl-user::%nvw-copy (+ (cl-user::nvw-buffer-pa buffer) offset) data) 1))
+(defun gpu-free (buffer)
+  (when (cl-user::nvw-buffer-p buffer) (push buffer (getf cl-user::*nvw* :freed)))        ; read by the next frame submitted, at the latest
+  nil)
+
+(defun gpu-index-bits (indices) (cl-user::nvw-buffer-bits indices))
+(defun gpu-indices (indices &key bits)
+  (let* ((n (length indices)) (bits (or bits (if (and (plusp n) (>= (reduce #'cl:max indices) 65536)) 32 16)))
+         (b (cl-user::%nvw-buffer-of (* n (floor bits 8)))) (at (cl-user::nvw-buffer-pa b)) (half nil))
+    (setf (cl-user::nvw-buffer-bits b) bits)
+    (map nil (lambda (i)
+               (cond ((= bits 32) (cl-user::%nvg-w32 at i) (incf at 4))
+                     (half (cl-user::%nvg-w32 at (logior half (ash i 16))) (incf at 4) (setq half nil))
+                     (t (setq half i))))
+         indices)
+    (when half (cl-user::%nvg-w32 at half))
+    b))
+
+(defun gpu-texture (rgba width height)
+  (assert (>= (length rgba) (* 4 width height)))
+  (cl-user::%nvw-texture (coerce rgba '(simple-array (unsigned-byte 8) (*))) width height))
+
+;;; A pass
+(defvar *open* nil "Whether a frame is being written.")
+(defvar *waited* 0 "Clock units spent waiting for the card to draw.")
+
+(defun %frame ()
+  "The words of a new frame go into the memory of the one before the last, once that is drawn."
+  (let ((w cl-user::*nvw*))
+    (cl-user::nvg-sync (first (getf w :seqs)))
+    (cl-user::%nvw-reuse)
+    (setf cl-user::*nvw-at* (first (first (getf w :frames))) cl-user::*nvw-end* (+ cl-user::*nvw-at* cl-user::+nvw-bytes+ -256) *open* t)))
+
+(defun %submit ()
+  "The frame written goes to the card: its fence."
+  (destructuring-bind ((now next) (last)) (list (getf cl-user::*nvw* :frames) (cdr (getf cl-user::*nvw* :seqs)))
+    (let ((seq (cl-user::nvg-submit-at (second now) (floor (- cl-user::*nvw-at* (first now)) 4))))
+      (dolist (b (getf cl-user::*nvw* :freed)) (push (cons seq b) (getf cl-user::*nvw* :old)))
+      (setf (getf cl-user::*nvw* :freed) nil (getf cl-user::*nvw* :frames) (list next now) (getf cl-user::*nvw* :seqs) (list last seq) *open* nil)
+      seq)))
+
+(defun gpu-pass-begin (view &key (clear 0))
+  (when (gview-open view)
+    (unless *open* (%frame))
+    (let ((c (gview-color view)))
+      (cl-user::%nvw-list (cl-user::nv3-draw-on c (gview-depth view)))
+      (cl-user::%nvw-m #x021C #x1011) (cl-user::%nvw-m #x142C 0) (cl-user::%nvw-m #x1338 0)          ; buffers and textures may be new
+      (gpu-viewport nil 0 0 (gview-w view) (gview-h view))
+      (cl-user::%nvw-m #x12E8 1)
+      (flet ((byte8 (n) (cl-user::t4g-f32 (/ (ldb (byte 8 n) clear) 255.0))))
+        (when clear (cl-user::%nvw-m #x0D80 (byte8 16) (byte8 8) (byte8 0) #x3F800000)))
+      (cl-user::%nvw-m #x0D90 #x3F800000)
+      (if clear (cl-user::%nvw-m #x19D0 #x3D) (cl-user::%nvw-m #x19D0 1)))
+    (%gpass view)))
+
+(defun gpu-pass-end (pass &key (present t))
+  (when present
+    (let* ((view (gpass-view pass)) (screens (gview-screens view)) (to (if screens (nth (gview-shown view) screens) cl-user::*nvk-screen*)))
+      (cl-user::%nvw-list (if screens (cl-user::nv3-resolve (gview-color view) to) (cl-user::nv3-resolve (gview-color view) to (gview-x view) (gview-y view))))
+      (let ((seq (%submit)) (t0 (get-internal-real-time)))
+        (cl-user::nvg-sync seq)
+        (incf *waited* (- (get-internal-real-time) t0)))
+      (cond (screens
+             (gpu-view-wait view)                         ; the one before is on the screen, so the one before that is free
+             (cl-user::%nv3-show to)
+             (setf (gview-due view) (+ (get-internal-real-time) (cl-user::%nvk-until-blank)) (gview-shown view) (mod (+ 1 (gview-shown view)) 3)))
+            (t (cl-user::%t4-drawn (gview-x view) (gview-y view) (gview-w view) (gview-h view)))))))
+
+(defmacro with-gpu-pass ((pass view &key (clear 0) (present t)) &body body)
+  `(let ((,pass (gpu-pass-begin ,view :clear ,clear)))
+     (when ,pass
+       (unwind-protect (progn ,@body) (gpu-pass-end ,pass :present ,present))
+       t)))
+
+(defun gpu-viewport (pass x y width height)
+  (let ((fx (cl-user::t4g-f32 (/ width 2.0))) (fy (/ height 2.0)))
+    (cl-user::%nvw-m #x0C00 (logior (ash width 16) x) (logior (ash height 16) y))
+    (cl-user::%nvw-m #x0A00 fx (cl-user::t4g-f32 (- fy)) #x3F800000 (cl-user::t4g-f32 (+ x (/ width 2.0))) (cl-user::t4g-f32 (+ y fy)) 0))
+  (gpu-scissor pass x y width height))
+(defun gpu-scissor (pass x y width height)
+  (declare (ignore pass))
+  (cl-user::%nvw-m #x0E00 1 (logior (ash (+ x width) 16) x) (logior (ash (+ y height) 16) y)))
+
+(defun gpu-use (pass pipeline)
+  (declare (ignore pass))
+  (cl-user::%nvw-list (gpipeline-program pipeline))
+  (let ((b (gpipeline-blend pipeline)))
+    (cl-user::%nvw-m #x1360 (if b 1 0))
+    (when b
+      (cl-user::%nvw-m #x1344 (first b)) (cl-user::%nvw-m #x1348 (second b)) (cl-user::%nvw-m #x1350 (third b)) (cl-user::%nvw-m #x1358 (fourth b)))))
+
+(defun gpu-depth (pass mode)
+  (declare (ignore pass))
+  (cl-user::%nvw-m #x12CC (if (eq mode :none) 0 1)) (cl-user::%nvw-m #x12E8 (if (eq mode :test-and-write) 1 0)) (cl-user::%nvw-m #x130C #x203))
+(defun gpu-cull (pass mode)
+  (declare (ignore pass))
+  (cl-user::%nvw-m #x1918 (if (eq mode :none) 0 1) #x901 (if (eq mode :front) #x404 #x405)))
+
+(defun gpu-bind (pass buffer index &key (stage :vertex))
+  (declare (ignore pass))
+  (let ((cb (second (getf cl-user::*nv3* :cb))) (va (cl-user::nvw-buffer-va buffer)))
+    (dolist (s (ecase stage (:vertex '(0)) (:fragment '(4)) (:both '(0 4))))
+      (let ((at (+ cb (* s #x1000))))
+        (cl-user::%nvw-m #x2380 #x1000 (cl-user::%nv3-hi at) (cl-user::%nv3-lo at))
+        (cl-user::%nvw #xA00308E3 (+ cl-user::+nvs-bases+ (* 8 index)) (cl-user::%nv3-lo va) (cl-user::%nv3-hi va))))))
+
+(defun gpu-constants (pass data index &key (stage :both))
+  (declare (ignore pass stage))
+  (let* ((n (length data)) (at (+ (getf cl-user::*nvw* :constants) (* index #x1000))))
+    (assert (<= 1 index 14))
+    (cl-user::%nvw-m #x2380 #x1000 (cl-user::%nv3-hi at) (cl-user::%nv3-lo at))
+    (cl-user::%nvw (logior #xA00008E3 (ash (+ n 1) 16)) 0)
+    (when (>= (+ cl-user::*nvw-at* (* 4 n)) cl-user::*nvw-end*) (error "kiln-gpu: more is drawn than a frame holds"))
+    (cl-user::%nvw-copy cl-user::*nvw-at* data)
+    (incf cl-user::*nvw-at* (* 4 n))))
+
+(defun gpu-bind-texture (pass texture index &key (stage :fragment) (filter :linear) (wrap :repeat))
+  (declare (ignore pass stage))
+  (let ((cb (+ (second (getf cl-user::*nv3* :cb)) #x8000))
+        (sampler (+ 16 (ecase filter (:linear 0) (:nearest 1)) (ecase wrap (:repeat 0) ((:clamp :clamp-to-edge) 2)))))
+    (cl-user::%nvw-m #x2380 #x100 (cl-user::%nv3-hi cb) (cl-user::%nv3-lo cb))
+    (cl-user::%nvw #xA00208E3 (* 4 index) (logior texture (ash sampler 20)))))
+
+(defun %primitive (p) (ecase p (:triangles 4) (:triangle-strip 5) (:lines 1) (:points 0)))
+(defun gpu-draw (pass count &key (start 0) (primitive :triangles))
+  (declare (ignore pass))
+  (cl-user::%nvw-m #x1618 (%primitive primitive)) (cl-user::%nvw-m #x0D74 start count) (cl-user::%nvw-m #x1614 0))
+(defun gpu-draw-indexed (pass indices count &key (first 0) (primitive :triangles))
+  (declare (ignore pass))
+  (let* ((va (cl-user::nvw-buffer-va indices)) (end (+ va (cl-user::nvw-buffer-size indices) -1)))
+    (cl-user::%nvw-m #x17C8 (cl-user::%nv3-hi va) (cl-user::%nv3-lo va) (cl-user::%nv3-hi end) (cl-user::%nv3-lo end)
+                     (if (= 32 (cl-user::nvw-buffer-bits indices)) 2 1))
+    (cl-user::%nvw-m #x1618 (%primitive primitive)) (cl-user::%nvw-m #x17DC first count) (cl-user::%nvw-m #x1614 0)))
+
+(in-package :cl-user)

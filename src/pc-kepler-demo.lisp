@@ -37,7 +37,7 @@
 (defvar *nv3-demo* nil)
 (defun nv3-demo-up (w h)
   "The demo's pictures, shaders and textures."
-  (nv3-up)
+  (unless *nv3* (nv3-up))
   (let ((c (nv3-target w h)) (z (nv3-target w h :depth t)) (vb (nv3-memory 8192 :sysmem t)) (check (nv3-target 256 256)) (raw (nv-surface 256 256 :sysmem t)))
     (%nv3-cube-vertices (first vb))
     (dotimes (y 256)
@@ -62,7 +62,7 @@
                                   append (cube 1 (* 3.4 (cos a)) (* 1.2 (sin a)) (+ 6.0 (* 3.0 (sin a))) 0.5 (* s (+ 1.3 (* i 0.2))) (* s 0.9) (* s (- 0.5 (* i 0.1)))))
                             (nv3-resolve c to)))))))
 
-(defvar *nv3-screens* nil "The two pictures the demo shows in turn.")
+(defvar *nv3-screens* nil "The three pictures the demo shows in turn: one on the screen, one that is next, one drawn on.")
 
 (defun %nv3-show (s)
   (nvd-core (list (list #x460 (ash (getf s :pa) -8)) '(#x80 0))))
@@ -72,14 +72,14 @@
    fast as the card can and shows nothing."
   (unless *nvg* (nvg-up))
   (unless *nv3-demo* (nv3-demo-up *t4-w* *t4-h*))
-  (unless *nv3-screens* (setq *nv3-screens* (list (nv-surface *t4-w* *t4-h*) (nv-surface *t4-w* *t4-h*))))
+  (unless *nv3-screens* (setq *nv3-screens* (loop repeat 3 collect (nv-surface *t4-w* *t4-h*))))
   (let* ((t0 (get-internal-real-time)) (hz internal-time-units-per-second) (frames 0) (due 0) (pointer *t4-hw-pointer*))
     (%t4d-input-p)
     (unwind-protect
          (progn
            (when pointer (funcall pointer *t4-w* *t4-h*) (setf *t4-hw-pointer* (lambda (x y) (declare (ignore x y)) nil)))
            (loop
-             (let ((s (/ (float (- (get-internal-real-time) t0) 1.0) hz)) (back (nth (logand frames 1) *nv3-screens*)))
+             (let ((s (/ (float (- (get-internal-real-time) t0) 1.0) hz)) (back (nth (mod frames 3) *nv3-screens*)))
                (when (or (and seconds (>= s seconds)) (and (not seconds) (%t4d-input-p))) (return (list frames s)))
                (nv3-demo-frame s back) (nvg-sync)
                (when flip

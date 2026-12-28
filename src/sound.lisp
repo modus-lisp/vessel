@@ -147,13 +147,18 @@
         (setf (aref out (* 2 i)) (s16 (aref left i))
               (aref out (1+ (* 2 i))) (s16 (aref right i)))))))
 
+(defun %out-at ()
+  "Where *OUT*'s samples are."
+  ;; on the bare desk the scratch word %GC-WORD-OF is given here is somebody's heap
+  (+ (if (fboundp 'cl-user::%t4-present) (modus-int::%val->word *out*) (modus-int::%gc-word-of *out* (modus-int::%conv-addr #x100050A0))) 7))
+
 (defun sound-pump ()
   "Once a frame: mix and write until the speaker holds *CUSHION* frames ahead."
   (when *open*
     (loop repeat 20
           while (< (floor (%sys 1012 0 0 0) 2) *cushion*)
           do (%mix *chunk*)
-             (%sys 1011 (+ (modus-int::%gc-word-of *out* (modus-int::%conv-addr #x100050A0)) 7) (* 2 *chunk*) 0))))
+             (%sys 1011 (%out-at) (* 2 *chunk*) 0))))
 
 ;;; ---- where a sound is ---------------------------------------------------------------------------------------------
 

@@ -555,7 +555,22 @@
 (defun %t4u-key (ks)
   (setf *t4-events* (nconc *t4-events* (list (+ (* 4 1099511627776) ks)))))
 
+(defun %t4u-raw-report (b)
+  "*T4-RAW-KEYS*: what a report B says was pressed and let go since the one before."
+  (flet ((say (ks up) (setf *t4-events* (nconc *t4-events* (list (%t4-raw-key ks up))))))
+    (let ((was (aref *t4u-keys-down* 0)) (now (%t4u-byte b 0)))
+      (loop for ks in '(#xffe3 #xffe1 #xffe9 #xffeb #xffe4 #xffe2 #xffea #xffec) for i from 0
+            unless (eq (logbitp i was) (logbitp i now)) do (say ks (logbitp i was))))
+    (loop for i from 2 to 7
+          do (let ((old (aref *t4u-keys-down* i)) (new (%t4u-byte b i)))
+               (when (and (> old 3) (loop for j from 2 to 7 never (= old (%t4u-byte b j))))
+                 (let ((ks (%t4u-keysym old 0))) (when ks (say ks t))))
+               (when (and (> new 3) (loop for j from 2 to 7 never (= new (aref *t4u-keys-down* j))))
+                 (let ((ks (%t4u-keysym new 0))) (when ks (say ks nil))))))
+    (dotimes (i 8) (setf (aref *t4u-keys-down* i) (%t4u-byte b i)))))
+
 (defun %t4u-kbd-report (b)
+  (when *t4-raw-keys* (return-from %t4u-kbd-report (%t4u-raw-report b)))
   (let ((mods (%t4u-byte b 0)) (newest nil))
     ;; Alt (left #x04, right #x40): a press alone (8) and a release (9) as it changes, a Mac's
     ;; modifiers' events, so an app sees Meta held (Lem's M-x, a Terminal's ESC)

@@ -12,7 +12,9 @@
 (defun test-cases (i)
   "What to work out of the thread's number I: (name . numbers)."
   (let* ((x (* 0.013 (- (to-float i) 500.0))) (y (+ 0.25 (* 0.007 (to-float i)))) (z (- 3.0 (* x 0.5))) (v (list x y z)) (u (uniform 1 0 3)))
-    (list (list :arithmetic (+ (* x y) z) (- (* x y) z) (- z (* x y)) (- (* x (- y)) 1.7) (/ x y) (* x -0.3) (+ x 1.0e-3))
+    (list (cons :many-tests                                ; more at a time than there are registers for them
+                (loop for k below 5 collect (reduce #'+ (loop for j below 12 collect (choose (> x (cl:* 0.4 (cl:- j k))) (part v (mod j 3)) (* y k))))))
+          (list :arithmetic (+ (* x y) z) (- (* x y) z) (- z (* x y)) (- (* x (- y)) 1.7) (/ x y) (* x -0.3) (+ x 1.0e-3))
           (list :uniform (* x (part u 0)) (+ (* x (part u 1)) (part u 2)) (+ (* (part u 0) (part u 1)) x) (- (part u 2) x) (* (part u 0) (part u 1)) (- (part u 1)))
           (list :limits (min x 0.5) (max x (- y)) (clamp x -1.0 0.7) (abs x) (abs (- z)) (floor x) (floor (- x)))
           (list :roots (sqrt y) (sqrt (max x 0.0)) (magnitude v) (power y 2.2) (power (max x 0.0) 32.0) (sin x) (cos (* 3.0 x)))
