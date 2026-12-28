@@ -11,25 +11,27 @@
 (defun %nvs-order (roots)
   "The nodes ROOTS need, each after what it needs, a loop as (NODE . the nodes in it); and how often each is used, by
    its number."
-  (let ((uses (make-hash-table)) (seen (make-hash-table)) (out nil) (open nil))      ; OPEN: the loops being gone through
+  (let ((uses (make-hash-table)) (seen (make-hash-table)) (free (make-hash-table)) (out nil) (open nil))      ; OPEN: the loops being gone through
     (labels ((id (n) (kiln-shader:node-id n)) (args (n) (kiln-shader:node-args n))
              (loop-p (n) (eq (kiln-shader:node-op n) :repeat))
              (needs (n)                                     ; and in a loop, what its body needs
                (append (kiln-shader::node-after n)
                        (if (loop-p n) (destructuring-bind (count initial new effects id) (args n) (declare (ignore id)) (cons count (append initial effects new)))
                            (args n))))
-             (within (n loop known)                         ; must N be made each time round LOOP?
-               (and (kiln-shader::node-p n)
-                    (multiple-value-bind (v there) (gethash (id n) known)
-                      (if there v
-                          (setf (gethash (id n) known)
-                                (or (and (member (kiln-shader:node-op n) '(:index :state)) (not (member (first (args n)) open)))   ; its own, or a loop's within
-                                    (and (member loop (kiln-shader::node-regions n)) t)
-                                    (some (lambda (a) (within a loop known)) (needs n))))))))
-             (before (n loop known met)                     ; what N needs of outside LOOP
+             (free (n)                                      ; the loops around N that it depends on: not a loop's own rounds, if N is a whole loop
+               (if (not (kiln-shader::node-p n)) nil
+                   (multiple-value-bind (v there) (gethash (id n) free)
+                     (if there v
+                         (setf (gethash (id n) free)
+                               (let ((all (copy-list (kiln-shader::node-regions n))))
+                                 (when (member (kiln-shader:node-op n) '(:index :state)) (pushnew (first (args n)) all))
+                                 (dolist (a (needs n)) (dolist (l (free a)) (pushnew l all)))
+                                 (if (loop-p n) (remove (fifth (args n)) all) all)))))))
+             (within (n) (set-difference (free n) open))    ; must N be made each time round a loop not yet open?
+             (before (n met)                                ; what N, in a loop about to be opened, needs of outside it
                (when (and (kiln-shader::node-p n) (not (gethash (id n) met)))
                  (setf (gethash (id n) met) t)
-                 (if (within n loop known) (dolist (a (needs n)) (before a loop known met)) (made n))))
+                 (if (within n) (dolist (a (needs n)) (before a met)) (made n))))
              (made (n)
                (when (and (kiln-shader::node-p n) (not (gethash (id n) seen)))
                  (setf (gethash (id n) seen) t)
@@ -37,8 +39,7 @@
                  (if (loop-p n)
                      (destructuring-bind (count initial new effects loop) (args n)
                        (made count) (mapc #'made initial)
-                       (let ((known (make-hash-table)) (met (make-hash-table)))
-                         (dolist (x (append effects new)) (before x loop known met)))
+                       (let ((met (make-hash-table))) (dolist (x (append effects new)) (before x met)))
                        (dolist (x (cons count (append initial new))) (used x))
                        (let ((outside out))
                          (setq out nil)

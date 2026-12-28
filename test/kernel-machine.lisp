@@ -13,8 +13,9 @@
 (defvar *memory*) (defvar *words*) (defvar *shared*)
 
 (defun run-thread (code thread group &optional (row 0))
-  "A closure that runs CODE for the thread to its next barrier: true while there is more to do."
-  (let ((r (make-array 64 :initial-element 0)) (p (make-array 8 :initial-element nil)) (at code) (breaks nil) (steps 0))
+  "A closure that runs CODE for the thread to its next barrier: true while there is more to do.  Its registers hold
+   what the last to use them left, on a card, so here something that shows."
+  (let ((r (make-array 64 :initial-element #x5EAD0003)) (p (make-array 8 :initial-element (oddp thread))) (at code) (breaks nil) (steps 0))
     (labels ((bits (x) (cond ((integerp x) (aref r x)) ((eq x :z) 0) ((floatp x) (nvk-f32 x))
                              (t (ecase (car x)
                                   (:- (logxor #x80000000 (bits (second x)))) (:abs (logand #x7FFFFFFF (bits (second x)))) (:i (logand (second x) #xFFFFFFFF))
@@ -62,7 +63,7 @@
     (setq *memory* (mapcar (lambda (b) (map 'vector #'number-bits b)) buffers) *words* words)
     (dotimes (row (second groups))
       (dotimes (g (first groups))
-        (setq *shared* (make-array (floor shared 4) :initial-element 0))
+        (setq *shared* (make-array (floor shared 4) :initial-element #x5EAD0003))
         (let ((threads (loop for k below (first threads) collect (run-thread code k g row))))
           (loop while threads do (setq threads (loop for x in threads when (funcall x) collect x))))))
     (values *memory* (length code) top)))

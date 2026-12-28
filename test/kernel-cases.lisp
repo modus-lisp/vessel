@@ -43,6 +43,11 @@
     (store 0 (+ 1 (* 4 i)) (dot a a))
     (store 2 i (+ (reduce #'+ (fetch-four 0 (* 4 i))) (to-float (differing-bits (nth 2 w) (nth 3 w)))))))
 
+(defun %case-idle ()                                        ; a loop's result wanted in a loop some threads never enter, and after it
+  (let* ((i (thread)) (tens (first (repeat 3 '(0) (lambda (k s) (list (+ s (* 10 k))))))))
+    (repeat (shift-right i 4) '() (lambda (k) (store 0 (+ i (* 32 k)) (* i (+ tens k))) nil))
+    (store 1 i (+ i tens))))
+
 (defun kernel-cases ()
   (flet ((ramp (n f) (let ((v (make-array n))) (dotimes (i n v) (setf (aref v i) (funcall f i)))))
          (x (i) (cl:* 0.25 (cl:- (mod (cl:* i 37) 101) 50))))
@@ -57,6 +62,9 @@
                     (list (ramp 32 (lambda (i) (let ((a 0) (b 1)) (dotimes (k i a) (psetq a b b (cl:+ a b))))))
                           (ramp 160 (lambda (j) (multiple-value-bind (i k) (cl:floor j 5) (cl:* i (cl:/ (cl:* k (cl:+ k 1)) 2)))))
                           (ramp 32 (lambda (i) (cl:+ i 55)))))
+              (list :idle '%case-idle '(64 1 1) '(1 1 1) '(0) (list (funcall zeros 192 0) (funcall zeros 64 0))
+                    (list (let ((v (make-array 192 :initial-element 0))) (dotimes (i 64 v) (dotimes (k (ash i -4)) (setf (aref v (cl:+ i (cl:* 32 k))) (cl:* i (cl:+ 30 k))))))
+                          (ramp 64 (lambda (i) (cl:+ i 30)))))
               (list :group '%case-group '(32 1 1) '(3 1 1) '(50) (list g (funcall zeros 96 0.0))
                     (list g (ramp 96 (lambda (j) (multiple-value-bind (k i) (cl:floor j 32) (cl:* (aref g (cl:+ (cl:* 50 k) i)) (sum (coerce (subseq g (cl:* 50 k) (cl:* 50 (cl:+ k 1))) 'list))))))))
               (let* ((a (ramp 128 #'x)) (w (ramp 132 (lambda (i) (cl:* i 13)))) (end (copy-seq a)))

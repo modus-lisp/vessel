@@ -168,9 +168,17 @@
 (defun %nvka-latency (op)
   (case op ((:interp :flat :imul) 15) ((:in :load :kept :sreg) 24) ((:tex :texl) 17) ((:fcmp :icmp :iaddc) 13) ((:rcp :rsq :sin :cos :exp2 :log2) 17) (t 9)))
 
+;;; Units that take a new instruction only so often, whichever thread's: two integer products four cycles apart, two
+;;; loads or two stores of one memory, two of the special functions; a store waits for the loads of its memory, a load
+;;; for the stores (nouveau's SchedDataCalculator).  Without it a product came out wrong when many threads were about.
+(defun %nvka-unit (op)
+  "The unit OP keeps: its name, and of a memory's that of the other kind, which waits for all of OP."
+  (case op ((:imul :imad) '(:product)) ((:rcp :rsq :sin :cos :exp2 :log2) '(:special))
+    (:load '(:load :store)) (:store '(:store :load)) (:kept '(:kept :keep)) (:keep '(:keep :kept)) ((:tex :texl) '(:texture))))
+
 (defun %nvka-holds (code)
   "How long each instruction of CODE is held back before the next: the byte the group's word has for it."
-  (let ((ready (make-array 80 :initial-element 0)) (now 0) (last nil) (worst 0) (issue nil) (out nil))
+  (let ((ready (make-array 80 :initial-element 0)) (free nil) (now 0) (last nil) (worst 0) (issue nil) (out nil))
     ;; when each may start, a label meaning everything before it is done
     (dolist (i code)
       (if (symbolp i) (setq now (max now worst))
@@ -180,6 +188,10 @@
               (when (member op '(:bra :join :brk :ssy :pbk :barrier :membar)) (setq now (max now worst)))
               (dolist (x r) (setq now (max now (aref ready x))))
               (dolist (x w) (setq now (max now (aref ready x))))
+              (destructuring-bind (&optional unit other) (%nvka-unit op)
+                (setq now (max now (if unit (getf free unit 0) 0) (if (eq unit :texture) 0 (getf free :texture 0))))
+                (when unit (setf (getf free unit) (max (getf free unit 0) (+ now (if (eq unit :texture) 18 4)))))
+                (when other (setf (getf free other) (max (getf free other 0) (+ now (%nvka-latency op))))))
               (push (list op now) issue)
               (let ((done (+ now (%nvka-latency op))))
                 (dolist (x w) (setf (aref ready x) done))
