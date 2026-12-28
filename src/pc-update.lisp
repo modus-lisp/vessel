@@ -248,12 +248,6 @@
 (defun %t4h-log-text (&aux (s (make-string *t4-log-n*)))
   (dotimes (i *t4-log-n* s) (setf (char s i) (code-char (aref *t4-log* i)))))
 
-(defun %t4h-restart ()
-  "The chipset's reset register, then the keyboard controller's line."
-  (t4-log "ssh: restart") (t4-log-flush) (pc-disk-sync)
-  (modus-int::io-out-byte #xCF9 2) (modus-int::%sleep-ms 50) (modus-int::io-out-byte #xCF9 6)
-  (modus-int::%sleep-ms 500) (modus-int::io-out-byte #x64 #xFE))
-
 (defun %t4h-prompt (chan)
   "A Lisp prompt on CHAN's terminal: a line is a form."
   (%t4h-say chan "Modus desk.  A form a line; Ctrl-D ends.~C~C> " #\Return #\Newline)
@@ -285,7 +279,7 @@
                          (parse-integer (third w))))
               ((string= text "try") (%t4h-try chan))
               ((string= text "restart") (%t4h-say chan "restarting~%")
-               (sb-thread:with-mutex (*t4h-lock*) (push (list (lambda () (modus-int::%sleep-ms 300) (%t4h-restart)) nil nil nil) *t4h-jobs*)) 0)
+               (sb-thread:with-mutex (*t4h-lock*) (push (list (lambda () (modus-int::%sleep-ms 300) (pc-restart)) nil nil nil) *t4h-jobs*)) 0)
               (t (multiple-value-bind (out code) (%t4h-eval text) (%t4h-say chan "~A~%" out) code))))
     (error (e) (ignore-errors (%t4h-say chan "error: ~A~%" e)) 1)))
 
