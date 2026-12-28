@@ -130,7 +130,7 @@ returns, or an error naming RM's status."
 (defun %nv-pte-sys (pa) (logior (ash pa -4) #xD))         ; valid, aperture 2 = coherent sysmem, volatile
 
 (defun nv-vas-tables ()
-  "PD3 -> PD2 -> PD1[128] -> PD0[0].hi -> one 4K PT, in VRAM: (pd3 pd0 pt).  The rest of PD0's
+  "PD3 -> PD2 -> PD1[128] -> PD0[0].hi -> one 4K PT, in VRAM: (pd3 pd0 pt pd1).  The rest of PD0's
 256 entries (2 MB each) get their tables from NV-VAS-MAP as it needs them."
   (let ((pd3 (nv-vram-alloc #x1000)) (pd2 (nv-vram-alloc #x1000)) (pd1 (nv-vram-alloc #x1000))
         (pd0 (nv-vram-alloc #x1000)) (pt (nv-vram-alloc #x1000)) (va +nv-va+))
@@ -138,14 +138,25 @@ returns, or an error naming RM's status."
     (nv-vram-w64 (+ pd2 (* 8 (ldb (byte 9 38) va))) (%nv-pde pd1))
     (nv-vram-w64 (+ pd1 (* 8 (ldb (byte 9 29) va))) (%nv-pde pd0))
     (nv-vram-w64 (+ pd0 (* 16 (ldb (byte 8 21) va)) 8) (%nv-pde pt))   ; the 4K half of a dual PDE
-    (list pd3 pd0 pt)))
+    (list pd3 pd0 pt pd1)))
+
+(defun %nv-vas-pd0 (i)
+  "Where PD0's entry I is (VA +NV-VA+ + I * 2 MB), its table made when it is first wanted: each is 256 entries, 512 MB."
+  (multiple-value-bind (k i) (floor i 256)
+    (let ((table (if (zerop k) (getf *nvc* :pd0) (cdr (assoc k (getf *nvc* :pd0s))))))
+      (unless table
+        (when (>= k 64) (error "nv: past the 32 GB address space"))
+        (setq table (nv-vram-alloc #x1000))
+        (nv-vram-w64 (+ (getf *nvc* :pd1) (* 8 (+ k (ldb (byte 9 29) +nv-va+)))) (%nv-pde table))
+        (push (cons k table) (getf *nvc* :pd0s)))
+      (+ table (* 16 i)))))
 
 (defun %nv-vas-pt (i)
-  "The 4K page table of PD0 entry I (VA +NV-VA+ + I * 2 MB), made when it is first wanted."
+  "The 4K page table of PD0 entry I, made when it is first wanted."
   (let ((pts (getf *nvc* :pts)))
     (or (aref pts i)
         (let ((pt (nv-vram-alloc #x1000)))                 ; zeroed: no page valid
-          (nv-vram-w64 (+ (getf *nvc* :pd0) (* 16 i) 8) (%nv-pde pt))
+          (nv-vram-w64 (+ (%nv-vas-pd0 i) 8) (%nv-pde pt))
           (setf (aref pts i) pt)))))
 
 (defun nv-mmu-invalidate ()
@@ -159,15 +170,14 @@ every level, as nouveau's tu102_vmm_flush.  T when it finished."
     (or (%nv-wait (lambda () (not (logbitp 31 (nv-r #xB830B0)))) 2000)
         (progn (%nv-say "MMU invalidate did not finish (~8,'0X)" (nv-r #xB830B0)) nil))))
 
-(defun nvr-vas-map (offset pa bytes sysmem)
+(defun nvr-vas-map (offset pa bytes sysmem &optional (bits 0))
   "Map BYTES at PA (VRAM, or system memory when SYSMEM) at +VA+OFFSET: 4K pages, so a system
 memory buffer need only be contiguous a page at a time.  Once the channel runs, its MMU may hold
-the old entries: they are invalidated after."
+the old entries: they are invalidated after.  BITS: more of each entry's (#x20 only for the engines' own use, #x40 read-only)."
   (loop for o from 0 below bytes by #x1000
         for va = (+ offset o)
-        do (when (>= va (* 256 #x200000)) (error "nv: VA offset ~X is past the 512 MB space" va))
-           (nv-vram-w64 (+ (%nv-vas-pt (ash va -21)) (* 8 (logand (ash va -12) 511)))
-                        (if sysmem (%nv-pte-sys (+ pa o)) (%nv-pte-vid (+ pa o)))))
+        do (nv-vram-w64 (+ (%nv-vas-pt (ash va -21)) (* 8 (logand (ash va -12) 511)))
+                        (logior bits (if sysmem (%nv-pte-sys (+ pa o)) (%nv-pte-vid (+ pa o))))))
   (when (getf *nvc* :ce) (nv-mmu-invalidate))
   (+ +nv-va+ offset))
 
@@ -209,9 +219,9 @@ async copy engine with its CE object.  *NVC*."
                (third ce) (first ce) (second ce) mthd-size)
       ;; VA space, page tables, buffers
       (nv-rm-alloc client device vas #x90F1 (%nvc-params #x30 (list 4 8)))   ; IS_EXTERNALLY_OWNED
-      (destructuring-bind (pd3 pd0 pt) (nv-vas-tables)
-        (setf (getf *nvc* :pd3) pd3 (getf *nvc* :pd0) pd0 (getf *nvc* :pt) pt
-              (getf *nvc* :pts) (let ((v (make-array 256 :initial-element nil))) (setf (aref v 0) pt) v)
+      (destructuring-bind (pd3 pd0 pt pd1) (nv-vas-tables)
+        (setf (getf *nvc* :pd3) pd3 (getf *nvc* :pd0) pd0 (getf *nvc* :pt) pt (getf *nvc* :pd1) pd1
+              (getf *nvc* :pts) (let ((v (make-array 16384 :initial-element nil))) (setf (aref v 0) pt) v)
               (getf *nvc* :va-next) #x200000)
         (let* ((pb (nv-dma-alloc #x10000)) (gpfifo (nv-dma-alloc (* 8 gpfifo-entries)))
                (sem (nv-dma-alloc #x1000)) (a (nv-vram-alloc #x40000)) (b (nv-vram-alloc #x40000))

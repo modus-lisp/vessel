@@ -98,6 +98,9 @@
 
 (defun nvw-up ()
   "The 3D engine with what KILN-GPU needs beside it: the constants' buffers, the samplers, the frames' words."
+  (when *nvq*                                               ; a card its own firmware runs: compute, so far
+    (return-from nvw-up
+      (setq *nvw* (list :frames (list (nv3-memory +nvw-bytes+ :sysmem t) (nv3-memory +nvw-bytes+ :sysmem t)) :seqs (list 0 0)))))
   (unless *nvg* (nvg-up))
   (unless *nv3* (nv3-up))
   (let ((cb (second (nv3-memory #x10000 :sysmem t))))

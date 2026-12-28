@@ -19,10 +19,12 @@
 (defun nv3-memory (bytes &key (kind 0) sysmem small)
   "Fresh memory the engine reaches: (address-in-memory address-for-the-engine).  What NV-VRAM-W32 writes and the engine
    reads must be SMALL: big pages lie across the memory's channels in an order the register window does not know."
-  (if sysmem (nv-vas-alloc bytes :sysmem t)
-      (let* ((n (* #x20000 (ceiling bytes #x20000))) (pa (nv-vram-alloc n #x20000 nil)) (off (* #x20000 (ceiling (getf *nvc* :va-next) #x20000))))
+  (cond
+    (*nvq* (nvr-memory bytes :sysmem sysmem))
+    (sysmem (nv-vas-alloc bytes :sysmem t))
+    (t (let* ((n (* #x20000 (ceiling bytes #x20000))) (pa (nv-vram-alloc n #x20000 nil)) (off (* #x20000 (ceiling (getf *nvc* :va-next) #x20000))))
         (setf (getf *nvc* :va-next) (+ off n))
-        (prog1 (list pa (if small (nvk-map* (getf *nvc* :vas) (+ +nv-va+ off) pa n 0) (nvg-big-map off pa n kind))) (nvk-flush (getf *nvc* :vas))))))
+        (prog1 (list pa (if small (nvk-map* (getf *nvc* :vas) (+ +nv-va+ off) pa n 0) (nvg-big-map off pa n kind))) (nvk-flush (getf *nvc* :vas)))))))
 
 (defun nv3-target (w h &key depth)
   "A W x H picture for drawing on, in blocks of 16 rows of 64 x 8 bytes: colour as the desk's words, or 32-bit depth."

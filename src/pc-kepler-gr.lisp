@@ -312,6 +312,7 @@
           :inst inst :context ctx)))
 
 (defun nvg-done-p (seq)
+  (when *nvq* (return-from nvg-done-p (nvr-gr-done-p seq)))
   (< (logand (- (%nvg-r32 (first (getf *nvg* :sem))) seq) #xFFFFFFFF) #x80000000))
 
 (defvar *nvg-errors* nil "What the graphics engine refused, newest first.")
@@ -363,8 +364,9 @@
         (clear #x400108 #x02000000)))
     (nreverse out)))
 
-(defun nvg-sync (&optional (seq (getf *nvg* :seq)) (ms 2000))
+(defun nvg-sync (&optional (seq (getf (or *nvq* *nvg*) :seq)) (ms 2000))
   "Wait for the fence SEQ, noting what the engine refuses meanwhile."
+  (when *nvq* (return-from nvg-sync (nvr-gr-sync seq ms)))
   (or (nvg-done-p seq)
       (%nv-wait (lambda () (or (nvg-done-p seq) (progn (unless (zerop (nv-r #x400100)) (nvg-errors)) nil))) ms)
       (error "nv: graphics stuck at ~D, waiting for ~D: ~S" (%nvg-r32 (first (getf *nvg* :sem))) seq (nvg-state)))
@@ -372,6 +374,7 @@
 
 (defun nvg-submit-at (va n)
   "Queue the N words at VA, with a fence after them: its value.  They must lie as they are until it is passed."
+  (when *nvq* (return-from nvg-submit-at (nvr-gr-submit-at va n)))
   (let ((seq (+ 1 (getf *nvg* :seq))))
     (destructuring-bind (pb pbva size) (getf *nvg* :pb)
       (destructuring-bind (gp entries) (getf *nvg* :gpfifo)
@@ -392,6 +395,7 @@
 
 (defun nvg-submit (words)
   "Queue WORDS and a fence once the engine is idle: its value."
+  (when *nvq* (return-from nvg-submit (nvr-gr-submit words)))
   (destructuring-bind (pb va size) (getf *nvg* :pb)
     (let ((n (length words)) (off (getf *nvg* :off)) (size (- size #x10000)))
       (when (> (* 4 n) size) (error "nv: ~D words is past the graphics queue's ~D bytes" n size))

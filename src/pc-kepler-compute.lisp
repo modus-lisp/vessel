@@ -10,6 +10,7 @@
 
 (defun nvx-up ()
   "The compute class on the graphics channel."
+  (when *nvq* (return-from nvx-up (setq *nvx* (list :job 0 :jobs (getf *nvq* :jobs)))))      ; there since NVR-GR-UP
   (let* ((code (nv3-memory #x40000 :small t)) (temp (nv3-memory #x100000)) (jobs (nv3-memory #x10000 :sysmem t))
          (hi (%nv3-hi (second temp))) (lo (%nv3-lo (second temp))) (each (logand (floor #x100000 (getf (getf *nvg* :units) :total)) (lognot #x7FFF))))
     (setq *nvx* (list :code code :next 0 :jobs jobs :job 0))
@@ -22,6 +23,7 @@
 
 (defun nvx-kernel (program &key (registers 32))
   "The program (pc-kepler-asm.lisp's) in the card: (start registers)."
+  (when *nvq* (return-from nvx-kernel (nvr-kernel program :registers registers)))
   (let* ((v (nvk-asm program)) (at (getf *nvx* :next)) (pa (+ (first (getf *nvx* :code)) at)))
     (dotimes (i (length v)) (nv-vram-w32 (+ pa (* 4 i)) (svref v i)))
     (nv-vram-r32 pa)
@@ -31,6 +33,7 @@
 (defun nvx-job (at kernel groups threads buffers &optional (shared 0))
   "KERNEL by GROUPS (x y z) of THREADS (x y z) each, with the constant BUFFERS, (index address bytes) each, and SHARED
    bytes of memory a group: its 64 words at AT."
+  (when *nvq* (return-from nvx-job (nvr-job at kernel groups threads buffers shared)))
   (let ((q (make-array 64 :initial-element 0)))
     (flet ((put (lo size v) (let ((i (ash lo -5))) (setf (svref q i) (logior (svref q i) (ash (ldb (byte size 0) v) (logand lo 31)))))))
       (dolist (b '(250 251 252 253 254 255 366 368 378)) (put b 1 1))           ; caches emptied before, writes seen after
@@ -46,6 +49,7 @@
 (defun nvx-wait () "What to submit to wait until every job is done." (nvx-m #x0110 0))
 (defun nvx-start (va &optional (wait t))
   "What to submit to run the job whose words are at VA; WAIT: and that nothing after it starts before it is done."
+  (when *nvq* (return-from nvx-start (nvr-start va wait)))
   (append (nvx-m #x02B4 (ash va -8)) (nvx-m #x02BC 3) (when wait (nvx-wait))))
 
 (defun nvx-run (kernel groups threads buffers)

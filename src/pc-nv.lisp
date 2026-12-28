@@ -22,6 +22,8 @@
 
 (defun %nvg-w32 (pa v) (modus-int::%mmio-write32 pa (logand v #xFFFFFFFF)))
 
+(defvar *nvq* nil "The graphics engine's channel on a card GSP-RM runs (pc-nv-gr.lisp), or NIL.")
+
 (defun %nvg-r32 (pa) (mem-ref pa :u32))
 
 (defvar *nv* nil "The card in use: a plist (:bdf :id :bar0 :bar1 :bar3 :boot0 :boot42 :chipset :name).")

@@ -207,6 +207,14 @@ a snapshot and GSP's logs.  The last stage that worked, and the failure's text o
                      (let ((rates (nv-disp-test :say #'%nv-line)))
                        (format nil "~D surfaces shown, the console back" (length rates))))))))
 
+(defun %nv-gr-up ()
+  "The graphics engine, for programs: what it did with a small one."
+  (handler-case
+      (let ((t0 (get-internal-real-time)))
+        (nvr-gr-up)
+        (%nv-line "gr: up in ~D ms; ~S" (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second) (nvr-gr-test)))
+    (serious-condition (e) (%nv-line "gr: FAILED: ~A" e))))
+
 (defun %nv-desk-up ()
   "The desk on the card: on a framebuffer of its own through the display engine (CONFIG.TXT
 nvidia-mode = WxH sets that mode; else the firmware's stays), or, when that fails, copied to the
@@ -233,6 +241,8 @@ firmware's console."
     (when *nvrd*
       (handler-case (progn (nv-disp-down) (%nv-line "down: display freed"))
         (serious-condition (e) (%nv-line "down: the display: ~A" e) (setq *nvrd* nil))))
+    (handler-case (nvr-gr-down)
+      (serious-condition (e) (%nv-line "down: the graphics channel: ~A" e)))
     (when *nvc*
       (handler-case (progn (nv-ce-down) (%nv-line "down: RM objects freed"))
         (serious-condition (e) (%nv-line "down: freeing the RM objects: ~A" e) (setq *nvc* nil))))
@@ -257,8 +267,9 @@ firmware's console."
                         ((string-equal v "ce") :ce) ((string-equal v "bringup") :2d)
                         ((string-equal v "disp") :disp) ((string-equal v "desk") :2d))))
     (when through
-      (when (and (eq (nv-bringup :through through :send-rom (eq through :rom)) :2d) (string-equal v "desk"))
-        (%nv-desk-up))
+      (when (member (nv-bringup :through through :send-rom (eq through :rom)) '(:2d :disp))
+        (%nv-gr-up)
+        (when (string-equal v "desk") (%nv-desk-up)))
       (let ((secs (ignore-errors (parse-integer (or (pc-config "nvidia-down") "") :junk-allowed t))))
         (when secs
           (%nv-line "down in ~D s" secs)
