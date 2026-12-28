@@ -283,6 +283,12 @@
 
 (defun %nvp-fast-p () (and *nvp* (getf *nvp* :at) (> (first (getf *nvp* :at)) (first (first (getf *nvp* :steps))))))
 
+(defun %nvp-go (fast)
+  "Core and memory to their rated speed or their slowest."
+  (when fast (nvp-speed 1))
+  (when (fboundp 'nvm-follow) (funcall 'nvm-follow fast))
+  (unless fast (nvp-speed 0)))
+
 (defun nvp-tick ()
   "The speed after the work: the desk calls this whenever it is idle.  Too hot or unable to tell, and the card is slow."
   (when (and (eq *nvp-auto* t) *nvg*)
@@ -291,18 +297,18 @@
           (unless (eql seq *nvp-seen*)
             (setf *nvp-seen* seq *nvp-until* (+ now (* 5 internal-time-units-per-second)))
             (when (and (not (%nvp-fast-p)) (>= now *nvp-look*))
-              (if (progn (nvp-ready) (< (nvp-temperature) (- *nvp-hot* 10))) (nvp-speed 1)
+              (if (progn (nvp-ready) (< (nvp-temperature) (- *nvp-hot* 10))) (%nvp-go t)
                   (setf *nvp-look* (+ now internal-time-units-per-second)))))
           (when (%nvp-fast-p)
-            (cond ((> now *nvp-until*) (nvp-speed 0))
+            (cond ((> now *nvp-until*) (%nvp-go nil))
                   ((>= now *nvp-look*)
                    (setf *nvp-look* (+ now internal-time-units-per-second))
                    (when (>= (nvp-temperature) *nvp-hot*)
                      (%nv-say "the card is at ~D degrees: slowed" (nvp-temperature))
-                     (nvp-speed 0) (setf *nvp-look* (+ now (* 10 internal-time-units-per-second))))))))
+                     (%nvp-go nil) (setf *nvp-look* (+ now (* 10 internal-time-units-per-second))))))))
       (error (c)
         (setf *nvp-auto* (format nil "~A" c))
         (%nv-say "the card's speed is left alone: ~A" c)
-        (when (%nvp-fast-p) (ignore-errors (nvp-speed 0)))))))
+        (when (%nvp-fast-p) (ignore-errors (%nvp-go nil)))))))
 
 (when (boundp '*t4-idle-hooks*) (pushnew 'nvp-tick (symbol-value '*t4-idle-hooks*)))

@@ -119,6 +119,7 @@
 
 ;;; ---- the compiler: from Lisp to instructions on any number of registers, (:V N) ----
 (defvar *nvf-io* nil "The I/O registers' names, each with its place in the falcon's window as the host sees it.")
+(defvar *nvf-io-shift* 6 "Where a falcon has its I/O registers: each 64 times over, or, the power processor, once (0).")
 (defvar *nvf-names* nil "The program's (NAME :CONSTANT VALUE) and (NAME :WORD ADDRESS).")
 (defvar *nvf-functions* nil "(NAME KIND ARGS BODY . COMPILED), COMPILED being (CODE ARGUMENT-REGISTERS TOUCHED).")
 (defvar *nvf-out* nil "The instructions of the function being compiled, last first.")
@@ -269,15 +270,15 @@
       (if (or (null rest) (< known 1024)) (values base (logand known 1020)) (let ((d (%nvf-new))) (%nvf-emit :add d base known) (values d 0))))))
 
 (defun %nvf-io (args env)
-  "An I/O register as a register and what is to be added to it.  Each is there 64 times, 4 bytes apart, for the 64 things it
+  "An I/O register as a register and what is to be added to it.  Mostly each is there 64 times, 4 bytes apart, for the 64 things it
 may be about; most ignore which.  Those marked :ROW in *NVF-IO* are the first of several of a kind, and the index says which."
   (let* ((name (first args)) (known (assoc name *nvf-io*)) (row (eq (third known) :row))
          (index (if (rest args) (%nvf-value (second args) env) 0))
          (place (+ (cond ((integerp name) name) (known (second known)) (t (error "falcon: no I/O register ~S" name))) (if row (* 4 index) 0)))
          (index (if row 0 index)))
     (if (integerp index)
-        (values (%nvf-in-register (ash place 6)) (* 4 index))
-        (let ((by (%nvf-new)) (d (%nvf-new))) (%nvf-emit :shl by index 2) (%nvf-emit :add d by (%nvf-in-register (ash place 6))) (values d 0)))))
+        (values (%nvf-in-register (ash place *nvf-io-shift*)) (* 4 index))
+        (let ((by (%nvf-new)) (d (%nvf-new))) (%nvf-emit :shl by index 2) (%nvf-emit :add d by (%nvf-in-register (ash place *nvf-io-shift*))) (values d 0)))))
 
 (defun %nvf-set (place form env)
   "Emit what puts FORM's value in PLACE: where the value is."
