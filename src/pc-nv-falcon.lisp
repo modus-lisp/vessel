@@ -29,11 +29,23 @@
     (nv-w #x100C10 (logand (ash pa -8) #xFFFFFFFF))
     (setf (getf *nv* :flush-page) pa)))
 
+;;; Ada: a card with an external root of trust shares its EEPROM with it; bit 3 of the first software
+;;; scratch register says so, bit 4 asks for the ROM and bit 5 grants it (OpenRM's
+;;; kbifPreOsGlobalErotGrantRequest_AD102).
+(defun nv-rom-grant (&optional (ms 4000))
+  "The card's ROM is ours to read: T, or NIL when the grant never came."
+  (let ((v (if (nv-ada-p) (nv-r #x1400) 0)))
+    (or (not (logbitp 3 v))
+        (logbitp 5 v)
+        (progn (nv-w #x1400 (logior v 16))
+               (%nv-wait (lambda () (logbitp 5 (nv-r #x1400))) ms)))))
+
 (defun nv-vbios-read (&optional (bytes #x100000))
   "The VBIOS from the card's PROM window (BAR0 #x300000), as octets:
 the ROM shadow (PCI config #x50 bit 0, mirrored at BAR0 #x88050) off
 while reading, as nouveau's shadowrom.c does.  BYTES defaults to the
 whole 1 MB window."
+  (unless (nv-rom-grant) (%nv-say "the ROM was not granted; reading it all the same"))
   (let ((v (make-array bytes :element-type '(unsigned-byte 8)))
         (old (nv-r #x88050)))
     (nv-w #x88050 (logand old (lognot 1)))
@@ -200,6 +212,20 @@ section, signature chosen by the fuses.  (values mbox0 mbox1 halted)."
     (nvfa-brom f (- (getf hs :patch-loc) (getf hs :os-data-offset))
                (getf hs :engine-id) (getf hs :ucode-id))
     (nvfa-start f (getf app :offset) mbox0 mbox1 ms)))
+
+;;; Ada: the video memory GSP-RM is to live in must have been scrubbed.  The VBIOS usually does it;
+;;; #x1180FC bits 31:29 = 3 says it is done, and otherwise NVIDIA's scrubber runs on SEC2, before
+;;; the booter (OpenRM's kgspExecuteScrubberIfNeeded_AD102).
+(defun nv-scrubbed-p () (>= (ldb (byte 3 29) (nv-r #x1180FC)) 3))
+
+(defun nv-scrub (blob)
+  "Run the scrubber, BLOB, when this card needs it: :NOT-NEEDED, :DONE, or an error."
+  (cond ((or (not (nv-ada-p)) (nv-scrubbed-p)) :not-needed)
+        ((null blob) (error "nv: this card's memory needs scrubbing and there is no MEDIA/SCRUBBER.BIN"))
+        (t (multiple-value-bind (m0 m1 halted) (nv-hs-run :sec2 blob)
+             (unless (nv-scrubbed-p)
+               (error "nv: the scrubber did not finish: mailbox ~X ~X~:[, did not halt~;~]" m0 m1 halted))
+             :done))))
 
 ;;; ------------------------------------------------------------------
 ;;; FWSEC, from the VBIOS, on the GSP falcon

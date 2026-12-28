@@ -278,7 +278,7 @@ error when GSP fails it or it never comes."
 ;;; ------------------------------------------------------------------
 ;;; The boot, end to end
 
-(defun nv-gsp-boot (&key gsp-file bootloader-file booter-file rom (ms 4000))
+(defun nv-gsp-boot (&key gsp-file bootloader-file booter-file scrubber-file rom (ms 4000))
   "Boot GSP-RM on the card NV-TAKE took.  The three firmware files and
 the VBIOS ROM are octet vectors.  GSP_INIT_DONE's payload, or an error
 naming the step that failed."
@@ -327,6 +327,7 @@ naming the step that failed."
         (error "nv: FWSEC-FRTS failed (~:[did not halt~;halted~], error ~X, WPR2 hi ~X)" halted err hi)))
     ;; GSP into RISC-V, its mailboxes naming libos; then the booter on SEC2 starts it
     (nv-gsp-riscv-reset (getf *nvgsp* :libos))
+    (%nv-say "memory scrubber: ~(~A~)" (nv-scrub scrubber-file))
     (multiple-value-bind (m0 m1 halted)
         (nv-hs-run :sec2 booter-file :mbox0 (logand meta-pa #xFFFFFFFF) :mbox1 (ash meta-pa -32))
       (%nv-say "booter_load: mailbox ~X ~X~:[, did not halt~;~]" m0 m1 halted)
