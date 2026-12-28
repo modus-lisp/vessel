@@ -622,8 +622,11 @@ random, marked locally administered.")
   (when (and *bt-handle* (not (equal addr *bt-peer*))) (bt-disconnect))
   (when (and *bt-handle* (equal addr *bt-peer*)) (return-from bt-connect t))
   (setq *bt-peer-name* name)
+  ;; what earlier links left unread is not this one's: a phone that had called and gone left its
+  ;; Connection Complete, and every dial after took that for its own and gave up (device)
+  (setq *bt-events* '())
   (apply #'bt-cmd 1 5 (append addr (list #x18 #xCC 1 0 0 0 1)))   ; Create Connection, role switch ok
-  (let ((e (bt-wait (lambda (e) (= (aref e 0) #x03)) 15000)))
+  (let ((e (bt-wait (lambda (e) (and (= (aref e 0) #x03) (equal (%bt-addr e 5) addr))) 15000)))
     (cond ((and e (zerop (aref e 2))) t)
           (t (bt-log "connect: ~A" (if e (format nil "status ~2,'0X" (aref e 2)) "no answer")) nil))))
 
@@ -633,13 +636,19 @@ random, marked locally administered.")
     (bt-wait (lambda (e) (= (aref e 0) #x05)) 3000)
     (setq *bt-handle* nil *bt-chans* '() *bt-bnep* nil *bt-bnep-state* nil)))
 
+(defvar *bt-key-refused* nil "True when the last BT-SECURE failed because the device no longer takes the key kept for it.")
+
 (defun bt-secure ()
   "Authentication (pairing with *BT-PIN* if no key is kept: the device then asks for it), then
-   encryption: T when both took."
+   encryption: T when both took.  A kept key the device refuses (it forgot us) sets *BT-KEY-REFUSED*."
+  (setq *bt-key-refused* nil)
+  (unless *bt-handle* (bt-log "the link went before pairing"))
   (when *bt-handle*
+    (setq *bt-events* (remove-if (lambda (e) (member (aref e 0) '(#x06 #x08))) *bt-events*))
     (apply #'bt-cmd 1 #x11 (%bt-le16 *bt-handle*))                   ; Authentication Requested
     (let ((a (bt-wait (lambda (e) (= (aref e 0) #x06)) 30000)))
       (unless (and a (zerop (aref a 2)))
+        (when (and a (member (aref a 2) '(5 6)) (bt-paired-key *bt-peer*)) (setq *bt-key-refused* t))
         (bt-log "authentication: ~A" (if a (format nil "status ~2,'0X" (aref a 2)) "no answer"))
         (return-from bt-secure nil)))
     (apply #'bt-cmd 1 #x13 (append (%bt-le16 *bt-handle*) (list 1)))   ; Set Connection Encryption

@@ -43,6 +43,7 @@ ap.add_argument('--internet', action='store_true',
                 help='also DNS at the access point (this computer\'s resolver) and TCP to any address, carried there')
 ap.add_argument('--delay', type=float, default=0.0, help='seconds from the HID channel open to the typing')
 ap.add_argument('--no-address', type=int, default=0, metavar='N', help='the Nth link to the access point: DHCP unanswered, hung up after 3 s (an iPhone)')
+ap.add_argument('--called', action='store_true', help='once the scans are on, the access point calls and hangs up, as a phone that forgot us does')
 ap.add_argument('--phone', choices=('android', 'ios'),
                 help='the access point a phone sharing its connection, not the Pi: see PHONES')
 a = ap.parse_args()
@@ -515,6 +516,9 @@ def command(op, d):
     elif op == 0x0c13: st['name'] = d.split(b'\0')[0]; complete(op, 0)
     elif op == 0xfc01: st['local'] = d[:6]; complete(op, 0)   # Broadcom's Write BD_ADDR
     elif op == 0x0c03: st.update(local=bytes(6), peer=None, chans={}, auth=False, enc=False); complete(op, 0)
+    elif op == 0x0c1a and a.called:
+        complete(op, 0); h = struct.pack('<H', PEERS[NAP]['handle'])
+        event(0x03, b'\x00' + h + NAP + b'\x01\x00'); event(0x05, b'\x00' + h + b'\x13')
     elif op >> 10 == 3: complete(op, 0)
     else: log('unknown command %04x' % op); complete(op, 0x01)
 

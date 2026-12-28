@@ -1264,21 +1264,32 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
                                (t "Nothing found."))))
   (pd-go "Bluetooth"))
 
+(defun pd-bt-dial (addr name kind)
+  (handler-case
+      (if (eq kind :keys)
+          (bt-connect-keyboard addr name)
+          (if *bt-net-fns*
+              (funcall (first *bt-net-fns*) addr name)
+              (bt-connect-network addr name)))
+    (t () nil)))
+
 (defun pd-bt-use (r)
   "Connect to row R's device: a keyboard types into the screen's text field, an access point
    brings the network up."
   (let ((addr (first r)) (name (second r)) (kind (third r)) (paired (fourth r)))
     (cond ((null (pd-bt-radio)) (setq *pd-bt-status* "The radio does not answer."))
-          (*bt-handle* (setq *pd-bt-status* "Disconnect first."))
+          ((and *bt-handle* (not (equal addr *bt-peer*))) (setq *pd-bt-status* "Disconnect first."))
           (t
            (pd-bt-say (format nil "~A ~A..." (if paired "Connecting to" "Pairing with") name))
-           (let ((ok (handler-case
-                         (if (eq kind :keys)
-                             (bt-connect-keyboard addr name)
-                             (if *bt-net-fns*
-                                 (funcall (first *bt-net-fns*) addr name)
-                                 (bt-connect-network addr name)))
-                       (t () nil))))
+           (let ((ok (pd-bt-dial addr name kind)))
+             ;; the device forgot us: the old key is no use, so pair anew -- only here, where someone
+             ;; tapped its name; a dial the Signer makes by itself never pairs
+             (when (and (not ok) *bt-key-refused*)
+               (setq *bt-key-refused* nil)
+               (handler-case (bt-disconnect) (t () nil))
+               (bt-forget addr)
+               (pd-bt-say (format nil "Pairing again with ~A..." name))
+               (setq ok (pd-bt-dial addr name kind)))
              (cond (ok
                     (setq *pd-bt-kind* (cons (cons addr kind) (remove addr *pd-bt-kind* :key #'car :test #'equal))
                           *pd-bt-link* (list name kind)
