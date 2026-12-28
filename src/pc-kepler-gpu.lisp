@@ -367,8 +367,6 @@
                      (if (= 32 (cl-user::nvw-buffer-bits indices)) 2 1))
     (cl-user::%nvw-m #x1618 (%primitive primitive)) (cl-user::%nvw-m #x17DC first count) (cl-user::%nvw-m #x1614 0)))
 
-(in-package :cl-user)
-
 ;;; ---- compute -------------------------------------------------------------------------------------------------
 
 (defstruct (gkernel (:constructor %gkernel (program threads shared))) program threads shared)
@@ -447,3 +445,5 @@
     (when *open* (%submit))
     (cl-user::nvg-sync)
     (cl-user::%nvw-copy-out from into)))
+
+(in-package :cl-user)
