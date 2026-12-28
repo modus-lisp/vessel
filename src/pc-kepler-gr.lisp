@@ -1,8 +1,8 @@
 ;;;; pc-kepler-gr.lisp -- the graphics engine (PGRAPH) of a GK104, GK106 or GK107: 2D, 3D and compute.
 ;;;; The order of things is nouveau's (nvkm/engine/gr/gf100.c and ctxgf100.c with the gk104 parts); its
-;;;; register tables and the two falcons' microcode are pc-kepler-gr-data.lisp.  The hub falcon (FECS)
-;;;; saves and restores a channel's registers with the clusters' (GPCCS); a first "golden" context is
-;;;; made by hand, saved by the falcon, and is what every channel starts from.
+;;;; register tables are pc-kepler-gr-data.lisp.  A processor in the engine, the hub falcon (FECS), saves and
+;;;; restores a channel's registers with those in the clusters (GPCCS): pc-kepler-switch.lisp is what they run.
+;;;; A first "golden" context is made by hand, saved by the hub, and is what every channel starts from.
 
 (in-package :cl-user)
 
@@ -58,25 +58,6 @@
   (dotimes (i (* 64 (ceiling (length code) 64)))
     (when (zerop (logand i 63)) (nv-w (+ base #x188) (ash i -6)))
     (nv-w (+ base #x184) (if (< i (length code)) (svref code i) 0))))
-
-(defun %nvg-csdata (tables falcon star2 base)
-  "Tell FALCON which registers a context has (gf100_gr_init_csdata): runs of up to 32."
-  (nv-w (+ falcon #x1C0) (+ #x02000000 star2))
-  (let* ((a (nv-r (+ falcon #x1C4))) (b (nv-r (+ falcon #x1C4))) (star (max a b)) (addr nil) (prev nil) (n 0))
-    (nv-w (+ falcon #x1C0) (+ #x01000000 star))
-    (dolist (table tables)
-      (loop for i from 0 below (length table) by 4
-            do (loop for head from (- (svref table i) base) by (svref table (+ i 2))
-                     repeat (svref table (+ i 1))
-                     do (when (or (null prev) (/= head (+ prev 4)) (>= n 32))
-                          (when (plusp n)
-                            (nv-w (+ falcon #x1C4) (logior (ash (- n 1) 26) addr))
-                            (incf star 4))
-                          (setq addr head n 0))
-                        (setq prev head) (incf n))))
-    (nv-w (+ falcon #x1C4) (logior (ash (- n 1) 26) addr))
-    (nv-w (+ falcon #x1C0) (+ #x01000004 star2))
-    (nv-w (+ falcon #x1C4) (+ star 4))))
 
 ;;; What this very card has: clusters (GPCs) of shader units (TPCs), some of them fused off
 (defun %nvg-power ()
@@ -175,17 +156,15 @@
   (nv-w #x400054 #x34CE3464))
 
 (defun %nvg-falcons-up ()
-  "The context-switch microcode in and running: a context's size in bytes."
+  "The falcons' programs in and running: a context's size in bytes."
   (flet ((v (s) (symbol-value s)))
-    (nv-w #x260 0)
-    (%nvg-falcon #x409000 (v '*nvk-fecs-code*) (v '*nvk-fecs-data*))
-    (%nvg-falcon #x41A000 (v '*nvk-gpccs-code*) (v '*nvk-gpccs-data*))
-    (nv-w #x260 1)
-    (%nvg-csdata (list (v '*nvk-gr-hub*)) #x409000 0 0)
-    (%nvg-csdata (list (v '*nvk-gr-gpc0*)) #x41A000 0 #x418000)
-    (%nvg-csdata (list (v '*nvk-gr-gpc1*)) #x41A000 0 #x418000)
-    (%nvg-csdata (list (v '*nvk-gr-tpc*)) #x41A000 4 #x419800)
-    (%nvg-csdata (list (v '*nvk-gr-ppc*)) #x41A000 8 #x41BE00)
+    (destructuring-bind ((hub hub-data . rest) (cluster cluster-data . rest-2))
+        (nvf-programs (list (v '*nvk-gr-hub*)) (list (v '*nvk-gr-gpc0*) (v '*nvk-gr-gpc1*)) (list (v '*nvk-gr-tpc*)) (list (v '*nvk-gr-ppc*)))
+      (declare (ignore rest rest-2))
+      (nv-w #x260 0)
+      (%nvg-falcon #x409000 hub hub-data)
+      (%nvg-falcon #x41A000 cluster cluster-data)      ; to all of them
+      (nv-w #x260 1))
     (nv-w #x40910C 0) (nv-w #x409100 2)
     (if (%nv-wait (lambda () (logbitp 31 (nv-r #x409800))) 2000)
         (nv-r #x409804)
