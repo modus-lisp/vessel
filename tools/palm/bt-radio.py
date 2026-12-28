@@ -42,6 +42,7 @@ ap.add_argument('--forward', action='store_true')
 ap.add_argument('--internet', action='store_true',
                 help='also DNS at the access point (this computer\'s resolver) and TCP to any address, carried there')
 ap.add_argument('--delay', type=float, default=0.0, help='seconds from the HID channel open to the typing')
+ap.add_argument('--no-address', type=int, default=0, metavar='N', help='the Nth link to the access point: DHCP unanswered, hung up after 3 s (an iPhone)')
 ap.add_argument('--phone', choices=('android', 'ios'),
                 help='the access point a phone sharing its connection, not the Pi: see PHONES')
 a = ap.parse_args()
@@ -75,7 +76,7 @@ PEERS = {KBD: dict(name=a.peer_name.encode(), cls=(0x40, 0x25, 0x00), kind='kbd'
                    kind='nap', pin=b'0000', handle=2)}
 st = {'name': b'Tungsten E2', 'peer': None, 'ident': 0, 'chans': {}, 'typed': False, 'auth': False, 'enc': False,
       'keys': {}, 'pairing': None, 'frag': b'', 'tcp': {},
-      'local': bytes(6), 'late': [], 'loud_at': 0, 'phone_at': 0, 'phone_n': 0, 'sniff': False}
+      'local': bytes(6), 'late': [], 'loud_at': 0, 'phone_at': 0, 'phone_n': 0, 'sniff': False, 'links': 0, 'hang_at': None}
 
 def out(b): s.sendall(b)
 def event(code, params): log('event %02x %s' % (code, params.hex()[:80])); out(bytes([4, code, len(params)]) + params)
@@ -349,6 +350,8 @@ def ip_in(src_mac, p):
                 if opts[i] == 53: kind = opts[i + 2]
                 i += 2 + opts[i + 1]
             reply = {1: 2, 3: 5}.get(kind)
+            if st['links'] == a.no_address:
+                st['hang_at'] = st['hang_at'] or time.time() + 3; reply = None
             log('DHCP %s -> %s' % (kind, reply))
             if reply:
                 d = dhcp_reply(data, reply)
@@ -468,7 +471,8 @@ def command(op, d):
         status(op, 0)
         p = PEERS.get(d[:6])
         if p:
-            st.update(peer=d[:6], chans={}, auth=False, enc=False, frag=b'', tcp={}); st.pop('open_at', None)
+            st.update(peer=d[:6], chans={}, auth=False, enc=False, frag=b'', tcp={}, hang_at=None); st.pop('open_at', None)
+            if d[:6] == NAP: st['links'] += 1
             event(0x03, b'\x00' + struct.pack('<H', p['handle']) + d[:6] + b'\x01\x00')
         else: event(0x03, b'\x04\x00\x00' + d[:6] + b'\x01\x00')
     elif op == 0x0406:                                    # Disconnect
@@ -518,6 +522,9 @@ def late_and_loud():
     """What a real access point does and a simulated one need not: the Palm's E2 heard its gateway's
     ARP answer after DHCP-CLIENT had gone, and its multicast names until the heap was full."""
     now = time.time()
+    if st['hang_at'] and st['peer'] and now >= st['hang_at']:
+        event(0x05, b'\x00' + struct.pack('<H', handle()) + b'\x13')
+        st.update(peer=None, chans={}, auth=False, enc=False, hang_at=None)
     for x in [x for x in st['late'] if x[0] <= now]:
         st['late'].remove(x); eth_out(*x[1:])
     if PHONE and st['peer'] and now >= st['phone_at']:

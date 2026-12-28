@@ -47,9 +47,12 @@
     (dotimes (i len) (push (aref buf (- len 1 i)) l))
     (if (modus-int::bt-net-send l) 1 0)))
 
+(defvar *pn-dialling* nil "True while PALM-NET-UP asks for an address: a link that goes ends the wait for it.")
+
 (defun palm-bnep-receive ()
   "A received frame's length (also at state +#x44), copied to +PN-RX+; or 0."
   (let ((f (modus-int::bt-net-receive)))
+    (when (and *pn-dialling* (not (eq modus-int::*bt-bnep-state* :up))) (throw 'pn-hung-up nil))
     (if (null f)
         0
         (let ((n (min (length f) 2048)))
@@ -67,9 +70,18 @@
       (dotimes (i 1024) (setf (mem-ref (+ state (* i 8)) :u32) 0)
                         (setf (mem-ref (+ state (* i 8) 4) :u32) 0))
       (when (= (modus.net:nic-probe) 1)
-        (dotimes (k 3)
-          (when (zerop (mem-ref (+ state #x18) :u8)) (modus-int::dhcp-client)))
-        (palm-net-ip)))))
+        ;; a phone may take the link, give no address and hang up; another dial may then do
+        (let ((t0 (get-internal-real-time)))
+          (setq *pn-dialling* t)
+          (catch 'pn-hung-up
+            (dotimes (k 3)
+              (when (zerop (mem-ref (+ state #x18) :u8)) (modus-int::dhcp-client))))
+          (setq *pn-dialling* nil)
+          (or (palm-net-ip)
+              (progn (modus-int::bt-log "no address in ~D s~:[: it hung up~;~]"
+                                        (round (- (get-internal-real-time) t0) internal-time-units-per-second)
+                                        (eq modus-int::*bt-bnep-state* :up))
+                     nil)))))))
 
 (defun palm-net-ip ()
   "The stack's address as a dotted string, or NIL before DHCP gave one."

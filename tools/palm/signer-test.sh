@@ -14,7 +14,8 @@ UPS=1; if [ -n "$NAP" ]; then UPS=2; NAP=("until:LOG up: " "wait:3" "key:power" 
   # and at the end: ten minutes of that are enough, a request in the last of them or not
   LAST=("send:(setq *pd-idle-s* (- (* 60 *pd-auto-off*) 2))" "wait:5" "send:(progn (print (list :dark2 *pd-dark*)) (setq *pd-idle-s* (- (* 60 (+ *pd-auto-off* *pd-stay-minutes*)) 4)) (pd-wanted) (print (list :lit *pd-dark*)))" "wait:8" "key:power" "wait:4" "send:(print (list :ended *pd-dark* *pd-asleep* *pm-sleeps* *pm-woken-by*))" "until:(:ENDED NIL NIL 1 4)")
 else NAP=(); fi
-# DIAL=1: the link is put down before the Signer opens, which has to go online by itself.
+# DIAL=1: the link is put down before the Signer opens, which has to go online by itself; and its first dial gets
+# no address, and is hung up on.
 [ -n "$DIAL" ] && DOWN=("send:(progn (pd-bt-disconnect) (print (list :down *bt-handle*)))" "until:(:DOWN ")
 rm -f "$R"/{bt.sock,console.txt,uri}; : > "$R/client.out"
 (cd "$R" && exec $RELAY) > "$R/relay.log" 2>&1 & B=$!
@@ -28,7 +29,7 @@ python3 "$P/desk-run.py" "$IMAGE" "$R" --loader "$LOADER" --mb 16 --wait 200 --p
   "tapuntil:240,255,$R/client.out,20 BYTES SIGNED" "wait:15" "shot:sign2" "tapuntil:240,255,$R/client.out,9000 BYTES SIGNED" "wait:2" "${LAST[@]}" > "$R/desk.out" 2>&1 & DESK=$!
 up() { kill -0 $DESK 2>/dev/null; }
 until [ -S "$R/bt.sock" ] || ! up; do sleep 0.5; done
-python3 -u "$P/bt-radio.py" "$R/bt.sock" --forward --internet > "$R/radio.out" 2>&1 & RADIO=$!
+python3 -u "$P/bt-radio.py" "$R/bt.sock" --forward --internet ${DIAL:+--no-address 2} > "$R/radio.out" 2>&1 & RADIO=$!
 until [ "$(grep -ac "LOG up: " "$R/console.txt" 2>/dev/null)" -ge $UPS ] || ! up; do sleep 1; done; sleep 3
 [ -z "$DARK" ] || until tr -d '\r' < "$R/console.txt" | grep -aq "^(:DARK T " || ! up; do sleep 0.5; done   # dark before the client comes
 tr -d '\r' < "$R/console.txt" | grep -ao "bunker://[^ ]*" | grep "$PORT" | tail -1 > "$R/uri"
@@ -37,4 +38,4 @@ while up && kill -0 $C 2>/dev/null; do sleep 0.5; done   # a client that fails e
 for i in $(seq ${DARK:+1}20); do up || break; sleep 0.5; done
 kill $DESK $C $RADIO $B 2>/dev/null; wait 2>/dev/null
 sed 's/secret=[^& ]*/secret=REDACTED/g' "$R/client.out" | cut -c1-110 | head -20; grep -a "HEAP\|heap ex" "$R/console.txt"
-[ "$(grep -c "BYTES SIGNED VALID: T" "$R/client.out")" = 2 ] && { [ -z "$DARK" ] || tr -d '\r' < "$R/console.txt" | grep -aq "^(:ENDED NIL NIL 1 4)"; } && echo PASS || { echo FAIL; tail -n 3 "$R/desk.out"; exit 1; }
+[ "$(grep -c "BYTES SIGNED VALID: T" "$R/client.out")" = 2 ] && { [ -z "$DIAL" ] || grep -aq "no address in [3-6] s: it hung up" "$R/console.txt"; } && { [ -z "$DARK" ] || tr -d '\r' < "$R/console.txt" | grep -aq "^(:ENDED NIL NIL 1 4)"; } && echo PASS || { echo FAIL; tail -n 3 "$R/desk.out"; exit 1; }

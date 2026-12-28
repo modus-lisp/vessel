@@ -379,6 +379,7 @@ while that goes on.  Later, refilled when no handshake is under way."
 (defun sg-relays-draw () (pd-text-area 4 56 38 6 *sg-text* :cursor t))
 
 (defvar *sg-dial* 0 "Which of the paired access points is next: one that did not answer gives way to the one after it.")
+(defvar *sg-rounds* 0 "How often all of them have been tried since the last address: a phone often takes a few.")
 
 (defun sg-access-points ()
   (remove-if-not (lambda (r) (and (fourth r) (eq (third r) :net))) (pd-bt-rows)))
@@ -392,19 +393,22 @@ while that goes on.  Later, refilled when no handshake is under way."
   "The Signer opened, and not online: it goes online by itself, once its screen has been seen."
   (when (and (null *sg-redial-at*) (sg-access-point)
              (not (and *bt-handle* (eq (second *pd-bt-link*) :keys))))      ; one link: a keyboard's stays
-    (setq *sg-redial-at* (+ (ws-now) 1500))))
+    (setq *sg-rounds* 0 *sg-redial-at* (+ (ws-now) 1500))))
 
 (defun sg-go-online ()
-  "Dial.  No network: the next access point in 3 s, or once each has been tried, the first again in 30."
+  "Dial.  No network: the next access point in 3 s; once each has been tried, the first again in 5 (three
+times), then in 30."
   (let ((r (sg-access-point)))
     (when r
       (sg-status (format nil "Connecting to ~A..." (second r)))
       (let ((ip (and (pd-bt-radio)
                      (handler-case (funcall (first *bt-net-fns*) (first r) (second r)) (error () nil)))))
         (if ip
-            (setq *pd-bt-link* (list (second r) :net) *pd-bt-status* "Online." *sg-redial-at* nil)
-            (setq *sg-dial* (mod (1+ *sg-dial*) (length (sg-access-points)))
-                  *sg-redial-at* (+ (ws-now) (if (zerop *sg-dial*) 30000 3000))))
+            (setq *pd-bt-link* (list (second r) :net) *pd-bt-status* "Online." *sg-redial-at* nil *sg-rounds* 0)
+            (progn
+              (setq *sg-dial* (mod (1+ *sg-dial*) (length (sg-access-points))))
+              (when (zerop *sg-dial*) (incf *sg-rounds*))
+              (setq *sg-redial-at* (+ (ws-now) (cond ((plusp *sg-dial*) 3000) ((<= *sg-rounds* 3) 5000) (t 30000))))))
         (sg-note (if ip "online: ~A" "no network: ~A") (or ip (first *bt-log*) "no answer")))))
   (sg-draw))
 
