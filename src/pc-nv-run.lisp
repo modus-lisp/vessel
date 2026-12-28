@@ -258,10 +258,14 @@ firmware's console."
     (setq *nv-down-at* nil *kiln-frame-hooks* (remove '%nv-down-hook *kiln-frame-hooks*))
     (nv-down)))
 
+(defun nv-gsp-card-p ()
+  "Is the first NVIDIA card on the bus one of those this driver is for: Ampere's or Ada's, by its device number?"
+  (let ((found (first (nv-find)))) (and found (<= #x2200 (ash (fourth found) -16) #x28FF))))
+
 (defun %nv-on-desk (desk dw dh)
   "CONFIG.TXT nvidia = rom | boot | ce | bringup | disp | desk: run NV-BRINGUP that far as the desk starts."
   (let* ((v (and (fboundp 'pc-config) (pc-config "nvidia")))
-         (through (cond ((null v) nil)
+         (through (cond ((or (null v) (not (nv-gsp-card-p))) nil)     ; an older card is pc-kepler.lisp's, or nobody's
                         ((string-equal v "rom") :rom) ((string-equal v "boot") :boot)
                         ((string-equal v "ce") :ce) ((string-equal v "bringup") :2d)
                         ((string-equal v "disp") :disp) ((string-equal v "desk") :2d))))
