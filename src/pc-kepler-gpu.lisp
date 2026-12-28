@@ -48,8 +48,16 @@
   (dotimes (k (ceiling count 4))
     (modus-int::%mmio-write32 (+ to (* 4 k)) (mem-ref (+ (modus-int::%val->word data) 7 start (* 4 k)) :u32))))
 
+(defun %nvw-seen (at like)
+  "What the card wrote to staging memory from AT + 16 on, as a vector of the element type and length of LIKE, its header
+   before it: to copy from in one move."
+  (let ((float (eq (array-element-type like) 'single-float)))
+    ;; by halves: a :U64 is a Lisp word, which has no lowest bit
+    (loop for w in (list (logior (ash (length like) 8) (if float #x12 #x11)) 0 0 0) for i from 0 by 4 do (setf (mem-ref (+ at i) :u32) w))
+    (modus-int::%word->val (+ at 9))))
+
 (defun %nvw-copy-out (from data)
-  "DATA, single floats or octets, filled from the memory at FROM."
+  "DATA, single floats or octets, filled from the memory at FROM, by words."
   (multiple-value-bind (words rest) (floor (if (eq (array-element-type data) 'single-float) (* 4 (length data)) (length data)) 4)
     (dotimes (k words) (setf (mem-ref (+ (modus-int::%val->word data) 7 (* 4 k)) :u32) (%nvg-r32 (+ from (* 4 k)))))
     (dotimes (i rest) (setf (aref data (+ (* 4 words) i)) (ldb (byte 8 (* 8 i)) (%nvg-r32 (+ from (* 4 words))))))
@@ -134,7 +142,7 @@
   "Memory for a picture on its way to the card, or, FOR another use, numbers on theirs from it, kept for the next."
   (let ((s (getf *nvw* for)))
     (if (and s (>= (third s) bytes)) s
-        (setf (getf *nvw* for) (append (nv3-memory bytes :sysmem t) (list bytes))))))
+        (setf (getf *nvw* for) (append (nv3-memory (+ 32 bytes) :sysmem t) (list bytes))))))
 
 (defun %nvw-texture (rgba w h)
   "The number of a new texture: RGBA's bytes and its smaller levels."
@@ -440,20 +448,21 @@
   (let ((n (%bytes into)))
     (destructuring-bind (pa va size) (cl-user::%nvw-staging n :later)
       (declare (ignore size))
-      (%move "copy" (cl-user::nvw-buffer-va buffer) va n)
+      (%move "copy" (cl-user::nvw-buffer-va buffer) (+ va 16) n)
       (let ((seq (%submit)))
-        (lambda () (when (cl-user::nvg-done-p seq) (cl-user::%nvw-copy-out pa into)))))))
+        (lambda () (when (cl-user::nvg-done-p seq) (replace into (cl-user::%nvw-seen pa into))))))))
 
 (defun gpu-read (buffer into &optional (offset 0))
   "INTO, single floats or octets, filled from BUFFER at byte OFFSET, everything submitted before done; INTO."
-  (let ((n (%bytes into)) (from (cl-user::nvw-buffer-pa buffer)))
-    (cond ((cl-user::nvw-buffer-card buffer)
-           (destructuring-bind (pa va size) (cl-user::%nvw-staging n)
-             (declare (ignore size))
-             (%move "copy" (+ (cl-user::nvw-buffer-va buffer) offset) va n) (setq from pa)))
-          (t (incf from offset)))
+  (let ((n (%bytes into)) (seen nil))
+    (when (cl-user::nvw-buffer-card buffer)
+      (destructuring-bind (pa va size) (cl-user::%nvw-staging n)
+        (declare (ignore size))
+        (%move "copy" (+ (cl-user::nvw-buffer-va buffer) offset) (+ va 16) n) (setq seen pa)))
     (when *open* (%submit))
     (cl-user::nvg-sync)
-    (cl-user::%nvw-copy-out from into)))
+    (if seen
+        (replace into (cl-user::%nvw-seen seen into))
+        (cl-user::%nvw-copy-out (+ (cl-user::nvw-buffer-pa buffer) offset) into))))
 
 (in-package :cl-user)
