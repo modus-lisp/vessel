@@ -144,16 +144,17 @@
               (:nop (logior 4 (ash #x10 58) #x1E0)))))))))
 
 ;;; What an instruction reads and writes, for the holding back.  A register is its number, a predicate 64 + its own
+(defvar *nvka-tests* 64 "The number of the first predicate, after the registers'.")
 (defun %nvka-uses (op args)
   "The registers OP writes, and those it reads."
   (let ((w nil) (r nil))
     (labels ((reads (x &optional (n 1))
                (let ((x (%nvka-mods x)))
                  (cond ((integerp x) (dotimes (i n) (push (+ x i) r)))
-                       ((and (consp x) (eq (car x) :p)) (push (+ 64 (second x)) r)))))
+                       ((and (consp x) (eq (car x) :p)) (push (+ *nvka-tests* (second x)) r)))))
              (writes (x &optional (n 1))
                (cond ((integerp x) (dotimes (i n) (push (+ x i) w)))
-                     ((and (consp x) (eq (car x) :p)) (push (+ 64 (second x)) w)))))
+                     ((and (consp x) (eq (car x) :p)) (push (+ *nvka-tests* (second x)) w)))))
       (case op
         (:in (writes (first args) (third args)))
         (:out (reads (second args) (third args)))
