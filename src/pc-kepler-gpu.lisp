@@ -20,7 +20,7 @@
            #:gpu-view-size #:gpu-depth #:gpu-cull #:gpu-constants #:gpu-texture #:gpu-bind-texture
            #:gpu-indices #:gpu-draw-indexed #:gpu-free #:gpu-view-hdr #:gpu-headroom
            #:gpu-language #:gpu-viewport #:gpu-scissor #:gpu-index-bits #:gpu-view-remove #:gpu-view-wait
-           #:gpu-compute #:gpu-storage #:gpu-compute-begin #:gpu-compute-end #:with-gpu-compute #:gpu-dispatch #:gpu-read))
+           #:gpu-compute #:gpu-storage #:gpu-compute-begin #:gpu-compute-end #:with-gpu-compute #:gpu-dispatch #:gpu-read #:gpu-read-later))
 
 (in-package :cl-user)
 
@@ -130,11 +130,11 @@
         (when (= 1 w h) (return (values (nreverse out) at)))
         (setq w (max 1 (ash w -1)) h (max 1 (ash h -1)))))))
 
-(defun %nvw-staging (bytes)
-  "Memory for a picture on its way to the card, kept for the next."
-  (let ((s (getf *nvw* :staging)))
+(defun %nvw-staging (bytes &optional (for :staging))
+  "Memory for a picture on its way to the card, or, FOR another use, numbers on theirs from it, kept for the next."
+  (let ((s (getf *nvw* for)))
     (if (and s (>= (third s) bytes)) s
-        (setf (getf *nvw* :staging) (append (nv3-memory bytes :sysmem t) (list bytes))))))
+        (setf (getf *nvw* for) (append (nv3-memory bytes :sysmem t) (list bytes))))))
 
 (defun %nvw-texture (rgba w h)
   "The number of a new texture: RGBA's bytes and its smaller levels."
@@ -433,6 +433,16 @@
   (let ((b (cl-user::%nvw-buffer-of (%bytes data) t)))
     (if (integerp data) (%move "clear" nil (cl-user::nvw-buffer-va b) data) (%upload b 0 data))
     b))
+
+(defun gpu-read-later (buffer into)
+  "BUFFER, of the card's memory, copied out after all submitted before, without waiting: a function that answers NIL
+   until that is done, then INTO, filled.  One at a time."
+  (let ((n (%bytes into)))
+    (destructuring-bind (pa va size) (cl-user::%nvw-staging n :later)
+      (declare (ignore size))
+      (%move "copy" (cl-user::nvw-buffer-va buffer) va n)
+      (let ((seq (%submit)))
+        (lambda () (when (cl-user::nvg-done-p seq) (cl-user::%nvw-copy-out pa into)))))))
 
 (defun gpu-read (buffer into &optional (offset 0))
   "INTO, single floats or octets, filled from BUFFER at byte OFFSET, everything submitted before done; INTO."
