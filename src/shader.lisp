@@ -1,0 +1,149 @@
+;;;; shader.lisp -- shaders written in Lisp.  A shader is a function run once, when it is compiled: its + and * do
+;;;; not add or multiply but note that it is to be done, and what comes out is the graph of the whole computation,
+;;;; for a backend to make instructions of (pc-kepler-shader.lisp) or for SHADER-VALUE to work out here.
+;;;; A LOOP in it is therefore unrolled, a FLET inlined, and what numbers alone decide is decided.
+;;;;
+;;;; A value is a number, a NODE (one number the GPU will know), or a list of those: a vector.  Arithmetic goes part
+;;;; by part, a single number with each part of a vector.  Both arms of (CHOOSE TEST A B) are worked out.
+
+(defpackage #:kiln-shader
+  (:use #:cl)
+  (:shadow #:+ #:- #:* #:/ #:min #:max #:abs #:floor #:sqrt #:sin #:cos #:< #:> #:<= #:>=)
+  (:export #:+ #:- #:* #:/ #:min #:max #:abs #:floor #:sqrt #:sin #:cos #:< #:> #:<= #:>= #:power #:dot #:cross #:normalize
+           #:magnitude #:mix #:clamp #:smoothstep #:choose #:both #:either #:opposite #:vec #:part #:transform #:quotient #:remainder
+           #:to-float #:to-integer #:is #:uniform #:fetch #:sample #:varying #:vertex-number #:front-facing #:with-shader #:shader-value #:node
+           #:node-op #:node-args #:node-kind #:node-id))
+
+(in-package #:kiln-shader)
+
+(defstruct (node (:constructor %node (op args kind id))) op args kind id)      ; KIND :f, :i (32 bits) or :p (true or false)
+(defvar *nodes* nil "The graph being made: what was asked for before is not made again.")
+(defvar *count* 0)
+
+(defmacro with-shader (() &body body) `(let ((*nodes* (make-hash-table :test 'equal)) (*count* 0)) ,@body))
+
+(defun %key (x) (if (node-p x) (node-id x) x))
+(defun %make (kind op &rest args)
+  (let ((key (list* op kind (mapcar (lambda (a) (if (node-p a) (list (node-id a)) a)) args))))
+    (or (gethash key *nodes*)
+        (setf (gethash key *nodes*) (%node op args kind (incf *count*))))))
+
+(defun %integer-p (x) (or (integerp x) (and (node-p x) (eq (node-kind x) :i))))
+(defun %f (x) (cond ((integerp x) (float x 1.0)) ((numberp x) (coerce x 'single-float)) ((eq (node-kind x) :i) (to-float x)) (t x)))
+
+(defun %each (f &rest vs)
+  "F over the parts of VS; a single number goes with every part."
+  (let ((n (loop for v in vs when (consp v) minimize (length v))))
+    (if (some #'consp vs)
+        (loop for i below n collect (apply f (mapcar (lambda (v) (if (consp v) (nth i v) v)) vs)))
+        (apply f vs))))
+
+(defun %add (a b)
+  (cond ((and (numberp a) (numberp b)) (cl:+ a b))
+        ((and (numberp a) (zerop a)) b) ((and (numberp b) (zerop b)) a)
+        ((and (%integer-p a) (%integer-p b)) (%make :i :iadd a b))
+        (t (%make :f :fadd (%f a) (%f b)))))
+(defun %neg (a)
+  (cond ((numberp a) (cl:- a)) ((eq (node-op a) :neg) (first (node-args a)))
+        ((eq (node-kind a) :i) (%make :i :imul a -1)) (t (%make :f :neg a))))
+(defun %mul (a b)
+  (cond ((and (numberp a) (numberp b)) (cl:* a b))
+        ((and (numberp a) (zerop a)) a) ((and (numberp b) (zerop b)) b)
+        ((and (numberp a) (= a 1)) b) ((and (numberp b) (= b 1)) a)
+        ((and (%integer-p a) (%integer-p b)) (%make :i :imul a b))
+        (t (%make :f :fmul (%f a) (%f b)))))
+(defun %unary (op f) (lambda (a) (if (numberp a) (coerce (funcall f a) 'single-float) (%make :f op (%f a)))))
+(defun %rcp (a) (if (numberp a) (cl:/ 1.0 a) (%make :f :rcp (%f a))))
+(defun %rsq (a) (if (numberp a) (cl:/ 1.0 (cl:sqrt a)) (%make :f :rsq (%f a))))
+
+(defun + (&rest vs) (reduce (lambda (a b) (%each #'%add a b)) vs))
+(defun - (a &rest vs) (if vs (reduce (lambda (a b) (%each (lambda (a b) (%add a (%neg b))) a b)) vs :initial-value a) (%each #'%neg a)))
+(defun * (&rest vs) (reduce (lambda (a b) (%each #'%mul a b)) vs))
+(defun / (a b) (* a (%each #'%rcp b)))
+(defun min (a b) (%each (lambda (a b) (if (and (numberp a) (numberp b)) (cl:min a b) (%make :f :fmin (%f a) (%f b)))) a b))
+(defun max (a b) (%each (lambda (a b) (if (and (numberp a) (numberp b)) (cl:max a b) (%make :f :fmax (%f a) (%f b)))) a b))
+(defun abs (a) (%each (%unary :abs #'cl:abs) a))
+(defun floor (a) (%each (%unary :floor #'cl:ffloor) a))
+(defun sin (a) (%each (%unary :sin #'cl:sin) a))
+(defun cos (a) (%each (%unary :cos #'cl:cos) a))
+(defun sqrt (a) (%each (lambda (a) (if (numberp a) (cl:sqrt a) (%rcp (%rsq a)))) a))
+(defun power (a b) "A to the B; A not below zero." (%each (lambda (a b) (if (and (numberp a) (numberp b)) (expt a b) (%make :f :exp2 (%mul (%make :f :log2 (%f a)) (%f b))))) a b))
+
+(defun dot (a b) (reduce #'%add (mapcar #'%mul a b)))
+(defun cross (a b)
+  (destructuring-bind (ax ay az) a (destructuring-bind (bx by bz) b
+    (list (- (* ay bz) (* az by)) (- (* az bx) (* ax bz)) (- (* ax by) (* ay bx))))))
+(defun magnitude (a) (sqrt (dot a a)))
+(defun normalize (a) (* a (%rsq (dot a a))))
+(defun mix (a b k) (+ a (* (- b a) k)))
+(defun clamp (a low high) (min (max a low) high))
+(defun smoothstep (low high x) (let ((k (clamp (/ (- x low) (- high low)) 0.0 1.0))) (* k k (- 3.0 (* 2.0 k)))))
+(defun vec (&rest vs) (loop for v in vs append (if (consp v) v (list v))))
+(defun part (v &rest places)
+  "The parts of V at PLACES (0 on, or the letters of :XYZ, :RGB or :UV): a number, or a vector when more than one."
+  (let ((l (loop for p in places append (if (integerp p) (list p) (loop for c across (string p) collect (position (char-downcase c) (if (find c "RGBA") "rgba" (if (find c "UV") "uv" "xyzw"))))))))
+    (if (cdr l) (mapcar (lambda (i) (nth i v)) l) (nth (car l) v))))
+(defun transform (m v) "The matrix M, a list of its columns, by the vector V." (reduce #'+ (mapcar (lambda (column x) (* column x)) m v)))
+
+;;; Tests
+(defun %compare (how a b)
+  (if (and (numberp a) (numberp b)) (ecase how (:< (cl:< a b)) (:> (cl:> a b)) (:<= (cl:<= a b)) (:>= (cl:>= a b)) (:= (= a b)))
+      (if (and (%integer-p a) (%integer-p b)) (%make :p :icmp a b how) (%make :p :fcmp (%f a) (%f b) how))))
+(defun < (a b) (%compare :< a b))
+(defun > (a b) (%compare :> a b))
+(defun <= (a b) (%compare :<= a b))
+(defun >= (a b) (%compare :>= a b))
+(defun is (a b) (%compare := a b))
+(defun both (&rest tests) (cons :both tests))
+(defun either (&rest tests) (cons :either tests))
+(defun opposite (test) (list :not test))
+(defun choose (test a b)
+  "A where TEST holds, B elsewhere."
+  (cond ((eq test t) a) ((null test) b)
+        ((node-p test) (%each (lambda (a b) (cond ((eql a b) a) ((and (%integer-p a) (%integer-p b)) (%make :i :sel a b test)) (t (%make :f :sel (%f a) (%f b) test)))) a b))
+        (t (ecase (car test)
+             (:not (choose (second test) b a))
+             (:both (if (cdr test) (choose (second test) (choose (cons :both (cddr test)) a b) b) a))
+             (:either (if (cdr test) (choose (second test) a (choose (cons :either (cddr test)) a b)) b))))))
+
+;;; Whole numbers
+(defun to-float (a) (%each (lambda (a) (cond ((numberp a) (float a 1.0)) ((eq (node-kind a) :f) a) (t (%make :f :i2f a)))) a))
+(defun to-integer (a) (%each (lambda (a) (cond ((numberp a) (truncate a)) ((eq (node-kind a) :i) a) (t (%make :i :f2i a)))) a))
+(defun quotient (a n) "The whole number A, from 0 to 2^22, over the number N." (to-integer (* (+ (to-float a) 0.5) (cl:/ 1.0 n))))
+(defun remainder (a n) (- a (* n (quotient a n))))
+
+;;; What comes from outside
+(defun uniform (buffer word &optional (count 1))
+  "COUNT floats of constants BUFFER from its WORD on; COUNT :MATRIX, its four columns."
+  (cond ((eq count :matrix) (loop for i below 4 collect (uniform buffer (cl:+ word (cl:* 4 i)) 4)))
+        ((= count 1) (%make :f :uniform buffer word))
+        (t (loop for i below count collect (%make :f :uniform buffer (cl:+ word i))))))
+(defun fetch (buffer word &optional (count 1))
+  "COUNT floats of the storage BUFFER from its WORD, a whole number, on."
+  (let ((all (loop for i below count collect (%make :f :fetch buffer (%add word i))))) (if (cdr all) all (car all))))
+(defun sample (unit uv)
+  (let ((all (%make :f :sample unit (%f (first uv)) (%f (second uv))))) (loop for i below 4 collect (%make :f :part all i))))
+(defun varying (first &optional (count 1))
+  (let ((all (loop for i below count collect (%make :f :varying (cl:+ first i))))) (if (cdr all) all (car all))))
+(defun vertex-number () (%make :i :vertex-number))
+(defun front-facing () (%make :p :front-facing))
+
+;;; The graph worked out here
+(defun shader-value (v outside)
+  "V, a value of the graph, in numbers.  (OUTSIDE OP . ARGS) answers for :UNIFORM, :FETCH, :VARYING, ..."
+  (let ((known (make-hash-table)))
+    (labels ((wrap (n) (let ((n (logand n #xFFFFFFFF))) (if (logbitp 31 n) (cl:- n (ash 1 32)) n)))
+             (value (x)
+               (cond ((not (node-p x)) x)
+                     (t (multiple-value-bind (v there) (gethash (node-id x) known)
+                          (if there v (setf (gethash (node-id x) known) (work (node-op x) (mapcar #'value (node-args x)))))))))
+             (work (op args)
+               (destructuring-bind (&optional a b c) args
+                 (ecase op
+                   (:fadd (cl:+ a b)) (:fmul (cl:* a b)) (:neg (cl:- a)) (:iadd (wrap (cl:+ a b))) (:imul (wrap (cl:* a b)))
+                   (:rcp (cl:/ 1.0 a)) (:rsq (cl:/ 1.0 (cl:sqrt a))) (:fmin (cl:min a b)) (:fmax (cl:max a b)) (:abs (cl:abs a))
+                   (:floor (values (ffloor a))) (:sin (cl:sin a)) (:cos (cl:cos a)) (:log2 (if (cl:> a 0.0) (coerce (log a 2.0d0) 'single-float) -1.0e30))
+                   (:exp2 (if (cl:< a -126.0) 0.0 (coerce (expt 2.0d0 a) 'single-float))) (:i2f (float a 1.0)) (:f2i (truncate a))
+                   (:sel (if c a b)) ((:fcmp :icmp) (%compare c a b)) (:part (nth b a))
+                   ((:uniform :fetch :sample :varying :vertex-number :front-facing) (apply outside op args))))))
+      (if (consp v) (mapcar #'value v) (value v)))))

@@ -47,6 +47,14 @@
                           (%nvk-pte (+ pa o) sysmem))))
   va)
 
+(defun nvk-map* (vas va pa bytes flags)
+  "VRAM PA at VA in 4 KB pages with the entry's FLAGS (2: only the engine itself may use it).  What the CPU writes
+   by NV-VRAM-W32 and an engine reads must be mapped so: memory in big pages lies across the card's channels in
+   another order than the register window sees."
+  (loop for o from 0 below bytes by #x1000 for a = (+ va o)
+        do (nv-vram-w64 (+ (%nvk-table vas a nil) (* 8 (ldb (byte 15 12) a))) (logior flags (%nvk-pte (+ pa o) nil))))
+  va)
+
 (defun nvk-flush (vas &optional hub-only)
   "Have the MMU drop what it cached of VAS (gf100_vmm_invalidate)."
   (%nv-wait (lambda () (plusp (logand (nv-r #x100C80) #x00FF0000))) 2000)
@@ -75,6 +83,25 @@
             :get (nv-gp-get)))))
 
 (defun nv-gp-get () (modus-int::%mmio-read32 (+ (getf *nvc* :bar1-userd) #x88)))
+
+(defun %nvk-channel (chid inst userd gpfifo entries runl rl)
+  "Channel CHID described in its instance block INST, and run: its queue of ENTRIES at the engine's address GPFIFO,
+   alone on run list RL, which is written at RUNL (gk104_chan_ramfc_write and what follows)."
+  (loop for (o v) in (list (list #x08 userd) (list #x0C (ash userd -32)) '(#x10 #xFACE) '(#x30 #xFFFFF902)
+                           (list #x48 gpfifo) (list #x4C (logior (ash gpfifo -32) (ash (- (integer-length entries) 1) 16)))
+                           '(#x84 #x20400000) '(#x94 #x30000FFF) '(#x9C #x100) '(#xAC #x1F) '(#xE4 #x20)
+                           (list #xE8 chid) '(#xB8 #xF8000000) '(#xF8 #x10003080) '(#xFC #x10000010))
+        do (nv-vram-w32 (+ inst o) v))
+  (nv-vram-w32 runl chid) (nv-vram-w32 (+ runl 4) 0) (nv-vram-r32 runl)
+  (let ((c (+ #x800000 (* 8 chid))))
+    (nv-mask (+ c 4) #x000F0000 (ash rl 16))
+    (nv-w c (logior #x80000000 (ash inst -12)))
+    (nv-mask (+ c 4) 0 #x400)
+    (nv-mask #x2630 (ash 1 rl) 0)
+    (nv-w #x2270 (ash runl -12))
+    (nv-w #x2274 (logior (ash rl 20) 1))
+    (unless (%nv-wait (lambda () (not (logbitp 20 (nv-r (+ #x2284 (* 8 rl)))))) 2000)
+      (%nv-say "run list ~D was not taken" rl))))
 
 (defun nvk-ce-up (&key (gpfifo-entries 1024) (chid 1))
   "After NV-TAKE and NV-DMA-ARENA: PFIFO on, BAR1 virtual with the channel's USERD in it, one
@@ -119,23 +146,7 @@ channel on a copy engine's own run list.  *NVC*."
             (getf *nvc* :gpfifo) (list gpfifo (nvk-map vas (+ +nv-va+ #x10000) gpfifo (* 8 gpfifo-entries) t) gpfifo-entries)
             (getf *nvc* :sem) (list sem (nvk-map vas (+ +nv-va+ #x20000) sem #x1000 t)))
       (nvk-flush vas)
-      ;; RAMFC (gk104_chan_ramfc_write), the channel table, the run list
-      (let ((gp (+ +nv-va+ #x10000)))
-        (loop for (o v) in (list (list #x08 userd) (list #x0C (ash userd -32)) '(#x10 #xFACE) '(#x30 #xFFFFF902)
-                                 (list #x48 gp) (list #x4C (logior (ash gp -32) (ash (- (integer-length gpfifo-entries) 1) 16)))
-                                 '(#x84 #x20400000) '(#x94 #x30000FFF) '(#x9C #x100) '(#xAC #x1F) '(#xE4 #x20)
-                                 (list #xE8 chid) '(#xB8 #xF8000000) '(#xF8 #x10003080) '(#xFC #x10000010))
-              do (nv-vram-w32 (+ inst o) v)))
-      (nv-vram-w32 runl chid) (nv-vram-w32 (+ runl 4) 0) (nv-vram-r32 runl)
-      (let ((c (+ #x800000 (* 8 chid))) (rl (third ce)))
-        (nv-mask (+ c 4) #x000F0000 (ash rl 16))
-        (nv-w c (logior #x80000000 (ash inst -12)))
-        (nv-mask (+ c 4) 0 #x400)
-        (nv-mask #x2630 (ash 1 rl) 0)
-        (nv-w #x2270 (ash runl -12))
-        (nv-w #x2274 (logior (ash rl 20) 1))
-        (unless (%nv-wait (lambda () (not (logbitp 20 (nv-r (+ #x2284 (* 8 rl)))))) 2000)
-          (%nv-say "run list ~D was not taken" rl)))
+      (%nvk-channel chid inst userd (+ +nv-va+ #x10000) gpfifo-entries runl (third ce))
       (setf (getf *nvc* :ce) ce)
       (%nv-say "Kepler channel ~D on copy engine ~D: run list ~D, ~D PBDMAs, its own ~A"
                chid (- (first ce) 1) (third ce) n (getf *nvc* :pbdmas))
