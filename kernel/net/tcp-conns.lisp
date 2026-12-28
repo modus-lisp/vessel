@@ -62,6 +62,11 @@
    (rx-eof :initform nil :accessor tc-rx-eof)
    (unacked :initform nil :accessor tc-unacked)   ; list of #(seq bytes flags sent-at rto tries)
    (peer-window :initform 65535 :accessor tc-peer-window)
+   ;; IS ANYBODY THERE (%TCP-PROBE): when a segment last came, when a read last waited, and the probes since
+   (heard :initform 0 :accessor tc-heard)
+   (wanted :initform nil :accessor tc-wanted)
+   (probed :initform 0 :accessor tc-probed)
+   (probes :initform 0 :accessor tc-probes)
    (listener :initform nil :initarg :listener :accessor tc-listener)
    ;; the other end of a LOOPBACK connection (above), or NIL for one over the network
    (peer :initform nil :accessor tc-peer)
@@ -196,7 +201,7 @@
       ((null c) nil)
       ((logbitp 2 flags) (setf (tc-state c) :closed (tc-rx-eof c) t))      ; RST
       (t
-       (setf (tc-peer-window c) win)
+       (setf (tc-peer-window c) win (tc-heard c) (%now-ms) (tc-probes c) 0)
        ;; our side: SYN-ACK completes an open
        ;; ACK IT AT ONCE: the handshake's third segment.  Waiting for the first data to carry
        ;; it worked while that data came at once; seal spends seconds making its ClientHello on
@@ -279,9 +284,32 @@
           (%put16 pkt 36 (fold (%sum16 0 pkt 34 n)))
           (modus.net:nic-send pkt (+ 34 n)))))))
 
+;;; A READ THAT WAITS FOR A PEER THAT IS GONE.  Nothing of ours is unacknowledged, so nothing is sent again
+;;; and nothing times out: a file server that lost its power while the desk read a file from it held the read,
+;;; and the desk with it, for ever.  So while somebody waits to read and nothing has come for *TCP-QUIET-MS*,
+;;; ask: an empty segment one below what is next (RFC 9293 3.8.4), which any living peer answers.  When
+;;; *TCP-PROBES* of them in a row are not answered the connection is over, and the read sees its end.  A
+;;; connection that nobody waits on is left as it is, however long it is silent.
+(defparameter *tcp-quiet-ms* 10000 "Silence before a waiting read asks whether the peer is there.")
+(defparameter *tcp-probe-ms* 4000 "From one question to the next.")
+(defparameter *tcp-probes* 5 "Questions without an answer that end a connection.")
+
+(defun %tcp-probe (c now)
+  (let ((wanted (tc-wanted c)))
+    (when (and wanted (eq (tc-state c) :established) (null (tc-unacked c)) (null (tc-peer c))
+               (< (- now wanted) 2000)
+               (> (- now (tc-heard c)) *tcp-quiet-ms*)
+               (or (zerop (tc-probes c)) (> (- now (tc-probed c)) *tcp-probe-ms*)))
+      (if (>= (tc-probes c) *tcp-probes*)
+          (setf (tc-state c) :closed (tc-rx-eof c) t)
+          (progn
+            (setf (tc-probes c) (+ 1 (tc-probes c)) (tc-probed c) now)
+            (%tcp-segment c #x10 (logand (- (tc-snd-nxt c) 1) #xFFFFFFFF) #() 0 0))))))
+
 (defun %tcp-retransmit ()
   (let ((now (%now-ms)))
     (dolist (c *tcp-conns*)
+      (%tcp-probe c now)
       (dolist (u (tc-unacked c))
         (when (> (- now (svref u 3)) (svref u 4))
           (when (> (svref u 5) 8) (setf (tc-state c) :closed (tc-rx-eof c) t) (return))
@@ -460,7 +488,10 @@
    a socket read then allocates nothing."
   (when (tc-ion c)
     (return-from tcpc-read (ion-read (tc-ion c) :max max :timeout-ms timeout-ms :into into)))
-  (%pump-until (lambda () (or (> (fill-pointer (tc-rx c)) 0) (tc-rx-eof c))) timeout-ms)
+  (%pump-until (lambda ()
+                 (cond ((or (> (fill-pointer (tc-rx c)) 0) (tc-rx-eof c)))
+                       (t (when (> timeout-ms 0) (setf (tc-wanted c) (%now-ms))) nil)))   ; for %TCP-PROBE
+               timeout-ms)
   (with-net-lock
     (let* ((rx (tc-rx c)) (have (fill-pointer rx)))
       (if (and (zerop have) (tc-rx-eof c))
