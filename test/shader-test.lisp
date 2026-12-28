@@ -16,7 +16,7 @@
                 (loop for k below 5 collect (reduce #'+ (loop for j below 12 collect (choose (> x (cl:* 0.4 (cl:- j k))) (part v (mod j 3)) (* y k))))))
           (list :arithmetic (+ (* x y) z) (- (* x y) z) (- z (* x y)) (- (* x (- y)) 1.7) (/ x y) (* x -0.3) (+ x 1.0e-3))
           (list :uniform (* x (part u 0)) (+ (* x (part u 1)) (part u 2)) (+ (* (part u 0) (part u 1)) x) (- (part u 2) x) (* (part u 0) (part u 1)) (- (part u 1)))
-          (list :limits (min x 0.5) (max x (- y)) (clamp x -1.0 0.7) (abs x) (abs (- z)) (floor x) (floor (- x)))
+          (list :limits (min x 0.5) (max x (- y)) (clamp x -1.0 0.7) (clamp x 0.0 1.0) (clamp (* x y) 0.0 1.0) (clamp (+ (* x y) z) 0.0 1.0) (clamp (- z x) 0.0 1.0) (clamp (+ x 1.0e-3) 0.0 1.0) (/ y (/ 1.0 z)) (abs x) (abs (- z)) (floor x) (floor (- x)))
           (list :roots (sqrt y) (sqrt (max x 0.0)) (magnitude v) (power y 2.2) (power (max x 0.0) 32.0) (sin x) (cos (* 3.0 x)))
           (cons :vectors (vec (normalize v) (cross v (list y z 0.5)) (dot v u)))
           (cons :mixes (vec (mix v u 0.3) (smoothstep -1.0 2.5 x) (transform (list v u (list z y x)) (list y x 2.0))))
@@ -47,7 +47,8 @@
           (flet ((put (v) (setf (aref r d) v)) (a () (get-it a)) (b () (get-it b)) (c () (get-it c)))
             (ecase op
               (:number (put number)) (:mov (put (a))) (:result (push (cons d (a)) results)) (:exit)
-              (:fadd (put (+ (a) (b)))) (:fmul (put (* (a) (b)))) (:fma (put (+ (* (a) (b)) (c)))) (:fmin (put (min (a) (b)))) (:fmax (put (max (a) (b))))
+              (:fadd (put (+ (a) (b)))) (:fmul (put (* (a) (b)))) (:fma (put (+ (* (a) (b)) (c)))) ((:fsat :fadd-sat :fmul-sat :fma-sat) (put (max 0.0 (min 1.0 (ecase op (:fsat (a)) (:fadd-sat (+ (a) (b))) (:fmul-sat (* (a) (b))) (:fma-sat (+ (* (a) (b)) (c))))))))
+              (:fmin (put (min (a) (b)))) (:fmax (put (max (a) (b))))
               (:rcp (put (/ 1.0 (a)))) (:rsq (put (/ 1.0 (sqrt (a))))) ((:range-sin :range-exp) (put (a))) (:sin (put (sin (a)))) (:cos (put (cos (a))))
               (:log2 (put (if (plusp (a)) (coerce (log (a) 2.0d0) 'single-float) -1.0e30)))
               (:exp2 (put (if (< (a) -126.0) 0.0 (coerce (expt 2.0d0 (a)) 'single-float))))

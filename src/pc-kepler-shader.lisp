@@ -7,6 +7,7 @@
 (defconstant +nvs-bases+ #x3C0 "Where in constant buffer 0 the storage buffers' addresses are, 8 bytes each.")
 
 (defvar *nvs-registers* 63 "The registers a program may use.")
+(defvar *nvs-keep* 24 "For how many instructions a constant stays in its register, waiting to be asked for again.")
 
 (defun %nvs-order (roots)
   "The nodes ROOTS need, each after what it needs, a loop as (NODE . the nodes in it); and how often each is used, by
@@ -61,7 +62,7 @@
   "The instructions working out the numbers ROOTS: (OP . OPERANDS) with (:R N) for registers still to be given out,
    and the operands the roots ended in."
   (multiple-value-bind (order uses) (%nvs-order roots)
-    (let ((code nil) (count 0) (places (make-hash-table)) (tests (make-hash-table)) (next 0) (fused (make-hash-table)) (loops (make-hash-table)) (stored nil) (w nil) (bases (make-hash-table :test 'equal)))
+    (let ((code nil) (count 0) (places (make-hash-table)) (tests (make-hash-table)) (next 0) (fused (make-hash-table)) (loops (make-hash-table)) (stored nil) (w nil) (bases (make-hash-table :test 'equal)) (keeps (make-hash-table :test 'equal)) (tried 0))
       (labels ((emit (&rest i) (incf count) (push i code))
                (new (&optional (size 1)) (list :r (incf next) size))
                (id (n) (kiln-shader:node-id n)) (op (n) (and (kiln-shader::node-p n) (kiln-shader:node-op n))) (args (n) (kiln-shader:node-args n))
@@ -73,12 +74,18 @@
                        ((eq (op x) :part) (let ((g (gethash (id (first (args x))) places))) (list :r (second g) 1 (second (args x)))))
                        (t (or (gethash (id x) places) (error "shader: ~S has no place" x)))))
                (bare (o) (if (and (consp o) (eq (car o) :-)) (second o) o))
-               (reg-p (o) (let ((o (bare o))) (and (consp o) (eq (car o) :r))))
+               (reg-p (o) (let ((o (bare o))) (or (eq o :z) (and (consp o) (eq (car o) :r)))))
+               (kept (key make)                                     ; a register with KEY's value: made by MAKE, unless one from not long ago still has it
+                 (let ((there (gethash key keeps)))
+                   (if (and there (< (- count (cdr there)) *nvs-keep*)) (progn (setf (cdr there) count) (car there))
+                       (let ((r (new))) (funcall make r) (setf (gethash key keeps) (cons r count)) r))))
                (reg (o)                                             ; O in a register, its sign kept beside it
                  (cond ((reg-p o) o)
+                       ((or (eql o 0.0) (equal o '(:i 0))) :z)
                        ((and (consp o) (eq (car o) :-)) (list :- (reg (second o))))
-                       (t (let ((r (new))) (emit :mov r o) r))))
-               (plain (o) (if (and (consp o) (eq (car o) :-)) (let ((r (new))) (emit :fadd r (reg o) 0.0) r) (reg o)))   ; ... and none
+                       (t (kept o (lambda (r) (emit :mov r o))))))
+               (plain (o)                                           ; ... and none
+                 (if (and (consp o) (eq (car o) :-)) (kept o (lambda (r) (if (reg-p o) (emit :fadd r o 0.0) (emit :fadd r :z o)))) (reg o)))
                (second-place (o) (if (or (reg-p o) (consp o) (and (floatp o) (%nvs-short-p o))) (if (and (consp o) (eq (car o) :i) (not (%nvs-short-p (second o)))) (reg o) o) (reg o)))
                (two (op n &optional long)                           ; the second operand may be a constant
                  (let ((a (operand (first (args n)))) (b (operand (second (args n)))) (r (new)))
@@ -111,7 +118,7 @@
                    (let* ((top (list :label (incf next))) (end (list :label (incf next))) (i (new)) (states (mapcar (lambda (v) (declare (ignore v)) (new)) initial))
                           (limit (second-place (operand count))) (p (list :q (incf next))))
                      (loop for v in initial for s in states do (emit :mov* s (operand v)))
-                     (emit :mov i '(:i 0)) (emit :pbk end) (push top code) (clrhash tests) (clrhash bases)
+                     (emit :mov i '(:i 0)) (emit :pbk end) (push top code) (clrhash tests) (clrhash bases) (clrhash keeps)
                      (emit :icmp p i limit :>=) (emit :if p :brk)
                      (setf (gethash loop loops) (cons i states))
                      (body body)
@@ -120,7 +127,7 @@
                                                  (if (or (null (cdr states)) (equal o s) (not (member (bare o) states :test #'equal))) o
                                                      (let ((r (new))) (emit :mov* r o) r))))))
                        (loop for o in ends for s in states unless (equal o s) do (emit :mov* s o)))
-                     (emit :iadd i i '(:i 1)) (emit :bra top) (push end code) (clrhash tests) (clrhash bases)
+                     (emit :iadd i i '(:i 1)) (emit :bra top) (push end code) (clrhash tests) (clrhash bases) (clrhash keeps)
                      (setf (gethash (id n) places) states))))
                (body (order)
                  (dolist (n order)
@@ -141,9 +148,9 @@
                        when (and (eq (op p) :neg) (eq (op (first (args p))) :fmul) (= 1 (gethash (id p) uses)) (= 1 (gethash (id (first (args p))) uses)))
                          do (return (values (first (args p)) c t))))
                (test (n)                                            ; seven registers hold tests: one is made where it is asked for,
-                 (let ((there (gethash (id n) tests)))              ; and again when that was long ago
-                   (if (and there (< (- count (cdr there)) 12)) (car there)
-                       (let ((p (make n))) (setf (gethash (id n) tests) (cons p count)) p))))
+                 (let ((there (gethash (id n) tests)))              ; and again when four others were made since
+                   (if (and there (<= (- tried (cdr there)) 4)) (car there)
+                       (let ((p (make n))) (setf (gethash (id n) tests) (cons p (incf tried))) p))))
                (inside () (or w (progn (let ((r (new))) (emit :interp r #x7C) (setq w (new)) (emit :rcp w r)) w)))
                (make (n)
                  (let ((a (first (args n))) (b (second (args n))))
@@ -156,7 +163,7 @@
                                       (when (and (not (reg-p x)) (reg-p y)) (rotatef x y))
                                       (setq x (reg x) y (second-place y))
                                       (unless (and (reg-p y) (consp (bare z)) (eq (car (bare z)) :c)) (setq z (reg z)))
-                                      (when neg (setq x (if (eq (car x) :-) (second x) (list :- x))))
+                                      (when neg (setq x (if (and (consp x) (eq (car x) :-)) (second x) (list :- x))))
                                       (emit :fma r x y z) r)))))
                      (:fmul (two :fmul n t)) (:iadd (two :iadd n t)) (:imul (two :imul n))
                      (:fmin (two :fmin n)) (:fmax (two :fmax n))
@@ -171,7 +178,7 @@
                      (:store (let ((v (plain (operand (third (args n)))))) (setq stored t) (multiple-value-bind (at o) (address a b) (only (fourth (args n)) :store v at o))) nil)
                      (:barrier (when stored (emit :membar 0) (setq stored nil)) (emit :barrier) nil)
                      (:leave (emit :if (list :- (test a)) :exit) nil)
-                     ((:rcp :rsq :log2) (let ((x (reg (operand a))) (r (new))) (emit (op n) r x) r))
+                     ((:rcp :rsq :log2) (if (and (eq (op n) :rcp) (eq (op a) :rcp)) (operand (first (args a))) (let ((x (reg (operand a))) (r (new))) (emit (op n) r x) r)))
                      ((:sin :cos) (let ((x (operand a)) (m (new)) (r (new))) (emit :range-sin m (reg x)) (emit (op n) r m) r))
                      (:exp2 (let ((x (operand a)) (m (new)) (r (new))) (emit :range-exp m (reg x)) (emit :exp2 r m) r))
                      (:abs (let ((x (plain (operand a))) (r (new))) (emit :fadd r (list :abs x) 0.0) r))
@@ -188,7 +195,7 @@
                                 (emit :tex r uv a) (emit :texwait) r))
                      (:varying (let ((k (inside)) (r (new))) (emit :interp r (+ #x80 (* 4 a)) k) r))
                      (:vertex-number (let ((r (new))) (if (eq stage :compute) (emit :number r) (emit :in r #x2FC 1)) r))
-                     (:front-facing (let ((r (new)) (p (list :q (incf next)))) (emit :flat r #x3FC) (emit :icmp p r '(:i 0) :/=) p)))))
+                     (:front-facing (let ((r (kept :facing (lambda (r) (emit :flat r #x3FC)))) (p (list :q (incf next)))) (emit :icmp p r '(:i 0) :/=) p)))))
                (gethash-fused (n) (let ((f (gethash (id n) fused))) (values (first f) (second f) (third f)))))
         (marry order)
         (body order)
@@ -202,6 +209,35 @@
                                 (loop for i below n for e in rest do (emit :mov* (list :r (second g) 1 i) e))
                                 (emit :out at g n)))))
           (nreverse code))))))
+
+(defun %nvs-trim (code)
+  "CODE without what nobody reads, and a value held between 0 and 1 by the instruction that makes it."
+  (let ((made (make-hash-table)) (wanted (make-hash-table)) (gone (make-hash-table)))        ; by a register's number: what writes it, how often it is read
+    (labels ((number-of (x) (when (and (consp x) (member (car x) '(:r :q))) (second x)))
+             (writes (i) (unless (member (car i) '(:label :out :result :store :keep :if :pbk :bra :brk :barrier :membar :exit)) (number-of (second i))))
+             (each (f i) (dolist (x (if (writes i) (cddr i) (cdr i)))
+                           (loop while (and (consp x) (member (car x) '(:- :abs))) do (setq x (second x)))
+                           (when (number-of x) (funcall f (number-of x)))))
+             (only (x) (and (consp x) (eq (car x) :r) (not (fourth x)) (= 1 (gethash (second x) wanted 0)) (null (cdr (gethash (second x) made))) (car (gethash (second x) made))))
+             (into (i new) (setf (gethash i gone) new)))
+      (dolist (i code) (when (writes i) (push i (gethash (writes i) made))) (each (lambda (n) (incf (gethash n wanted 0))) i))
+      ;; min (max x 0) 1, either way round
+      (dolist (i code)
+        (let* ((inner (and (member (car i) '(:fmin :fmax)) (eql (fourth i) (if (eq (car i) :fmin) 1.0 0.0)) (only (third i))))
+               (inner (and inner (eq (car inner) (if (eq (car i) :fmin) :fmax :fmin)) (eql (fourth inner) (if (eq (car i) :fmin) 0.0 1.0)) inner))
+               (from (and inner (only (third inner)))) (op (and from (cdr (assoc (car from) '((:fadd . :fadd-sat) (:fmul . :fmul-sat) (:fma . :fma-sat)))))))
+          (when inner
+            (into inner :none)
+            (if (and op (not (gethash from gone)) (null (cdr (gethash (writes i) made))) (not (and (eq op :fadd-sat) (floatp (fourth from)) (not (%nvs-short-p (fourth from))))))
+                (progn (into from (list* op (second i) (cddr from))) (into i :none))
+                (into i (list :fsat (second i) (third inner)))))))
+      (setq code (loop for i in code for new = (gethash i gone i) unless (eq new :none) collect new))
+      (loop
+        (clrhash wanted)
+        (dolist (i code) (each (lambda (n) (setf (gethash n wanted) t)) i))
+        (let ((rest (remove-if (lambda (i) (and (writes i) (not (gethash (writes i) wanted)))) code)))
+          (when (= (length rest) (length code)) (return code))
+          (setq code rest))))))
 
 (defun %nvs-lives (code)
   "Where in CODE each register and test is given up: a list for each instruction.  What a loop needs of before it is
@@ -275,7 +311,7 @@
 (defun nvs-compile (roots stage)
   "The numbers ROOTS (a vertex shader's position and what the fragment shader gets; a fragment's colour) as a program,
    its registers, and whether it asks for the vertex's number."
-  (multiple-value-bind (code top) (%nvs-registers (nvs-instructions roots stage) (if (eq stage :fragment) 4 0))
+  (multiple-value-bind (code top) (%nvs-registers (%nvs-trim (nvs-instructions roots stage)) (if (eq stage :fragment) 4 0))
     (values (append code '((:exit))) (max top 4) (loop for i in code thereis (and (eq (car i) :in) (eql (third i) #x2FC))))))
 
 (defun nvs-kernel (function threads)
@@ -283,6 +319,6 @@
    group's memory it uses, and the numbers of the buffers it reads and of those it writes."
   (kiln-shader:with-shader ()
     (let ((k (kiln-shader:kernel function threads)))
-      (multiple-value-bind (code top) (%nvs-registers (nvs-instructions (kiln-shader::kernel-effects k) :kernel) 0)
+      (multiple-value-bind (code top) (%nvs-registers (%nvs-trim (nvs-instructions (kiln-shader::kernel-effects k) :kernel)) 0)
         (values (append code '((:exit))) (max top 4) (* 4 (kiln-shader::kernel-shared k))
                 (kiln-shader::kernel-read k) (kiln-shader::kernel-written k))))))

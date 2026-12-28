@@ -70,6 +70,9 @@
               (:fadd (if (%nvka-long-p b 0)
                          (signs (logior 2 (ash #xA 58) (ash (%nvka-reg x) 14) (ash (%nvka-reg a) 20) (ash (%nvka-bits b) 26)))
                          (signs (%nvka-form 0 #x14 x a b))))
+              ((:fadd-sat :fmul-sat :fma-sat)                                              ; the result held between 0 and 1 (NAK, sm20.rs)
+               (when (and (eq op :fadd-sat) (%nvka-long-p b 0)) (error "nvk-asm: ~S has no long form" op))
+               (logior (%nvka-one (ecase op (:fadd-sat :fadd) (:fmul-sat :fmul) (:fma-sat :fma)) args at labels) (if (eq op :fadd-sat) (ash 1 49) #x20)))
               (:fsat (logior (signs (%nvka-form 0 #x14 x a :z)) (ash 1 49)))               ; dst src: held between 0 and 1
               (:fmul (if (%nvka-long-p b 0)
                          (logior 2 (ash #xC 58) (ash (%nvka-reg x) 14) (ash (%nvka-reg a) 20)
@@ -181,7 +184,7 @@
 (defun %nvka-class (op)
   "The kind of OP, for what may start with what."
   (case op
-    ((:mov :fadd :fmul :fma) :quick) ((:iadd :iaddx :and :or :xor :fmin :fmax :sel) :plain) ((:fcmp :icmp) :compare)
+    ((:mov :fadd :fmul :fma :fsat :fadd-sat :fmul-sat :fma-sat) :quick) ((:iadd :iaddx :and :or :xor :fmin :fmax :sel) :plain) ((:fcmp :icmp) :compare)
     ((:shl :shr :sar :bfe :bfs :imul :imad :f2i :i2f :floor :round :from-half :to-half :range-sin :range-exp
       :rcp :rsq :sin :cos :exp2 :log2 :interp :flat) :slow)))
 
