@@ -298,7 +298,7 @@
                    (if (eq op :label) (progn (push (put i) out) (mapc #'drop (svref dead k)))
                        (let* ((plain (member op '(:out :result :store :keep :if :pbk :bra :brk :barrier :membar :exit)))       ; they write no register
                               (to (and (not plain) args (consp (car args)) (member (caar args) '(:r :q)) (second (car args))))
-                              (early (not (member op '(:tex :load :in :out :kept)))) (sources (if plain args (cdr args)))
+                              (early (not (member op '(:tex :load :in :out :kept :interp)))) (sources (if plain args (cdr args)))
                               (gone (remove to (svref dead k)))
                               (in (mapcar #'put sources)))
                          (when early (mapc #'drop gone))

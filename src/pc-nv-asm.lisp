@@ -37,7 +37,7 @@
                                 (is (if signed :widen-signed :widen) x (if (zerop from) y x) (list :i n))))))
                     (:range-sin (is :fmul x y 0.15915494))        ; the sine is of whole turns
                     (:range-exp (if (consp y) (is :fadd x y :z) (unless (eql x y) (is :mov x y))))
-                    (:interp (is :interp x y) (when z (is :fmul x x z)))
+                    (:interp (when (eql x z) (error "nvt-asm: W is overwritten before it is used")) (is :interp x y) (when z (is :fmul x x z)))
                     (:pbk (push (cons x depth) loops) (is :part depth x) (incf depth))
                     (:brk (is :bra (car (first loops))))
                     (:texwait)
