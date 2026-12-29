@@ -223,10 +223,13 @@
   "What was typed, as bytes, or NIL."
   (when *pcl-keys*
     (glass-term::%utf8-octet-string (apply #'concatenate 'string (nreverse (%pcl-locked (shiftf *pcl-keys* nil)))))))
+(defun %pcl-pixels ()
+  "The terminal's size in pixels, for programs that draw pictures (sixel)."
+  (list (* (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-cell-w *pcl-tm*)) (* (glass-term::terminal-rows *pcl-tm*) (glass-term::terminal-cell-h *pcl-tm*))))
 (defun %pcl-read ()
   "For the program's terminal: keys, after word of a new size."
   (let ((size (shiftf *pcl-size* nil)))
-    (when (and size *pcl-linux*) (modus-int::linux-resize *pcl-linux* (car size) (cdr size))))
+    (when (and size *pcl-linux*) (let ((p (%pcl-pixels))) (modus-int::linux-resize *pcl-linux* (car size) (cdr size) (first p) (second p)))))
   (let ((s (%pcl-typed))) (and s (map 'vector #'char-code s))))
 (defun claude-type (string)
   "Type STRING into Claude Code: a code that was sent to this desk some other way, say."
@@ -436,10 +439,11 @@
   (setq *pcl-ran* (%pcl-wanted) *pcl-since* (get-internal-real-time))
   (setf (glass-term::terminal-title *pcl-tm*) nil)
   (let* ((claude (eq (first *pcl-ran*) :claude))
+         (pixels (%pcl-pixels))
          (lx (modus-int::linux-start (third (assoc (first *pcl-ran*) *pcl-programs*)) (if (and claude past) (list "--continue") nil)
                                      :files *pcl-tree* :cwd "/work" :limit 1000 :net (or *pcl-net* (%pcl-net))
-                                     :tty (list (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-rows *pcl-tm*) '%pcl-read '%pcl-write)
-                                     :env (append *pcl-env* '("PATH=/bin" "HOME=/home" "SHELL=/bin/bash" "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8"
+                                     :tty (list (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-rows *pcl-tm*) '%pcl-read '%pcl-write (first pixels) (second pixels))
+                                     :env (append *pcl-env* '("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home" "SHELL=/bin/bash" "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8"
                                                               "PS1=\\[\\e]0;\\w\\a\\]\\w\\$ "          ; the shell's window is called what its directory is
                                                               "DISABLE_AUTOUPDATER=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")))))
     (setq *pcl-linux* lx)
@@ -603,12 +607,13 @@
                      (text (+ x 6) (+ y 5) (cond (said) ((changed-p) "to use what was changed") (t "")) :color (if said #xf2c14e +t4s-dim+) :size 12)))))
              (key (down ks)
                (when down
-                 (flet ((typed () (if (eq into :host) typed proxy)) ((setf typed) (s) (if (eq into :host) (setq typed s) (setq proxy s))))
-                   (cond ((= ks #xff1b) (funcall done))
-                         ((= ks #xff09) (setq into (if (or (eq into :proxy) (%pcl-get :proxy)) :host :proxy)))
-                         ((= ks #xff0d) (when (plusp (length (typed))) (if (eq into :host) (act :add) (act :proxy t))))
-                         ((= ks #xff08) (when (plusp (length (typed))) (setf (typed) (subseq (typed) 0 (1- (length (typed)))))))
-                         ((and (< 32 ks 127) (< (length (typed)) 253)) (setf (typed) (concatenate 'string (typed) (string (code-char ks)))))))))
+                 (let ((now (if (eq into :host) typed proxy)))      ; no local (SETF NAME) function: Modus does not find it
+                   (flet ((be (s) (if (eq into :host) (setq typed s) (setq proxy s))))
+                     (cond ((= ks #xff1b) (funcall done))
+                           ((= ks #xff09) (setq into (if (or (eq into :proxy) (%pcl-get :proxy)) :host :proxy)))
+                           ((= ks #xff0d) (when (plusp (length now)) (if (eq into :host) (act :add) (act :proxy t))))
+                           ((= ks #xff08) (when (plusp (length now)) (be (subseq now 0 (1- (length now))))))
+                           ((and (< 32 ks 127) (< (length now) 253)) (be (concatenate 'string now (string (code-char ks))))))))))
              (press (x y)
                (let ((h (find-if (lambda (h) (destructuring-bind (k hx hy hw hh) h (declare (ignore k)) (and (<= hx x (+ hx hw -1)) (<= hy y (+ hy hh -1))))) *pcl-hits*)))
                  (when h (act (first (first h)) (second (first h)))))))
