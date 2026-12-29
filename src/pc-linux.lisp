@@ -12,7 +12,8 @@
 ;;;;
 ;;;; THE WINDOW is called "Linux ABI: " and what the program calls itself (the shell: its directory).  The
 ;;;; button in its title bar turns it over to its settings (%PCL-PANEL): which program, the hosts it can
-;;;; reach, a proxy to reach them through, its memory, and what is kept.  They are the desk's, on its data volume (:LINUX): no program sees them.
+;;;; reach, a proxy to reach them through, its memory, and what is kept.  They are the desk's, on its data
+;;;; volume (:LINUX), a proxy's password too; no program sees them.
 ;;;;
 ;;;; WHO DOES WHAT.  The program and all that answers it are on one thread; the disk, the window and the
 ;;;; terminal's cells belong to the desk's thread (%PCL-TICK, a wait hook).  Between them: the keys and the
@@ -21,8 +22,9 @@
 ;;;; SIGNING IN.  The address Claude Code shows is also there as a QR code, for a phone.  The code that page
 ;;;; gives is typed, or sent by whoever may log in here: ssh desk '(claude-type "CODE")'.
 ;;;;
-;;;; WHAT IT REACHES.  The hosts of the settings (at first *PCL-HOSTS*) by HTTPS, and nobody else: not the local network, not the
-;;;; desk's own servers, no file of the desk's.
+;;;; WHAT IT REACHES.  The hosts of the settings (at first *PCL-HOSTS*) by HTTPS, and nobody else: not the
+;;;; local network, not the desk's own servers, no file of the desk's.  With a proxy it is the same hosts,
+;;;; by tunnels the desk asks the proxy for (%PCL-CONNECT); if the proxy makes none, nothing goes around it.
 
 ;;; ---- the desk's network for a program --------------------------------------------------------------
 (in-package :modus-int)
