@@ -1,14 +1,18 @@
-;;;; pc-linux.lisp -- Claude Code in a window of the x64 desk, with no Linux under it.
+;;;; pc-linux.lisp -- Linux programs in a window of the x64 desk, with no Linux under it: Claude Code, or a shell.
 ;;;;
-;;;; The program is Claude Code's own for Linux/x86-64.  It runs in ring 3 in a space of its own
-;;;; (modus net/x64-spaces.lisp) and each of its system calls is answered by a Lisp function (modus
+;;;; The programs are those made for Linux/x86-64.  They run in ring 3, each in a space of its own
+;;;; (modus net/x64-spaces.lisp) and each of their system calls is answered by a Lisp function (modus
 ;;;; net/x64-linux.lisp).  This file is what a desk adds: memory above 4 GB for it, a thread, the desk's
 ;;;; TCP and name servers, two files on the desk's partition, and a glass-term window.
 ;;;;
 ;;;; THE DISK.  LINUX.IMG is an archive of the programs (kiln/bin/desk-linux makes it), read once.
 ;;;; LINUX.DAT is where /home and /work stay: the settings, the conversations, and THE LOGIN, which whoever
 ;;;; can read this disk has.  Each must be one run of clusters, as the desk's versions are.  Without them
-;;;; there is no "Claude Code" on the menu.
+;;;; there is no "Linux ABI" on the menu.
+;;;;
+;;;; THE WINDOW is called "Linux ABI: " and what the program calls itself (the shell: its directory).  The
+;;;; button in its title bar turns it over to its settings (%PCL-PANEL): which program, the hosts it can
+;;;; reach, its memory, and what is kept.  They are the desk's, on its data volume (:LINUX): no program sees them.
 ;;;;
 ;;;; WHO DOES WHAT.  The program and all that answers it are on one thread; the disk, the window and the
 ;;;; terminal's cells belong to the desk's thread (%PCL-TICK, a wait hook).  Between them: the keys and the
@@ -17,7 +21,7 @@
 ;;;; SIGNING IN.  The address Claude Code shows is also there as a QR code, for a phone.  The code that page
 ;;;; gives is typed, or sent by whoever may log in here: ssh desk '(claude-type "CODE")'.
 ;;;;
-;;;; WHAT IT REACHES.  The hosts of *PCL-HOSTS* by HTTPS, and nobody else: not the local network, not the
+;;;; WHAT IT REACHES.  The hosts of the settings (at first *PCL-HOSTS*) by HTTPS, and nobody else: not the local network, not the
 ;;;; desk's own servers, no file of the desk's.
 
 ;;; ---- the desk's network for a program --------------------------------------------------------------
@@ -75,7 +79,24 @@
 (in-package :cl-user)
 
 (defparameter *pcl-hosts* '("api.anthropic.com" "platform.claude.com") "What Claude Code needs for work and to log in.")
-(defparameter *pcl-memory* (* 2048 1024 1024) "At most so many bytes for the programs that run.")
+(defparameter *pcl-programs* '((:claude "Claude Code" "/bin/claude") (:shell "Shell" "/bin/bash")) "(KEY NAME PATH) each.")
+(defvar *pcl-set* nil "The settings: a plist, :PROGRAM, :HOSTS (who can be reached, by HTTPS) and :MB (memory for programs).")
+(defun %pcl-get (key) (getf *pcl-set* key))
+(defun %pcl-host-p (s)
+  "Whether S can be a host's name."
+  (and (stringp s) (<= 3 (length s) 253) (find #\. s) (some #'alpha-char-p s)
+       (every (lambda (c) (or (char<= #\a c #\z) (char<= #\0 c #\9) (find c "-."))) s)
+       (not (find (char s 0) "-.")) (not (find (char s (1- (length s))) "-.")) (not (search ".." s))))
+(defun %pcl-settings ()
+  "On the desk's thread: *PCL-SET* from the data volume, what is missing or makes no sense there being the usual."
+  (let* ((s (t4-setting :linux)) (s (and (listp s) (evenp (length s)) s)) (hosts (getf s :hosts :none)))
+    (setq *pcl-set* (list :program (if (assoc (getf s :program) *pcl-programs*) (getf s :program) :claude)
+                          :hosts (if (listp hosts) (remove-if-not '%pcl-host-p hosts) (copy-list *pcl-hosts*))
+                          :mb (if (member (getf s :mb) '(1024 2048 3072)) (getf s :mb) 2048)))))
+(defun %pcl-set (key value)
+  "Whether the data volume keeps it."
+  (setq *pcl-set* (let ((s (copy-list *pcl-set*))) (setf (getf s key) value) s))
+  (t4-setting-keep :linux *pcl-set*))
 (defvar *pcu-names*) (defvar *pcu*)
 (dolist (n '(("LINUX   IMG" . :linux-programs) ("LINUX   DAT" . :linux-files))) (pushnew n *pcu-names* :key #'cdr))
 
@@ -118,8 +139,10 @@
              (dotimes (r n) (dotimes (c n) (when (= 1 (aref m r c)) (glass:fb-rect fb (+ x (* k (+ c 4))) (+ y (* k (+ r 4))) k k 0))))))
          t)
         (t (setq *pcl-url* nil) (setf (glass-term::terminal-drawn-chars tm) nil) nil)))
+(defvar *pcl-next* nil "What the settings want done once the program has ended: :RESTART, :SIGN-OUT or :ERASE.")
 (defun %pcl-tick ()
   "On the desk's thread, every millisecond or so: the job, and what the program wrote into the terminal."
+  (when (and *pcl-next* *pcl-linux*) (setq modus-int::*lx-stop* t))
   (let ((job *pcl-job*))
     (when job
       (setq *pcl-job* nil)
@@ -250,7 +273,7 @@
         (%t4h-desk (lambda () (%pcl-name f (car (rassoc kind *pcu-names*)) start) (pc-slots-find)))
         (or (%t4h-desk (lambda () (%pcl-file kind))) (error "~A was made and is not there" kind)))))
 (defun %pcl-put-linux (chan bytes)
-  (when *pcl-thread* (error "Claude Code was opened since the start: restart first"))
+  (when *pcl-thread* (error "the window was opened since the start: restart first"))
   (unless (< 4096 bytes 2000000000) (error "~D bytes cannot be LINUX.IMG" bytes))
   (let* ((file (%pcl-place :linux-programs (+ bytes 67108864))) (piece 131072) (t0 (get-internal-real-time))
          (buf (make-array piece :element-type '(unsigned-byte 8))) (at 0) (a 1) (b 0))
@@ -294,8 +317,8 @@
       (destructuring-bind (type a b) r
         (when (= type 7) (let ((a (max a (ash 1 32)))) (when (> (- b a) (- hi lo)) (setq lo a hi b))))))
     (let* ((big (* 2 mb)) (top (* big (floor hi big))) (at (- top (* big (ceiling bytes big))))
-           (from (max (* big (ceiling (+ lo (* 256 mb)) big)) (- at *pcl-memory*))))
-      (when (< (- at from) (* 700 mb)) (error "Claude Code needs 1.5 GB of memory above the first 4: this machine has ~D MB" (floor (- hi lo) mb)))
+           (from (max (* big (ceiling (+ lo (* 256 mb)) big)) (- at (* mb (%pcl-get :mb))))))
+      (when (< (- at from) (* 700 mb)) (error "Linux programs need 1.5 GB of memory above the first 4: this machine has ~D MB" (floor (- hi lo) mb)))
       (setq modus-int::*sp-pool-lo* (modus-int::sp-map-ram from top) modus-int::*sp-pool-hi* at)
       at)))
 (defvar *pcl-at* nil "The archive's address, once it has one.")
@@ -333,68 +356,233 @@
                thereis (and (> (length k) 6) (string= ".jsonl" (subseq k (- (length k) 6))))))))
 (defvar *pcl-env* nil "More of the program's environment, NAME=VALUE each, for a test.")
 (defvar *pcl-net* nil "In place of the desk's network, for a test.")
-(defun %pcl-claude (past)
-  "Run Claude Code until it ends: how."
-  (let* ((net (or *pcl-net* (modus-int::linux-outside *pcl-hosts* :resolve 'modus-int::%pcl-resolve :connect 'modus-int::%pcl-connect)))
-         (lx (modus-int::linux-start "/bin/claude" (if past (list "--continue") nil) :files *pcl-tree* :cwd "/work" :limit 1000 :net net
+(defvar *pcl-ran* nil "(PROGRAM HOSTS) of the program that runs, or ran last.")
+(defvar *pcl-since* 0)
+(defvar *pcl-lost* nil "Hosts that no address was found for.")
+(defun %pcl-net ()
+  (let ((hosts (second *pcl-ran*)))
+    (setq *pcl-lost* nil)
+    (prog1 (modus-int::linux-outside hosts :connect 'modus-int::%pcl-connect
+                                     :resolve (lambda (h) (handler-case (modus-int::%pcl-resolve h) (error () (push h *pcl-lost*) nil))))
+      (when (and hosts (= (length *pcl-lost*) (length hosts))) (error "no address for ~A: is the network up?" (first hosts))))))
+(defun %pcl-run (past)
+  "Run the program the settings name until it ends: how."
+  (setq *pcl-ran* (list (%pcl-get :program) (%pcl-get :hosts)) *pcl-since* (get-internal-real-time))
+  (setf (glass-term::terminal-title *pcl-tm*) nil)
+  (let* ((claude (eq (first *pcl-ran*) :claude))
+         (lx (modus-int::linux-start (third (assoc (first *pcl-ran*) *pcl-programs*)) (if (and claude past) (list "--continue") nil)
+                                     :files *pcl-tree* :cwd "/work" :limit 1000 :net (or *pcl-net* (%pcl-net))
                                      :tty (list (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-rows *pcl-tm*) '%pcl-read '%pcl-write)
                                      :env (append *pcl-env* '("PATH=/bin" "HOME=/home" "SHELL=/bin/bash" "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8"
+                                                              "PS1=\\[\\e]0;\\w\\a\\]\\w\\$ "          ; the shell's window is called what its directory is
                                                               "DISABLE_AUTOUPDATER=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")))))
     (setq *pcl-linux* lx)
     (unwind-protect (modus-int::linux-go lx) (setq *pcl-linux* nil) (modus-int::linux-stop lx))))
+(defun %pcl-paths (&rest dirs)
+  "The paths of all that is in DIRS."
+  (loop for d in dirs for n = (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts d) nil)
+        nconc (when (and n (modus-int::lxn-kids n))
+                (loop for k being the hash-keys of (modus-int::lxn-kids n) collect (concatenate 'string d "/" k)))))
+(defun %pcl-chore (what)
+  "On the program's thread, none running: what the settings asked for."
+  (when (member what '(:sign-out :erase))
+    (%pcl-say "~C[2J~C[H" (code-char 27) (code-char 27))
+    (%pcl-line (if (eq what :erase) "Erasing /home and /work..." "Erasing the login..."))
+    (modus-int::linux-forget *pcl-tree*
+      (if (eq what :erase) (%pcl-paths "/home" "/work")
+          ;; where Claude Code keeps it, or a key made with it
+          (cons "/home/.claude/.credentials.json"
+                (remove-if-not (lambda (p) (search "/.claude.json" p)) (%pcl-paths "/home" "/home/.claude" "/home/.claude/backups")))))
+    (%pcl-line "Done.")))
 (defun %pcl-wait-key ()
-  "The next key's character, in lower case."
-  (loop (let ((s (%pcl-typed))) (if s (return (char-downcase (char s 0))) (modus-int::%sleep-ms 20)))))
+  "The next key's character, in lower case; or NIL, the settings want something."
+  (loop (let ((s (%pcl-typed))) (cond (*pcl-next* (return nil)) (s (return (char-downcase (char s 0)))) (t (modus-int::%sleep-ms 20))))))
 (defun %pcl-main ()
   (let ((past t))
     (loop
       (handler-case
           (progn
             (unless *pcl-tree* (%pcl-prepare))
-            (let* ((t0 (get-internal-real-time)) (go-on (and past (%pcl-past-p))) (r (%pcl-claude go-on)))
+            (%pcl-chore (shiftf *pcl-next* nil))
+            (let* ((t0 (get-internal-real-time)) (claude (eq (%pcl-get :program) :claude)) (go-on (and claude past (%pcl-past-p))) (r (%pcl-run go-on)))
               (%pcl-say "~C[?1049l~C[?25h~C[?1000l~C[?1002l~C[?1003l~C[?1006l~C[?2004l~C[0m" #1=(code-char 27) #1# #1# #1# #1# #1# #1# #1#)
-              (t4-log "claude: it ended: ~S" r)
-              (if (and go-on (not (equal r '(:exit 0))) (< (- (get-internal-real-time) t0) (* 5 internal-time-units-per-second)))
-                  (setq past nil)                                         ; nothing to go on with after all
-                  (progn (%pcl-line "")
-                         (%pcl-line "Claude Code ended~:[: ~S~;.~]  Enter: go on.  N: a new conversation." (equal r '(:exit 0)) (second r))
-                         (setq past (not (eql #\n (%pcl-wait-key))))))))
+              (t4-log "linux: ~A ended: ~S" (first *pcl-ran*) r)
+              (cond (*pcl-next* (setq past t))
+                    ((and go-on (not (equal r '(:exit 0))) (< (- (get-internal-real-time) t0) (* 5 internal-time-units-per-second)))
+                     (setq past nil))                                     ; nothing to go on with after all
+                    (t (%pcl-line "")
+                       (%pcl-line "~A ended~:[: ~S~;.~*~]  Enter: ~:[start it again.~;go on.  N: a new conversation.~]"
+                                  (second (assoc (first *pcl-ran*) *pcl-programs*)) (equal r '(:exit 0)) (second r) claude)
+                       (setq past (not (eql #\n (%pcl-wait-key))))))))
         (error (e)
-          (t4-log "claude: ~A" e)
+          (t4-log "linux: ~A" e)
           (%pcl-line "~A" (or (ignore-errors (princ-to-string e)) "an error"))
           (%pcl-line "Enter: once more.")
           (%pcl-wait-key))))))
 
+;;; ---- the settings, on the window's other side --------------------------------------------------------
+(defvar +t4s-bg+) (defvar +t4s-ink+) (defvar +t4s-dim+) (defvar +t4s-button+) (defvar +t4s-accent+)     ; t420-settings.lisp
+(defun %pcl-refused ()
+  "Up to three hosts the program asked for by name and may not reach, the latest first."
+  (let ((l nil))
+    (loop for x in modus-int::*lx-log* for n from 0 below 500
+          do (when (and (eq (car x) :name) (%pcl-host-p (second x)) (not (member (second x) (%pcl-get :hosts) :test #'string=)))
+               (pushnew (second x) l :test #'string=)))
+    (let ((l (nreverse l))) (subseq l 0 (min 3 (length l))))))
+(defun %pcl-state ()
+  "One line about what runs."
+  (let ((lx *pcl-linux*) (name (second (assoc (or (first *pcl-ran*) (%pcl-get :program)) *pcl-programs*))))
+    (if (null lx) "nothing runs"
+        (let ((all (modus-int::lx-all lx)) (min (floor (- (get-internal-real-time) *pcl-since*) (* 60 internal-time-units-per-second))))
+          (format nil "~A runs: ~D process~:*~[~;~:;es~], ~D MB, ~:[~D h ~D min~;~*~D min~]" name (length all)
+                  (ash (loop for p in all sum (or (ignore-errors (modus-int::space-used (modus-int::lx-space p))) 0)) -8)
+                  (< min 60) (floor min 60) (mod min 60))))))
+(defun %pcl-panel (done)
+  "The settings: (values DRAW KEY PRESS), functions of the framebuffer, of a key and of a point.  DONE closes them."
+  (let ((hits nil) (typed "") (sure nil) (sure-at 0) (said nil))
+    (labels ((changed-p () (and *pcl-linux* (not (equal *pcl-ran* (list (%pcl-get :program) (%pcl-get :hosts))))))
+             (keep (key value) (setq said (if (%pcl-set key value) nil "Kept until this machine restarts: it has no data volume.")))
+             (add (h)
+               (let ((h (string-downcase (string-trim " " h))) (hosts (%pcl-get :hosts)))
+                 (cond ((not (%pcl-host-p h)) (setq said "That is not a host's name, as in example.com."))
+                       ((>= (length hosts) 10) (setq said "Ten hosts are the most."))
+                       (t (setq typed "") (keep :hosts (append (remove h hosts :test #'string=) (list h)))))))
+             (sure-p (what) (and (eq sure what) (< (- (get-internal-real-time) sure-at) (* 5 internal-time-units-per-second))))
+             (act (kind &optional x)
+               (unless (member kind '(:sign-out :erase)) (setq sure nil))
+               (setq said nil)
+               (ecase kind
+                 (:program (keep :program x))
+                 (:remove (keep :hosts (remove x (%pcl-get :hosts) :test #'string=)))
+                 (:add (add (or x typed)))
+                 (:usual (keep :hosts (copy-list *pcl-hosts*)))
+                 (:mb (keep :mb x))
+                 ((:sign-out :erase)
+                  (cond ((not (sure-p kind)) (setq sure kind sure-at (get-internal-real-time)))
+                        ((< (- (get-internal-real-time) sure-at) (floor internal-time-units-per-second 2)))      ; a double click is not an answer
+                        (t (setq *pcl-next* kind sure nil) (funcall done))))
+                 (:restart (setq *pcl-next* :restart) (funcall done))
+                 (:done (funcall done))))
+             (draw (fb)
+               (let ((y 16) (hosts (%pcl-get :hosts)))
+                 (setq hits nil)
+                 (flet ((text (x y s &key (color +t4s-ink+) bold (size 13)) (glass:fb-text fb x y s :size size :color color :font (glass:default-font bold)))
+                        (button (x y label kind &key on warn arg)
+                          (let ((w (+ 20 (glass:text-width label :size 12 :font (glass:default-font nil)))))
+                            (glass:fb-rect fb x y w 24 (cond (warn #xff7b72) (on +t4s-accent+) (t +t4s-button+)))
+                            (glass:fb-text fb (+ x 10) (+ y 5) label :size 12 :color (if (or on warn) +t4s-bg+ +t4s-ink+) :font (glass:default-font nil))
+                            (push (list (list kind arg) x y w 24) hits)
+                            (+ x w 8))))
+                   (glass:fb-fill fb +t4s-bg+)
+                   (text 16 (+ y 4) "Program" :bold t)
+                   (let ((x 120)) (dolist (p *pcl-programs*) (setq x (button x y (second p) :program :on (eq (first p) (%pcl-get :program)) :arg (first p)))))
+                   (text 120 (+ y 32) (%pcl-state) :color +t4s-dim+ :size 12)
+                   (incf y 62)
+                   (text 16 y "Network" :bold t)
+                   (dolist (h hosts)
+                     (text 120 y h :color (if (member h *pcl-lost* :test #'string=) #xf2c14e +t4s-ink+))
+                     (when (member h *pcl-lost* :test #'string=)
+                       (text (+ 130 (glass:text-width h :size 13 :font (glass:default-font nil))) (+ y 1) "no address found" :color #xf2c14e :size 11))
+                     (button 460 (- y 4) "Remove" :remove :arg h)
+                     (incf y 28))
+                   (unless hosts (text 120 y "none: the program is offline" :color +t4s-dim+) (incf y 28))
+                   (glass:fb-rect fb 120 (- y 4) 330 24 #x0b0f14)
+                   (glass:fb-rect fb 120 (+ y 19) 330 1 +t4s-accent+)
+                   (text 126 (+ y 1) (concatenate 'string (subseq typed (max 0 (- (length typed) 44))) "_") :size 12)
+                   (let ((x (button 460 (- y 4) "Add" :add))) (unless (equal hosts *pcl-hosts*) (button x (- y 4) "Usual ones" :usual)))
+                   (incf y 28)
+                   (text 120 y "These, by HTTPS, and nothing else.  Every program in the window has the same." :color +t4s-dim+ :size 11)
+                   (incf y 18)
+                   (let ((missing (and (eq (%pcl-get :program) :claude) (find-if-not (lambda (h) (member h hosts :test #'string=)) *pcl-hosts*))))
+                     (when missing (text 120 y (format nil "Claude Code needs ~A." missing) :color #xf2c14e :size 12) (incf y 18)))
+                   (dolist (h (%pcl-refused))
+                     (text 120 (+ y 5) (format nil "refused: ~A" (if (> (length h) 44) (concatenate 'string (subseq h 0 41) "...") h)) :color +t4s-dim+ :size 12)
+                     (button 460 y "Allow" :add :arg h)
+                     (incf y 28))
+                   (incf y 12)
+                   (text 16 (+ y 4) "Memory" :bold t)
+                   (let ((x 120)) (dolist (mb '(1024 2048 3072)) (setq x (button x y (format nil "~D GB" (ash mb -10)) :mb :on (= mb (%pcl-get :mb)) :arg mb)))
+                     (when *pcl-at* (text (+ x 6) (+ y 5) "from the desk's next start" :color +t4s-dim+ :size 11)))
+                   (incf y 38)
+                   (text 16 (+ y 4) "Kept" :bold t)
+                   (let ((x (button 120 y (if (sure-p :sign-out) "Sure?  Sign out" "Sign out") :sign-out :warn (sure-p :sign-out))))
+                     (setq x (button x y (if (sure-p :erase) "Sure?  Erase all" "Erase all") :erase :warn (sure-p :erase)))
+                     (when *pcl-tree*
+                       (text (+ x 6) (+ y 5) (format nil "/home and /work: ~D of ~D MB" (ceiling modus-int::*lxd-at* 2048) (floor modus-int::*lxd-half* 2048)) :color +t4s-dim+ :size 11)))
+                   (text 120 (+ y 30) "On this disk, the login too, and not encrypted.  Signing out here erases it here only." :color +t4s-dim+ :size 11)
+                   (incf y 60)
+                   (let ((x (button 120 y "Done" :done :on (not (changed-p)))))
+                     (setq x (button x y (if *pcl-linux* "Restart the program" "Start the program") :restart :on (changed-p)))
+                     (text (+ x 6) (+ y 5) (cond (said) ((changed-p) "to use what was changed") (t "")) :color (if said #xf2c14e +t4s-dim+) :size 12)))))
+             (key (down ks)
+               (when down
+                 (cond ((= ks #xff1b) (funcall done))
+                       ((= ks #xff0d) (when (plusp (length typed)) (act :add)))
+                       ((= ks #xff08) (when (plusp (length typed)) (setq typed (subseq typed 0 (1- (length typed))))))
+                       ((and (< 32 ks 127) (< (length typed) 253)) (setq typed (concatenate 'string typed (string (code-char ks))))))))
+             (press (x y)
+               (let ((h (find-if (lambda (h) (destructuring-bind (k hx hy hw hh) h (declare (ignore k)) (and (<= hx x (+ hx hw -1)) (<= hy y (+ hy hh -1))))) hits)))
+                 (when h (act (first (first h)) (second (first h)))))))
+      (values #'draw #'key #'press))))
+
 ;;; ---- the window ---------------------------------------------------------------------------------------
+(defvar *pcl-called* nil "(what the program calls itself . the window's title for it).")
+(defun %pcl-title (settings-p)
+  "The desk's word first: a program can say what it likes about itself, not whose window it is."
+  (let ((name (cond (settings-p :settings) (t (or (and *pcl-linux* *pcl-tm* (glass-term::terminal-title *pcl-tm*)) (first *pcl-ran*) (%pcl-get :program))))))
+    (unless (and *pcl-called* (eq name (car *pcl-called*)))
+      (let ((s (cond ((eq name :settings) "settings")
+                     ((stringp name) (string-trim " " (remove-if-not (lambda (c) (< 31 (char-code c) #x250)) name)))
+                     (t (second (assoc name *pcl-programs*))))))
+        (when (or (null s) (string= s "")) (setq s (second (assoc (first *pcl-ran*) *pcl-programs*))))
+        (setq *pcl-called* (cons name (concatenate 'string "Linux ABI: " (subseq s 0 (min 80 (length s))))))))
+    (cdr *pcl-called*)))
 (defun %pcl-app (fb)
-  "The desk's app contract: (values on-key on-pointer tick copy-p close resize text-p)."
-  (unless *pcl-lock* (setq *pcl-lock* (sb-thread:make-mutex :name "claude")))
+  "The desk's app contract: (values on-key on-pointer tick copy-p close resize text-p ... title-fn props-fn)."
+  (unless *pcl-lock* (setq *pcl-lock* (sb-thread:make-mutex :name "linux")))
+  (unless *pcl-set* (%pcl-settings))
   (let ((tm (or *pcl-tm*
                 (setq *pcl-tm* (glass-term:make-terminal :cols 20 :rows 4 :ppem 15 :font (or *kiln-mono-font* (glass:default-font)) :nerd-font nil
-                                                         :pty 'claude-type)))))
+                                                         :pty 'claude-type))))
+        (panel nil) (panel-key nil) (panel-press nil) (dirty nil) (drawn-at 0) (held nil))
     (when (symbolp (glass-term::terminal-pty tm)) (setf (glass-term::terminal-pty tm) #'claude-type))
-    (flet ((fit (w h)
-             (glass-term:resize-terminal-px tm w h)
-             (setf (glass-term::terminal-drawn-chars tm) nil)
-             (setq *pcl-size* (cons (glass-term::terminal-cols tm) (glass-term::terminal-rows tm)))))
+    (labels ((fit (w h)
+               (glass-term:resize-terminal-px tm w h)
+               (setf (glass-term::terminal-drawn-chars tm) nil dirty t)
+               (setq *pcl-size* (cons (glass-term::terminal-cols tm) (glass-term::terminal-rows tm))))
+             (flip ()
+               (if panel
+                   (progn (setq panel nil dirty nil) (glass:fb-fill fb (glass-term::pal 0)) (setf (glass-term::terminal-drawn-chars tm) nil))
+                   (progn (multiple-value-setq (panel panel-key panel-press) (%pcl-panel #'flip)) (setq dirty t)))))
       (setf (glass-term:terminal-fb tm) fb)
       (glass:fb-fill fb (glass-term::pal 0))
       (fit (glass:fb-width fb) (glass:fb-height fb))
       (pushnew '%pcl-tick *t4-wait-hooks*)
       (unless (and *pcl-thread* (sb-thread:thread-alive-p *pcl-thread*))
-        (setq *pcl-thread* (sb-thread:make-thread '%pcl-main :name "claude")))
+        (setq *pcl-thread* (sb-thread:make-thread '%pcl-main :name "linux")))
       (values (lambda (down ks)
-                (if (< 0 ks 32) (when down (claude-type (string (code-char ks)))) (glass-term:on-key tm down ks)))
-              (lambda (mask x y) (glass-term:on-mouse tm mask x y))
+                (cond (panel (funcall panel-key down ks) (setq dirty t))
+                      ((< 0 ks 32) (when down (claude-type (string (code-char ks)))))
+                      (t (glass-term:on-key tm down ks))))
+              (lambda (mask x y)
+                (cond (held (unless (logtest mask 1) (setq held nil)))     ; a press of the settings' is not the terminal's too
+                      ((not panel) (glass-term:on-mouse tm mask x y))
+                      ((logtest mask 1) (setq held t dirty t) (funcall panel-press x y))))
               (lambda ()
-                (glass-term::render tm)
-                (let ((dirty (glass-term:terminal-take-dirty tm)))
-                  (when (and dirty *pcl-url*)
-                    (unless (%pcl-draw-qr tm fb) (glass:fb-fill fb (glass-term::pal 0)) (glass-term::render tm)))
-                  dirty))
-              nil nil #'fit t))))
+                (if panel
+                    (when (or dirty (> (- (get-internal-real-time) drawn-at) internal-time-units-per-second))
+                      (setq dirty nil drawn-at (get-internal-real-time))
+                      (funcall panel fb) t)
+                    (progn
+                      (glass-term::render tm)
+                      (let ((dirty (glass-term:terminal-take-dirty tm)))
+                        (when (and dirty *pcl-url*)
+                          (unless (%pcl-draw-qr tm fb) (glass:fb-fill fb (glass-term::pal 0)) (glass-term::render tm)))
+                        dirty))))
+              nil nil #'fit t nil nil nil nil
+              (lambda () (%pcl-title panel)) #'flip))))
 
 (defun %pcl-on-desk (desk dw dh)
   (when (and (ignore-errors (%pcl-file :linux-programs)) (%pcl-file :linux-files))
-    (%kiln-desk-register-app desk "Claude Code" '%pcl-app :width (min dw 860) :height (min (- dh 80) 640))))
+    (%kiln-desk-register-app desk "Linux ABI" '%pcl-app :width (min dw 860) :height (min (- dh 80) 640))))
 (setq *kiln-desk-setup-hooks* (append (remove '%pcl-on-desk *kiln-desk-setup-hooks*) (list '%pcl-on-desk)))

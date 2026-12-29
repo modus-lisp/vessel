@@ -807,7 +807,8 @@
    glass.desk, which cannot be asked for its windows, one is always opened).  The window."
   (let ((s (and (%wm-desk-p desk)
                 (find label (%wm-call "WM-SURFACES" desk)
-                      :test (lambda (l w) (equal l (%wm-call "SURF-TITLE" w)))))))
+                      :test (lambda (l w) (equal l (or (and (%wm-sym "SURF-LABEL") (%wm-call "SURF-LABEL" w))
+                                                             (%wm-call "SURF-TITLE" w))))))))
     (if s
         (progn (%wm-call "WM-RAISE" desk s) s)
         (%kiln-desk-open desk label))))
