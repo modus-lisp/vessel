@@ -43,6 +43,7 @@ ap.add_argument('--internet', action='store_true',
                 help='also DNS at the access point (this computer\'s resolver) and TCP to any address, carried there')
 ap.add_argument('--delay', type=float, default=0.0, help='seconds from the HID channel open to the typing')
 ap.add_argument('--no-address', type=int, default=0, metavar='N', help='the Nth link to the access point: DHCP unanswered, hung up after 3 s (an iPhone)')
+ap.add_argument('--stuck', type=int, default=0, metavar='N', help='at the Nth link the radio stops answering, until it is started again (HCI Reset)')
 ap.add_argument('--called', action='store_true', help='once the scans are on, the access point calls and hangs up, as a phone that forgot us does')
 ap.add_argument('--phone', choices=('android', 'ios'),
                 help='the access point a phone sharing its connection, not the Pi: see PHONES')
@@ -476,6 +477,7 @@ def command(op, d):
             st.update(peer=d[:6], chans={}, auth=False, enc=False, frag=b'', tcp={}, hang_at=None); st.pop('open_at', None)
             if d[:6] == NAP: st['links'] += 1
             event(0x03, b'\x00' + struct.pack('<H', p['handle']) + d[:6] + b'\x01\x00')
+            if d[:6] == NAP and st['links'] == a.stuck: st['stuck'] = True; log('stuck')
         else: event(0x03, b'\x04\x00\x00' + d[:6] + b'\x01\x00')
     elif op == 0x0406:                                    # Disconnect
         status(op, 0)
@@ -562,6 +564,10 @@ while True:
             x = s.recv(4096)
             if not x: break
             buf += x
+            if st.get('stuck'):                                   # out of step: nothing means anything but a Reset
+                i = buf.find(b'\x01\x03\x0c\x00')
+                if i < 0: buf = buf[-3:]; continue
+                buf = buf[i:]; st['stuck'] = False; log('started again')
     forward_out()
     late_and_loud()
     while buf:

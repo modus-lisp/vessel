@@ -1252,7 +1252,7 @@ the shift kept, and what it was said in the pad's foot if the pad is up."
 
 (defun pd-bt-radio ()
   "The radio started if it is not: its address string, or NIL."
-  (or (and *bt-on* *bt-local* t)
+  (or (and *bt-on* *bt-local* (not *bt-lost*))
       (handler-case (bt-init) (t () nil))))
 
 (defun pd-bt-find ()

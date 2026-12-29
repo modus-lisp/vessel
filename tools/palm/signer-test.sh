@@ -16,7 +16,8 @@ UPS=1; if [ -n "$NAP" ]; then UPS=2; NAP=("until:LOG up: " "wait:3" "key:power" 
 else NAP=(); fi
 # DIAL=1: the link is put down before the Signer opens, which has to go online by itself; and its first dial gets
 # no address, and is hung up on.  Before that: the access point has called and gone, and no longer takes the
-# key the Palm keeps for it; a tap on its name has to pair anew.
+# key the Palm keeps for it; a tap on its name has to pair anew.  After it: the radio stops answering, and the
+# Palm has to start it again.
 NET="send:(progn (setq *sg-echo* t) (bt-init) (print (list :net (funcall (first *bt-net-fns*) (list #x13 #x71 #xda #x7d #x1a 0) \"modulator\"))))"
 [ -n "$DIAL" ] && NET="send:(let ((a (list #x13 #x71 #xda #x7d #x1a 0))) (setq *sg-echo* t) (bt-init) (push (list a (loop repeat 16 collect 7) \"modulator\") *bt-paired*) (pd-bt-use (list a \"modulator\" :net t)) (print (list :net (pd-bt-net-ip) :refused (count-if (lambda (l) (search \"authentication: status 05\" l)) *bt-log*) :kept (length *bt-paired*) *pd-bt-status*)))"
 [ -n "$DIAL" ] && DOWN=("send:(progn (pd-bt-disconnect) (print (list :down *bt-handle*)))" "until:(:DOWN ")
@@ -32,7 +33,7 @@ python3 "$P/desk-run.py" "$IMAGE" "$R" --loader "$LOADER" --mb 16 --wait 200 --p
   "tapuntil:240,255,$R/client.out,20 BYTES SIGNED" "wait:15" "shot:sign2" "tapuntil:240,255,$R/client.out,9000 BYTES SIGNED" "wait:2" "${LAST[@]}" > "$R/desk.out" 2>&1 & DESK=$!
 up() { kill -0 $DESK 2>/dev/null; }
 until [ -S "$R/bt.sock" ] || ! up; do sleep 0.5; done
-python3 -u "$P/bt-radio.py" "$R/bt.sock" --forward --internet ${DIAL:+--called --no-address 3} > "$R/radio.out" 2>&1 & RADIO=$!
+python3 -u "$P/bt-radio.py" "$R/bt.sock" --forward --internet ${DIAL:+--called --no-address 3 --stuck 4} > "$R/radio.out" 2>&1 & RADIO=$!
 until [ "$(grep -ac "LOG up: " "$R/console.txt" 2>/dev/null)" -ge $UPS ] || ! up; do sleep 1; done; sleep 3
 [ -z "$DARK" ] || until tr -d '\r' < "$R/console.txt" | grep -aq "^(:DARK T " || ! up; do sleep 0.5; done   # dark before the client comes
 tr -d '\r' < "$R/console.txt" | grep -ao "bunker://[^ ]*" | grep "$PORT" | tail -1 > "$R/uri"
@@ -41,4 +42,4 @@ while up && kill -0 $C 2>/dev/null; do sleep 0.5; done   # a client that fails e
 for i in $(seq ${DARK:+1}20); do up || break; sleep 0.5; done
 kill $DESK $C $RADIO $B 2>/dev/null; wait 2>/dev/null
 sed 's/secret=[^& ]*/secret=REDACTED/g' "$R/client.out" | cut -c1-110 | head -20; grep -a "HEAP\|heap ex" "$R/console.txt"
-[ "$(grep -c "BYTES SIGNED VALID: T" "$R/client.out")" = 2 ] && { [ -z "$DIAL" ] || { grep -aq "no address in [3-6] s: it hung up" "$R/console.txt" && tr -d '\r' < "$R/console.txt" | grep -aq '^(:NET "10.77.0.10" :REFUSED 1 :KEPT 1 "Online.")'; }; } && { [ -z "$DARK" ] || tr -d '\r' < "$R/console.txt" | grep -aq "^(:ENDED NIL NIL 1 4)"; } && echo PASS || { echo FAIL; tail -n 3 "$R/desk.out"; exit 1; }
+[ "$(grep -c "BYTES SIGNED VALID: T" "$R/client.out")" = 2 ] && { [ -z "$DIAL" ] || { grep -aq "no address in [3-6] s: it hung up" "$R/console.txt" && grep -aq "no network: the radio does not answer" "$R/console.txt" && tr -d '\r' < "$R/console.txt" | grep -aq '^(:NET "10.77.0.10" :REFUSED 1 :KEPT 1 "Online.")'; }; } && { [ -z "$DARK" ] || tr -d '\r' < "$R/console.txt" | grep -aq "^(:ENDED NIL NIL 1 4)"; } && echo PASS || { echo FAIL; tail -n 3 "$R/desk.out"; exit 1; }

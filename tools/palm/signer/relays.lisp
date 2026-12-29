@@ -406,6 +406,8 @@ times), then in 30."
         (if ip
             (setq *pd-bt-link* (list (second r) :net) *pd-bt-status* "Online." *sg-redial-at* nil *sg-rounds* 0)
             (progn
+              ;; half a link is no start for the next dial
+              (when *bt-handle* (handler-case (bt-disconnect) (error () nil)))
               (setq *sg-dial* (mod (1+ *sg-dial*) (length (sg-access-points))))
               (when (zerop *sg-dial*) (incf *sg-rounds*))
               (setq *sg-redial-at* (+ (ws-now) (cond ((plusp *sg-dial*) 3000) ((<= *sg-rounds* 3) 5000) (t 30000))))))

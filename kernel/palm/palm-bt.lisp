@@ -226,11 +226,13 @@ random, marked locally administered.")
   "A network build's (UP IP PING-GATEWAY) functions (kernel/palm/palm-net.lisp), set at boot; else NIL.")
 (defvar *bt-on* nil "True once BT-INIT found the radio: the desk then polls it.")
 
+(defvar *bt-lost* nil "True from %BT-LOST until BT-INIT: the next dial starts the radio again first (PD-BT-RADIO).")
+
 (defun %bt-lost ()
   "The radio is no longer to be trusted: no link; BT-INIT starts it again.  The ring's counts go
    to the log (BT-RING-STAT): a FULL there says the radio was read too slowly even so."
   (when *bt-ring-on* (bt-log "lost; ring ~S" (bt-ring-stat)))
-  (setq *bt-handle* nil *bt-chans* '() *bt-bnep* nil *bt-bnep-state* nil *bt-frag* nil))
+  (setq *bt-lost* t *bt-handle* nil *bt-chans* '() *bt-bnep* nil *bt-bnep-state* nil *bt-frag* nil))
 
 (defun bt-log (fmt &rest args)
   (push (apply #'format nil fmt args) *bt-log*)
@@ -357,6 +359,15 @@ random, marked locally administered.")
       (cond ((null e) nil)
             ((= (aref e 0) #x0E) (subseq e 5))
             (t (list :status (aref e 2)))))))
+
+(defun bt-begin (ogf ocf &rest params)
+  "Send a command that answers with a Command Status at once and its outcome later: T when the radio
+   took it.  One that says nothing in 3 s is out of step with us (half a packet sent will do it)
+   and would say nothing to every dial after: it is lost."
+  (let ((r (apply #'bt-command ogf ocf params)))
+    (cond ((null r) (%bt-lost) (bt-log "the radio does not answer") nil)
+          ((and (consp r) (not (zerop (second r)))) (bt-log "command ~X: status ~2,'0X" ocf (second r)) nil)
+          (t t))))
 
 (defun %bt-credit ()
   "Wait for room in the radio's ACL buffers, 2 s at most: T and the room taken, or NIL.  (Sending
@@ -569,7 +580,7 @@ random, marked locally administered.")
    a network, scans on: its address, or NIL when it does not answer.  Then the UART's flow control
    on (AFE, RTS)."
   (setq *bt-events* '() *bt-handle* nil *bt-chans* '() *bt-report* '() *bt-on* nil *bt-frag* nil *bt-held-n* 0 *bt-held-at* 0
-        *bt-bnep* nil *bt-bnep-state* nil *bt-net-rx* '())
+        *bt-bnep* nil *bt-bnep-state* nil *bt-net-rx* '() *bt-lost* nil)
   (bt-power t)
   (bt-recv 20)
   (setq *bt-rx-n* 0)
@@ -625,7 +636,8 @@ random, marked locally administered.")
   ;; what earlier links left unread is not this one's: a phone that had called and gone left its
   ;; Connection Complete, and every dial after took that for its own and gave up (device)
   (setq *bt-events* '())
-  (apply #'bt-cmd 1 5 (append addr (list #x18 #xCC 1 0 0 0 1)))   ; Create Connection, role switch ok
+  (unless (apply #'bt-begin 1 5 (append addr (list #x18 #xCC 1 0 0 0 1)))   ; Create Connection, role switch ok
+    (return-from bt-connect (and *bt-handle* (equal addr *bt-peer*))))       ; it had just called us itself
   (let ((e (bt-wait (lambda (e) (and (= (aref e 0) #x03) (equal (%bt-addr e 5) addr))) 15000)))
     (cond ((and e (zerop (aref e 2))) t)
           (t (bt-log "connect: ~A" (if e (format nil "status ~2,'0X" (aref e 2)) "no answer")) nil))))
@@ -645,7 +657,8 @@ random, marked locally administered.")
   (unless *bt-handle* (bt-log "the link went before pairing"))
   (when *bt-handle*
     (setq *bt-events* (remove-if (lambda (e) (member (aref e 0) '(#x06 #x08))) *bt-events*))
-    (apply #'bt-cmd 1 #x11 (%bt-le16 *bt-handle*))                   ; Authentication Requested
+    (unless (apply #'bt-begin 1 #x11 (%bt-le16 *bt-handle*))         ; Authentication Requested
+      (return-from bt-secure nil))
     (let ((a (bt-wait (lambda (e) (= (aref e 0) #x06)) 30000)))
       (unless (and a (zerop (aref a 2)))
         (when (and a (member (aref a 2) '(5 6)) (bt-paired-key *bt-peer*)) (setq *bt-key-refused* t))
