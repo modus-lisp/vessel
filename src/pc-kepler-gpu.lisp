@@ -89,11 +89,14 @@
         (when (zerop (cdr best)) (setf (getf *nvw* :pieces) (remove best (getf *nvw* :pieces))))))))
 
 (defun %nvw-piece-back (va size)
-  (let* ((pieces (getf *nvw* :pieces)) (before (find-if (lambda (p) (= va (+ (car p) (cdr p)))) pieces)) (after (find (+ va size) pieces :key #'car)))
-    (cond (before (incf (cdr before) size)
-                  (when after (incf (cdr before) (cdr after)) (setf (getf *nvw* :pieces) (remove after pieces))))
-          (after (setf (car after) va) (incf (cdr after) size))
-          (t (push (cons va size) (getf *nvw* :pieces))))))
+  "Never joined at a multiple of 4 GB: no buffer may lie across one (%NVQ-PLACE)."
+  (flet ((joins (at) (plusp (logand at #xFFFFFFFF))))
+    (let* ((pieces (getf *nvw* :pieces)) (before (and (joins va) (find-if (lambda (p) (= va (+ (car p) (cdr p)))) pieces)))
+           (after (and (joins (+ va size)) (find (+ va size) pieces :key #'car))))
+      (cond (before (incf (cdr before) size)
+                    (when after (incf (cdr before) (cdr after)) (setf (getf *nvw* :pieces) (remove after pieces))))
+            (after (setf (car after) va) (incf (cdr after) size))
+            (t (push (cons va size) (getf *nvw* :pieces)))))))
 
 (defun %nvw-large (size card)
   "SIZE bytes, a megabyte or more: (address the-card's-address)."
