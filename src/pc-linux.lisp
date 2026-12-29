@@ -12,7 +12,7 @@
 ;;;;
 ;;;; THE WINDOW is called "Linux ABI: " and what the program calls itself (the shell: its directory).  The
 ;;;; button in its title bar turns it over to its settings (%PCL-PANEL): which program, the hosts it can
-;;;; reach, its memory, and what is kept.  They are the desk's, on its data volume (:LINUX): no program sees them.
+;;;; reach, a proxy to reach them through, its memory, and what is kept.  They are the desk's, on its data volume (:LINUX): no program sees them.
 ;;;;
 ;;;; WHO DOES WHAT.  The program and all that answers it are on one thread; the disk, the window and the
 ;;;; terminal's cells belong to the desk's thread (%PCL-TICK, a wait hook).  Between them: the keys and the
@@ -33,10 +33,32 @@
   (when *pcl-late*
     (setq *pcl-late* (remove-if (lambda (x) (or (funcall (car x)) (> (%now-ms) (cdr x)))) *pcl-late*))))
 (defun %pcl-u32 () (reduce (lambda (a b) (logior (ash a 8) b)) (sp-entropy 4)))
+;;; THROUGH A PROXY the desk makes the tunnel, not the program: a program connects to a host as it always does,
+;;; and hears that it is connected once the proxy has said 200 to our CONNECT.  So the list of hosts holds as
+;;; before, no program sees the proxy's password, and the proxy, not this network, finds the hosts' addresses:
+;;; each host has a made-up one here (198.18.0.0/15, kept for tests), which only stands for its name.
+(defvar *pcl-proxy* nil "(ADDRESS PORT AUTHORIZATION): where connections go, or NIL: to the hosts themselves.")
+(defvar *pcl-proxy-said* nil "Why the proxy made no tunnel, the last time it did not.")
+(defun %pcl-ascii (s) (map '(simple-array (unsigned-byte 8) (*)) #'char-code s))
+(defun %pcl-tunnel (ip port)
+  "The request for a tunnel to the host IP stands for."
+  (let ((host (car (find-if (lambda (h) (member ip (cdr h))) *lx-hosts*))) (crlf (coerce '(#\Return #\Newline) 'string)))
+    (%pcl-ascii (format nil "CONNECT ~A:~D HTTP/1.1~AHost: ~A:~D~A~@[Proxy-Authorization: Basic ~A~]~A" host port crlf host port crlf
+                        (third *pcl-proxy*) (if (third *pcl-proxy*) (concatenate 'string crlf crlf) crlf)))))
+(defun %pcl-answer (head)
+  "What the octets HEAD, a proxy's answer so far, come to: NIL, not whole yet; or T, a tunnel, and where its octets
+   begin; or :NO and the reason."
+  (let ((end (search #(13 10 13 10) head)))
+    (if (null end) (if (> (length head) 16384) (values :no "an answer that is not HTTP") nil)
+        (let* ((line (map 'string #'code-char (subseq head 0 (position 13 head)))) (sp (position #\Space line)))
+          (cond ((not (and sp (> (length line) (+ sp 3)) (string= "HTTP/1." (subseq line 0 (min 7 (length line)))))) (values :no "an answer that is not HTTP"))
+                ((char= #\2 (char line (+ sp 1))) (values t (+ end 4)))
+                (t (values :no (remove-if-not (lambda (c) (< 31 (char-code c) 127)) (subseq line (+ sp 1) (min (length line) (+ sp 70)))))))))))
 (defun %pcl-connect (f ip port)
   "A connection of the desk's for the socket F of a program: see LXN-CONNECT.  It never waits."
-  (let ((c (make-instance 'tcp-conn :lport (+ 49152 (setq *tcp-port-next* (logand (+ *tcp-port-next* 1) #x3FFF)))
-                                    :rip ip :rport port :state :syn-sent :snd-nxt (%pcl-u32)))
+  (let ((ask (and *pcl-proxy* (%pcl-tunnel ip port))) (head nil)      ; HEAD: the proxy's answer so far, once asked
+        (c (make-instance 'tcp-conn :lport (+ 49152 (setq *tcp-port-next* (logand (+ *tcp-port-next* 1) #x3FFF)))
+                                    :rip (if *pcl-proxy* (first *pcl-proxy*) ip) :rport (if *pcl-proxy* (second *pcl-proxy*) port) :state :syn-sent :snd-nxt (%pcl-u32)))
         (unsent nil) (waiting 0) (since (%now-ms)))
     (setf (lxf-busy f) t)
     (with-net-lock (push c *tcp-conns*) (%tcp-emit c #x02))
@@ -53,15 +75,25 @@
            (gone () (when (lxf-busy f) (setf (lxf-err f) 111 (lxf-busy f) nil)) (lx-hang-up f)))
       (lambda (f what bytes)
         (case what
-          (:poll
+          (:poll (block %pcl-poll
            (%pcl-pump) (push-out)
            (when (and (lxf-busy f) (eq (tc-state c) :syn-sent) (> (- (%now-ms) since) 20000)) (setf (tc-state c) :closed))
-           (when (and (lxf-busy f) (member (tc-state c) '(:established :close-wait))) (setf (lxf-busy f) nil (lxf-gen f) (+ 1 (lxf-gen f))))
+           (when (and (lxf-busy f) (member (tc-state c) '(:established :close-wait)))
+             (when (and ask (null head)) (setq head (vector)) (with-net-lock (%tcp-emit c #x18 ask 0 (length ask))))
+             (when (and ask (plusp (fill-pointer (tc-rx c)))) (setq head (concatenate '(simple-array (unsigned-byte 8) (*)) head (tcpc-read c :timeout-ms 0))))
+             (multiple-value-bind (ok more) (if ask (%pcl-answer head) t)
+               (when (and (null ok) (or (tc-rx-eof c) (> (- (%now-ms) since) 40000))) (setq ok :no more "no answer"))
+               (case ok
+                 ((nil))
+                 (:no (setq *pcl-proxy-said* more) (say-goodbye) (gone) (return-from %pcl-poll nil))
+                 (t (setf (lxf-busy f) nil (lxf-gen f) (+ 1 (lxf-gen f)))
+                    (when ask (setq ask nil *pcl-proxy-said* nil) (when (> (length head) more) (lx-give f (subseq head more))) (setq head nil))))))
            (unless (lxf-busy f)
              (when (and (plusp (fill-pointer (tc-rx c))) (< (reduce #'+ (mapcar #'length (lxf-data f))) 200000)) (lx-give f (tcpc-read c :timeout-ms 0)))
              (when (and (tc-rx-eof c) (zerop (fill-pointer (tc-rx c))) (not (lxf-eof f))) (lx-hang-up f)))
-           (cond ((not (eq (tc-state c) :closed)) t) (t (unless (lxf-eof f) (gone)) nil)))
-          (:send (cond ((not (member (tc-state c) '(:established :close-wait))) -32)
+           (cond ((not (eq (tc-state c) :closed)) t) (t (unless (lxf-eof f) (gone)) nil))))
+          (:send (cond ((lxf-busy f) -11)
+                       ((not (member (tc-state c) '(:established :close-wait))) -32)
                        ((> waiting 200000) -11)
                        (t (let ((n (length bytes)) (l nil))
                             (loop for i from 0 below n by 1460 do (push (subseq bytes i (min n (+ i 1460))) l))
@@ -80,19 +112,47 @@
 
 (defparameter *pcl-hosts* '("api.anthropic.com" "platform.claude.com") "What Claude Code needs for work and to log in.")
 (defparameter *pcl-programs* '((:claude "Claude Code" "/bin/claude") (:shell "Shell" "/bin/bash")) "(KEY NAME PATH) each.")
-(defvar *pcl-set* nil "The settings: a plist, :PROGRAM, :HOSTS (who can be reached, by HTTPS) and :MB (memory for programs).")
+(defvar *pcl-set* nil "The settings: a plist, :PROGRAM, :HOSTS (who can be reached, by HTTPS) :MB (memory for programs) and :PROXY (NIL, or [user:password@]host:port).")
 (defun %pcl-get (key) (getf *pcl-set* key))
 (defun %pcl-host-p (s)
   "Whether S can be a host's name."
   (and (stringp s) (<= 3 (length s) 253) (find #\. s) (some #'alpha-char-p s)
        (every (lambda (c) (or (char<= #\a c #\z) (char<= #\0 c #\9) (find c "-."))) s)
        (not (find (char s 0) "-.")) (not (find (char s (1- (length s))) "-.")) (not (search ".." s))))
+(defun %pcl-proxy-parts (s)
+  "(HOST PORT USER:PASSWORD) of the proxy S, [http://][user:password@]host:port; NIL when it is not one."
+  (when (stringp s)
+    (let* ((s (if (and (> (length s) 7) (string-equal "http://" (subseq s 0 7))) (string-right-trim "/" (subseq s 7)) s))
+           (at (position #\@ s :from-end t)) (host (string-downcase (if at (subseq s (1+ at)) s))) (colon (position #\: host))
+           (port (and colon (< (1+ colon) (length host) (+ colon 7)) (every #'digit-char-p (subseq host (1+ colon))) (parse-integer host :start (1+ colon))))
+           (name (and colon (subseq host 0 colon))))
+      (and port (< 0 port 65536) (or (%pcl-host-p name) (%pcl-quad name) (and (plusp (length name)) (every #'alphanumericp name)))
+           (or (null at) (find #\: s :end at)) (every (lambda (c) (< 32 (char-code c) 127)) s)
+           (list name port (and at (subseq s 0 at)))))))
+(defun %pcl-quad (s)
+  "The number of an address like 10.0.0.1, or NIL."
+  (let ((l (loop for a = 0 then (1+ b) for b = (position #\. s :start a) collect (subseq s a b) while b)))
+    (and (= (length l) 4) (every (lambda (x) (and (<= 1 (length x) 3) (every #'digit-char-p x) (< (parse-integer x) 256))) l)
+         (reduce (lambda (a b) (+ (* 256 a) b)) (mapcar #'parse-integer l)))))
+(defun %pcl-hidden (s)
+  "The proxy S, or as much of it as is typed, with no password to be read in it."
+  (let* ((from (if (search "://" s) (+ 3 (search "://" s)) 0)) (at (position #\@ s :from-end t)) (colon (position #\: s :start from)) (end (or at (length s))))
+    (if (or (null colon) (>= colon end) (and (null at) (every #'digit-char-p (string-right-trim "/" (subseq s (1+ colon)))))) s
+        (concatenate 'string (subseq s 0 (1+ colon)) (make-string (- end colon 1) :initial-element #\*) (subseq s end)))))
+(defun %pcl-base64 (s)
+  (let ((abc "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") (n (length s)))
+    (with-output-to-string (o)
+      (loop for i from 0 below n by 3
+            do (let ((v (loop for k from 0 below 3 sum (ash (if (< (+ i k) n) (char-code (char s (+ i k))) 0) (- 16 (* 8 k))))))
+                 (dotimes (k 4) (write-char (if (<= (+ i k) n) (char abc (ldb (byte 6 (- 18 (* 6 k))) v)) #\=) o)))))))
 (defun %pcl-settings ()
   "On the desk's thread: *PCL-SET* from the data volume, what is missing or makes no sense there being the usual."
   (let* ((s (t4-setting :linux)) (s (and (listp s) (evenp (length s)) s)) (hosts (getf s :hosts :none)))
     (setq *pcl-set* (list :program (if (assoc (getf s :program) *pcl-programs*) (getf s :program) :claude)
                           :hosts (if (listp hosts) (remove-if-not '%pcl-host-p hosts) (copy-list *pcl-hosts*))
-                          :mb (if (member (getf s :mb) '(1024 2048 3072)) (getf s :mb) 2048)))))
+                          :mb (if (member (getf s :mb) '(1024 2048 3072)) (getf s :mb) 2048)
+                          :proxy (and (%pcl-proxy-parts (getf s :proxy)) (getf s :proxy))))))
+(defun %pcl-wanted () "What a program started now would have." (list (%pcl-get :program) (%pcl-get :hosts) (%pcl-get :proxy)))
 (defun %pcl-set (key value)
   "Whether the data volume keeps it."
   (setq *pcl-set* (let ((s (copy-list *pcl-set*))) (setf (getf s key) value) s))
@@ -356,18 +416,22 @@
                thereis (and (> (length k) 6) (string= ".jsonl" (subseq k (- (length k) 6))))))))
 (defvar *pcl-env* nil "More of the program's environment, NAME=VALUE each, for a test.")
 (defvar *pcl-net* nil "In place of the desk's network, for a test.")
-(defvar *pcl-ran* nil "(PROGRAM HOSTS) of the program that runs, or ran last.")
+(defvar *pcl-ran* nil "%PCL-WANTED of the program that runs, or ran last.")
 (defvar *pcl-since* 0)
 (defvar *pcl-lost* nil "Hosts that no address was found for.")
 (defun %pcl-net ()
-  (let ((hosts (second *pcl-ran*)))
-    (setq *pcl-lost* nil)
+  (let* ((hosts (second *pcl-ran*)) (proxy (%pcl-proxy-parts (third *pcl-ran*))) (made 0))
+    (setq *pcl-lost* nil modus-int::*pcl-proxy-said* nil
+          modus-int::*pcl-proxy* (and proxy (list (or (%pcl-quad (first proxy))
+                                                      (handler-case (first (modus-int::%pcl-resolve (first proxy))) (error () (error "no address for the proxy, ~A" (first proxy)))))
+                                                  (second proxy) (and (third proxy) (%pcl-base64 (third proxy))))))
     (prog1 (modus-int::linux-outside hosts :connect 'modus-int::%pcl-connect
-                                     :resolve (lambda (h) (handler-case (modus-int::%pcl-resolve h) (error () (push h *pcl-lost*) nil))))
+                                     :resolve (if proxy (lambda (h) (declare (ignore h)) (list (+ #xC6120000 (incf made))))
+                                                  (lambda (h) (handler-case (modus-int::%pcl-resolve h) (error () (push h *pcl-lost*) nil)))))
       (when (and hosts (= (length *pcl-lost*) (length hosts))) (error "no address for ~A: is the network up?" (first hosts))))))
 (defun %pcl-run (past)
   "Run the program the settings name until it ends: how."
-  (setq *pcl-ran* (list (%pcl-get :program) (%pcl-get :hosts)) *pcl-since* (get-internal-real-time))
+  (setq *pcl-ran* (%pcl-wanted) *pcl-since* (get-internal-real-time))
   (setf (glass-term::terminal-title *pcl-tm*) nil)
   (let* ((claude (eq (first *pcl-ran*) :claude))
          (lx (modus-int::linux-start (third (assoc (first *pcl-ran*) *pcl-programs*)) (if (and claude past) (list "--continue") nil)
@@ -440,14 +504,17 @@
 (defvar *pcl-hits* nil "What can be pressed in the settings: ((KIND ARGUMENT) X Y WIDTH HEIGHT) each.")
 (defun %pcl-panel (done)
   "The settings: (values DRAW KEY PRESS), functions of the framebuffer, of a key and of a point.  DONE closes them."
-  (let ((typed "") (sure nil) (sure-at 0) (said nil))
-    (labels ((changed-p () (and *pcl-linux* (not (equal *pcl-ran* (list (%pcl-get :program) (%pcl-get :hosts))))))
+  (let ((typed "") (proxy "") (into :host) (sure nil) (sure-at 0) (said nil))
+    (labels ((changed-p () (and *pcl-linux* (not (equal *pcl-ran* (%pcl-wanted)))))
              (keep (key value) (setq said (if (%pcl-set key value) nil "Kept until this machine restarts: it has no data volume.")))
              (add (h)
                (let ((h (string-downcase (string-trim " " h))) (hosts (%pcl-get :hosts)))
                  (cond ((not (%pcl-host-p h)) (setq said "That is not a host's name, as in example.com."))
                        ((>= (length hosts) 10) (setq said "Ten hosts are the most."))
                        (t (setq typed "") (keep :hosts (append (remove h hosts :test #'string=) (list h)))))))
+             (use ()
+               (if (%pcl-proxy-parts proxy) (progn (keep :proxy proxy) (setq proxy "" into :host))
+                   (setq said "A proxy is host:port, or user:password@host:port.")))
              (sure-p (what) (and (eq sure what) (< (- (get-internal-real-time) sure-at) (* 5 internal-time-units-per-second))))
              (act (kind &optional x)
                (unless (member kind '(:sign-out :erase)) (setq sure nil))
@@ -456,6 +523,8 @@
                  (:program (keep :program x))
                  (:remove (keep :hosts (remove x (%pcl-get :hosts) :test #'string=)))
                  (:add (add (or x typed)))
+                 (:into (setq into x))
+                 (:proxy (if x (use) (keep :proxy nil)))
                  (:usual (keep :hosts (copy-list *pcl-hosts*)))
                  (:mb (keep :mb x))
                  ((:sign-out :erase)
@@ -473,7 +542,15 @@
                             (glass:fb-rect fb x y w 24 (cond (warn #xff7b72) (on +t4s-accent+) (t +t4s-button+)))
                             (glass:fb-text fb (+ x 10) (+ y 5) label :size 12 :color (if (or on warn) +t4s-bg+ +t4s-ink+) :font (glass:default-font nil))
                             (push (list (list kind arg) x y w 24) *pcl-hits*)
-                            (+ x w 8))))
+                            (+ x w 8)))
+                        (box (y what shown label)
+                          (glass:fb-rect fb 120 (- y 4) 330 24 #x0b0f14)
+                          (when (eq into what) (glass:fb-rect fb 120 (+ y 19) 330 1 +t4s-accent+))
+                          (glass:fb-text fb 126 (+ y 1) (if (or (eq into what) (plusp (length shown)))
+                                                            (concatenate 'string (subseq shown (max 0 (- (length shown) 44))) (if (eq into what) "_" ""))
+                                                            label)
+                                         :size 12 :color (if (or (eq into what) (plusp (length shown))) +t4s-ink+ +t4s-dim+) :font (glass:default-font nil))
+                          (push (list (list :into what) 120 (- y 4) 330 24) *pcl-hits*)))
                    (glass:fb-fill fb +t4s-bg+)
                    (text 16 (+ y 4) "Program" :bold t)
                    (let ((x 120)) (dolist (p *pcl-programs*) (setq x (button x y (second p) :program :on (eq (first p) (%pcl-get :program)) :arg (first p)))))
@@ -487,9 +564,7 @@
                      (button 460 (- y 4) "Remove" :remove :arg h)
                      (incf y 28))
                    (unless hosts (text 120 y "none: the program is offline" :color +t4s-dim+) (incf y 28))
-                   (glass:fb-rect fb 120 (- y 4) 330 24 #x0b0f14)
-                   (glass:fb-rect fb 120 (+ y 19) 330 1 +t4s-accent+)
-                   (text 126 (+ y 1) (concatenate 'string (subseq typed (max 0 (- (length typed) 44))) "_") :size 12)
+                   (box y :host typed "a host to add")
                    (let ((x (button 460 (- y 4) "Add" :add))) (unless (equal hosts *pcl-hosts*) (button x (- y 4) "Usual ones" :usual)))
                    (incf y 28)
                    (text 120 y "These, by HTTPS, and nothing else.  Every program in the window has the same." :color +t4s-dim+ :size 11)
@@ -500,7 +575,16 @@
                      (text 120 (+ y 5) (format nil "refused: ~A" (if (> (length h) 44) (concatenate 'string (subseq h 0 41) "...") h)) :color +t4s-dim+ :size 12)
                      (button 460 y "Allow" :add :arg h)
                      (incf y 28))
-                   (incf y 12)
+                   (incf y 16)
+                   (text 16 y "Proxy" :bold t)
+                   (let ((now (%pcl-get :proxy)))
+                     (cond (now (let ((s (%pcl-hidden now))) (text 120 y (if (> (length s) 44) (concatenate 'string (subseq s 0 41) "...") s)))
+                                (button 460 (- y 4) "Remove" :proxy))
+                           (t (box y :proxy (%pcl-hidden proxy) "none.  host:port, or user:password@host:port") (button 460 (- y 4) "Use" :proxy :arg t)))
+                     (incf y 28)
+                     (cond ((and now modus-int::*pcl-proxy-said*) (text 120 y (format nil "The proxy said: ~A" modus-int::*pcl-proxy-said*) :color #xf2c14e :size 12) (incf y 18))
+                           (now (text 120 y "The desk makes the tunnels: no program sees the proxy or its password." :color +t4s-dim+ :size 11) (incf y 18))))
+                   (incf y 6)
                    (text 16 (+ y 4) "Memory" :bold t)
                    (let ((x 120)) (dolist (mb '(1024 2048 3072)) (setq x (button x y (format nil "~D GB" (ash mb -10)) :mb :on (= mb (%pcl-get :mb)) :arg mb)))
                      (when *pcl-at* (text (+ x 6) (+ y 5) "from the desk's next start" :color +t4s-dim+ :size 11)))
@@ -517,10 +601,12 @@
                      (text (+ x 6) (+ y 5) (cond (said) ((changed-p) "to use what was changed") (t "")) :color (if said #xf2c14e +t4s-dim+) :size 12)))))
              (key (down ks)
                (when down
-                 (cond ((= ks #xff1b) (funcall done))
-                       ((= ks #xff0d) (when (plusp (length typed)) (act :add)))
-                       ((= ks #xff08) (when (plusp (length typed)) (setq typed (subseq typed 0 (1- (length typed))))))
-                       ((and (< 32 ks 127) (< (length typed) 253)) (setq typed (concatenate 'string typed (string (code-char ks))))))))
+                 (flet ((typed () (if (eq into :host) typed proxy)) ((setf typed) (s) (if (eq into :host) (setq typed s) (setq proxy s))))
+                   (cond ((= ks #xff1b) (funcall done))
+                         ((= ks #xff09) (setq into (if (or (eq into :proxy) (%pcl-get :proxy)) :host :proxy)))
+                         ((= ks #xff0d) (when (plusp (length (typed))) (if (eq into :host) (act :add) (act :proxy t))))
+                         ((= ks #xff08) (when (plusp (length (typed))) (setf (typed) (subseq (typed) 0 (1- (length (typed)))))))
+                         ((and (< 32 ks 127) (< (length (typed)) 253)) (setf (typed) (concatenate 'string (typed) (string (code-char ks)))))))))
              (press (x y)
                (let ((h (find-if (lambda (h) (destructuring-bind (k hx hy hw hh) h (declare (ignore k)) (and (<= hx x (+ hx hw -1)) (<= hy y (+ hy hh -1))))) *pcl-hits*)))
                  (when h (act (first (first h)) (second (first h)))))))
