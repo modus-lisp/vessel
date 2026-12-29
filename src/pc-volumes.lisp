@@ -69,10 +69,11 @@
 
 ;;; Each write of fs-ext4 is a transaction: its journal and seven flushes of the disk's cache, a tenth of a second on
 ;;; a disk that turns.  Streams write a small buffer at a time.  So writes that follow one another in one file are
-;;; gathered here and go as one: at a megabyte, before any other operation on the volume, or a second after the
-;;; first, by the desk's idle hook.
+;;; gathered here and go as one: at eight megabytes (0.38 s on a disk of 2010, one megabyte 0.2), before any other
+;;; operation on the volume, or a second after the first, by the desk's idle hook.
 (defvar *pcv-pending* nil "What is gathered: a list (NAME PATH FROM BYTES COUNT SINCE), or NIL.")
-(defconstant +pcv-gather+ 1048576)
+(defconstant +pcv-gather+ 8388608)
+(defvar *pcv-buffer* nil "Where, kept.")
 
 (defun %pcv-do (name op args)
   (apply (or (second (assoc name *pc-volumes* :test #'string=)) (error "volume ~A is not mounted" name)) op args))
@@ -98,7 +99,7 @@
       (%pcv-flush) (setq p nil))
     (cond ((>= n +pcv-gather+) (%pcv-do name :write-bytes (list path pos seq start end)))
           (t (unless p
-               (setq p (list name path pos (make-array +pcv-gather+ :element-type '(unsigned-byte 8)) 0 (get-internal-real-time))
+               (setq p (list name path pos (or *pcv-buffer* (setq *pcv-buffer* (make-array +pcv-gather+ :element-type '(unsigned-byte 8)))) 0 (get-internal-real-time))
                      *pcv-pending* p))
              (replace (fourth p) seq :start1 (fifth p) :start2 start :end2 end)
              (incf (fifth p) n)
