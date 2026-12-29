@@ -368,6 +368,8 @@
 
 (defun %t4fs-cab-here (op &rest args)
   "%T4FS-CAB's work, on the main thread."
+  (when (eq op :volume)                         ; pc-volumes.lisp: a thread's operation on one of its volumes
+    (return-from %t4fs-cab-here (apply '%pcv-here args)))
   (let ((m (and args (stringp (first args)) (%t4fs-card-media (%t4fs-norm (first args))))))
     (when m (return-from %t4fs-cab-here (%t4fs-card-op op m (first args)))))
   (let* ((a (and args (stringp (first args)) (%t4fs-norm (first args))))

@@ -10,8 +10,8 @@
 ;;;; WHAT IS WRITTEN.  Sectors inside LOG.TXT, SEED.BIN and DATA.IMG of that partition's root
 ;;;; directory (pc-files.lisp finds them), and no others: %PCD-WRITE, the only caller of a drive's
 ;;;; write function, checks each one.  So the filesystem the machine boots from, and every other
-;;;; partition, is never changed by the desk.  DATA.IMG is a FAT volume in a file, one run of sectors:
-;;;; the data volume (t420-data.lisp), which the rig's Zero serves as its disk's second logical unit.
+;;;; partition, is never changed by the desk (but one CONFIG.TXT names to be written: pc-volumes.lisp).
+;;;; DATA.IMG is a FAT volume in a file, one run of sectors: the data volume (t420-data.lisp), which the rig's Zero serves as its disk's second logical unit.
 ;;;; Here that is logical unit 1 too, and the disk itself is unit 0, so t420-usb-disk.lisp's T4D-
 ;;;; functions are the one interface to both.
 ;;;;
@@ -44,11 +44,14 @@
        (funcall (getf *pcd* :read) lba nsec)))
 
 (defvar *pcd-also* nil "((LBA SECTORS) ...): what an update may write while it runs (pc-update.lisp), else NIL.")
+(defvar *pc-volumes*)                           ; pc-volumes.lisp: a partition CONFIG.TXT says may be written
 (defun %pcd-ours-p (lba nsec)
   "Whether the NSEC sectors at LBA are all inside one of the files the desk may write."
   (or (some (lambda (x) (and (member (first x) '(:log :seed :data)) (<= (second x) lba)
                              (<= (+ lba nsec) (+ (second x) (third x)))))
             *pcf-extents*)
+      (and (boundp '*pc-volumes*)
+           (some (lambda (x) (and (third x) (<= (fourth x) lba) (<= (+ lba nsec) (+ (fourth x) (fifth x))))) *pc-volumes*))
       (some (lambda (x) (and (<= (first x) lba) (<= (+ lba nsec) (+ (first x) (second x))))) *pcd-also*)))
 
 (defun %pcd-give-up (what)

@@ -357,6 +357,7 @@
                          (error (e) (t4-log "kiln t420: no volume in memory: ~A" e) nil)))))
       (t4-log "kiln t420: data volume ~A~:[~;, mounted at /~]" (ignore-errors (funcall 't4-data-status))
               mounted)))
+  (when (fboundp 'pc-volumes-mount) (funcall 'pc-volumes-mount))       ; and other partitions of the boot disk
   (when (fboundp 't4-remote-boot) (ignore-errors (funcall 't4-remote-boot)))   ; on or off: t420-remote.lisp
   ;; THE PS/2 MOUSE AGAIN, now the BIOS's USB code is quiet: the TrackPoint did not answer at the
   ;; "ps/2 mouse" phase above (17 s of retries) while the BIOS still emulated an 8042 for its USB

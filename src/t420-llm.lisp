@@ -148,10 +148,11 @@
 ;;; ---- the window ----------------------------------------------------------------------------------------------
 
 (defun llm-files ()
-  "The model files at the top of what is mounted."
+  "The model files at the top of what is mounted, and in its folder models."
   (let ((mounts (find-symbol "CAB-MOUNTS" "MODUS-INT")))
     (loop for at in (and mounts (fboundp mounts) (funcall mounts))
-          append (ignore-errors (mapcar #'namestring (directory (concatenate 'string (string-right-trim "/" at) "/*.gguf")))))))
+          append (loop for in in '("/*.gguf" "/models/*.gguf")
+                       append (ignore-errors (mapcar #'namestring (directory (concatenate 'string (string-right-trim "/" at) in))))))))
 
 (defun %llm-chat-app (fb)
   "A conversation with a model: first the choice of its file, when there is one to make."
