@@ -53,7 +53,13 @@
                            collect (%lbm-sum (loop for x in off for e in *lbm-e* for s = (cl:* (nth a e) (nth b e)) unless (zerop s) collect (if (plusp s) x (- x))))))
              (size (sqrt (+ (dot (subseq stress 0 3) (subseq stress 0 3)) (* 2.0 (dot (subseq stress 3) (subseq stress 3))) 1.0e-20)))
              (tau (uniform 1 0)) (omega (choose held 1.0 (/ 2.0 (+ tau (sqrt (+ (* tau tau) (* (uniform 1 4) size)))))))
-             (new (loop for x in f for o in off collect (- x (* omega o)))))
+             ;; sound: what of the stress presses alike from all sides goes to rest at once, not as slowly as what shears, or
+             ;; waves of a few cells ring in the box for good, and the ball's colour flickers.  It is in the still
+             ;; population and the twelve along two axes only
+             (press (* (- 1.0 omega) (%lbm-sum (subseq stress 0 3))))
+             (new (loop for x in f for o in off for e in *lbm-e*
+                        collect (let ((x (- x (* omega o))))
+                                  (ecase (count 0 e) (3 (+ x (* 0.5 press))) (2 x) (1 (- x (* (cl:/ 1.0 24) press))))))))
         (when shown (loop for v in (append u (list r)) for i from 0 do (store 2 (+ (* 4 n) i) v)))
         (store 0 n (first new))
         (loop for i from 1 below 19 by 2
