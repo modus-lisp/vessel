@@ -24,7 +24,7 @@
   "BYTES of VRAM, ALIGN-aligned, from the top of the usable heap: its address.  Zeroed through
 PRAMIN unless ZERO is NIL (a word a write: for anything big, have the copy engine clear it)."
   (let ((at (logand (- (getf *nvc* :vram-top) bytes) (lognot (- align 1)))))
-    (when (< at (getf *nvc* :vram-floor)) (error "nv: VRAM heap full (~D more bytes)" bytes))
+    (when (< at (getf *nvc* :vram-floor)) (error "The graphics card's memory is full (~D MB more were wanted).  Close something else that uses it and try again." (ceiling bytes 1000000)))
     (setf (getf *nvc* :vram-top) at)
     (setf (getf *nvc* :window) nil)         ; GSP may have moved the window since
     (when zero (loop for o from 0 below bytes by 4 do (nv-vram-w32 (+ at o) 0)))
@@ -91,3 +91,15 @@ promise an order within one launch."
 (defun nv-copy-rect (src sx sy dst dx dy w h)
   "Queue a copy (overlap allowed); its fence value."
   (nv-ce-submit (nv-copy-words src sx sy dst dx dy w h)))
+
+;;; ---- what lies over the desk ----------------------------------------------------------------------------------
+
+(defvar *nv-overlays* nil
+  "Functions of nothing that answer what lies over the desk's picture, pictures of the card's own: a list of
+(surface x y w h to-x to-y) each.")
+
+(defun %nv-box-union (a b)
+  "The box around boxes A and B, each (X0 Y0 X1 Y1) or NIL."
+  (if (and a b)
+      (list (min (first a) (first b)) (min (second a) (second b)) (max (third a) (third b)) (max (fourth a) (fourth b)))
+      (or a b)))

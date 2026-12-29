@@ -608,16 +608,6 @@ first mode set from its EDID; flips timed in each; the console put back.  Each s
 
 (defvar *nv-desk* nil "(:src SURFACE :front S :back S :frames N :skipped N) while the desk is on the card's display.")
 
-(defvar *nv-overlays* nil
-  "Functions of nothing that answer what lies over the desk's picture, pictures of the card's own: a list of
-(surface x y w h to-x to-y) each.")
-
-(defun %nv-box-union (a b)
-  "The box around boxes A and B, each (X0 Y0 X1 Y1) or NIL."
-  (if (and a b)
-      (list (min (first a) (first b)) (min (second a) (second b)) (max (third a) (third b)) (max (fourth a) (fourth b)))
-      (or a b)))
-
 (defun nv-desk-changed (x0 y0 x1 y1)
   "*T4-PRESENT* of a desk on the card's display: this box was drawn, for the next NV-DESK-FRAME."
   (setf (getf *nv-desk* :dirty) (%nv-box-union (getf *nv-desk* :dirty) (list x0 y0 x1 y1))))

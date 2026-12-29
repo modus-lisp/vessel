@@ -72,29 +72,72 @@
     (destructuring-bind (pa va) (first (getf *nvw* :frames)) (values *nvw-end* (+ va (- *nvw-end* pa))))))
 
 ;;; ---- memory --------------------------------------------------------------------------------------------------
-;;; Buffers lie in the machine's memory, those kernels write in the card's, in sizes of a power of two (or, past a
-;;; megabyte, of 128 KB); one given back is kept until the frame that may read it is done.
+;;; Buffers lie in the machine's memory, those kernels write in the card's.  Below a megabyte their sizes are powers of
+;;; two, cut from chunks of one.  Larger ones in the card's memory are pieces of its address space: one given back joins
+;;; its neighbours there and may be cut anew (what lies behind the addresses need not be in one piece, so such a buffer
+;;; has no :PA).  One given back is kept until the frame that may read it is done.
 
 (defstruct (nvw-buffer (:constructor %nvw-buffer (pa va size bytes card))) pa va size bytes card (bits 16))
 
+(defun %nvw-piece (size)
+  "The card's address of SIZE bytes given back before, cut from the smallest piece that has them, or NIL."
+  (let ((best nil))
+    (dolist (p (getf *nvw* :pieces)) (when (and (>= (cdr p) size) (or (null best) (< (cdr p) (cdr best)))) (setq best p)))
+    (when best
+      (prog1 (car best)
+        (incf (car best) size) (decf (cdr best) size)
+        (when (zerop (cdr best)) (setf (getf *nvw* :pieces) (remove best (getf *nvw* :pieces))))))))
+
+(defun %nvw-piece-back (va size)
+  (let* ((pieces (getf *nvw* :pieces)) (before (find-if (lambda (p) (= va (+ (car p) (cdr p)))) pieces)) (after (find (+ va size) pieces :key #'car)))
+    (cond (before (incf (cdr before) size)
+                  (when after (incf (cdr before) (cdr after)) (setf (getf *nvw* :pieces) (remove after pieces))))
+          (after (setf (car after) va) (incf (cdr after) size))
+          (t (push (cons va size) (getf *nvw* :pieces))))))
+
+(defun %nvw-large (size card)
+  "SIZE bytes, a megabyte or more: (address the-card's-address)."
+  (if (not card)
+      (nv3-memory size :sysmem t)
+      (flet ((piece () (let ((va (%nvw-piece size))) (when va (list nil va)))))
+        (or (piece)
+            (handler-case (list nil (second (nv3-memory size)))
+              (error (c)                                    ; full: what is given back and waits for a frame to end is waited for
+                (%nvw-rest)
+                (or (piece) (error c))))))))
+
 (defun %nvw-buffer-of (bytes &optional card)
-  (let* ((size (if (> bytes #x100000) (* #x20000 (ceiling bytes #x20000)) (max 256 (ash 1 (integer-length (- (max 1 bytes) 1)))))) (which (if card :card-chunk :chunk))
+  (let* ((unit (if (and card *nvq* (>= bytes #x200000)) #x200000 #x20000)) ; the pages' size
+         (size (if (> bytes #x100000) (* unit (ceiling bytes unit)) (max 256 (ash 1 (integer-length (- (max 1 bytes) 1)))))) (which (if card :card-chunk :chunk))
          (free (assoc (if card (- size) size) (getf *nvw* :free))))
-    (if (cdr free) (let ((b (pop (cdr free)))) (setf (nvw-buffer-bytes b) bytes (nvw-buffer-bits b) 16) b)
-        (let ((left (getf *nvw* which)))                    ; (address, the card's address, bytes left)
-          (when (or (null left) (< (third left) size))
-            (setq left (append (nv3-memory (max size #x100000) :sysmem (not card)) (list (max size #x100000)))))
-          (setf (getf *nvw* which) (list (+ (first left) size) (+ (second left) size) (- (third left) size)))
-          (%nvw-buffer (first left) (second left) size bytes card)))))
+    (cond ((cdr free) (let ((b (pop (cdr free)))) (setf (nvw-buffer-bytes b) bytes (nvw-buffer-bits b) 16) b))
+          ((>= size #x100000) (destructuring-bind (pa va &rest more) (%nvw-large size card) (declare (ignore more)) (%nvw-buffer pa va size bytes card)))
+          (t (let ((left (getf *nvw* which)))               ; (address, the card's address, bytes left)
+               (when (or (null left) (< (third left) size))
+                 (setq left (append (%nvw-large #x100000 card) (list #x100000))))
+               (setf (getf *nvw* which) (list (and (first left) (+ (first left) size)) (+ (second left) size) (- (third left) size)))
+               (%nvw-buffer (first left) (second left) size bytes card))))))
+
+(defun %nvw-back (b)
+  "Buffer B, which no frame reads any more, may be handed out again."
+  (let ((size (nvw-buffer-size b)))
+    (if (and (nvw-buffer-card b) (>= size #x100000))
+        (%nvw-piece-back (nvw-buffer-va b) size)
+        (let* ((key (if (nvw-buffer-card b) (- size) size)) (free (assoc key (getf *nvw* :free))))
+          (if free (push b (cdr free)) (push (list key b) (getf *nvw* :free)))))))
 
 (defun %nvw-reuse ()
   "Buffers given back before a frame that is done now may be handed out again."
-  (setf (getf *nvw* :old)
-        (loop for (seq . b) in (getf *nvw* :old)
-              if (nvg-done-p seq)
-                do (let* ((size (if (nvw-buffer-card b) (- (nvw-buffer-size b)) (nvw-buffer-size b))) (free (assoc size (getf *nvw* :free))))
-                     (if free (push b (cdr free)) (push (list size b) (getf *nvw* :free))))
-              else collect (cons seq b))))
+  (setf (getf *nvw* :old) (loop for (seq . b) in (getf *nvw* :old) if (nvg-done-p seq) do (%nvw-back b) else collect (cons seq b))))
+
+(defun %nvw-rest ()
+  "All that is submitted done, and every buffer given back so far to be handed out again."
+  (let ((open kiln-gpu::*open*))
+    (when open (kiln-gpu::%submit))
+    (nvg-sync)
+    (%nvw-reuse)
+    (let ((freed (getf *nvw* :freed))) (setf (getf *nvw* :freed) nil) (mapc #'%nvw-back freed))
+    (when open (kiln-gpu::%frame))))
 
 (defun nvw-screen ()
   "The surface the desk draws on, where it is on a card KILN-GPU works on, or NIL."

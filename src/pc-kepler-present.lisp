@@ -58,24 +58,50 @@
   (loop for left = (- *t4-present-due* (get-internal-real-time)) while (plusp left)
         do (cond ((> left (floor internal-time-units-per-second 800)) (%t4-waiting) (%t4-idle-pause)) (t (modus-int::io-in-byte #x80)))))
 
+;;; Pictures of the card's own lie over the desk's in a window (*NV-OVERLAYS*, pc-nv-disp.lisp).  While there are any,
+;;; what the desk draws is only noted, and a frame hook shows all of it at once: one turn of the head a frame.
+(defvar *nvk-dirty* nil "The box the desk drew since the last turn, noted while pictures lie over it.")
+(defvar *nvk-over* nil "What lay over the desk at the last turn.")
+
 (defun nvk-present (x0 y0 x1 y1)
-  "Show the desk's box X0,Y0..X1,Y1 (*T4-PRESENT*): the copy engine brings the surface nothing shows up to
-   date from the one the CPU draws in, and the head turns to it between two pictures.  Waits for the
-   turn before this one to have happened."
+  "Show the desk's box X0,Y0..X1,Y1 (*T4-PRESENT*)."
+  (if (or *nv-overlays* *nvk-over*)
+      (setf *nvk-dirty* (%nv-box-union *nvk-dirty* (list x0 y0 x1 y1)))
+      (%nvk-turn (list x0 y0 x1 y1) nil)))
+
+(defun nvk-frame ()
+  "A frame hook: the pictures over the desk, with what the desk drew.  Nothing when neither changed."
+  (when (and (eq *t4-present* 'nvk-present) (or *nv-overlays* *nvk-over* *nvk-dirty*))
+    (let* ((over (loop for f in *nv-overlays* append (ignore-errors (funcall f)))) (was *nvk-over*)
+           (still (equal (mapcar #'cdr over) (mapcar #'cdr was)))
+           (dirty (if still *nvk-dirty* (list 0 0 *t4-w* *t4-h*))))  ; one moved: the desk shows where it was
+      (when (or dirty (not (every (lambda (a b) (eq (first a) (first b))) over was)))
+        (setf *nvk-dirty* nil *nvk-over* over)
+        (%nvk-turn dirty over)))))
+
+(defun %nvk-turn (box over)
+  "The copy engine brings the surface nothing shows up to date from the one the CPU draws in, BOX (or NIL) of it and
+   what it is behind, and OVER on top, and the head turns to it between two pictures.  Waits for the turn before this
+   one to have happened."
   (handler-case
       (destructuring-bind (now next) *nvk-shown*
-        (let ((old *nvk-stale*) (x0 (max 0 x0)) (y0 (max 0 y0)) (x1 (min x1 *t4-w*)) (y1 (min y1 *t4-h*)))
-          (when (and (< x0 x1) (< y0 y1))
+        (let* ((old *nvk-stale*)
+               (box (and box (destructuring-bind (x0 y0 x1 y1) box
+                               (let ((x0 (max 0 x0)) (y0 (max 0 y0)) (x1 (min x1 *t4-w*)) (y1 (min y1 *t4-h*)))
+                                 (and (< x0 x1) (< y0 y1) (list x0 y0 x1 y1)))))))
+          (when (or box over)
             (%nvk-wait-due)
             (flet ((bring (x0 y0 x1 y1)
                      (nv-copy-rect *nvk-screen* x0 y0 next x0 y0 (- x1 x0) (- y1 y0))))
-              (when (and old (not (and (<= x0 (first old)) (<= y0 (second old)) (>= x1 (third old)) (>= y1 (fourth old)))))
+              (when (and old (not (and box (<= (first box) (first old)) (<= (second box) (second old))
+                                       (>= (third box) (third old)) (>= (fourth box) (fourth old)))))
                 (apply #'bring old))
-              (bring x0 y0 x1 y1))
+              (when box (apply #'bring box)))
+            (loop for (s x y w h to-x to-y) in over do (nv-copy-rect s x y next to-x to-y w h))
             (nv-ce-sync)
             (nvd-core (list (list #x460 (ash (getf next :pa) -8)) '(#x80 0)))
             (setf *t4-present-due* (+ (get-internal-real-time) (%nvk-until-blank))
-                  *nvk-stale* (list x0 y0 x1 y1)
+                  *nvk-stale* box
                   *nvk-shown* (list next now)
                   (mem-ref #x1B000 :u64) (getf next :at)))))       ; the stub's, for the crash report
     (error (c) (nvk-present-down c))))
@@ -94,7 +120,8 @@
                         (list* :at (nvk-bar-map (+ +nvk-screen-at+ (* i #x20000 (ceiling n #x20000))) (getf s :pa) n) s))))
   (dolist (s *nvk-shown*) (nv-copy-rect *nvk-screen* 0 0 s 0 0 *t4-w* *t4-h*))
   (nv-ce-sync)
-  (setf *t4-present-due* 0 *nvk-stale* nil *t4-present* 'nvk-present))
+  (setf *t4-present-due* 0 *nvk-stale* nil *nvk-dirty* nil *nvk-over* nil *t4-present* 'nvk-present)
+  (pushnew 'nvk-frame *kiln-frame-hooks*))
 
 (defvar *nvk-moves* 0 "Window moves the copy engine showed.")
 
