@@ -427,11 +427,12 @@
         (#x48 #xff52) (#x50 #xff54) (#x4B #xff51) (#x4D #xff53)        ; arrows
         (#x47 #xff50) (#x4F #xff57) (#x49 #xff55) (#x51 #xff56)        ; home end pgup pgdn
         (#x53 #xffff) (#x52 #xff63) (#x1C #xff0d) (#x35 #x2f)          ; del ins kp-enter kp-/
+        (#x37 #xff61)                                                  ; print screen
         (t nil))
       (case code
         (#x1C #xff0d) (#x0E #xff08) (#x0F #xff09) (#x01 #xff1b)        ; ret bs tab esc
         ((#x3B #x3C #x3D #x3E #x3F #x40 #x41 #x42 #x43 #x44) (+ #xffbe (- code #x3B)))  ; F1-F10
-        (#x57 #xffc8) (#x58 #xffc9)                                    ; F11 F12
+        (#x57 #xffc8) (#x58 #xffc9) (#x54 #xff15)                      ; F11 F12, alt + print screen
         (t (let ((e (and (< code 128) (svref *t4-keys* code))))
              (when e
                (let ((c (if *t4-shift* (cdr e) (car e))))
@@ -603,9 +604,17 @@
           (%t4-noticed e)
           (setf *t4-events* (nconc *t4-events* (list e))))))))
 
+(defvar *t4-key-filter* nil
+  "A function of (KEYSYM TYPE) asked about every key before the desk or a game has it, TYPE 4, 8 or 9 (see above); true
+   when it takes the key for itself (Print Screen: pc-screenshot.lisp).")
+
 (defun %t4-next-event ()
-  (unless *t4-events* (%t4-poll))
-  (if *t4-events* (pop *t4-events*) 0))
+  (loop
+    (unless *t4-events* (%t4-poll))
+    (let* ((e (if *t4-events* (pop *t4-events*) 0)) (type (ldb (byte 8 40) e)))
+      (unless (and *t4-key-filter* (or (= type 4) (= type 8) (= type 9))
+                   (funcall *t4-key-filter* (logand e #xFFFFFFFFFF) type))
+        (return e)))))
 
 (defvar *t4-remote-on* t
   "Whether remote access is on (t420-remote.lisp): while NIL, *T4-REMOTE-TICK* is not called.")
