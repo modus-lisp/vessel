@@ -263,10 +263,18 @@
   (let ((x (max 0 *t4-under-x*)) (y (max 0 *t4-under-y*)))
     (%t4-drawn x y (- (min *t4-w* (+ *t4-under-x* (* 11 *t4-scale*))) x) (- (min *t4-h* (+ *t4-under-y* (* 16 *t4-scale*))) y))))
 
+(defvar *t4-pointer-off* nil
+  "True while something draws a pointer of its own on the desk (glass.wm's WM-CAPTURE: pc-screenshot.lisp).")
+
 (defun %t4-pointer-show ()
   (when *t4-hw-pointer*                     ; the display engine draws it: one register write
-    (funcall *t4-hw-pointer* *t4-px* *t4-py*)
+    ;; OFF is the screen's last corner, where one pixel of its tip is left: every cursor plane takes a place on the
+    ;; screen, not every one takes a place outside it
+    (if *t4-pointer-off*
+        (funcall *t4-hw-pointer* (- *t4-w* 1) (- *t4-h* 1))
+        (funcall *t4-hw-pointer* *t4-px* *t4-py*))
     (return-from %t4-pointer-show nil))
+  (when *t4-pointer-off* (return-from %t4-pointer-show nil))
   (let ((x *t4-px*) (y *t4-py*) (k *t4-scale*))
     (dotimes (r (* 16 k))
       (let ((line (nth (floor r k) *t4-arrow*)))
@@ -449,10 +457,15 @@
   "A byte from the keyboard: an event, or NIL."
   (cond ((= b #xE0) (setf *t4-e0* t) nil)
         (*t4-raw-keys*
+         ;; what is typed after the raw keys knows which of these is still held
+         (case (logand b 127)
+           ((#x2A #x36) (unless *t4-e0* (setf *t4-shift* (< b 128))))
+           (#x1D (setf *t4-ctrl* (< b 128))))
          (let* ((up (>= b 128)) (code (logand b 127)) (*t4-shift* nil) (*t4-ctrl* nil)
                 (ks (case code
                       (#x2A (if *t4-e0* nil #xffe1)) (#x36 (if *t4-e0* nil #xffe2))
                       (#x1D (if *t4-e0* #xffe4 #xffe3)) (#x38 (if *t4-e0* #xffea #xffe9))
+                      (#x5B (and *t4-e0* #xffeb)) (#x5C (and *t4-e0* #xffec))
                       (t (%t4-key-keysym code)))))
            (setf *t4-e0* nil)
            (and ks (%t4-raw-key ks up))))
@@ -463,6 +476,9 @@
                    ;; Alt (E0: the right one): a press alone (8) and a release (9), a Mac's
                    ;; modifiers' events, so an app sees Meta held (Lem's M-x, a Terminal's ESC)
                    ((= code #x38) (+ (* (if up 9 8) 1099511627776) (if e0 #xffea #xffe9)))
+                   ;; the Windows keys, a Mac's Command: the same
+                   ((and e0 (or (= code #x5B) (= code #x5C)))
+                    (+ (* (if up 9 8) 1099511627776) (if (= code #x5B) #xffeb #xffec)))
                    (up nil)
                    (t (let* ((*t4-e0* e0) (ks (%t4-key-keysym code)))
                         (and ks (+ (* 4 1099511627776) ks)))))))))
@@ -556,7 +572,9 @@
 ;;; look, or every column when more than the ring holds were drawn since.
 (defvar *kz-rects* (make-array 1024 :initial-element 0))
 (defvar *kz-rect-next* 0)
+(defvar *kz-watch* nil "NIL, or a function of (X0 Y0 X1 Y1) told of every part of the desk that is shown (pc-film.lisp).")
 (defun %kz-touch (y0 y1 &optional (x0 0) (x1 65535))
+  (when *kz-watch* (funcall *kz-watch* x0 y0 x1 y1))
   (let ((g (setq *kz-damage* (+ *kz-damage* 1))) (v *kz-row-gen*)
         (k (* 2 (mod *kz-rect-next* 512))))
     (setf (svref *kz-rects* k) x0 (svref *kz-rects* (+ k 1)) x1)

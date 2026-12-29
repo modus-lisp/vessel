@@ -139,7 +139,8 @@
                 (nv-copy-rect *nvk-screen* sx sy tmp 0 0 w h)
                 (nv-ce-sync)                          ; the CPU may now write over the source
                 (nv-copy-rect tmp 0 0 *nvk-screen* dx dy w h)
-                (%t4-drawn dx dy w h))
+                (%t4-drawn dx dy w h)
+                (%kz-touch dy (+ dy h) dx (+ dx w)))      ; for a remote viewer, and a film (pc-film.lisp)
             (error (c)
               ;; the engine did not answer: never again, and this frame the CPU's way, whole
               (t4-log "nv: window moves go back to the CPU: ~A" c)
