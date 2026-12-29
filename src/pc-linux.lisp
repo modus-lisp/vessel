@@ -8,9 +8,9 @@
 ;;;; THE DISK.  LINUX.IMG is an archive of the programs (kiln/bin/desk-linux makes it), read once.
 ;;;; LINUX.DAT is where /home and /work stay: the settings, the conversations, and THE LOGIN, which whoever
 ;;;; can read this disk has.  Each must be one run of clusters, as the desk's versions are.  Without them
-;;;; there is no "Linux ABI" on the menu.
+;;;; there is no "space/linux" on the menu.
 ;;;;
-;;;; THE WINDOW is called "Linux ABI: " and what the program calls itself (the shell: its directory).  The
+;;;; THE WINDOW is called "space/linux: " and what the program calls itself (the shell: its directory).  The
 ;;;; button in its title bar turns it over to its settings (%PCL-PANEL): which program, the hosts it can
 ;;;; reach, a proxy to reach them through, its memory, and what is kept.  They are the desk's, on its data
 ;;;; volume (:LINUX), a proxy's password too; no program sees them.
@@ -98,7 +98,7 @@
                        ((not (member (tc-state c) '(:established :close-wait))) -32)
                        ((> waiting 200000) -11)
                        (t (let ((n (length bytes)) (l nil))
-                            (loop for i from 0 below n by 1460 do (push (subseq bytes i (min n (+ i 1460))) l))
+                            (loop with k = (tc-mss c) for i from 0 below n by k do (push (subseq bytes i (min n (+ i k))) l))
                             (setq unsent (append unsent (nreverse l)) waiting (+ waiting n))
                             (push-out) n))))
           (:room (<= waiting 200000))
@@ -174,8 +174,11 @@
 (defvar *pcl-rest-ms* 1)
 
 (defmacro %pcl-locked (&body body) `(sb-thread:with-mutex (*pcl-lock*) ,@body))
+(defvar *pcl-desk-thread* nil "The desk's thread, once it has ticked.")
 (defun %pcl-desk (thunk)
-  "THUNK's value, run on the desk's thread, which has the disk; its error signalled here."
+  "THUNK's value, run on the desk's thread, which has the disk; its error signalled here.  That thread itself
+   (a command over SSH) does it at once: it would wait for itself."
+  (when (eq sb-thread:*current-thread* *pcl-desk-thread*) (return-from %pcl-desk (funcall thunk)))
   (let ((job (list thunk nil nil nil)))
     (setq *pcl-job* job)
     (loop until (second job) do (modus-int::%sleep-ms 1))
@@ -204,6 +207,7 @@
 (defvar *pcl-next* nil "What the settings want done once the program has ended: :RESTART, :SIGN-OUT or :ERASE.")
 (defun %pcl-tick ()
   "On the desk's thread, every millisecond or so: the job, and what the program wrote into the terminal."
+  (setq *pcl-desk-thread* sb-thread:*current-thread*)
   (when (and *pcl-next* *pcl-linux*) (setq modus-int::*lx-stop* t))
   (let ((job *pcl-job*))
     (when job
@@ -648,7 +652,7 @@
                      ((stringp name) (string-trim " " (remove-if-not (lambda (c) (< 31 (char-code c) #x250)) name)))
                      (t (second (assoc name *pcl-programs*))))))
         (when (or (null s) (string= s "")) (setq s (second (assoc (first *pcl-ran*) *pcl-programs*))))
-        (setq *pcl-called* (cons name (concatenate 'string "Linux ABI: " (subseq s 0 (min 80 (length s))))))))
+        (setq *pcl-called* (cons name (concatenate 'string "space/linux: " (subseq s 0 (min 80 (length s))))))))
     (cdr *pcl-called*)))
 (defun %pcl-app (fb)
   "The desk's app contract: (values on-key on-pointer tick copy-p close resize text-p ... title-fn props-fn)."
@@ -699,7 +703,7 @@
 ;;; modus's x64-linux-wayland.lisp is the server they draw through.  Each of their windows is one of the desk's, with
 ;;; the desk's frame, and a title that says where it comes from.
 
-(defun %pcl-window-title (win) (let ((s (modus-int::wlwin-title win))) (concatenate 'string "Linux ABI: " (if (string= s "") "a window" s))))
+(defun %pcl-window-title (win) (let ((s (modus-int::wlwin-title win))) (concatenate 'string "space/linux: " (if (string= s "") "a window" s))))
 (defun %pcl-window-app (win)
   (lambda (fb)
     (modus-int::wl-tell win :size (glass:fb-width fb) (glass:fb-height fb))
@@ -718,7 +722,7 @@
   (let ((desk *kiln-desk*))
     (case what
       (:open (%pcl-desk (lambda ()
-               (let ((label "Linux ABI: window"))
+               (let ((label "space/linux: window"))
                  (glass.wm:wm-register-app desk label (%pcl-window-app win) :width (modus-int::wlwin-w win) :height (modus-int::wlwin-h win) :format :xrgb)
                  (unwind-protect (setf (modus-int::wlwin-host win) (glass.wm:wm-open desk label))
                    (setf (glass.wm::wm-apps desk) (remove label (glass.wm::wm-apps desk) :key #'first :test #'equal)))))))
@@ -731,5 +735,5 @@
 
 (defun %pcl-on-desk (desk dw dh)
   (when (and (ignore-errors (%pcl-file :linux-programs)) (%pcl-file :linux-files))
-    (%kiln-desk-register-app desk "Linux ABI" '%pcl-app :width (min dw 860) :height (min (- dh 80) 640))))
+    (%kiln-desk-register-app desk "space/linux" '%pcl-app :width (min dw 860) :height (min (- dh 80) 640))))
 (setq *kiln-desk-setup-hooks* (append (remove '%pcl-on-desk *kiln-desk-setup-hooks*) (list '%pcl-on-desk)))
