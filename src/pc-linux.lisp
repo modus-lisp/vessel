@@ -14,6 +14,9 @@
 ;;;; terminal's cells belong to the desk's thread (%PCL-TICK, a wait hook).  Between them: the keys and the
 ;;;; screen's bytes under a lock, and one job at a time for the disk.
 ;;;;
+;;;; SIGNING IN.  The address Claude Code shows is also there as a QR code, for a phone.  The code that page
+;;;; gives is typed, or sent by whoever may log in here: ssh desk '(claude-type "CODE")'.
+;;;;
 ;;;; WHAT IT REACHES.  The hosts of *PCL-HOSTS* by HTTPS, and nobody else: not the local network, not the
 ;;;; desk's own servers, no file of the desk's.
 
@@ -94,6 +97,27 @@
     (setq *pcl-job* job)
     (loop until (second job) do (modus-int::%sleep-ms 1))
     (if (fourth job) (error "~A" (fourth job)) (third job))))
+(defvar *pcl-url* nil "The address to sign in at, while the screen shows one.")
+(defvar *pcl-qr* nil "(ADDRESS . its QR code), the last one drawn.")
+(defparameter *pcl-sign-in* (map 'vector #'char-code "/oauth/authorize?"))
+(defun %pcl-look (v)
+  "An address to sign in at in the bytes V, which is one piece of the screen's."
+  (let ((at (and (> (length v) 60) (search *pcl-sign-in* v))))
+    (when at
+      (flet ((plain (i) (< 32 (aref v i) 127)))
+        (let* ((a (loop for i from at downto (max 0 (- at 60)) when (and (= (aref v i) 104) (= (aref v (+ i 1)) 116) (= (aref v (+ i 4)) 115)) return i))
+               (b (loop for i from at below (length v) while (plain i) finally (return i))))
+          (when (and a (< b (length v))) (setq *pcl-url* (map 'string #'code-char (subseq v a b)))))))))
+(defun %pcl-draw-qr (tm fb)
+  "The address as a QR code in the lower right corner, for a phone; T.  It goes when the screen has the address no more."
+  (unless (equal (car *pcl-qr*) *pcl-url*) (setq *pcl-qr* (cons *pcl-url* (vessel-qr:qr-matrix *pcl-url* :ecc :m))))
+  (cond ((some (lambda (line) (search "/oauth/authorize" line)) (glass-term::terminal-text tm))
+         (let* ((m (cdr *pcl-qr*)) (n (array-dimension m 0)) (k 4) (side (* k (+ n 8))) (x (- (glass:fb-width fb) side)) (y (- (glass:fb-height fb) side)))
+           (when (and (>= x 0) (>= y 0))
+             (glass:fb-rect fb x y side side #xFFFFFF)
+             (dotimes (r n) (dotimes (c n) (when (= 1 (aref m r c)) (glass:fb-rect fb (+ x (* k (+ c 4))) (+ y (* k (+ r 4))) k k 0))))))
+         t)
+        (t (setq *pcl-url* nil) (setf (glass-term::terminal-drawn-chars tm) nil) nil)))
 (defun %pcl-tick ()
   "On the desk's thread, every millisecond or so: the job, and what the program wrote into the terminal."
   (let ((job *pcl-job*))
@@ -104,7 +128,7 @@
       (setf (second job) t)))
   (when *pcl-out*
     (let ((l (nreverse (%pcl-locked (shiftf *pcl-out* nil)))) (tm *pcl-tm*))
-      (dolist (v l) (dotimes (i (length v)) (glass-term::feed-byte tm (aref v i)))))))
+      (dolist (v l) (%pcl-look v) (dotimes (i (length v)) (glass-term::feed-byte tm (aref v i)))))))
 
 (defun %pcl-write (v) (%pcl-locked (push v *pcl-out*)) (length v))
 (defun %pcl-say (fmt &rest args)
@@ -252,7 +276,12 @@
       (values (lambda (down ks)
                 (if (< 0 ks 32) (when down (claude-type (string (code-char ks)))) (glass-term:on-key tm down ks)))
               (lambda (mask x y) (glass-term:on-mouse tm mask x y))
-              (lambda () (glass-term::render tm) (glass-term:terminal-take-dirty tm))
+              (lambda ()
+                (glass-term::render tm)
+                (let ((dirty (glass-term:terminal-take-dirty tm)))
+                  (when (and dirty *pcl-url*)
+                    (unless (%pcl-draw-qr tm fb) (glass:fb-fill fb (glass-term::pal 0)) (glass-term::render tm)))
+                  dirty))
               nil nil #'fit t))))
 
 (defun %pcl-on-desk (desk dw dh)
