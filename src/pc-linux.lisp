@@ -432,11 +432,19 @@
           modus-int::*pcl-proxy* (and proxy (list (or (%pcl-quad (first proxy))
                                                       (handler-case (first (modus-int::%pcl-resolve (first proxy))) (error () (error "no address for the proxy, ~A" (first proxy)))))
                                                   (second proxy) (and (third proxy) (%pcl-base64 (third proxy))))))
-    (prog1 (modus-int::linux-outside hosts :connect 'modus-int::%pcl-connect
-                                     :resolve (if proxy (lambda (h) (declare (ignore h)) (list (+ #xC6120000 (incf made))))
-                                                  (lambda (h) (handler-case (modus-int::%pcl-resolve h) (error () (push h *pcl-lost*) nil)))))
+    (let* ((find (if proxy (lambda (h) (declare (ignore h)) (list (+ #xC6120000 (incf made))))
+                     (lambda (h) (handler-case (modus-int::%pcl-resolve h) (error () (push h *pcl-lost*) nil)))))
+           (net (modus-int::linux-outside hosts :connect 'modus-int::%pcl-connect :resolve find)))
       ;; a shell is of use without a network
-      (when (and hosts (eq (first *pcl-ran*) :claude) (= (length *pcl-lost*) (length hosts))) (error "no address for ~A: is the network up?" (first hosts))))))
+      (when (and hosts (eq (first *pcl-ran*) :claude) (= (length *pcl-lost*) (length hosts))) (error "no address for ~A: is the network up?" (first hosts)))
+      (lambda (f ip port) (%pcl-hosts-now find) (funcall net f ip port)))))
+(defun %pcl-hosts-now (find)
+  "Before each new socket of the program: the hosts are the settings', changed since it started or not."
+  (let ((hosts (%pcl-get :hosts)))
+    (unless (equal hosts (second *pcl-ran*))
+      (setq *pcl-lost* (remove-if-not (lambda (h) (member h hosts :test #'string=)) *pcl-lost*)
+            modus-int::*lx-hosts* (mapcar (lambda (h) (or (assoc h modus-int::*lx-hosts* :test #'string=) (cons h (funcall find h)))) hosts)
+            *pcl-ran* (list (first *pcl-ran*) hosts (third *pcl-ran*))))))
 (defun %pcl-run (past)
   "Run the program the settings name until it ends: how."
   (setq *pcl-ran* (%pcl-wanted) *pcl-since* (get-internal-real-time))
@@ -514,7 +522,7 @@
 (defun %pcl-panel (done)
   "The settings: (values DRAW KEY PRESS), functions of the framebuffer, of a key and of a point.  DONE closes them."
   (let ((typed "") (proxy "") (into :host) (sure nil) (sure-at 0) (said nil))
-    (labels ((changed-p () (and *pcl-linux* (not (equal *pcl-ran* (%pcl-wanted)))))
+    (labels ((changed-p () (and *pcl-linux* (not (and (eq (first *pcl-ran*) (%pcl-get :program)) (equal (third *pcl-ran*) (%pcl-get :proxy))))))   ; the hosts are used at once
              (keep (key value) (setq said (if (%pcl-set key value) nil "Kept until this machine restarts: it has no data volume.")))
              (add (h)
                (let ((h (string-downcase (string-trim " " h))) (hosts (%pcl-get :hosts)))
