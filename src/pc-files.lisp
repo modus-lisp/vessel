@@ -119,6 +119,8 @@
         ((string= name "peas")
          (cond ((string-equal v "yes") "installed") ((string-equal v "no") "left alone")))
         ((string= name "volumes") "partitions of the boot disk to mount")      ; pc-volumes.lisp
+        ((string= name "screenshots")          ; pc-screenshot.lisp
+         (and (plusp (length v)) (char= #\/ (char v 0)) (format nil "pictures of the screen go to ~A" v)))
         ((string= name "ssh")                   ; pc-update.lisp reads these two
          (cond ((string-equal v "yes") "a server, for the keys named here") ((string-equal v "no") "off")))
         ((string= name "ssh-key") (if (search "ssh-ed25519 " v) "a key that may come in" nil))

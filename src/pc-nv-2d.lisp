@@ -98,6 +98,8 @@ promise an order within one launch."
   "Functions of nothing that answer what lies over the desk's picture, pictures of the card's own: a list of
 (surface x y w h to-x to-y) each.")
 
+(defvar *nv-whole* nil "The surface a view that has the whole screen shows now, or NIL: the desk is on it.")
+
 (defun %nv-box-union (a b)
   "The box around boxes A and B, each (X0 Y0 X1 Y1) or NIL."
   (if (and a b)

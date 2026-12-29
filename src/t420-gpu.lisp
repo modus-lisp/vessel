@@ -672,13 +672,11 @@
 
 (defun %t4d-input-p ()
   "A key or a button pressed since the last call?  Drains the input queue."
-  (%t4-poll)
   (let ((hit nil))
-    (dolist (e *t4-events*)
-      (let ((type (logand (floor e 1099511627776) #xFF)))
-        (when (or (= type 4) (and (= type 12) (plusp (logand (ash e -48) 7)))) (setq hit t))))
-    (setf *t4-events* nil)
-    hit))
+    (loop
+      (let* ((e (%t4-next-event)) (type (logand (ash e -40) #xFF)))      ; not a key *T4-KEY-FILTER* takes
+        (when (zerop e) (return hit))
+        (when (or (= type 4) (and (= type 12) (plusp (logand (ash e -48) 7)))) (setq hit t))))))
 
 (defun t4g-demo (&key seconds)
   "Run the demo until a key or a click (or for SECONDS).  (frames seconds), and the screen is the

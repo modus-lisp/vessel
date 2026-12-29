@@ -66,6 +66,7 @@
 
 (defun %nv3-show (s)
   "Show the surface S, the screen's size, or with NIL the desk again."
+  (setq *nv-whole* s)
   (cond (*nvq* (if s (nvr-window-show s) (nvr-window-give)))
         (t (let ((s (or s (if *t4-present* (first *nvk-shown*) *nvk-screen*)))) (nvd-core (list (list #x460 (ash (getf s :pa) -8)) '(#x80 0)))))))
 

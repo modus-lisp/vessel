@@ -534,7 +534,7 @@
 (defun %t4u-keysym (u mods)
   "The X11 keysym for usage U under modifier byte MODS, or NIL."
   (case u
-    (40 #xff0d) (41 #xff1b) (42 #xff08) (43 #xff09) (76 #xffff) (73 #xff63)
+    (40 #xff0d) (41 #xff1b) (42 #xff08) (43 #xff09) (76 #xffff) (73 #xff63) (70 #xff61)
     (74 #xff50) (75 #xff55) (77 #xff57) (78 #xff56)
     (79 #xff53) (80 #xff51) (81 #xff54) (82 #xff52)
     (t (cond ((<= 58 u 69) (+ #xffbe (- u 58)))
