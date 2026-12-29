@@ -392,6 +392,8 @@
   (when (< (t4-entropy-ready) 100) (error "this machine has not gathered enough randomness yet: move the mouse a while, then Enter"))
   (setq modus-int::*sp-entropy* (lambda (n) (modus-int::%modus-hardware-entropy n))
         modus-int::*lx-rest* '%pcl-rest)
+  ;; not the ports of before a restart by force: the other side may still have those connections
+  (setq *tcp-port-next* (logand (%pcl-u32) #x3FFF))
   (let* ((programs (%pcl-desk (lambda () (%pcl-file :linux-programs)))) (files (%pcl-desk (lambda () (%pcl-file :linux-files))))
          (bytes (if programs (fourth programs) 0)) (sectors (ceiling bytes 512)))
     (unless (and files (> bytes 4096)) (error "LINUX.IMG and LINUX.DAT are not both on this disk"))
