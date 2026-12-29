@@ -96,6 +96,7 @@
           (:iaddx (logior (form #x10 x y z :z) (ash 6 87) (ash 1 74) (ash #x3F 81) (ash 15 77)))   ; and added
           (:imul (logior (form #x24 x y z :z) (ash 1 73) (ash 7 81)))
           (:imad (logior (form #x24 x y z u) (ash 1 73) (ash 7 81)))
+          (:byte-products (logior (form #x26 x y z u) (ash 3 73)))
           ((:and :or :xor) (logior (form #x12 x y z :z) free (ash (ecase op (:and #xC0) (:or #xFC) (:xor #x3C)) 72) (ash 7 81)))
           (:shl (logior (form #x19 x y z :z) (ash 3 73)))
           (:shr-5 (logior (%nvt-one :shr args at labels) (ash 1 75)))                               ; by the low five bits of a number
@@ -108,9 +109,9 @@
           (:from-half (logior (form #x104 x nil y) (rounded 0 1 2)))
           (:to-half (logior (form #x104 x nil y) (rounded 0 2 1)))
           (:sreg (logior #x919 (ash (%nvt-reg x) 16) (ash y 72)))
-          (:load (logior #x981 (ash (%nvt-reg x) 16) (ash (%nvt-reg y) 24) (ash 63 32) (offset z) (ash 1 72) (size u) (ash 7 77) (ash 7 81) (ash 1 84)
-                         (ash (if (eq y :z) 0 1) 90) (ash 1 91)))                                   ; from system memory too, seen by the whole card
-          (:store (logior #x986 (ash (%nvt-reg y) 24) (ash (%nvt-reg x) 32) (offset z) (ash 63 64) (ash 1 72) (size u) (ash 7 77) (ash 1 84)
+          (:load (logior #x981 (ash (%nvt-reg x) 16) (ash (%nvt-reg y) 24) (ash 63 32) (offset z) (ash 1 72) (size u) (ash 7 81) (ash 1 84)
+                         (ash (if (eq y :z) 0 1) 90) (ash 1 91)))                                   ; through the processor's own cache: 7 at bit 77 would go past it, to see what other groups write meanwhile
+          (:store (logior #x986 (ash (%nvt-reg y) 24) (ash (%nvt-reg x) 32) (offset z) (ash 63 64) (ash 1 72) (size u) (ash 1 84)
                           (ash (if (eq y :z) 0 1) 90) (ash 1 91)))
           (:kept (logior #x984 (ash (%nvt-reg x) 16) (ash (%nvt-reg y) 24) (ash 63 32) (offset z) (size 1) (ash 1 91)))
           (:keep (logior #x988 (ash (%nvt-reg y) 24) (ash (%nvt-reg x) 32) (offset z) (ash 63 64) (size 1) (ash 1 91)))
@@ -136,7 +137,7 @@
 (defun %nvt-class (op)
   "How OP's time is known: :WHOLE and :FLOAT take a fixed one, the units' names are those that raise flags, NIL has no result."
   (case op
-    ((:fadd :fmul :fma :fsat :fadd-sat :fmul-sat :fma-sat :imul :imad) :float)
+    ((:fadd :fmul :fma :fsat :fadd-sat :fmul-sat :fma-sat :imul :imad :byte-products) :float)
     ((:mov :iadd :iaddc :iaddx :and :or :xor :shl :shr :shr-5 :sar :widen :widen-signed :fmin :fmax :sel :fcmp :icmp) :whole)
     ((:part :meet :bra :exit :nop :kill :barrier :membar) nil)
     (t :flag)))

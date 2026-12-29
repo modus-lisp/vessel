@@ -52,8 +52,10 @@
                      (progn (dolist (a (args n)) (used a) (made a))
                             (push n out)))))
              (used (n) (when (kiln-shader::node-p n) (incf (gethash (id n) uses 0)))))
-      (dolist (r roots) (used r) (made r)))
-    (values (nreverse out) uses)))
+      (dolist (r roots) (used r) (made r))
+      (labels ((key (x) (if (consp x) (+ 1/2 (kiln-shader::node-last (car x))) (id x)))      ; a node is made after what it needs, a loop after what is outside it
+               (sorted (l) (sort (mapcar (lambda (x) (if (consp x) (cons (car x) (sorted (cdr x))) x)) l) #'< :key #'key)))
+        (values (if kiln-shader::*as-written* (sorted out) (nreverse out)) uses)))))
 
 (defun %nvs-short-p (x)
   "Can the number X stand in any instruction (20 bits)?"
@@ -171,6 +173,7 @@
                      (:fmul (two :fmul n t)) (:iadd (two :iadd n t)) (:imul (two :imul n))
                      (:fmin (two :fmin n)) (:fmax (two :fmax n))
                      ((:and :or :xor) (two (op n) n t))
+                     (:byte-products (let ((x (reg (operand a))) (y (reg (operand b))) (z (reg (operand (third (args n))))) (r (new))) (emit :byte-products r x y z) r))
                      ((:bfe :bfs)                                       ; how many is said apart too: the cards from Turing on need it
                       (let ((x (reg (operand a))) (y (second-place (operand b))) (r (new)))
                         (emit (op n) r x y (list :i (ash (nth-value 1 (apart b)) -8))) r))

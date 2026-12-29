@@ -19,7 +19,7 @@
            #:gpu-pass-begin #:gpu-pass-end #:with-gpu-pass #:gpu-use #:gpu-bind #:gpu-draw #:floats
            #:gpu-view-size #:gpu-depth #:gpu-cull #:gpu-constants #:gpu-texture #:gpu-bind-texture
            #:gpu-indices #:gpu-draw-indexed #:gpu-free #:gpu-view-hdr #:gpu-headroom
-           #:gpu-language #:gpu-viewport #:gpu-scissor #:gpu-index-bits #:gpu-view-remove #:gpu-view-wait
+           #:gpu-language #:gpu-can #:gpu-viewport #:gpu-scissor #:gpu-index-bits #:gpu-view-remove #:gpu-view-wait
            #:gpu-compute #:gpu-storage #:gpu-compute-begin #:gpu-compute-end #:with-gpu-compute #:gpu-dispatch #:gpu-read #:gpu-read-later))
 
 (in-package :cl-user)
@@ -186,6 +186,9 @@
 (defstruct (cpass (:constructor %cpass ())) kernel (buffers (make-array 16 :initial-element nil)) (constants (make-array 8 :initial-element nil)))
 
 (defun gpu-language () :lisp)
+(defun gpu-can (what)
+  "Has the card WHAT not every card with this language has?  :BYTE-PRODUCTS, kiln-shader's; :REGISTERS, more than 63 a thread."
+  (and (member what '(:byte-products :registers)) cl-user::*nvq* t))
 (defun gpu-view-hdr (view &optional on) (declare (ignore view on)) nil)
 (defun gpu-headroom () 1.0)
 

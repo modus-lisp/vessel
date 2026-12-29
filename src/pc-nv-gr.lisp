@@ -211,14 +211,16 @@
   (let ((q (make-array 64 :initial-element 0)) (shared (* 256 (ceiling shared 256))))
     (flet ((put (lo size v)
              (dotimes (k size) (when (logbitp k v) (let ((b (+ lo k))) (setf (svref q (ash b -5)) (logior (svref q (ash b -5)) (ash 1 (logand b 31))))))))
-           (carved (bytes) (+ 1 (floor (find-if (lambda (kb) (>= (* 1024 kb) bytes)) '(0 8 16 32 64 100 132 164 196 228)) 4))))
+           (carved (bytes) (+ 1 (floor (or (find-if (lambda (kb) (>= (* 1024 kb) bytes)) '(0 8 16 32 64 100 132 164 196 228)) 228) 4)))
+           ;; how many groups a processor can hold: of 32 threads 64 at most, and 65536 registers, which are given out by eight
+           (at-once () (max 1 (floor (min 64 (floor 65536 (* 32 8 (ceiling (+ 2 (second kernel)) 8)))) (ceiling (reduce #'* threads) 32)))))
       (put 576 4 0) (put 580 4 3) (put 1656 8 (third (getf *nvq* :classes)))                 ; its version, the processors'
       (put 378 1 1) (put 134 1 1)                                                            ; no limit to calls; memory cached near the processors
       (dolist (b '(186 187 188 189 190 191)) (put b 1 1))                                    ; caches emptied before
       (put 368 2 1)                                                                          ; all it wrote seen by everybody after
       (put 592 16 (first threads)) (put 608 16 (second threads)) (put 624 16 (third threads))
       (put 648 9 (max 4 (+ 2 (second kernel)))) (put 763 5 1)                                ; two registers more for where it is; one barrier
-      (put 544 18 shared) (put 562 6 (carved shared)) (put 657 6 (carved shared)) (put 569 6 58)
+      (put 544 18 shared) (put 562 6 (carved shared)) (put 657 6 (carved (* shared (at-once)))) (put 569 6 58)    ; what one group needs of a processor's fast memory; what is best
       (put 1536 32 (%nvc-lo (first kernel))) (put 1568 17 (%nvc-hi (first kernel))))
     q))
 

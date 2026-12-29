@@ -18,14 +18,15 @@
            #:to-float #:to-integer #:is #:uniform #:fetch #:sample #:varying #:vertex-number #:front-facing #:with-shader #:shader-value #:node
            #:node-op #:node-args #:node-kind #:node-id
            #:fetch-whole #:fetch-four #:store #:thread #:group #:place #:barrier #:keep #:kept #:kept-whole #:only-when #:repeat #:kernel
-           #:both-bits #:either-bits #:differing-bits #:shift-left #:shift-right #:bits-of #:nearest #:from-half #:to-half #:as-float #:as-whole #:uniform-whole))
+           #:both-bits #:either-bits #:differing-bits #:shift-left #:shift-right #:bits-of #:nearest #:from-half #:to-half #:as-float #:as-whole #:uniform-whole #:byte-products #:as-written))
 
 (in-package #:kiln-shader)
 
 (defstruct (node (:constructor %node (op args kind id &optional regions after))) ; KIND :f, :i (32 bits) or :p (true or false)
   op args kind id
   regions                                                   ; the loops it must stay in, the innermost first
-  after)                                                    ; what must be done before it, though it does not use it
+  after                                                     ; what must be done before it, though it does not use it
+  last)                                                     ; a loop's: the last node made when it was written
 (defvar *nodes* nil "The graph being made: what was asked for before is not made again.")
 (defvar *count* 0)
 
@@ -36,9 +37,10 @@
 (defvar *read* nil "The numbers of the storage buffers read from.")
 (defvar *written* nil "... and of those stored into.")
 (defvar *shared* 0 "The words of the group's memory the kernel uses.")
+(defvar *as-written* nil "Is the work to be done in the order it was written (AS-WRITTEN)?")
 
 (defmacro with-shader (() &body body)
-  `(let ((*nodes* (make-hash-table :test 'equal)) (*count* 0) (*epoch* 0) (*regions* nil) (*effects* nil) (*reads* nil) (*read* nil) (*written* nil) (*shared* 0)) ,@body))
+  `(let ((*nodes* (make-hash-table :test 'equal)) (*count* 0) (*epoch* 0) (*regions* nil) (*effects* nil) (*reads* nil) (*read* nil) (*written* nil) (*shared* 0) (*as-written* nil)) ,@body))
 
 (defun %key (x) (if (node-p x) (node-id x) x))
 (defun %make (kind op &rest args)
@@ -145,6 +147,10 @@
 (defun bits-of (a from count &optional signed)
   "COUNT bits of the whole number A from bit FROM (a number or a node) on; SIGNED, the highest of them a sign."
   (%make :i (if signed :bfs :bfe) a (if (integerp from) (logior from (ash count 8)) (%add from (ash count 8)))))
+(defun byte-products (a b sum)
+  "SUM and the products of the four signed bytes of A and those of B, whole numbers all: one instruction of the cards that
+   have it (GPU-CAN :BYTE-PRODUCTS)."
+  (%make :i :byte-products a b sum))
 (defun nearest (a) "The whole number nearest to A, the even one of two." (%make :i :f2i (%make :f :round (%f a))))
 (defun from-half (a) "The float whose 16 bits are the lower half of the whole number A." (%make :f :from-half a))
 (defun to-half (a) (%make :i :to-half (%f a)))
@@ -182,6 +188,10 @@
   (funcall function)
   (%kernel threads (reverse *effects*) *shared* *read* *written*))
 
+(defun as-written ()
+  "Said in a kernel: its work is done in the order it is written, not each number shortly before it is wanted.  So what is
+   fetched together is waited for together, and sums can take turns; the registers in use at once are the writer's affair."
+  (setq *as-written* t))
 (defun thread (&optional (axis 0)) "The thread's number in its group." (%make :i :special (cl:+ #x21 axis)))
 (defun group (&optional (axis 0)) "The number of the thread's group." (%make :i :special (cl:+ #x25 axis)))
 (defun place (threads &optional (axis 0)) "The thread's number in the whole grid, a group being THREADS wide." (+ (* (group axis) threads) (thread axis)))
@@ -223,12 +233,13 @@
   (let* ((id (incf *count*)) (outer *regions*) (*regions* (cons id outer)) (before *reads*) (*reads* nil) (*effects* nil)
          (new (progn (%later)
                      (apply function (%make :i :index id) (loop for k in kinds for i from 0 collect (%make k :state id i))))))
-    (values (%node :repeat
+    (values (let ((n (%node :repeat
                    (list count (loop for v in initial for k in kinds collect (if (eq k :f) (%f v) v))
                          (loop for v in new for k in kinds
                                collect (cond ((eq k :f) (%f v)) ((%integer-p v) v) (t (error "shader: a whole number became a float in a REPEAT"))))
                          (reverse *effects*) id)
-                   :loop id (when (or *reads* *effects*) outer) (when *effects* before))   ; it stores: what was read before is read first
+                   :loop id (when (or *reads* *effects*) outer) (when *effects* before))))   ; it stores: what was read before is read first
+              (setf (node-last n) *count*) n)
             *reads* *effects*)))
 
 (defun repeat (count initial function)

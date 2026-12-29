@@ -66,7 +66,7 @@
                                 (setf (aref writes f) nil (aref reads f) nil exposed (delete f exposed :key #'cdr))))
                (setq kind :guard)
                (let ((go (test 12)) (end nil))
-                 (setq read nil kind (case op ((#x21 #x20 #x23 #x24) :float) (t :whole)))
+                 (setq read nil kind (case op ((#x21 #x20 #x23 #x24 #x26) :float) (t :whole)))
                  (when go
                    (setq end
                          (case op12
@@ -93,6 +93,9 @@
                                 (#x007 (multiple-value-bind (a b) (sources nil nil) (put (if (test 87) a b))))
                                 (#x010 (multiple-value-bind (a b c) (sources nil) (put (+ a b c))))
                                 (#x024 (setf w (logandc2 w (ash 3 72))) (multiple-value-bind (a b c) (sources nil) (put (+ (* a b) c))))
+                                (#x026 (assert (= 3 (bits 2 73))) (setf w (logandc2 w (ash 3 73)))
+                                 (multiple-value-bind (a b c) (sources nil)
+                                   (put (+ c (loop for k below 4 sum (flet ((byte-of (v) (let ((v (ldb (byte 8 (* 8 k)) v))) (if (> v 127) (- v 256) v)))) (* (byte-of a) (byte-of b))))))))
                                 (#x012 (let ((lut (bits 8 72))) (setf w (logandc2 w (ash #xFF 72)))
                                          (multiple-value-bind (a b c) (sources nil)
                                            (put (loop for i below 32 for k = (+ (* 4 (ldb (byte 1 i) a)) (* 2 (ldb (byte 1 i) b)) (ldb (byte 1 i) c)) sum (ash (ldb (byte 1 k) lut) i))))))
