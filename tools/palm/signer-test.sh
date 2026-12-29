@@ -41,4 +41,4 @@ while up && kill -0 $C 2>/dev/null; do sleep 0.5; done   # a client that fails e
 for i in $(seq ${DARK:+1}20); do up || break; sleep 0.5; done
 kill $DESK $C $RADIO $B 2>/dev/null; wait 2>/dev/null
 sed 's/secret=[^& ]*/secret=REDACTED/g' "$R/client.out" | cut -c1-110 | head -20; grep -a "HEAP\|heap ex" "$R/console.txt"
-[ "$(grep -c "BYTES SIGNED VALID: T" "$R/client.out")" = 2 ] && { [ -z "$DIAL" ] || grep -aq "no address in [3-6] s: it hung up" "$R/console.txt" && tr -d '\r' < "$R/console.txt" | grep -aq '^(:NET "10.77.0.10" :REFUSED 1 :KEPT 1 "Online.")'; } && { [ -z "$DARK" ] || tr -d '\r' < "$R/console.txt" | grep -aq "^(:ENDED NIL NIL 1 4)"; } && echo PASS || { echo FAIL; tail -n 3 "$R/desk.out"; exit 1; }
+[ "$(grep -c "BYTES SIGNED VALID: T" "$R/client.out")" = 2 ] && { [ -z "$DIAL" ] || { grep -aq "no address in [3-6] s: it hung up" "$R/console.txt" && tr -d '\r' < "$R/console.txt" | grep -aq '^(:NET "10.77.0.10" :REFUSED 1 :KEPT 1 "Online.")'; }; } && { [ -z "$DARK" ] || tr -d '\r' < "$R/console.txt" | grep -aq "^(:ENDED NIL NIL 1 4)"; } && echo PASS || { echo FAIL; tail -n 3 "$R/desk.out"; exit 1; }

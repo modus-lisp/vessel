@@ -205,7 +205,8 @@ def eth_out(dst_mac, etype, payload):
     head = bytes([2 | (0x80 if ext else 0)]) if dst_mac == st['host_mac'] else \
         bytes([0x80 if ext else 0]) + dst_mac + NAP_MAC
     frame = head + struct.pack('!H', etype) + ext + payload
-    l2cap(chan(0x0f)['remote'], frame)
+    c = chan(0x0f)
+    if c: l2cap(c['remote'], frame)                       # a late one: the link may have gone
 
 def dhcp_reply(req, kind):
     xid, chaddr = req[4:8], req[28:44]
