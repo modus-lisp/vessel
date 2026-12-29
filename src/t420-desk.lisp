@@ -404,6 +404,13 @@
   ;; ... and a Kepler card's (pc-kepler-present.lisp), when the screen is ours
   (when (and (fboundp 'nvk-desk-up) (symbol-value '*nvk-screen*))
     (t4-log "nv: ~A" (handler-case (funcall 'nvk-desk-up) (error (c) c))))
+  ;; ... and a card's that its own firmware runs (pc-nv-disp.lisp)
+  (when (and (fboundp 'nv-pointer-up) (symbol-value '*nv-desk*))
+    (t4-log "nv: ~A" (handler-case (progn (funcall 'nv-pointer-up *t4-px* *t4-py* *t4-scale*)
+                                          (%t4-pointer-hide)
+                                          (setf *t4-hw-pointer* 'nv-pointer-move)
+                                          "hardware pointer")
+                       (error (c) c))))
   (%t4-phase "cursor and blitter")
   ;; ... and its PEAS: installed before the tenure below, so what they bring is old space too
   (when (and (fboundp 'pc-files-peas) (fboundp 'pea-install-in-memory))

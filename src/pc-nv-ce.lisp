@@ -64,6 +64,15 @@ returns, or an error naming RM's status."
       (%nv-say "RM object ~X of class ~X" object class)
       (subseq r #x20))))
 
+(defvar *nv-card-name* nil)
+(defun nv-card-name ()
+  "What the card calls itself (\"NVIDIA GeForce RTX 4060\"), asked once."
+  (or *nv-card-name*
+      (destructuring-bind (client device subdevice) (getf (getf *nvc* :static) :internal)
+        (declare (ignore device))
+        (let ((r (nv-rm-control client subdevice #x20800110 (%nvc-params #x84))))
+          (setq *nv-card-name* (map 'string #'code-char (subseq r 4 (position 0 r :start 4))))))))
+
 (defun nv-rm-control (client object cmd params)
   "GSP_RM_CONTROL (RPC 76) CMD on OBJECT: the params RM returns."
   (let ((v (%nvc-octets (+ #x18 (length params)))))

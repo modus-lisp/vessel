@@ -19,7 +19,7 @@
            #:gpu-pass-begin #:gpu-pass-end #:with-gpu-pass #:gpu-use #:gpu-bind #:gpu-draw #:floats
            #:gpu-view-size #:gpu-depth #:gpu-cull #:gpu-constants #:gpu-texture #:gpu-bind-texture
            #:gpu-indices #:gpu-draw-indexed #:gpu-free #:gpu-view-hdr #:gpu-headroom
-           #:gpu-language #:gpu-can #:gpu-viewport #:gpu-scissor #:gpu-index-bits #:gpu-view-remove #:gpu-view-wait
+           #:gpu-language #:gpu-can #:gpu-viewport #:gpu-scissor #:gpu-index-bits #:gpu-view-remove #:gpu-window-view #:gpu-view-resize #:gpu-view-ready #:gpu-view-wait
            #:gpu-compute #:gpu-storage #:gpu-compute-begin #:gpu-compute-end #:with-gpu-compute #:gpu-dispatch #:gpu-read #:gpu-read-later))
 
 (in-package :cl-user)
@@ -180,7 +180,7 @@
 
 (in-package #:kiln-gpu)
 
-(defstruct (gview (:constructor %gview (x y w h color depth screens))) x y w h color depth screens (shown 0) (due 0) (open t))
+(defstruct (gview (:constructor %gview (x y w h color depth screens))) x y w h color depth screens (shown 0) (due 0) (open t) window (drawing nil))
 (defstruct (gpipeline (:constructor %gpipeline (program blend))) program blend)
 (defstruct (gpass (:constructor %gpass (view))) view)
 (defstruct (cpass (:constructor %cpass ())) kernel (buffers (make-array 16 :initial-element nil)) (constants (make-array 8 :initial-element nil)))
@@ -209,11 +209,26 @@
   (let* ((full (and (zerop w) (zerop h))) (w (if full cl-user::*t4-w* w)) (h (if full cl-user::*t4-h* h)))
     (when (and full cl-user::*nvq*) (cl-user::nvr-window-take))
     (when (and full cl-user::*t4-hw-pointer*)
-      (setf cl-user::*t4-hw-pointer* (progn (funcall cl-user::*t4-hw-pointer* w h) (lambda (x y) (declare (ignore x y)) nil))))
+      (funcall cl-user::*t4-hw-pointer* w h)
+      (setf cl-user::*t4-hw-pointer* (lambda (x y) (declare (ignore x y)) nil)))
     (%gview x y w h (%target w h nil) (%target w h t)
             (when full
               (or (getf cl-user::*nvw* :screens)
                   (setf (getf cl-user::*nvw* :screens) (loop repeat 3 collect (cl-user::nv-surface w h))))))))
+
+(defun gpu-window-view (w h)
+  "A view for a window of the desk, W x H at most (GPU-VIEW-RESIZE): its pictures stay on the card, which lays them over
+   the desk's (NVW-WINDOW-SHOW), and drawing one waits for nothing.  Only where the card's own firmware runs it."
+  (cl-user::nvw-draw-up)
+  (let* ((sw (cl:max w cl-user::*t4-w*)) (sh (cl:max h cl-user::*t4-h*)) (view (%gview 0 0 w h (%target sw sh nil) (%target sw sh t) nil)))
+    (setf (gview-window view) (or (pop (getf cl-user::*nvw* :windows)) (loop repeat 2 collect (cl-user::nv-surface sw sh))))
+    view))
+(defun gpu-view-resize (view w h) (setf (gview-w view) w (gview-h view) h))
+(defun gpu-view-ready (view)
+  "Is the picture of a GPU-WINDOW-VIEW last drawn done?  Then it is the one that shows, and the next may be drawn."
+  (let ((seq (gview-drawing view)))
+    (cond ((null seq) t)
+          ((cl-user::nvg-done-p seq) (setf (gview-drawing view) nil (gview-shown view) 1 (gview-window view) (reverse (gview-window view))) t))))
 
 (defun gpu-view-size (view) (if (gview-open view) (values (gview-w view) (gview-h view)) (values 0 0)))
 
@@ -223,10 +238,11 @@
     (setf (gview-open view) nil)
     (cl-user::nvg-sync)
     (dolist (f (list (list nil (gview-color view)) (list t (gview-depth view))))
-      (push (list (list (gview-w view) (gview-h view) (first f)) (second f)) (getf cl-user::*nvw* :targets)))
+      (push (list (list (getf (gview-color view) :w) (getf (gview-color view) :h) (first f)) (second f)) (getf cl-user::*nvw* :targets)))
+    (when (gview-window view) (push (gview-window view) (getf cl-user::*nvw* :windows)))
     (when (gview-screens view)
       (when cl-user::*t4-hw-pointer*
-        (setf cl-user::*t4-hw-pointer* 'cl-user::nvk-pointer-move)
+        (setf cl-user::*t4-hw-pointer* (if cl-user::*nvq* 'cl-user::nv-pointer-move 'cl-user::nvk-pointer-move))
         (funcall cl-user::*t4-hw-pointer* cl-user::*t4-px* cl-user::*t4-py*))
       (cl-user::%nv3-show nil))))
 
@@ -321,6 +337,11 @@
     (%gpass view)))
 
 (defun gpu-pass-end (pass &key (present t))
+  (let ((view (gpass-view pass)))
+    (when (and present (gview-window view))
+      (cl-user::%nvw-list (cl-user::nv3-resolve (gview-color view) (second (gview-window view)) 0 0 (gview-w view) (gview-h view)))
+      (setf (gview-drawing view) (%submit))
+      (return-from gpu-pass-end nil)))
   (when present
     (let* ((view (gpass-view pass)) (screens (gview-screens view)) (to (if screens (nth (gview-shown view) screens) (cl-user::nvw-screen))))
       (cl-user::%nvw-list (if screens (cl-user::nv3-resolve (gview-color view) to) (cl-user::nv3-resolve (gview-color view) to (gview-x view) (gview-y view))))
@@ -495,6 +516,11 @@
       (let ((seq (%submit)))
         (lambda () (when (cl-user::nvg-done-p seq) (replace into (cl-user::%nvw-seen pa into))))))))
 
+(defun %nvw-results-later (buffer into)
+  "BUFFER, as long as INTO, copied out as part of the frame being written: %NVW-RESULTS answers it when that is done."
+  (%move "copy" (cl-user::nvw-buffer-va buffer) (+ 16 (second (cl-user::%nvw-staging (%bytes into) :results))) (%bytes into)))
+(defun %nvw-results (like) (cl-user::%nvw-seen (first (getf cl-user::*nvw* :results)) like))
+
 (defun gpu-read (buffer into &optional (offset 0))
   "INTO, single floats or octets, filled from BUFFER at byte OFFSET, everything submitted before done; INTO."
   (let ((n (%bytes into)) (seen nil))
@@ -509,3 +535,22 @@
         (cl-user::%nvw-copy-out (+ (cl-user::nvw-buffer-pa buffer) offset) into))))
 
 (in-package :cl-user)
+
+;;; ---- a view in a window ---------------------------------------------------------------------------------------
+
+(defun %nvw-window-boxes (desk fb)
+  "What of FB's window on DESK (glass.wm) nothing covers: boxes (x y w h to-x to-y), X and Y from the contents' corner."
+  (let ((s (find fb (%wm-call "WM-SURFACES" desk) :key (lambda (s) (%wm-call "SURF-FB" s)))))
+    (when s
+      (destructuring-bind (k x0 y0) *kiln-desk-place*
+        (let* ((cx (%wm-call "SX" s)) (cy (%wm-call "SY" s))
+               (parts (list (%wm-call "BOX-INTERSECT" (list cx cy (%wm-call "SURF-CW" s) (%wm-call "SURF-CH" s)) (%wm-call "SCREEN-BOX" desk)))))
+          (dolist (b (%wm-call "BOXES-ABOVE" desk s)) (setq parts (loop for p in parts when p append (%wm-call "BOX-DIFFERENCE" p b))))
+          (loop for p in parts when p collect (destructuring-bind (x y w h) p (list (* k (- x cx)) (* k (- y cy)) (* k w) (* k h) (+ x0 (* k x)) (+ y0 (* k y))))))))))
+
+(defun nvw-window-show (desk fb view)
+  "VIEW, a KILN-GPU:GPU-WINDOW-VIEW, is what the window of FB shows from now on: a function that ends it."
+  (let ((over (lambda () (when (plusp (kiln-gpu::gview-shown view))
+                           (let ((s (first (kiln-gpu::gview-window view)))) (loop for b in (%nvw-window-boxes desk fb) collect (cons s b)))))))
+    (push over *nv-overlays*)
+    (lambda () (setq *nv-overlays* (remove over *nv-overlays*)))))

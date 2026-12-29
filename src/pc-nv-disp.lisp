@@ -303,7 +303,7 @@ they are up."
        0)))
   *nvrd*)
 
-(defun %nvd-core-update (words windows &key (wait t))
+(defun %nvd-core-update (words windows &key (wait t) (cursors 0))
   "WORDS on the core channel, then UPDATE interlocked with the WINDOWS mask, its completion
 notified; WAIT for that."
   (let ((core (%nvd-get :core)) (sync (%nvd-get :sync)))
@@ -311,7 +311,7 @@ notified; WAIT for that."
     (%nvg-r32 sync)
     (%nvd-push core (append words
                             (%nvd-m #x20C #x1000)            ; notify, at offset 0
-                            (%nvd-m #x218 0 windows)
+                            (%nvd-m #x218 cursors windows)
                             (%nvd-m #x200 1)
                             (%nvd-m #x20C 0)))
     (when wait (%nvd-core-wait))))
@@ -362,6 +362,43 @@ the next vertical blank; its notifier the one after the last."
   surf)
 
 ;;; ------------------------------------------------------------------
+;;; The pointer: the head's own cursor, a small picture it blends in, moved by a register.
+
+(defun nv-pointer-move (x y)
+  "The pointer's tip at screen (X, Y), from the next refresh on."
+  (let ((user (+ #x6D8000 (* #x1000 (%nvd-get :head)))))
+    (nv-w (+ user #x208) (logior (logand x #xFFFF) (ash (logand y #xFFFF) 16)))
+    (nv-w (+ user #x200) 1)))
+
+(defun nv-pointer-up (x y &optional (scale 1))
+  "The pointer (*T4-ARROW*, SCALE times) on the lit head's cursor, at X, Y.  After NV-DISP-CHANNELS."
+  (let* ((head (%nvd-get :head)) (pa (nv-vram-alloc #x4000 #x1000)) (b (+ #x2000 (* head #x400))))
+    (dotimes (r 64)
+      (let ((line (nth (floor r scale) *t4-arrow*)))
+        (dotimes (c 64)
+          (case (and line (< (floor c scale) (length line)) (char line (floor c scale)))
+            (#\2 (nv-vram-w32 (+ pa (* 4 (+ c (* 64 r)))) #xFF000000))
+            (#\1 (nv-vram-w32 (+ pa (* 4 (+ c (* 64 r)))) #xFFFFFFFF))))))
+    ;; its channel takes no words of ours, only the registers above
+    (%nvd-internal #x20800A58 #x38 (list #x1C #xC67A) (list #x20 head))
+    (let ((handle (logior #xC67A0000 head)))
+      (nv-rm-alloc (getf *nvc* :client) +nvd-root+ handle #xC67A (%nvc-params #x10 (list 0 head)))
+      (push handle (getf *nvrd* :chan-handles)))
+    (nv-pointer-move x y)
+    ;; the bounds that let a head have one are its mode's (%NVD-VIEWPORT): asked for later, the update never ends
+    (%nvd-core-update (append (%nvd-m (+ b #x9C) #x800001CF #x000072FF)      ; 64 x 64 ARGB; it as it is, the rest less by its alpha
+                              (%nvd-m (+ b #x88) +nvrd-vram+) (%nvd-m (+ b #x90) (ash pa -8)))
+                      0 :cursors (ash 1 head))
+    (setf (getf *nvrd* :pointer) pa)))
+
+(defun nv-pointer-down ()
+  "No cursor on the head."
+  (when (%nvd-get :pointer)
+    (let ((b (+ #x2000 (* #x400 (%nvd-get :head)))))
+      (%nvd-core-update (append (%nvd-m (+ b #x9C) #xCF) (%nvd-m (+ b #x88) 0)) 0))
+    (setf (getf *nvrd* :pointer) nil)))
+
+;;; ------------------------------------------------------------------
 ;;; Heads
 
 (defun %nvd-fit (w h pw ph)
@@ -376,7 +413,7 @@ STRETCH."
   (let ((b (+ #x2000 (* head #x400))))
     (multiple-value-bind (ow oh) (if stretch (values pw ph) (%nvd-fit w h pw ph))
       (append (%nvd-m (+ b #x14) #x11)                          ; scaler: 2 taps each way
-              (%nvd-m (+ b #x2C) #x04000400 #x00001110)         ; no downscaling; OLUT, upscaling, 2 taps; no cursor
+              (%nvd-m (+ b #x2C) #x04000400 #x00001112)         ; no downscaling; OLUT, upscaling, 2 taps; a cursor to 64 x 64
               (%nvd-m (+ b #x48) 0 (logior w (ash h 16)))
               (%nvd-m (+ b #x58) (logior ow (ash oh 16)) 0)))))
 
@@ -567,6 +604,10 @@ first mode set from its EDID; flips timed in each; the console put back.  Each s
 
 (defvar *nv-desk* nil "(:src SURFACE :front S :back S :frames N :skipped N) while the desk is on the card's display.")
 
+(defvar *nv-overlays* nil
+  "Functions of nothing that answer what lies over the desk's picture, pictures of the card's own: a list of
+(surface x y w h to-x to-y) each.")
+
 (defun nv-desk-frame ()
   "A frame hook: the desk's frame to the back buffer, then flip.  Skipped while the last flip is
 still to come: the next frame carries what this one had."
@@ -576,6 +617,8 @@ still to come: the next frame carries what this one had."
           (incf (getf *nv-desk* :skipped))
           (let ((src (getf d :src)) (back (getf d :back)))
             (nv-copy-rect src 0 0 back 0 0 (getf src :w) (getf src :h))
+            (dolist (f *nv-overlays*)
+              (loop for (s x y w h to-x to-y) in (ignore-errors (funcall f)) do (nv-copy-rect s x y back to-x to-y w h)))
             (nvr-ce-sync)
             (nv-disp-flip back)
             (setf (getf *nv-desk* :back) (getf d :front) (getf *nv-desk* :front) back)

@@ -142,14 +142,14 @@
 (defun nv3-draw (first count &optional (primitive 4))
   (append (nv3-m #x1618 primitive) (nv3-m #x0D74 first count) (nv3-m #x1614 0)))
 
-(defun nv3-resolve (color to &optional (x 0) (y 0))
-  "Copy the picture COLOR to X, Y of the surface TO, whose rows lie one after another: the 2D engine's work."
+(defun nv3-resolve (color to &optional (x 0) (y 0) (cols (getf color :w)) (rows (getf color :h)))
+  "Copy the picture COLOR, or its first COLS and ROWS, to X, Y of the surface TO, whose rows lie one after another: the 2D engine's work."
   (let ((w (getf color :w)) (h (getf color :h)))
     (append (nv3-m #x0110 0)
             (nv-mthd 3 #x230 #xCF 0 #x40 1) (nv-mthd 3 #x244 (getf color :pitch) w h (%nv3-hi (getf color :va)) (%nv3-lo (getf color :va)))
             (nv-mthd 3 #x200 #xCF 1) (nv-mthd 3 #x214 (getf to :pitch) (getf to :w) (getf to :h) (%nv3-hi (getf to :va)) (%nv3-lo (getf to :va)))
             (nv-mthd 3 #x290 0) (nv-mthd 3 #x2AC 3) (nv-mthd 3 #x884 #x3F) (nv-mthd 3 #x888 1) (nv-mthd 3 #x88C 0)
-            (nv-mthd 3 #x8B0 x y w h 0 1 0 1 0 0 0 0))))
+            (nv-mthd 3 #x8B0 x y cols rows 0 1 0 1 0 0 0 0))))
 
 ;;; A texture is an entry in one table (where the picture is), a sampler one in another (how it is read);
 ;;; a shader names both with one word, its unit's in constant buffer 15.
