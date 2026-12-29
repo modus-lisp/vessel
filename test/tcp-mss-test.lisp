@@ -1,0 +1,37 @@
+;;;; tcp-mss-test.lisp -- kernel/net/tcp-conns.lisp: no segment is longer than the peer's SYN allows.
+;;;;
+;;;;   sbcl --script test/tcp-mss-test.lisp
+;;;;
+;;;; PyPI's servers ask for 1360 bytes; what was longer never arrived, and was sent again as long as before.
+
+(defpackage "MODUS.NET" (:use :cl) (:export "NIC-SEND" "NIC-RECEIVE" "NIC-RX-BUF"))
+(defpackage "MODUS-INT" (:use :cl))
+(in-package "MODUS-INT")
+(defvar *ram* (make-array 8192 :element-type '(unsigned-byte 8) :initial-element 0))
+(defun mem-ref (a type) (if (eq type :u8) (aref *ram* a) 0))
+(defun (setf mem-ref) (v a type) (assert (eq type :u8)) (setf (aref *ram* a) v))
+(defun e1000-state-base () 4096)
+(defun modus.net:nic-rx-buf () 0)
+(defun modus.net:nic-receive () 0)
+(defun modus.net:nic-send (pkt n) (declare (ignore pkt)) n)
+(defvar *ms* 1000)
+(defun io-delay () (incf *ms* 5))
+(handler-bind ((warning #'muffle-warning))
+  (let ((*error-output* (make-broadcast-stream)))
+    (load (merge-pathnames "../kernel/net/tcp-conns.lisp" *load-truename*))))
+(setq *net-ms-fn* (lambda () *ms*))
+(defvar *bad* 0)
+(defun check (what ok) (unless ok (incf *bad*)) (format t "~:[FAIL~;ok  ~] ~a~%" ok what))
+(defun options (&rest bytes) (replace *ram* bytes :start1 100) (%tcp-mss 100 (+ 100 (length bytes))))
+(check "the size asked for" (= 1360 (options 2 4 5 80)))
+(check "behind other options" (= 1360 (options 1 3 3 7 4 2 2 4 5 80)))
+(check "none: ours" (and (= 1460 (options)) (= 1460 (options 1 1 0 0))))
+(check "never more than ours, never next to nothing" (and (= 1460 (options 2 4 35 0)) (= 536 (options 2 4 0 1))))
+(check "options that are nonsense end" (and (= 1460 (options 2 0 5 80)) (= 1460 (options 8 40 1)) (= 1460 (options 2)) (= 1460 (options 3 1 2 4))))
+(let ((sent nil) (c (make-instance 'tcp-conn :lport 5 :rport 443 :rip 1 :snd-nxt 0 :state :established)))
+  (setf (tc-mss c) 1360)
+  (handler-bind ((warning #'muffle-warning))
+    (setf (fdefinition '%tcp-segment) (lambda (c flags seq data start n) (declare (ignore c flags seq data start)) (push n sent))))
+  (tcpc-write c (make-array 3000 :element-type '(unsigned-byte 8) :initial-element 7))
+  (check "a long write in pieces of it" (equal '(280 1360 1360) sent)))
+(sb-ext:exit :code (if (zerop *bad*) 0 1))

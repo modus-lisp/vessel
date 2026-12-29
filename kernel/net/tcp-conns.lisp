@@ -62,6 +62,7 @@
    (rx-eof :initform nil :accessor tc-rx-eof)
    (unacked :initform nil :accessor tc-unacked)   ; list of #(seq bytes flags sent-at rto tries)
    (peer-window :initform 65535 :accessor tc-peer-window)
+   (mss :initform 1460 :accessor tc-mss)          ; the most bytes one segment to the peer may have (%TCP-MSS)
    ;; IS ANYBODY THERE (%TCP-PROBE): when a segment last came, when a read last waited, and the probes since
    (heard :initform 0 :accessor tc-heard)
    (wanted :initform nil :accessor tc-wanted)
@@ -172,6 +173,21 @@
                (not (eq (tc-state c) :closed)))
       (return c))))
 
+(defun %tcp-mss (at end)
+  "The segment size a SYN with its options at [AT, END) asks for, never more than ours; without one, ours.
+   Longer segments vanish: PyPI's servers ask for 1360, and lost all that was longer than that."
+  (loop
+    (when (>= at end) (return 1460))
+    (let ((kind (mem-ref at :u8)))
+      (cond ((= kind 0) (return 1460))
+            ((= kind 1) (setq at (+ at 1)))
+            ((>= (+ at 1) end) (return 1460))
+            (t (let ((n (mem-ref (+ at 1) :u8)))
+                 (when (or (< n 2) (> (+ at n) end)) (return 1460))
+                 (when (and (= kind 2) (= n 4))
+                   (return (max 536 (min 1460 (logior (ash (mem-ref (+ at 2) :u8) 8) (mem-ref (+ at 3) :u8))))))
+                 (setq at (+ at n))))))))
+
 (defun %tcp-input (buf ihl rip)
   "One TCP segment at BUF (Ethernet frame), IP header length IHL, from RIP."
   (let* ((t0 (+ buf 14 ihl))
@@ -195,7 +211,7 @@
            (let ((nc (make-instance 'tcp-conn :lport dport :rip rip :rport sport
                                     :snd-nxt (logand (* 2654435761 (%now-ms)) #xFFFFFFFF)
                                     :state :syn-rcvd :listener l)))
-             (setf (tc-rcv-nxt nc) (%u32+ seq 1) (tc-peer-window nc) win)
+             (setf (tc-rcv-nxt nc) (%u32+ seq 1) (tc-peer-window nc) win (tc-mss nc) (%tcp-mss (+ t0 20) (+ t0 doff)))
              (push nc *tcp-conns*)
              (%tcp-emit nc #x12)))))
       ((null c) nil)
@@ -209,7 +225,7 @@
        ;; 18 s and then answered the late data with a FIN.  A repeated SYN-ACK is ACKed again.
        (when (and (logbitp 1 flags) (logbitp 4 flags))
          (when (eq (tc-state c) :syn-sent)
-           (setf (tc-rcv-nxt c) (%u32+ seq 1) (tc-state c) :established))
+           (setf (tc-rcv-nxt c) (%u32+ seq 1) (tc-state c) :established (tc-mss c) (%tcp-mss (+ t0 20) (+ t0 doff))))
          (%tcp-ack c))
        ;; ACKs retire what they cover
        (when (logbitp 4 flags)
@@ -477,7 +493,7 @@
                                          (min 32768 (max 1460 (tc-peer-window c)))))
                            timeout-ms)
         (return nil))
-      (let ((n (min 1460 (- end pos))))
+      (let ((n (min (tc-mss c) (- end pos))))
         (with-net-lock (%tcp-emit c #x18 data pos n))
         (setq pos (+ pos n))))))
 
