@@ -206,6 +206,7 @@
               (setf *kiln-show-move* nil)
               (funcall '%kiln-blit-region fb 1 0 0 x0 y0 (- x1 x0) (- y1 y0))
               (return-from t4g-show-move t)))
+          (funcall '%kz-touch dy (+ dy h) dx (+ dx w))        ; for a remote viewer, and a film (pc-film.lisp)
           (dolist (b (%t4g-box-minus (list x0 y0 (- x1 x0) (- y1 y0)) (list dx dy w h)))
             (apply '%kiln-blit-region fb 1 0 0 b))
           (incf *t4g-moves*)

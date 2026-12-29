@@ -572,9 +572,10 @@
 (defun %t4u-kbd-report (b)
   (when *t4-raw-keys* (return-from %t4u-kbd-report (%t4u-raw-report b)))
   (let ((mods (%t4u-byte b 0)) (newest nil))
-    ;; Alt (left #x04, right #x40): a press alone (8) and a release (9) as it changes, a Mac's
-    ;; modifiers' events, so an app sees Meta held (Lem's M-x, a Terminal's ESC)
-    (loop for (bit ks) in '((#x04 #xffe9) (#x40 #xffea))
+    ;; Alt (left #x04, right #x40) and the Windows keys, a Mac's Command (#x08, #x80): a press alone
+    ;; (8) and a release (9) as it changes, a Mac's modifiers' events, so an app sees Meta held
+    ;; (Lem's M-x, a Terminal's ESC)
+    (loop for (bit ks) in '((#x04 #xffe9) (#x40 #xffea) (#x08 #xffeb) (#x80 #xffec))
           for was = (logtest bit (aref *t4u-keys-down* 0)) for now = (logtest bit mods)
           unless (eq was now)
             do (setf *t4-events* (nconc *t4-events*
