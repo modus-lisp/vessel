@@ -72,15 +72,17 @@ returns, or an error naming RM's status."
     (#x11C0 . "GeForce GTX 660") (#x11C2 . "GeForce GTX 650 Ti Boost") (#x11C4 . "GeForce GTX 645") (#x11C6 . "GeForce GTX 650 Ti"))
   "Kepler cards by their PCI device: nothing in them says the name.")
 (defun nv-card-name ()
-  "What the card calls itself (\"NVIDIA GeForce RTX 4060\"), asked once; a Kepler card, which has no RM to ask, by its number."
+  "What the card calls itself (\"NVIDIA GeForce RTX 4060\"), asked once; by its number where there is no RM to ask
+(Kepler) or RM will not say."
   (or *nv-card-name*
       (setq *nv-card-name*
-            (let ((internal (getf (getf *nvc* :static) :internal)))
-              (if internal
-                  (let ((r (nv-rm-control (first internal) (third internal) #x20800110 (%nvc-params #x84))))
-                    (map 'string #'code-char (subseq r 4 (position 0 r :start 4))))
-                  (let* ((device (ldb (byte 16 16) (nv-r #x88000))) (name (cdr (assoc device *nv-card-names*)))) ; its PCI configuration
-                    (if name (concatenate 'string "NVIDIA " name) (format nil "NVIDIA ~4,'0X" device))))))))
+            (or (let ((internal (getf (getf *nvc* :static) :internal)))
+                  (when internal
+                    (handler-case (let ((r (nv-rm-control (first internal) (third internal) #x20800110 (%nvc-params #x84))))
+                                    (map 'string #'code-char (subseq r 4 (position 0 r :start 4))))
+                      (error (c) (%nv-say "the card's name: ~A" c) nil))))
+                (let* ((device (ldb (byte 16 16) (nv-r #x88000))) (name (cdr (assoc device *nv-card-names*)))) ; its PCI configuration
+                  (if name (concatenate 'string "NVIDIA " name) (format nil "NVIDIA ~4,'0X" device)))))))
 
 (defun nv-rm-control (client object cmd params)
   "GSP_RM_CONTROL (RPC 76) CMD on OBJECT: the params RM returns."
