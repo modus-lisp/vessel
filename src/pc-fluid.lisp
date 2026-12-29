@@ -524,25 +524,30 @@
     (loop with words = (marks-words m) for i below (marks-count m) when (> (aref words (+ 1 (* 12 i))) h) do (setf (aref words (+ 2 (* 12 i))) 0.0))
     (kiln-gpu:gpu-write (fluid-ticks fl) (marks-words m))))
 
+(defun %fluid-points ()
+  "How many of the screen's points one of a window's is, each way: what the desk is magnified by, times glass.wm's density."
+  (* (first *kiln-desk-place*) (if (and *kiln-desk* (%wm-desk-p *kiln-desk*)) (%wm-call "WM-DENSITY" *kiln-desk*) 1)))
+
 (defun fluid-frame (fl)
-  "The next steps and the picture after them."
+  "The next steps and the picture after them.  Its letters and scales are laid out in the desk's points, LW x LH, which on a
+   fine screen are several of the screen's."
   (multiple-value-bind (w h) (kiln-gpu:gpu-view-size (fluid-view fl))
     (%fluid-measured fl)
     (let* ((view (fluid-view fl)) (now (get-internal-real-time)) (seconds (/ (float (- now (fluid-t0 fl)) 1.0) internal-time-units-per-second))
            (nx (fluid-nx fl)) (cells (* nx (fluid-ny fl) (fluid-nz fl))) (groups (/ cells 64)) (wind (fluid-wind fl)) (d (fluid-width fl)) (ball (fluid-ball fl)) (smoke (fluid-smoke fl))
-           (whole (<= (* w h) 1100000)) (pw (if whole w (floor w 2))) (ph (if whole h (floor h 2))) (p (kiln-gpu:gpu-compute-begin)))
+           (k (%fluid-points)) (lw (floor w k)) (lh (floor h k)) (whole (<= (* w h) 1100000)) (pw (if whole w (floor w 2))) (ph (if whole h (floor h 2))) (p (kiln-gpu:gpu-compute-begin)))
       (flet ((toward (now key more) (+ now (* 0.05 (- (cond ((member key (fluid-keys fl)) 0.5) ((member more (fluid-keys fl)) -0.5) (t 0.0)) now)))))
         (setf (fluid-lean-y fl) (toward (fluid-lean-y fl) #xFF52 #xFF54) (fluid-lean-z fl) (toward (fluid-lean-z fl) #xFF53 #xFF51)))
-      (unless (equal (fluid-laid fl) (list w h)) (%fluid-static fl w h))
+      (unless (equal (fluid-laid fl) (list lw lh)) (%fluid-static fl lw lh))
       (when (> (- now (fluid-told fl)) (/ internal-time-units-per-second 4)) (%fluid-live fl))
-      (multiple-value-bind (eye right up on wide tall) (%fluid-sight fl w h seconds)
+      (multiple-value-bind (eye right up on wide tall) (%fluid-sight fl lw lh seconds)
         (let* ((onto (lambda (p) (%fluid-onto p eye right up on wide tall w h)))
                (screen (append (loop for i from -1 below 3 append (multiple-value-bind (x y) (funcall onto (loop for c in ball for k below 3 collect (if (= i k) (+ c (* 1.55 d)) c))) (list x y))) (list w h (/ (/ 1.0 3) (* wind wind) 1.0) 0.0)))
                (sight (apply #'kiln-gpu:floats
                              (append eye (list (/ 1.0 1.5 wind)) (mapcar (lambda (x) (* x wide)) right) (list pw) (mapcar (lambda (x) (* x tall)) up) (list ph) on (list (if smoke 1.0 4.0)) ball screen)))
                (wobble (* 0.02 (sin (* 1.7 seconds))))
                (blow (kiln-gpu:floats (fluid-tau fl) wind (* wind (+ (fluid-lean-y fl) wobble)) (* wind (+ (fluid-lean-z fl) (* 0.7 wobble))) (fluid-eddies fl))))
-          (%fluid-ticks fl onto h)
+          (%fluid-ticks fl (lambda (p) (%fluid-onto p eye right up on wide tall lw lh)) lh)
           (dotimes (i (if (< (fluid-clock fl) +fluid-ready+) 4 1))
             (dolist (k (fluid-stepping fl)) (%fluid-run p k (list (fluid-f fl) (fluid-flags fl) (fluid-u fl)) blow groups))
             (incf (fluid-clock fl) (/ (* (fluid-steps fl) wind) d)) (incf (fluid-stepped fl) (fluid-steps fl)))
@@ -559,7 +564,7 @@
             (kiln-gpu:gpu-use p (fluid-scene fl)) (kiln-gpu:gpu-constants p sight 1)
             (kiln-gpu:gpu-bind p (fluid-picture fl) 0 :stage :fragment) (kiln-gpu:gpu-bind p (fluid-u fl) 1 :stage :fragment) (kiln-gpu:gpu-draw p 3)
             (kiln-gpu:gpu-use p (fluid-marking fl))
-            (kiln-gpu:gpu-constants p (let ((iw (or (second (%fluid-inset w)) 1))) (apply #'kiln-gpu:floats w h iw 150 (/ 1.0 1.5 wind) (/ d wind 8.0) (append ball (list (fluid-drag-at fl) 0.0)))) 1)
+            (kiln-gpu:gpu-constants p (let ((iw (or (second (%fluid-inset lw)) 1))) (apply #'kiln-gpu:floats lw lh iw 150 (/ 1.0 1.5 wind) (/ d wind 8.0) (append ball (list (fluid-drag-at fl) 0.0)))) 1)
             (kiln-gpu:gpu-bind p (fluid-letters fl) 0 :stage :fragment) (kiln-gpu:gpu-bind p (fluid-u fl) 1 :stage :fragment) (kiln-gpu:gpu-bind p (fluid-history fl) 2 :stage :fragment)
             (loop for (b m) in (list (list (fluid-ticks fl) (fluid-tick-marks fl)) (list (fluid-static fl) (fluid-static-marks fl)) (list (fluid-live fl) (fluid-live-marks fl)))
                   do (when (plusp (marks-count m)) (kiln-gpu:gpu-bind p b 0) (kiln-gpu:gpu-draw p (* 6 (marks-count m)))))))
@@ -586,7 +591,7 @@
 
 (defun %fluid-window (desk fb)
   "The app: a picture is begun when the one before is done, and nothing of the desk waits for it.  Covered, it rests."
-  (let* ((w (glass:fb-width fb)) (h (glass:fb-height fb)) (view nil) (fl nil) (end nil) (painted nil))
+  (let* ((w (glass:fb-width fb)) (h (glass:fb-height fb)) (k (%fluid-points)) (view nil) (fl nil) (end nil) (painted nil))
     (glass:fb-fill fb #x0B0F17)
     (glass:fb-text fb 24 20 "Fluid: asking the card ..." :size 14 :color #x8593A6)
     (values (lambda (down key) (when fl (fluid-key fl down key)))
@@ -595,12 +600,12 @@
               (cond ((null painted) (setq painted 1) t)
                     ((eql painted 1) (setq painted 2) nil)   ; that is on the screen: the kernels are made now
                     ((eql painted 2)
-                     (setq painted 3 view (kiln-gpu:gpu-window-view w h) fl (fluid-up view) end (nvw-window-show desk fb view)) nil)
+                     (setq painted 3 view (kiln-gpu:gpu-window-view (* k w) (* k h)) fl (fluid-up view) end (nvw-window-show desk fb view)) nil)
                     ((and (kiln-gpu:gpu-view-ready view) (%nvw-window-boxes desk fb)) (fluid-frame fl) nil)))
             nil
             (lambda () (when end (funcall end)) (when fl (fluid-down fl) (setq fl nil)))
             (lambda (nw nh)
-              (setq w (min nw *t4-w*) h (min nh *t4-h*)) (glass:fb-resize fb w h #x0B0F17) (when view (kiln-gpu:gpu-view-resize view w h))))))
+              (setq w (min nw (floor *t4-w* k)) h (min nh (floor *t4-h* k))) (glass:fb-resize fb w h #x0B0F17) (when view (kiln-gpu:gpu-view-resize view (* k w) (* k h)))))))
 
 (defun %fluid-on-desk (desk dw dh)
   "On the menu of every card KILN-GPU works on."
