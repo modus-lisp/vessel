@@ -433,7 +433,8 @@
     (prog1 (modus-int::linux-outside hosts :connect 'modus-int::%pcl-connect
                                      :resolve (if proxy (lambda (h) (declare (ignore h)) (list (+ #xC6120000 (incf made))))
                                                   (lambda (h) (handler-case (modus-int::%pcl-resolve h) (error () (push h *pcl-lost*) nil)))))
-      (when (and hosts (= (length *pcl-lost*) (length hosts))) (error "no address for ~A: is the network up?" (first hosts))))))
+      ;; a shell is of use without a network
+      (when (and hosts (eq (first *pcl-ran*) :claude) (= (length *pcl-lost*) (length hosts))) (error "no address for ~A: is the network up?" (first hosts))))))
 (defun %pcl-run (past)
   "Run the program the settings name until it ends: how."
   (setq *pcl-ran* (%pcl-wanted) *pcl-since* (get-internal-real-time))
