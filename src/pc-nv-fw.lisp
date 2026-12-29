@@ -15,12 +15,19 @@
 ;;; The layouts are those of nouveau's nvfw/fw.h, nvfw/hs.h and
 ;;; RM_RISCV_UCODE_DESC in open-gpu-kernel-modules.
 
+;;; A file is a vector of octets, or (ADDRESS . SIZE) where the first stage put it in memory: GSP-RM's
+;;; 60 MB are read there and never come into the heap.
+
+(declaim (inline %nvf-u8 %nvf-size))
+(defun %nvf-u8 (v off) (if (consp v) (mem-ref (+ (car v) off) :u8) (aref v off)))
+(defun %nvf-size (v) (if (consp v) (cdr v) (length v)))
+
 (defun %nvf-u16 (v off)
-  (logior (aref v off) (ash (aref v (+ off 1)) 8)))
+  (logior (%nvf-u8 v off) (ash (%nvf-u8 v (+ off 1)) 8)))
 
 (defun %nvf-u32 (v off)
-  (logior (aref v off) (ash (aref v (+ off 1)) 8)
-          (ash (aref v (+ off 2)) 16) (ash (aref v (+ off 3)) 24)))
+  (logior (%nvf-u8 v off) (ash (%nvf-u8 v (+ off 1)) 8)
+          (ash (%nvf-u8 v (+ off 2)) 16) (ash (%nvf-u8 v (+ off 3)) 24)))
 
 (defun %nvf-u64 (v off)
   (logior (%nvf-u32 v off) (ash (%nvf-u32 v (+ off 4)) 32)))
@@ -35,12 +42,12 @@
 
 (defun %nvf-cstring (v off &optional (limit 256))
   (let ((end off))
-    (loop while (and (< end (length v)) (< (- end off) limit)
-                     (/= (aref v end) 0))
+    (loop while (and (< end (%nvf-size v)) (< (- end off) limit)
+                     (/= (%nvf-u8 v end) 0))
           do (setq end (+ end 1)))
     (let ((s (make-string (- end off))))
       (dotimes (i (- end off) s)
-        (setf (char s i) (code-char (aref v (+ off i))))))))
+        (setf (char s i) (code-char (%nvf-u8 v (+ off i))))))))
 
 ;;; ------------------------------------------------------------------
 ;;; nvfw_bin_hdr: magic #x10DE, then where the header and the data are
@@ -134,8 +141,8 @@ metadata (fuse version, engine, ucode id) and the code/data split."
 
 (defun nv-elf-sections (v)
   "Every section of ELF64 V as (name offset size)."
-  (unless (and (= (aref v 0) #x7F) (= (aref v 1) 69) (= (aref v 2) 76)
-               (= (aref v 3) 70) (= (aref v 4) 2))
+  (unless (and (= (%nvf-u8 v 0) #x7F) (= (%nvf-u8 v 1) 69) (= (%nvf-u8 v 2) 76)
+               (= (%nvf-u8 v 3) 70) (= (%nvf-u8 v 4) 2))
     (error "not an ELF64 image"))
   (let* ((shoff (%nvf-u64 v #x28))
          (shentsize (%nvf-u16 v #x3A))

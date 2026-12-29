@@ -104,6 +104,11 @@ stream is ~100x slower).  TRIM, a byte value: leave off the run of it at the end
   (let ((f (find (concatenate 'string "MEDIA/" name) *pcf-files* :key #'first :test #'string-equal)))
     (and f (%pcf-octets f))))
 
+(defun %nv-media-place (name)
+  "Where \\MEDIA\\NAME is in memory, (ADDRESS . SIZE), or NIL: for a file too big to copy into the heap."
+  (let ((f (find (concatenate 'string "MEDIA/" name) *pcf-files* :key #'first :test #'string-equal)))
+    (and f (cons (second f) (third f)))))
+
 (defparameter *nv-stages* '(:find :rom :firmware :boot :ce :2d :disp))
 
 (defun nv-load-patch (&optional (name "NVPATCH.LSP"))
@@ -170,7 +175,7 @@ a snapshot and GSP's logs.  The last stage that worked, and the failure's text o
                                 (getf d :dmem-load-size) (getf d :ucode-id) (getf d :signature-count)
                                 (getf d :signature-versions))))))
       (stage :firmware (lambda ()
-                         (setq files (list (%nv-media "GSP570.BIN") (%nv-media "BOOTLDR.BIN") (%nv-media "BOOTERL.BIN")))
+                         (setq files (list (%nv-media-place "GSP570.BIN") (%nv-media "BOOTLDR.BIN") (%nv-media "BOOTERL.BIN")))
                          (unless (every #'identity files)
                            (error "MEDIA/ lacks ~{~A~^, ~}"
                                   (loop for f in files for n in '("GSP570.BIN" "BOOTLDR.BIN" "BOOTERL.BIN") unless f collect n)))
@@ -186,7 +191,7 @@ a snapshot and GSP's logs.  The last stage that worked, and the failure's text o
                            (pa (cdr (assoc "LOGINIT" (getf *nvgsp* :logs) :test #'string=))))
                        (dotimes (i #x1000) (setf (aref v i) (mem-ref (+ pa i) :u8)))
                        (nv-send-hex "LOGINIT" v #x1000 0))
-                     ;; the card has them now: 64 MB that a small heap needs back before the next stage
+                     ;; the card has them now
                      (setq files nil rom nil)
                      (format nil "GSP-RM up, LOGINIT at ~D" (nv-gsp-log-put))))
       (stage :ce (lambda ()

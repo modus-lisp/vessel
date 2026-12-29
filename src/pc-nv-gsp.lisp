@@ -280,7 +280,7 @@ error when GSP fails it or it never comes."
 
 (defun nv-gsp-boot (&key gsp-file bootloader-file booter-file scrubber-file rom (ms 4000))
   "Boot GSP-RM on the card NV-TAKE took.  The three firmware files and
-the VBIOS ROM are octet vectors.  GSP_INIT_DONE's payload, or an error
+the VBIOS ROM are octet vectors (GSP-FILE also (ADDRESS . SIZE)).  GSP_INIT_DONE's payload, or an error
 naming the step that failed."
   (unless *nv* (error "nv: no card (NV-TAKE)"))
   (unless *nv-dma* (nv-dma-arena))

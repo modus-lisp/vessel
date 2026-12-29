@@ -152,7 +152,16 @@
 
 (defun nv-copy-in (pa v &optional (start 0) (end (length v)))
   "Octets START..END of V into memory at PA (word-aligned), four at a time; a last partial word
-   is padded with zeros."
+   is padded with zeros.  V may be (ADDRESS . SIZE), a file in memory (pc-nv-fw.lisp): START and END given."
+  (when (consp v)
+    (let* ((from (+ (car v) start)) (n (- end start)) (whole (logand n -4)))
+      (loop for i from 0 below whole by 4
+            do (modus-int::%mmio-write32 (+ pa i) (mem-ref (+ from i) :u32)))
+      (when (< whole n)
+        (let ((w 0))
+          (loop for i from whole below n do (setq w (logior w (ash (mem-ref (+ from i) :u8) (* 8 (- i whole))))))
+          (modus-int::%mmio-write32 (+ pa whole) w))))
+    (return-from nv-copy-in pa))
   (loop for j from start below end by 4
         for a from pa by 4
         do (modus-int::%mmio-write32
