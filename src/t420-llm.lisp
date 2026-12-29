@@ -40,6 +40,27 @@
         (push (list :ask s (length ids)) *llm-log*)
         (list text ids s)))))
 
+;;; ---- how fast it is -------------------------------------------------------------------------------------------
+
+(defun llm-bench (&key (prompt 512) (tokens 128) (runs 5))
+  "What llama.cpp's llama-bench measures by default, for the model loaded: tokens a second of a PROMPT taken in, of any
+   numbers, and of TOKENS taken in one after the other, the next one's likelihoods worked out for each; the averages of
+   RUNS, after one that does not count."
+  (let* ((ctx (illatio::make-context *llm* :n-ctx (max prompt tokens))) (vocab (illatio::model-n-vocab *llm*)) (seed 7))
+    (labels ((any () (mod (setq seed (mod (+ (* seed 1103515245) 12345) 2147483648)) vocab))
+             (rate (n work)
+               (let ((all (loop repeat (+ runs 1)
+                                collect (let ((ids (loop repeat n collect (any))))
+                                          (setf (illatio::context-pos ctx) 0)
+                                          (let ((t0 (get-internal-real-time)))
+                                            (funcall work ids)
+                                            (/ (* n internal-time-units-per-second) (float (- (get-internal-real-time) t0) 1.0)))))))
+                 (/ (reduce #'+ (rest all)) runs))))
+      (unwind-protect
+           (list :prompt prompt (rate prompt (lambda (ids) (illatio::d3d-eval ctx ids)))
+                 :one-by-one tokens (rate tokens (lambda (ids) (dolist (k ids) (illatio::d3d-pass ctx (list k) t)))))
+        (illatio::free-d3d-state ctx)))))
+
 ;;; ---- a conversation, a step at a time ------------------------------------------------------------------------
 
 (defstruct llm-talk
