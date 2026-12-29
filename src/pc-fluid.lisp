@@ -387,7 +387,7 @@
       ((#x68 #x48) (setf (fluid-help fl) (not (fluid-help fl)) (fluid-laid fl) nil)))))
 (defun fluid-pointer (fl mask x y)
   (when (and (logtest mask 1) (logtest (fluid-mask fl) 1))
-    (decf (fluid-turn fl) (* 0.006 (- x (fluid-px fl)))) (setf (fluid-rise fl) (max -1.4 (min 1.4 (+ (fluid-rise fl) (* 0.006 (- y (fluid-py fl))))))))
+    (incf (fluid-turn fl) (* 0.006 (- x (fluid-px fl)))) (setf (fluid-rise fl) (max -1.4 (min 1.4 (+ (fluid-rise fl) (* 0.006 (- y (fluid-py fl))))))))
   (when (logtest mask 8) (setf (fluid-away fl) (max 0.35 (* (fluid-away fl) 0.92)))) (when (logtest mask 16) (setf (fluid-away fl) (min 3.0 (* (fluid-away fl) 1.08))))
   (setf (fluid-mask fl) mask (fluid-px fl) x (fluid-py fl) y))
 
