@@ -87,9 +87,10 @@
                   (let* ((p (+ eye (* d (+ start (to-float k))))) (low (floor p)) (part (- p low)) (n (%flow-cell (max-whole (to-integer low)) nx ny)) (row nx) (sheet (cl:* nx ny)))
                     (destructuring-bind (fx fy fz) part
                       (flet ((line (n) (let ((v (fetch 0 n 2))) (mix (first v) (second v) fx))))
-                        (let* ((q (* glow (mix (mix (line n) (line (+ n row)) fy) (mix (line (+ n sheet)) (line (+ n (cl:+ row sheet))) fy) fz)))
-                               (thick (clamp (* 0.055 (* q q)) 0.0 0.5)) (warm (clamp (* q 0.22) 0.0 1.0)) (hot (clamp (- (* q 0.22) 0.6) 0.0 1.0))
-                               (color (mix (mix '(0.03 0.16 0.55) '(0.25 0.80 1.00) warm) '(1.00 0.78 0.42) hot)) (part (* clear thick)))
+                        (let* ((bare (- p middle)) (skin (clamp (* 0.4 (- (* (dot bare bare) (/ 0.5 (uniform 1 19))) (* 0.5 (uniform 1 19)))) 0.0 1.0))     ; the ball's own skin of slowed air would hide it
+                               (q (max (- (* skin glow (mix (mix (line n) (line (+ n row)) fy) (mix (line (+ n sheet)) (line (+ n (cl:+ row sheet))) fy) fz)) 0.18) 0.0))
+                               (thick (clamp (* 0.055 (* q q)) 0.0 0.5)) (warm (clamp (* q 0.45) 0.0 1.0)) (hot (clamp (* 0.4 (- q 1.6)) 0.0 1.0))
+                               (color (mix (mix '(0.03 0.16 0.55) '(0.25 0.80 1.00) warm) '(1.00 0.70 0.34) hot)) (part (* clear thick)))
                           (list (+ red (* part (first color))) (+ green (* part (second color))) (+ blue (* part (third color))) (- clear part))))))))
       (let* ((n (* (+ from (* d ball)) (/ 1.0 (uniform 1 19)))) (light (max (dot n '(-0.45 0.75 -0.48)) 0.0)) (rim (- 1.0 (abs (dot n d))))
              (stone (+ (* '(0.62 0.64 0.70) (+ 0.10 (* 0.8 light))) (* '(0.10 0.18 0.30) (* rim rim)))) (sky (mix '(0.010 0.013 0.022) '(0.030 0.040 0.065) (+ 0.5 (* 0.5 (second d)))))
@@ -108,14 +109,16 @@
       (let* ((x (clamp (- (* u (float w 1.0)) 0.5) 0.0 (cl:- w 1.01))) (y (clamp (- (* v (float h 1.0)) 0.5) 0.0 (cl:- h 1.01))) (x0 (floor x)) (y0 (floor y))
              (n (+ (* (to-integer y0) w) (to-integer x0))))
         (flet ((line (n) (mix (fetch-four 0 (* 4 n)) (fetch-four 0 (* 4 (+ n 1))) (- x x0))))
-          (append (subseq (mix (line n) (line (+ n w)) (- y y0)) 0 3) (list 1.0)))))))
+          ;; and a little off, each point its own way, so that the dark has no bands
+          (let ((off (* (- (%fraction (* 52.98292 (%fraction (+ (* 0.06711056 (floor (* u (cl:* 2.0 w)))) (* 0.00583715 (floor (* v (cl:* 2.0 h)))))))) 0.5) (cl:/ 1.0 255.0))))
+            (append (+ (subseq (mix (line n) (line (+ n w)) (- y y0)) 0 3) off) (list 1.0))))))))
 
 (in-package :cl-user)
 
-(defun fluid-demo (&key (nx 256) (ny 128) (nz 128) (steps 4) (tau 0.5035) (wind 0.1) seconds on-frame)
+(defun fluid-demo (&key (nx 256) (ny 128) (nz 128) (steps 6) (tau 0.501) (wind 0.1) (eddies 0.25) (glow 1.0) seconds on-frame)
   "The wind until Esc or F12, or for SECONDS: the pictures shown and the seconds they took."
-  (let* ((view (kiln-gpu:gpu-view 0 0 0 0)) (cells (* nx ny nz)) (w (floor *t4-w* 2)) (h (floor *t4-h* 2)) (buffers nil) (ball (list (* nx 0.22) (* ny 0.5) (* nz 0.5) (* ny 0.11)))
-         (turn 0.7) (rise 0.35) (away (* nx 1.05)) (lean-y 0.0) (lean-z 0.0) (keys nil) (mask 0) (px 0) (py 0) (over nil) (frames 0) (t0 (get-internal-real-time)))
+  (let* ((view (kiln-gpu:gpu-view 0 0 0 0)) (cells (* nx ny nz)) (w (floor *t4-w* 2)) (h (floor *t4-h* 2)) (buffers nil) (ball (list (* nx 0.2) (* ny 0.5) (* nz 0.5) (* ny 0.14)))
+         (turn 1.0) (rise 0.3) (away (* nx 0.72)) (lean-y 0.0) (lean-z 0.0) (keys nil) (mask 0) (px 0) (py 0) (over nil) (frames 0) (t0 (get-internal-real-time)))
     (labels ((storage (n) (let ((b (kiln-gpu:gpu-storage n))) (push b buffers) b))
              (kernel (name threads function) (kiln-gpu:gpu-compute (list (list* name threads function)) name))
              (run (p kernel buffers constants x &optional (y 1))
@@ -142,7 +145,7 @@
                       (up (if (minusp (second up)) (mapcar #'- up) up)) (wide (* 0.5 (/ (float *t4-w* 1.0) *t4-h*))))
                  (flet ((four (l &optional (by 1.0) (last 0.0)) (append (mapcar (lambda (x) (float (* x by) 1.0)) l) (list (float last 1.0)))))
                    (apply #'%gb-words (append (four (mapcar (lambda (m o) (- m (* away o))) (list (* nx 0.5) (* ny 0.5) (* nz 0.5)) on)) (four right wide) (four up 0.5) (four on)
-                                              (four (subseq ball 0 3) 1.0 (fourth ball)) (list (/ 2.2 wind) 0.0 0.0 0.0)))))))
+                                              (four (subseq ball 0 3) 1.0 (fourth ball)) (list (* glow (/ 3.2 wind)) 0.0 0.0 0.0)))))))
       (unwind-protect
            (let* ((f (storage (* 76 cells))) (flags (storage cells)) (u (storage (* 16 cells))) (swirl (storage (* 4 cells))) (picture (storage (* 16 w h)))
                   (one '(64 1 1)) (groups (/ cells 64))
@@ -157,7 +160,7 @@
                    do (events)
                       (setq lean-y (toward lean-y #xFF52 #xFF54) lean-z (toward lean-z #xFF53 #xFF51))
                       (let* ((s (/ (float (- (get-internal-real-time) t0) 1.0) internal-time-units-per-second)) (wobble (* 0.02 (sin (* 1.7 s))))
-                             (blow (%gb-words tau wind (* wind (+ lean-y wobble)) (* wind (+ lean-z (* 0.7 wobble))) 0.4)) (eye (sight s)))
+                             (blow (%gb-words tau wind (* wind (+ lean-y wobble)) (* wind (+ lean-z (* 0.7 wobble))) eddies)) (eye (sight s)))
                         (kiln-gpu:with-gpu-compute (p)
                           (dolist (k stepping) (run p k (list f flags u) blow groups))
                           (run p swirling (list u swirl) nil groups)
