@@ -67,9 +67,50 @@
   (let ((pkg (or (find-package "FS-EXT4") (error "fs-ext4 is not in this image (kiln t420 --with=fs-ext4)"))))
     (apply (symbol-function (or (find-symbol name pkg) (error "fs-ext4 has no ~A" name))) args)))
 
+;;; Each write of fs-ext4 is a transaction: its journal and seven flushes of the disk's cache, a tenth of a second on
+;;; a disk that turns.  Streams write a small buffer at a time.  So writes that follow one another in one file are
+;;; gathered here and go as one: at a megabyte, before any other operation on the volume, or a second after the
+;;; first, by the desk's idle hook.
+(defvar *pcv-pending* nil "What is gathered: a list (NAME PATH FROM BYTES COUNT SINCE), or NIL.")
+(defconstant +pcv-gather+ 1048576)
+
+(defun %pcv-do (name op args)
+  (apply (or (second (assoc name *pc-volumes* :test #'string=)) (error "volume ~A is not mounted" name)) op args))
+
+(defun %pcv-flush ()
+  "What is gathered, written."
+  (when *pcv-pending*
+    (destructuring-bind (name path from bytes count since) *pcv-pending*
+      (declare (ignore since))
+      (setq *pcv-pending* nil)
+      (when (plusp count) (%pcv-do name :write-bytes (list path from bytes 0 count))))))
+
+(defun %pcv-idle ()
+  (when (and *pcv-pending* (> (- (get-internal-real-time) (sixth *pcv-pending*)) internal-time-units-per-second))
+    (handler-case (%pcv-flush)
+      (error (e) (%pcd-say "volume: what was written last is lost: ~A" e)))))
+
+(defun %pcv-gather (name path pos seq start end)
+  "SEQ's [START,END) for byte POS of PATH: their count."
+  (let ((n (- end start)) (p *pcv-pending*))
+    (unless (and p (string= (first p) name) (string= (second p) path) (= pos (+ (third p) (fifth p)))
+                 (<= (+ (fifth p) n) +pcv-gather+))
+      (%pcv-flush) (setq p nil))
+    (cond ((>= n +pcv-gather+) (%pcv-do name :write-bytes (list path pos seq start end)))
+          (t (unless p
+               (setq p (list name path pos (make-array +pcv-gather+ :element-type '(unsigned-byte 8)) 0 (get-internal-real-time))
+                     *pcv-pending* p))
+             (replace (fourth p) seq :start1 (fifth p) :start2 start :end2 end)
+             (incf (fifth p) n)
+             n))))
+
 (defun %pcv-here (name op args)
   "OP on volume NAME, on the main thread (%T4FS-CAB-HERE's :VOLUME comes here for a thread)."
-  (apply (or (second (assoc name *pc-volumes* :test #'string=)) (error "volume ~A is not mounted" name)) op args))
+  (case op
+    (:write-bytes (destructuring-bind (path pos seq start end) args (%pcv-gather name path pos seq start end)))
+    (:write-byte (destructuring-bind (path pos byte) args (%pcv-gather name path pos (vector byte) 0 1)))
+    (:parts t)
+    (t (%pcv-flush) (%pcv-do name op args))))
 
 (defun %pcv-call (name op args)
   (cond ((not (%t4fs-thread-p)) (%t4fs-alone (lambda () (%pcv-here name op args))))
@@ -97,11 +138,13 @@
         (push (list name nil write first sectors) *pc-volumes*)          ; its sectors may be written from here on (%PCD-OURS-P)
         (handler-bind ((error (lambda (e) (declare (ignore e)) (setq *pc-volumes* (remove name *pc-volumes* :key #'first :test #'string=)))))
           (setf (second (assoc name *pc-volumes* :test #'string=)) (%pcv-ext4 "EXT4-FILESYSTEM" fs :read-only (not write)))
+          (when (boundp '*t4-idle-hooks*) (pushnew '%pcv-idle *t4-idle-hooks*))
           (funcall (%t4fs-kernel-var "CAB-MOUNT") path (lambda (op &rest args) (%pcv-call name op args))))
         (%pcd-say "partition ~D, ~A, ext4, ~D MB: at ~A, to read~:[~; and write~]" (first p) name (floor sectors 2048) path write)
         path))))
 
 (defun pc-volume-unmount (name)
+  (%pcv-flush)
   (funcall (%t4fs-kernel-var "CAB-UNMOUNT") (format nil "/Volumes/~A" name))
   (setq *pc-volumes* (remove name *pc-volumes* :key #'first :test #'string=))
   t)

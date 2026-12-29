@@ -15,7 +15,7 @@
 
 (defun %pcw-save ()
   "What is not on the disk yet goes there."
-  (handler-case (progn (t4-log-flush) (pc-disk-sync)) (error (e) (%pcw-say "not everything was saved: ~A" e) nil)))
+  (handler-case (progn (when (fboundp '%pcv-flush) (funcall '%pcv-flush)) (t4-log-flush) (pc-disk-sync)) (error (e) (%pcw-say "not everything was saved: ~A" e) nil)))
 
 ;;; ---- what ACPI's tables say ---------------------------------------------------------------------------------
 
