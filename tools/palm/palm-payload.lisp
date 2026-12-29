@@ -65,12 +65,22 @@
 (defun cl-user::%payload-step ()
   \"Every function the payload's packages hold that is not yet compiled, compiled; then JIT-PRUNE:
 what is native drops its bytecode now, so that the heap holds one system's bytecode, not all of them.\"
-  (dolist (p (set-difference (list-all-packages) cl-user::*payload-packages*))
-    (do-symbols (s p)
-      (when (and (eq (symbol-package s) p) (fboundp s) (not (macro-function s))
-                 (not (special-operator-p s)) (not (eq (gethash s cl-user::*payload-done*) (fdefinition s))))
-        (if (ignore-errors (compile s) t) (incf cl-user::*payload-n*) (incf cl-user::*payload-bad*))
-        (setf (gethash s cl-user::*payload-done*) (fdefinition s)))))
+  ;; a function asked for before it is compiled is one object from then on, which modus keeps, with its
+  ;; name (*FN-OBJECTS*): what only this asked for is given back, 700 of them, 90 KB of the core
+  (let* ((v (find-symbol \"*FN-OBJECTS*\" \"MODUS.MVM\")) (forget (find-symbol \"%FN-OBJECT-FORGET\" \"MODUS.MVM\"))
+         (known (and v forget (boundp v) (fboundp forget))) (had (make-hash-table :test 'equal)) (new '()) (seen '()))
+    (when (and known (symbol-value v)) (maphash (lambda (k p) (setf (gethash k had) p)) (symbol-value v)))
+    (dolist (p (set-difference (list-all-packages) cl-user::*payload-packages*))
+      (do-symbols (s p)
+        (when (and (eq (symbol-package s) p) (fboundp s) (not (macro-function s))
+                   (not (special-operator-p s)) (not (eq (gethash s cl-user::*payload-done*) (fdefinition s))))
+          (if (ignore-errors (compile s) t) (incf cl-user::*payload-n*) (incf cl-user::*payload-bad*))
+          (push s new))))
+    (when (and known (symbol-value v))
+      (maphash (lambda (k p) (declare (ignore p)) (unless (gethash k had) (push k seen))) (symbol-value v))
+      (dolist (k seen) (funcall forget k)))
+    (format t \"  ~~D compiled, ~~D objects given back~~%\" (length new) (length seen))
+    (dolist (s new) (setf (gethash s cl-user::*payload-done*) (fdefinition s))))
   (let ((p (find-symbol \"JIT-PRUNE\" \"MODUS.MVM\")))
     (when (and p (fboundp p)) (funcall p)))
   ;; the native tier's code end after this file: the differences are each file's native code
@@ -85,6 +95,7 @@ what is native drops its bytecode now, so that the heap holds one system's bytec
   (%payload-step)
   (format t \"payload: ~~D functions compiled (~~D refused), the last step ~~,1F s~~%\"
           *payload-n* *payload-bad* (/ (- (get-internal-real-time) t1) internal-time-units-per-second))
+  (setq *payload-done* nil *payload-packages* nil)
   (let ((p (find-symbol \"%JIT-PAGE-OUT-BYTECODE\" \"MODUS.MVM\")))
     (when (and p (fboundp p)) (format t \"payload: bytecode paged out ~~S~~%\" (funcall p)))))~%"))
            ;; after each file: its functions compiled and their bytecode pruned (CL-USER::%PAYLOAD-STEP)
