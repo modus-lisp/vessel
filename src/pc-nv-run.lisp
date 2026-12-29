@@ -186,6 +186,8 @@ a snapshot and GSP's logs.  The last stage that worked, and the failure's text o
                            (pa (cdr (assoc "LOGINIT" (getf *nvgsp* :logs) :test #'string=))))
                        (dotimes (i #x1000) (setf (aref v i) (mem-ref (+ pa i) :u8)))
                        (nv-send-hex "LOGINIT" v #x1000 0))
+                     ;; the card has them now: 64 MB that a small heap needs back before the next stage
+                     (setq files nil rom nil)
                      (format nil "GSP-RM up, LOGINIT at ~D" (nv-gsp-log-put))))
       (stage :ce (lambda ()
                    (nv-ce-up)
