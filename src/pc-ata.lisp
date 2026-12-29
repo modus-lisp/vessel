@@ -6,6 +6,9 @@
 ;;;; THE DRIVE (ATA-6 on).  48-bit addressed PIO, polled, through the desk's disk buffer at #x30000
 ;;;; (64 sectors).  16 bits at a time: the T420's controller (8086:1C01) reads its data port 32 bits
 ;;;; wide but ignores a 32-bit write to it -- the drive kept waiting for the sector (QEMU's takes both).
+;;;; That is 3 MB/s, so where the controller can be a bus master and proves it, a transfer is DMA
+;;;; (READ / WRITE DMA EXT), polled as well, to and from the same buffer.  PROVES IT: the first read, and
+;;;; the first write, are done both ways and compared; one that differs or fails leaves the disk to PIO for good.
 ;;;; A write is durable after FLUSH CACHE EXT, which fs-fat asks for at each of its barriers.
 
 (in-package :cl-user)
@@ -20,8 +23,9 @@
     (list (wrap '(#x31 #xC0 #xEC #x89 #x43 #x0C))                              ; in al,dx; mov [rbx+12],eax
           (wrap '(#x8B #x43 #x04 #xEE))                                        ; mov eax,[rbx+4]; out dx,al
           (wrap '(#x8B #x4B #x04 #x8B #x7B #x08 #xFC #x66 #xF3 #x6D))          ; mov ecx,[rbx+4]; mov edi,[rbx+8]; cld; rep insw
-          (wrap '(#x8B #x4B #x04 #x8B #x73 #x08 #xFC #x66 #xF3 #x6F)))))       ; ... mov esi,[rbx+8]; cld; rep outsw
-(defvar *pca-io* nil "The four routines: in8 out8 insw outsw.")
+          (wrap '(#x8B #x4B #x04 #x8B #x73 #x08 #xFC #x66 #xF3 #x6F))          ; ... mov esi,[rbx+8]; cld; rep outsw
+          (wrap '(#x8B #x43 #x04 #xEF)))))                                     ; mov eax,[rbx+4]; out dx,eax
+(defvar *pca-io* nil "The routines: in8 out8 insw outsw out32.")
 (defun %pca-io (i)
   (aref (or *pca-io* (setq *pca-io* (map 'vector #'%t4x-install-code *pca-io-code*))) i))
 (defun %pca-in (port)
@@ -82,6 +86,58 @@
          (%pca-wait base #x08 0 5000)
          t)))
 
+;;; ---- DMA --------------------------------------------------------------------------------------------
+;;; The bus master's ports, eight for a channel: +0 command (1 start, 8 to memory), +2 status (1 active, 2 error, 4
+;;; interrupt; written ones clear), +4 the table of pieces: address, then length, bit 31 on the last.
+(defconstant +pca-prd+ #x0F4FF120)                                        ; 8 bytes, beside the arguments above
+(defconstant +pca-check+ #x0F558000)                                       ; 32 KB: what the other way brought
+
+(defun %pca-out32 (port v)
+  (setf (mem-ref +pca-args+ :u32) port (mem-ref (+ +pca-args+ 4) :u32) v) (funcall (%pca-io 4)))
+
+(defun %pca-dma (d command lba nsec write)
+  "NSEC sectors at LBA of drive D from or to #x30000 by DMA.  T when it all went."
+  (let ((base (getf d :base)) (bm (getf d :bm)))
+    (setf (mem-ref +pca-prd+ :u32) #x30000 (mem-ref (+ +pca-prd+ 4) :u32) (logior #x80000000 (* 512 nsec)))
+    (%pca-out bm 0) (%pca-out32 (+ bm 4) +pca-prd+) (%pca-out (+ bm 2) 6)
+    (and (%pca-command base (getf d :ctl) (getf d :unit) lba nsec command)
+         (let ((end (+ (get-internal-real-time) (* 5 internal-time-units-per-second))) (ok nil))
+           (%pca-out bm (if write 1 9))
+           (loop
+             (let ((b (%pca-in (+ bm 2))) (s (%pca-in (getf d :ctl))))
+               (when (or (logtest b 2) (and (not (logbitp 7 s)) (logtest s #x21))) (return))
+               (when (and (not (logtest b 1)) (not (logtest s #x88))) (setq ok t) (return)))
+             (when (> (get-internal-real-time) end) (return)))
+           (%pca-out bm 0)
+           (%pca-status base)                                              ; and its interrupt is seen
+           ok))))
+
+(defun %pca-same-p (nsec)
+  "Whether the buffer has what +PCA-CHECK+ has."
+  (dotimes (i (* 128 nsec) t) (unless (= (mem-ref (+ #x30000 (* 4 i)) :u32) (mem-ref (+ +pca-check+ (* 4 i)) :u32)) (return nil))))
+(defun %pca-keep (nsec) (dotimes (i (* 128 nsec)) (setf (mem-ref (+ +pca-check+ (* 4 i)) :u32) (mem-ref (+ #x30000 (* 4 i)) :u32))))
+
+(defun %pca-transfer (d lba nsec write)
+  "NSEC sectors at LBA, by DMA once it has been seen to work, else by PIO."
+  (flet ((pio () (if write (%pca-pio d #x34 lba nsec 3) (%pca-pio d #x24 lba nsec 2)))
+         (dma () (if write (%pca-dma d #x35 lba nsec t) (%pca-dma d #x25 lba nsec nil)))
+         (state (new) (setf (cdr (assoc write (getf d :dma))) new)
+           (%pcd-say "~A by ~A" (if write "writes" "reads") (if (eq new :yes) "DMA" "PIO: its DMA did not do"))))
+    (case (and (getf d :bm) (cdr (assoc write (getf d :dma))))
+      (:yes (or (dma) (progn (state :no) nil)))                         ; tried again (%PCA-TRIES), by PIO
+      (:new
+       (cond ((not write)
+              (and (pio)
+                   (progn (%pca-keep nsec)
+                          (dotimes (i (* 128 nsec)) (setf (mem-ref (+ #x30000 (* 4 i)) :u32) #x5AA5F00F))
+                          (cond ((and (dma) (%pca-same-p nsec)) (state :yes) t) (t (state :no) nil)))))
+             (t (%pca-keep nsec)
+                (let ((went (and (dma) (%pca-pio d #x24 lba nsec 2) (%pca-same-p nsec))))
+                  (dotimes (i (* 128 nsec)) (setf (mem-ref (+ #x30000 (* 4 i)) :u32) (mem-ref (+ +pca-check+ (* 4 i)) :u32)))
+                  (state (if went :yes :no))
+                  went))))                                                ; what was to be written is in the buffer again
+      (t (pio)))))
+
 (defun %pca-tries (d thunk)
   (%pcd-tries thunk
               (lambda ()
@@ -128,12 +184,22 @@
             (and big (plusp sectors)
                  (%pca-disk bdf base ctl unit sectors model))))))))
 
+(defun %pca-bus-master (bdf base)
+  "The bus master's ports for the channel at BASE, or NIL: the controller at BDF has none."
+  (destructuring-bind (b d f) bdf
+    (let ((bar (modus-int::pci-config-read b d f #x20)))
+      (when (and (logbitp 15 (modus-int::pci-config-read b d f 8)) (logbitp 0 bar) (plusp (logand bar #xFFF0)))
+        (modus-int::pci-config-write b d f 4 (logior (logand (modus-int::pci-config-read b d f 4) #xFFFF) 5))
+        ;; the second channel's: of the two at the PC's own ports, #x170; of two with BARs, the third BAR's
+        (+ (logand bar #xFFF0)
+           (if (or (= base #x170) (and (/= base #x1F0) (= base (logand (modus-int::pci-config-read b d f #x18) #xFFFC)))) 8 0))))))
+
 (defun %pca-disk (bdf base ctl unit sectors model)
   "The disk as pc-disk.lisp has it."
-  (let ((d (list :base base :ctl ctl :unit unit :failed (list :last))))
+  (let ((d (list :base base :ctl ctl :unit unit :failed (list :last) :bm (%pca-bus-master bdf base) :dma (list (cons nil :new) (cons t :new)))))
     (list :model model :sectors sectors :where (format nil "~{~X:~X.~X~} port ~X, unit ~D" bdf base unit)
-          :read (lambda (lba n) (%pca-tries d (lambda () (%pca-pio d #x24 lba n 2))))        ; READ SECTORS EXT
-          :write (lambda (lba n) (%pca-tries d (lambda () (%pca-pio d #x34 lba n 3))))       ; WRITE SECTORS EXT
+          :read (lambda (lba n) (%pca-tries d (lambda () (%pca-transfer d lba n nil))))
+          :write (lambda (lba n) (%pca-tries d (lambda () (%pca-transfer d lba n t))))
           :flush (lambda ()
                    (%pca-tries d (lambda () (and (%pca-command base ctl unit 0 0 #xEA)         ; FLUSH CACHE EXT
                                                  (%pca-wait base #x40 #x40 30000)))))

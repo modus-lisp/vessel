@@ -1,0 +1,261 @@
+;;;; pc-linux.lisp -- Claude Code in a window of the x64 desk, with no Linux under it.
+;;;;
+;;;; The program is Claude Code's own for Linux/x86-64.  It runs in ring 3 in a space of its own
+;;;; (modus net/x64-spaces.lisp) and each of its system calls is answered by a Lisp function (modus
+;;;; net/x64-linux.lisp).  This file is what a desk adds: memory above 4 GB for it, a thread, the desk's
+;;;; TCP and name servers, two files on the desk's partition, and a glass-term window.
+;;;;
+;;;; THE DISK.  LINUX.IMG is an archive of the programs (kiln/bin/desk-linux makes it), read once.
+;;;; LINUX.DAT is where /home and /work stay: the settings, the conversations, and THE LOGIN, which whoever
+;;;; can read this disk has.  Each must be one run of clusters, as the desk's versions are.  Without them
+;;;; there is no "Claude Code" on the menu.
+;;;;
+;;;; WHO DOES WHAT.  The program and all that answers it are on one thread; the disk, the window and the
+;;;; terminal's cells belong to the desk's thread (%PCL-TICK, a wait hook).  Between them: the keys and the
+;;;; screen's bytes under a lock, and one job at a time for the disk.
+;;;;
+;;;; WHAT IT REACHES.  The hosts of *PCL-HOSTS* by HTTPS, and nobody else: not the local network, not the
+;;;; desk's own servers, no file of the desk's.
+
+;;; ---- the desk's network for a program --------------------------------------------------------------
+(in-package :modus-int)
+
+(defvar *pcl-late* nil "((FUNCTION . deadline-ms) ...): connections the program closed that still have something to send.")
+(defun %pcl-pump ()
+  (net-pump)
+  (when *pcl-late*
+    (setq *pcl-late* (remove-if (lambda (x) (or (funcall (car x)) (> (%now-ms) (cdr x)))) *pcl-late*))))
+(defun %pcl-u32 () (reduce (lambda (a b) (logior (ash a 8) b)) (sp-entropy 4)))
+(defun %pcl-connect (f ip port)
+  "A connection of the desk's for the socket F of a program: see LXN-CONNECT.  It never waits."
+  (let ((c (make-instance 'tcp-conn :lport (+ 49152 (setq *tcp-port-next* (logand (+ *tcp-port-next* 1) #x3FFF)))
+                                    :rip ip :rport port :state :syn-sent :snd-nxt (%pcl-u32)))
+        (unsent nil) (waiting 0) (since (%now-ms)))
+    (setf (lxf-busy f) t)
+    (with-net-lock (push c *tcp-conns*) (%tcp-emit c #x02))
+    (flet ((push-out ()
+             (loop while (and unsent (member (tc-state c) '(:established :close-wait))
+                              (< (logand (- (tc-snd-nxt c) (tc-snd-una c)) #xFFFFFFFF) (min 32768 (max 1460 (tc-peer-window c)))))
+                   do (let ((b (pop unsent))) (setq waiting (- waiting (length b))) (with-net-lock (%tcp-emit c #x18 b 0 (length b))))))
+           (say-goodbye ()
+             (with-net-lock
+               (case (tc-state c)
+                 (:established (%tcp-emit c #x11) (setf (tc-state c) :fin-wait))
+                 (:close-wait (%tcp-emit c #x11) (setf (tc-state c) :last-ack))
+                 (:syn-sent (setf (tc-state c) :closed)))))
+           (gone () (when (lxf-busy f) (setf (lxf-err f) 111 (lxf-busy f) nil)) (lx-hang-up f)))
+      (lambda (f what bytes)
+        (case what
+          (:poll
+           (%pcl-pump) (push-out)
+           (when (and (lxf-busy f) (eq (tc-state c) :syn-sent) (> (- (%now-ms) since) 20000)) (setf (tc-state c) :closed))
+           (when (and (lxf-busy f) (member (tc-state c) '(:established :close-wait))) (setf (lxf-busy f) nil (lxf-gen f) (+ 1 (lxf-gen f))))
+           (unless (lxf-busy f)
+             (when (and (plusp (fill-pointer (tc-rx c))) (< (reduce #'+ (mapcar #'length (lxf-data f))) 200000)) (lx-give f (tcpc-read c :timeout-ms 0)))
+             (when (and (tc-rx-eof c) (zerop (fill-pointer (tc-rx c))) (not (lxf-eof f))) (lx-hang-up f)))
+           (cond ((not (eq (tc-state c) :closed)) t) (t (unless (lxf-eof f) (gone)) nil)))
+          (:send (cond ((not (member (tc-state c) '(:established :close-wait))) -32)
+                       ((> waiting 200000) -11)
+                       (t (let ((n (length bytes)) (l nil))
+                            (loop for i from 0 below n by 1460 do (push (subseq bytes i (min n (+ i 1460))) l))
+                            (setq unsent (append unsent (nreverse l)) waiting (+ waiting n))
+                            (push-out) n))))
+          (:room (<= waiting 200000))
+          (:close (if (null unsent) (say-goodbye)
+                      (push (cons (lambda () (push-out) (when (or (null unsent) (eq (tc-state c) :closed)) (say-goodbye) t)) (+ (%now-ms) 30000)) *pcl-late*))
+                  nil))))))
+(defun %pcl-resolve (name)
+  (dotimes (try 4 (error "no address for ~A: is the network up?" name))
+    (let ((ip (bare-dns-lookup name))) (when ip (return (list ip))))))
+
+;;; ---- the desk's side -------------------------------------------------------------------------------
+(in-package :cl-user)
+
+(defparameter *pcl-hosts* '("api.anthropic.com" "platform.claude.com") "What Claude Code needs for work and to log in.")
+(defparameter *pcl-memory* (* 2048 1024 1024) "At most so many bytes for the programs that run.")
+(defvar *pcu-names*) (defvar *pcu*)
+(dolist (n '(("LINUX   IMG" . :linux-programs) ("LINUX   DAT" . :linux-files))) (pushnew n *pcu-names* :key #'cdr))
+
+(defvar *pcl-tm* nil "The terminal: it stays when its window is closed, and so does what runs in it.")
+(defvar *pcl-lock* nil)
+(defvar *pcl-keys* nil "Strings typed, newest first.")
+(defvar *pcl-size* nil "(COLUMNS . ROWS) when the program must hear of a new size.")
+(defvar *pcl-out* nil "Vectors for the screen, newest first.")
+(defvar *pcl-job* nil "(THUNK DONE VALUE ERROR): what the thread waits for the desk to do.")
+(defvar *pcl-thread* nil)
+(defvar *pcl-linux* nil "The first process while one runs.")
+(defvar *pcl-tree* nil "The program's files, once read.")
+(defvar *pcl-rest-ms* 1)
+
+(defmacro %pcl-locked (&body body) `(sb-thread:with-mutex (*pcl-lock*) ,@body))
+(defun %pcl-desk (thunk)
+  "THUNK's value, run on the desk's thread, which has the disk; its error signalled here."
+  (let ((job (list thunk nil nil nil)))
+    (setq *pcl-job* job)
+    (loop until (second job) do (modus-int::%sleep-ms 1))
+    (if (fourth job) (error "~A" (fourth job)) (third job))))
+(defun %pcl-tick ()
+  "On the desk's thread, every millisecond or so: the job, and what the program wrote into the terminal."
+  (let ((job *pcl-job*))
+    (when job
+      (setq *pcl-job* nil)
+      (handler-case (setf (third job) (funcall (first job)))
+        (error (e) (setf (fourth job) (or (ignore-errors (princ-to-string e)) "an error"))))
+      (setf (second job) t)))
+  (when *pcl-out*
+    (let ((l (nreverse (%pcl-locked (shiftf *pcl-out* nil)))) (tm *pcl-tm*))
+      (dolist (v l) (dotimes (i (length v)) (glass-term::feed-byte tm (aref v i)))))))
+
+(defun %pcl-write (v) (%pcl-locked (push v *pcl-out*)) (length v))
+(defun %pcl-say (fmt &rest args)
+  (%pcl-write (map '(simple-array (unsigned-byte 8) (*)) #'char-code (apply #'format nil fmt args))))
+(defun %pcl-line (fmt &rest args) (%pcl-say "~C[2K~C~A~C~C" (code-char 27) #\Return (apply #'format nil fmt args) #\Return #\Newline))
+(defun %pcl-typed ()
+  "What was typed, as bytes, or NIL."
+  (when *pcl-keys*
+    (glass-term::%utf8-octet-string (apply #'concatenate 'string (nreverse (%pcl-locked (shiftf *pcl-keys* nil)))))))
+(defun %pcl-read ()
+  "For the program's terminal: keys, after word of a new size."
+  (let ((size (shiftf *pcl-size* nil)))
+    (when (and size *pcl-linux*) (modus-int::linux-resize *pcl-linux* (car size) (cdr size))))
+  (let ((s (%pcl-typed))) (and s (map 'vector #'char-code s))))
+(defun claude-type (string)
+  "Type STRING into Claude Code: a code that was sent to this desk some other way, say."
+  (%pcl-locked (push string *pcl-keys*)) (length string))
+
+;;; ---- the disk ---------------------------------------------------------------------------------------
+(defun %pcl-file (kind) (unless (assoc kind *pcu*) (pc-slots-find)) (assoc kind *pcu*))
+(defun %pcl-transfer (what lba sectors address)
+  "On the desk's thread: SECTORS at LBA of the disk from or to ADDRESS."
+  (loop while (> sectors 0)
+        do (let ((n (min sectors 64)))
+             (ecase what
+               (:read (unless (%pcd-read lba n) (error "sector ~D was not read" lba)) (modus-int::sp-copy address #x30000 (* 512 n)))
+               (:write (modus-int::sp-copy #x30000 address (* 512 n)) (unless (%pcd-write lba n) (error "sector ~D was not written" lba))))
+             (incf lba n) (incf address (* 512 n)) (decf sectors n))))
+(defun %pcl-disk (file)
+  "LINUX.DAT as modus's x64-linux-disk.lisp wants a disk: it cannot reach a sector outside it."
+  (destructuring-bind (kind start sectors &rest r) file
+    (declare (ignore kind r))
+    (lambda (what &optional lba n address)
+      (ecase what
+        ((:read :write)
+         (unless (and (>= lba 0) (> n 0) (<= (+ lba n) sectors)) (error "outside LINUX.DAT"))
+         (loop while (> n 0)                                   ; the desk draws between two pieces
+               do (let ((k (min n 1024)) (l (+ start lba)) (a address))
+                    (%pcl-desk (lambda ()
+                                 (if (eq what :read) (%pcl-transfer :read l k a)
+                                     (%pcu-writing (list (list start sectors)) (%pcl-transfer :write l k a)))))
+                    (decf n k) (incf lba k) (incf address (* 512 k)))))
+        (:flush (%pcl-desk (lambda () (or (pc-disk-sync) (error "the disk did not flush")))))
+        (:wait t)
+        (:size sectors)))))
+
+;;; ---- memory and files --------------------------------------------------------------------------------
+(defun %pcl-memory (bytes)
+  "Room for an archive of BYTES at the top of the largest free RAM above 4 GB, and the programs' memory below
+   it: the archive's address.  pc-nv.lisp takes its 256 MB from the bottom."
+  (let ((lo 0) (hi 0) (mb #x100000))
+    (dolist (r (%pc-memmap))
+      (destructuring-bind (type a b) r
+        (when (= type 7) (let ((a (max a (ash 1 32)))) (when (> (- b a) (- hi lo)) (setq lo a hi b))))))
+    (let* ((big (* 2 mb)) (top (* big (floor hi big))) (at (- top (* big (ceiling bytes big))))
+           (from (max (* big (ceiling (+ lo (* 256 mb)) big)) (- at *pcl-memory*))))
+      (when (< (- at from) (* 700 mb)) (error "Claude Code needs 1.5 GB of memory above the first 4: this machine has ~D MB" (floor (- hi lo) mb)))
+      (setq modus-int::*sp-pool-lo* (modus-int::sp-map-ram from top) modus-int::*sp-pool-hi* at)
+      at)))
+(defvar *pcl-at* nil "The archive's address, once it has one.")
+(defun %pcl-prepare ()
+  "Once: the memory, the programs, the files of the last time."
+  (when (< (t4-entropy-ready) 100) (error "this machine has not gathered enough randomness yet: move the mouse a while, then Enter"))
+  (setq modus-int::*sp-entropy* (lambda (n) (modus-int::%modus-hardware-entropy n))
+        modus-int::*lx-rest* '%pcl-rest)
+  (let* ((programs (%pcl-desk (lambda () (%pcl-file :linux-programs)))) (files (%pcl-desk (lambda () (%pcl-file :linux-files))))
+         (bytes (if programs (fourth programs) 0)) (sectors (ceiling bytes 512)))
+    (unless (and files (> bytes 4096)) (error "LINUX.IMG and LINUX.DAT are not both on this disk"))
+    (let ((at (or *pcl-at* (setq *pcl-at* (%pcl-memory bytes)))) (shown -1))
+      (modus-int::sp-init)
+      (loop for s from 0 below sectors by 1024
+            do (let ((s s)) (%pcl-desk (lambda () (%pcl-transfer :read (+ (second programs) s) (min 1024 (- sectors s)) (+ at (* 512 s))))))
+               (let ((p (floor (* 100 (+ s 1024)) sectors)))
+                 (when (> p shown) (setq shown p) (%pcl-say "~CReading the programs: ~D%" #\Return (min p 100)))))
+      (modus-int::sp-zero (+ at bytes) (- (* 4096 (ceiling bytes 4096)) bytes))
+      (let ((tree (modus-int::linux-tree (modus-int::linux-archive at))))
+        (setq modus-int::*lxd-other* (%pcl-disk files))
+        (let ((kept (modus-int::linux-keep tree '("/home" "/work"))))
+          (%pcl-line "~D files from the last time." (first kept)))
+        (setq *pcl-tree* tree)))))
+
+;;; ---- the thread --------------------------------------------------------------------------------------
+(defun %pcl-rest (ns)
+  "Nothing in the program can go on, for NS so far: sleep, longer the longer it lasts, but look at once at a key."
+  (let ((end (cond ((< ns 50000000) 1) ((< ns 1000000000) 4) (t 10))))
+    (loop repeat end until (or *pcl-keys* *pcl-size*) do (modus-int::%sleep-ms 1))))
+(defun %pcl-past-p ()
+  "Whether there is a conversation to go on with."
+  (let ((n (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts "/home/.claude/projects/-work") nil)))
+    (and n (modus-int::lxn-kids n)
+         (loop for k being the hash-keys of (modus-int::lxn-kids n)
+               thereis (and (> (length k) 6) (string= ".jsonl" (subseq k (- (length k) 6))))))))
+(defvar *pcl-env* nil "More of the program's environment, NAME=VALUE each, for a test.")
+(defvar *pcl-net* nil "In place of the desk's network, for a test.")
+(defun %pcl-claude (past)
+  "Run Claude Code until it ends: how."
+  (let* ((net (or *pcl-net* (modus-int::linux-outside *pcl-hosts* :resolve 'modus-int::%pcl-resolve :connect 'modus-int::%pcl-connect)))
+         (lx (modus-int::linux-start "/bin/claude" (if past (list "--continue") nil) :files *pcl-tree* :cwd "/work" :limit 1000 :net net
+                                     :tty (list (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-rows *pcl-tm*) '%pcl-read '%pcl-write)
+                                     :env (append *pcl-env* '("PATH=/bin" "HOME=/home" "SHELL=/bin/bash" "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8"
+                                                              "DISABLE_AUTOUPDATER=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")))))
+    (setq *pcl-linux* lx)
+    (unwind-protect (modus-int::linux-go lx) (setq *pcl-linux* nil) (modus-int::linux-stop lx))))
+(defun %pcl-wait-key ()
+  "The next key's character, in lower case."
+  (loop (let ((s (%pcl-typed))) (if s (return (char-downcase (char s 0))) (modus-int::%sleep-ms 20)))))
+(defun %pcl-main ()
+  (let ((past t))
+    (loop
+      (handler-case
+          (progn
+            (unless *pcl-tree* (%pcl-prepare))
+            (let* ((t0 (get-internal-real-time)) (go-on (and past (%pcl-past-p))) (r (%pcl-claude go-on)))
+              (%pcl-say "~C[?1049l~C[?25h~C[?1000l~C[?1002l~C[?1003l~C[?1006l~C[?2004l~C[0m" #1=(code-char 27) #1# #1# #1# #1# #1# #1# #1#)
+              (t4-log "claude: it ended: ~S" r)
+              (if (and go-on (not (equal r '(:exit 0))) (< (- (get-internal-real-time) t0) (* 5 internal-time-units-per-second)))
+                  (setq past nil)                                         ; nothing to go on with after all
+                  (progn (%pcl-line "")
+                         (%pcl-line "Claude Code ended~:[: ~S~;.~]  Enter: go on.  N: a new conversation." (equal r '(:exit 0)) (second r))
+                         (setq past (not (eql #\n (%pcl-wait-key))))))))
+        (error (e)
+          (t4-log "claude: ~A" e)
+          (%pcl-line "~A" (or (ignore-errors (princ-to-string e)) "an error"))
+          (%pcl-line "Enter: once more.")
+          (%pcl-wait-key))))))
+
+;;; ---- the window ---------------------------------------------------------------------------------------
+(defun %pcl-app (fb)
+  "The desk's app contract: (values on-key on-pointer tick copy-p close resize text-p)."
+  (unless *pcl-lock* (setq *pcl-lock* (sb-thread:make-mutex :name "claude")))
+  (let ((tm (or *pcl-tm*
+                (setq *pcl-tm* (glass-term:make-terminal :cols 20 :rows 4 :ppem 15 :font (or *kiln-mono-font* (glass:default-font)) :nerd-font nil
+                                                         :pty 'claude-type)))))
+    (when (symbolp (glass-term::terminal-pty tm)) (setf (glass-term::terminal-pty tm) #'claude-type))
+    (flet ((fit (w h)
+             (glass-term:resize-terminal-px tm w h)
+             (setf (glass-term::terminal-drawn-chars tm) nil)
+             (setq *pcl-size* (cons (glass-term::terminal-cols tm) (glass-term::terminal-rows tm)))))
+      (setf (glass-term:terminal-fb tm) fb)
+      (glass:fb-fill fb (glass-term::pal 0))
+      (fit (glass:fb-width fb) (glass:fb-height fb))
+      (pushnew '%pcl-tick *t4-wait-hooks*)
+      (unless (and *pcl-thread* (sb-thread:thread-alive-p *pcl-thread*))
+        (setq *pcl-thread* (sb-thread:make-thread '%pcl-main :name "claude")))
+      (values (lambda (down ks)
+                (if (< 0 ks 32) (when down (claude-type (string (code-char ks)))) (glass-term:on-key tm down ks)))
+              (lambda (mask x y) (glass-term:on-mouse tm mask x y))
+              (lambda () (glass-term::render tm) (glass-term:terminal-take-dirty tm))
+              nil nil #'fit t))))
+
+(defun %pcl-on-desk (desk dw dh)
+  (when (and (ignore-errors (%pcl-file :linux-programs)) (%pcl-file :linux-files))
+    (%kiln-desk-register-app desk "Claude Code" '%pcl-app :width (min dw 860) :height (min (- dh 80) 640))))
+(setq *kiln-desk-setup-hooks* (append (remove '%pcl-on-desk *kiln-desk-setup-hooks*) (list '%pcl-on-desk)))
