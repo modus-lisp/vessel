@@ -387,10 +387,13 @@ the next vertical blank; its notifier the one after the last."
     (nv-pointer-move x y)
     ;; the bounds that let a head have one are its mode's (%NVD-VIEWPORT).  This update is not interlocked with
     ;; the cursor's: that one, the move above, has gone already, and the core would wait for another for ever
-    (%nvd-core-update (append (%nvd-m (+ b #x9C) #x800001CF #x000072FF)      ; 64 x 64 ARGB; it as it is, the rest less by its alpha
-                              (%nvd-m (+ b #x88) +nvrd-vram+) (%nvd-m (+ b #x90) (ash pa -8)))
-                      0)
-    (setf (getf *nvrd* :pointer) pa)))
+    (setf (getf *nvrd* :pointer) pa)
+    (handler-case
+        (%nvd-core-update (append (%nvd-m (+ b #x9C) #x800001CF #x000072FF)  ; 64 x 64 ARGB; it as it is, the rest less by its alpha
+                                  (%nvd-m (+ b #x88) +nvrd-vram+) (%nvd-m (+ b #x90) (ash pa -8)))
+                          0)
+      ;; what was refused stays set, and every update after it would be refused for it
+      (error (e) (nv-pointer-down) (error e)))))
 
 (defun nv-pointer-down ()
   "No cursor on the head."
@@ -619,6 +622,19 @@ first mode set from its EDID; flips timed in each; the console put back.  Each s
   "*T4-PRESENT* of a desk on the card's display: this box was drawn, for the next NV-DESK-FRAME."
   (setf (getf *nv-desk* :dirty) (%nv-box-union (getf *nv-desk* :dirty) (list x0 y0 x1 y1))))
 
+(defun %nv-arrow-over (surf over)
+  "The drawn pointer on SURF where OVER's pictures were laid over it: the desk's own is under them.  The next
+frame lays them again, which is what takes it away."
+  (let ((k *t4-scale*))
+    (loop for (nil nil nil w h to-x to-y) in over
+          do (loop for y from (max to-y *t4-under-y*) below (min (+ to-y h) (+ *t4-under-y* (* 16 k)))
+                   for line = (nth (floor (- y *t4-under-y*) k) *t4-arrow*)
+                   do (loop for x from (max to-x *t4-under-x*) below (min (+ to-x w) (+ *t4-under-x* (* 11 k)))
+                            for c = (char line (floor (- x *t4-under-x*) k))
+                            when (find c "12")
+                              do (nv-vram-w32 (+ (getf surf :pa) (* y (getf surf :pitch)) (* 4 x))
+                                              (if (char= c #\1) #xFFFFFFFF #xFF000000)))))))
+
 (defun nv-desk-frame ()
   "A frame hook: what the desk drew to the back buffer, then flip.  The back buffer is a frame behind the
 one shown, so it gets what changed for that one too.  Nothing when nothing changed.  Skipped while the last
@@ -641,6 +657,7 @@ flip is still to come: the next frame carries what this one had."
                       (when (and (< x0 x1) (< y0 y1)) (nv-copy-rect src x0 y0 back x0 y0 (- x1 x0) (- y1 y0)))))))
               (loop for (s x y w h to-x to-y) in over do (nv-copy-rect s x y back to-x to-y w h))
               (nvr-ce-sync)
+              (when (and over *t4-under*) (%nv-arrow-over back over))
               (nv-disp-flip back)
               (setf (getf *nv-desk* :back) (getf d :front) (getf *nv-desk* :front) back
                     (getf *nv-desk* :stale) dirty (getf *nv-desk* :dirty) nil (getf *nv-desk* :laid) laid)

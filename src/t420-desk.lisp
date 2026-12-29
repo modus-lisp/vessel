@@ -404,8 +404,10 @@
   ;; ... and a Kepler card's (pc-kepler-present.lisp), when the screen is ours
   (when (and (fboundp 'nvk-desk-up) (symbol-value '*nvk-screen*))
     (t4-log "nv: ~A" (handler-case (funcall 'nvk-desk-up) (error (c) c))))
-  ;; ... and a card's that its own firmware runs (pc-nv-disp.lisp)
-  (when (and (fboundp 'nv-pointer-up) (symbol-value '*nv-desk*))
+  ;; ... and a card's that its own firmware runs (pc-nv-disp.lisp), where CONFIG.TXT has nvidia-pointer = card:
+  ;; the RTX 4060 refuses it (Xid 56, invalid state 43 at the update that enables it, as it does an output LUT
+  ;; with 41; a mode set of our own, other bounds, sizes and context DMAs changed nothing).  Drawn, it is cheap
+  (when (and (fboundp 'nv-pointer-up) (symbol-value '*nv-desk*) (fboundp 'pc-config) (equal (funcall 'pc-config "nvidia-pointer") "card"))
     (t4-log "nv: ~A" (handler-case (progn (funcall 'nv-pointer-up *t4-px* *t4-py* *t4-scale*)
                                           (%t4-pointer-hide)
                                           (setf *t4-hw-pointer* 'nv-pointer-move)
