@@ -196,7 +196,9 @@
 (defun nvr-kernel (program &key (registers 32))
   "The program (pc-nv-asm.lisp's) in the card: (its address, registers)."
   (let* ((v (nvt-asm program)) (at (getf *nvq* :next)) (code (getf *nvq* :code)))
-    (when (> (+ at (* 4 (length v)) 256) #x40000) (error "nv: no room for more programs"))
+    (when (> (+ at (* 4 (length v)) 256) #x40000)                                           ; full: another block
+      (setq code (nvr-memory (max #x40000 (+ 256 (* 4 (length v))))) at 0)
+      (setf (getf *nvq* :code) code))
     (dotimes (i (length v)) (nv-vram-w32 (+ (first code) at (* 4 i)) (svref v i)))
     (nv-vram-r32 (first code))
     (setf (getf *nvq* :next) (* 256 (ceiling (+ at (* 4 (length v)) 128) 256)))             ; nothing within the 128 bytes it fetches ahead

@@ -13,7 +13,7 @@
   (when *nvq* (return-from nvx-up (setq *nvx* (list :job 0 :jobs (getf *nvq* :jobs)))))      ; there since NVR-GR-UP
   (let* ((code (nv3-memory #x40000 :small t)) (temp (nv3-memory #x100000)) (jobs (nv3-memory #x10000 :sysmem t))
          (hi (%nv3-hi (second temp))) (lo (%nv3-lo (second temp))) (each (logand (floor #x100000 (getf (getf *nvg* :units) :total)) (lognot #x7FFF))))
-    (setq *nvx* (list :code code :next 0 :jobs jobs :job 0))
+    (setq *nvx* (list :code code :base (second code) :next 0 :jobs jobs :job 0))
     (nvg-submit
      (append (nvx-m 0 #xA0C0) (nvx-m #x0790 hi lo) (nvx-m #x02E4 0 each #xFF) (nvx-m #x02F0 0 each #xFF)
              (nvx-m #x077C #xFF000000) (nvx-m #x0214 #xFE000000)
@@ -24,11 +24,16 @@
 (defun nvx-kernel (program &key (registers 32))
   "The program (pc-kepler-asm.lisp's) in the card: (start registers)."
   (when *nvq* (return-from nvx-kernel (nvr-kernel program :registers registers)))
-  (let* ((v (nvk-asm program)) (at (getf *nvx* :next)) (pa (+ (first (getf *nvx* :code)) at)))
+  (let* ((v (nvk-asm program)) (at (getf *nvx* :next)) (code (getf *nvx* :code)) (pa 0))
+    (when (> (+ at (* 4 (length v)) 256) #x40000)                                           ; full: another block, further on
+      (setq code (nv3-memory (max #x40000 (+ 256 (* 4 (length v)))) :small t) at 0)
+      (when (< (second code) (getf *nvx* :base)) (error "nv: no room for more programs"))
+      (setf (getf *nvx* :code) code))
+    (setq pa (+ (first code) at))
     (dotimes (i (length v)) (nv-vram-w32 (+ pa (* 4 i)) (svref v i)))
     (nv-vram-r32 pa)
     (setf (getf *nvx* :next) (* 128 (ceiling (+ at (* 4 (length v)) 128) 128)))
-    (list at registers)))
+    (list (+ at (- (second code) (getf *nvx* :base))) registers)))                          ; it is started by where it is from the first
 
 (defun nvx-job (at kernel groups threads buffers &optional (shared 0))
   "KERNEL by GROUPS (x y z) of THREADS (x y z) each, with the constant BUFFERS, (index address bytes) each, and SHARED
