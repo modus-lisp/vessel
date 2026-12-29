@@ -121,6 +121,8 @@
 (defun %speed-color (x) (%ramp x '(0.17 0.12 0.45) '(0.10 0.42 0.86) '(0.08 0.74 0.78) '(0.45 0.85 0.36) '(0.98 0.80 0.18) '(0.93 0.33 0.10)))
 (defun %signed-color (x) (%ramp x '(0.05 0.18 0.62) '(0.35 0.62 0.93) '(0.93 0.94 0.95) '(0.97 0.58 0.36) '(0.68 0.06 0.10)))
 
+(defun %turn-color (x) (%ramp x '(0.45 0.85 1.00) '(0.10 0.40 0.90) '(0.055 0.070 0.105) '(0.90 0.32 0.10) '(1.00 0.82 0.40)))
+
 (defun %flow-ray (u v nx ny nz)
   "The ray through U, V of the picture (0 to 1, down): the eye, its direction, the near and the far way through each pair of
    the box's faces, and where it enters and leaves the box."
@@ -159,7 +161,9 @@
                        (destructuring-bind (before at)
                            (repeat count '(0.0 -1.0)
                                    (lambda (k before at)
-                                     (let* ((t0 (+ start (to-float k))) (q (turning (+ eye (* d t0)))))
+                                     (let* ((t0 (+ start (to-float k))) (p (+ eye (* d t0))) (bare (- p (uniform 1 16 3)))
+                                            ;; the ball's own skin of slowed air would hide it: nothing within two cells, all from five on
+                                            (q (* (turning p) (clamp (- (* (dot bare bare) (/ 0.1667 (uniform 1 19))) (+ (* 0.1667 (uniform 1 19)) 0.67)) 0.0 1.0))))
                                        (list q (choose (both (< at 0.0) (> q much)) (- t0 (clamp (/ (- q much) (max (- q before) 1.0e-6)) 0.0 1.0)) at)))))
                          (declare (ignore before))
                          (let* ((found (> at 0.0)) (p (inside (+ eye (* d (max at 0.0)))))
@@ -252,7 +256,7 @@
           (flet ((air (x y) (fetch-four 1 (* 4 (%flow-cell (list x y z) nx ny)))))
             (let* ((here (subseq (air x y) 0 3)) (speed (%speed-color (clamp (* (uniform 1 4) (magnitude (+ here 1.0e-7))) 0.0 1.0)))
                    (turn (* 0.5 (- (- (second (air (+ x 1) y)) (second (air (- x 1) y))) (- (first (air x (+ y 1))) (first (air x (- y 1)))))))
-                   (stone '(0.10 0.12 0.16))
+                   (stone '(0.55 0.60 0.68))
                    ;; the plot: the line between two of its 256 numbers
                    (k (* s 254.99)) (i (to-integer k)) (first (to-integer (uniform 1 10)))
                    (one (fetch 2 (both-bits (+ first i) 255))) (two (fetch 2 (both-bits (+ first i 1) 255))) (known (both (> one -0.5) (> two -0.5)))
@@ -261,9 +265,9 @@
               (choose (kind 0) color
                 (choose (kind 1) (append (subseq color 0 3) (list (* (fourth color) ink)))
                   (choose (kind 2) (solid (choose ball stone speed))
-                    (choose (kind 3) (solid (choose ball stone (%signed-color (clamp (+ 0.5 (* 0.5 turn (uniform 1 5))) 0.0 1.0))))
+                    (choose (kind 3) (solid (choose ball stone (%turn-color (clamp (+ 0.5 (* 0.5 turn (uniform 1 5))) 0.0 1.0))))
                       (choose (kind 4) (solid (%speed-color s))
-                        (choose (kind 5) (solid (%signed-color s))
+                        (choose (kind 5) (solid (%turn-color s))
                           (append (subseq color 0 3) (list (choose known (max line under) 0.0))))))))))))))))
 (defun min-whole (a n) (choose (< a n) a n))
 
@@ -322,10 +326,11 @@
   (static-marks (make-marks 900)) (live-marks (make-marks 400)) (tick-marks (make-marks 220)) laid
   (measured (make-array 512 :element-type 'single-float :initial-element 0.0)) measuring
   (drags (make-array 256 :element-type 'single-float :initial-element -1.0)) (drag-at 0) (drag-sum 0.0) (drag-count 0) (drag nil) (most 0.0) (energy 0.0)
-  (turn 1.05) (rise 0.32) (away 0.88) (lean-y 0.0) (lean-z 0.0) keys (mask 0) (px 0) (py 0) smoke (help t)
-  (frames 0) (t0 (get-internal-real-time)) (told 0) (told-frames 0) (rate 0.0) (clock 0.0))
+  (turn 1.12) (rise 0.30) (away 1.02) (lean-y 0.0) (lean-z 0.0) keys (mask 0) (px 0) (py 0) smoke (help t)
+  (frames 0) (stepped 0) (told-stepped 0) (pace 0.0) (t0 (get-internal-real-time)) (told 0) (told-frames 0) (rate 0.0) (clock 0.0))
 
 (defconstant +fluid-drag+ 1.0 "The plot's top.")
+(defconstant +fluid-ready+ 12.0 "How long (in ball's widths of wind) until there is a wake: up to then the steps of four pictures go into one.")
 
 (defun fluid-width (fl) (* 2 (fourth (fluid-ball fl))))
 
@@ -388,8 +393,8 @@
       (replace m (kiln-gpu::%nvw-results m))
       (dotimes (i 64) (incf push (aref m (* 4 i))) (incf sum (aref m (+ 256 (* 4 i)))) (setq most (max most (aref m (+ 259 (* 4 i))))))
       (setf (fluid-most fl) (/ (sqrt most) u) (fluid-energy fl) (/ sum (* (fluid-nx fl) (fluid-ny fl) (fluid-nz fl) u u)))
-      ;; the plot: a number for every eight pictures
-      (incf (fluid-drag-sum fl) (/ push (* 0.5 u u 3.14159265 r r))) (incf (fluid-drag-count fl))
+      ;; the plot: a number for every eight pictures, once there is a wake
+      (when (>= (fluid-clock fl) +fluid-ready+) (incf (fluid-drag-sum fl) (/ push (* 0.5 u u 3.14159265 r r))) (incf (fluid-drag-count fl)))
       (when (= 8 (fluid-drag-count fl))
         (let ((d (/ (fluid-drag-sum fl) 8)))
           (setf (fluid-drag-sum fl) 0.0 (fluid-drag-count fl) 0)
@@ -403,21 +408,23 @@
 ;;; ---- the numbers and the frames around them ----------------------------------------------------------------------
 
 (defconstant +ink+ #xDCE4EE) (defconstant +dim+ #x8593A6) (defconstant +panel+ #x0B0F17)
-(defun %fluid-inset (w) "The insets' x and width in a picture W wide, or NIL." (when (>= w 900) (let ((iw (min 340 (floor w 4)))) (list (- w iw 24) iw))))
+(defun %fluid-inset (w) "The insets' x and width in a picture W wide, or NIL." (when (>= w 900) (let ((iw (min 340 (floor w 5)))) (list (- w iw 24) iw))))
 
 (defun %fluid-static (fl w h)
   "What stays: titles, names, the insets and their scales."
   (let ((m (fluid-static-marks fl)) (x 24) (y 20) (inset (%fluid-inset w)))
     (marks-clear m)
+    (mark m (- x 12) (- y 8) 274 300 +panel+ :alpha 0.72)
+    (mark m (- x 12) (- h 96) 340 86 +panel+ :alpha 0.72)
     (mark-text m x y "Flow past a sphere" #xFFFFFF :size 24 :bold t)
     (mark-text m x (+ y 33) (nv-card-name) #x9BE36A :size 14 :bold t)
-    (mark-text m x (+ y 54) "Lattice Boltzmann D3Q19, Smagorinsky large-eddy" +dim+)
+    (mark-text m x (+ y 54) "Lattice Boltzmann D3Q19, Smagorinsky LES" +dim+)
     (mark m x (+ y 74) 250 1 +dim+ :alpha 0.45)
     (loop for name in '("Reynolds number" "Mach number" "Cells" "Cell updates / s" "Time  t U/D" "Peak speed / U" "Kinetic energy" "Drag coefficient" "Pictures / s" "GPU temperature") for i from 0
           do (mark-text m x (+ y 82 (* i 20)) name +dim+ :size 14))
     ;; the surfaces' scale, at the bottom left
     (let ((y (- h 62)))
-      (mark-text m x (- y 22) (if (fluid-smoke fl) "Smoke: vorticity magnitude" "Vortices: Q = 1.5 (U/D)², coloured by speed |u| / U") +ink+)
+      (mark-text m x (- y 22) (if (fluid-smoke fl) "Smoke: vorticity magnitude" "Vortices: Q = 4 (U/D)², coloured by speed |u| / U") +ink+)
       (unless (fluid-smoke fl)
         (mark m x y 250 10 0 :kind 4)
         (loop for s in '("0" "0.5" "1.0" "1.5") for i from 0 do (mark m (+ x (* i 83)) (+ y 10) 1 4 +dim+) (mark-text m (+ x (* i 83)) (+ y 16) s +dim+ :align (case i (0 :left) (3 :right) (t :center))))))
@@ -454,27 +461,33 @@
 (defun %fluid-live (fl)
   "The numbers beside the names."
   (let* ((m (fluid-live-marks fl)) (x 274) (y 102) (now (get-internal-real-time)) (cells (* (fluid-nx fl) (fluid-ny fl) (fluid-nz fl))) (nu (/ (- (fluid-tau fl) 0.5) 3)) (drag (%fluid-drag fl)))
-    (setf (fluid-rate fl) (/ (* (- (fluid-frames fl) (fluid-told-frames fl)) internal-time-units-per-second 1.0) (max 1 (- now (fluid-told fl)))) (fluid-told fl) now (fluid-told-frames fl) (fluid-frames fl))
+    (setf (fluid-rate fl) (/ (* (- (fluid-frames fl) (fluid-told-frames fl)) internal-time-units-per-second 1.0) (max 1 (- now (fluid-told fl)))) (fluid-pace fl) (/ (* (- (fluid-stepped fl) (fluid-told-stepped fl)) cells internal-time-units-per-second 1.0) (max 1 (- now (fluid-told fl)))) (fluid-told-stepped fl) (fluid-stepped fl) (fluid-told fl) now (fluid-told-frames fl) (fluid-frames fl))
     (marks-clear m)
     (loop for s in (list (%with-commas (round (* (fluid-wind fl) (fluid-width fl)) nu)) (format nil "~,3F" (* (fluid-wind fl) (sqrt 3.0))) (%with-commas cells)
-                         (format nil "~,2F G" (/ (* (fluid-rate fl) (fluid-steps fl) cells) 1.0e9)) (format nil "~,1F" (fluid-clock fl)) (format nil "~,2F" (fluid-most fl)) (format nil "~,3F" (fluid-energy fl))
+                         (format nil "~,2F G" (/ (fluid-pace fl) 1.0e9)) (format nil "~,1F" (fluid-clock fl)) (format nil "~,2F" (fluid-most fl)) (format nil "~,3F" (fluid-energy fl))
                          (if drag (format nil "~,2F" drag) "-") (format nil "~D" (round (fluid-rate fl))) (let ((c (%fluid-temperature))) (if c (format nil "~D ~CC" c (code-char #xB0)) "-")))
           for i from 0 do (mark-text m x (+ y (* i 20)) s +ink+ :size 14 :bold t :align :right))
     (kiln-gpu:gpu-write (fluid-live fl) (marks-words m))))
 
+(defun %fluid-room (w)
+  "The part of a picture W wide that numbers and insets leave: how far beside the middle its own is, in halves of W, and how many times it goes into W."
+  (let* ((inset (%fluid-inset w)) (from (if (>= w 700) 290 0)) (to (if inset (- (first inset) 10) w))) (values (- (/ (+ from to) w 1.0) 1.0) (/ w (- to from) 1.0))))
+
 (defun %fluid-sight (fl w h seconds)
   "The eye, looking at a little behind the box's middle and going around it slowly by itself: EYE, RIGHT, UP, ON, and half the width and height of
-   what it sees a cell away."
-  (let* ((nx (fluid-nx fl)) (a (+ (fluid-turn fl) (* 0.25 (sin (* 0.12 seconds))))) (rise (fluid-rise fl)) (c (cos rise)) (away (* nx (fluid-away fl)))
+   what it sees a cell away.  ON is turned a little aside, for the box to be in the middle of %FLUID-ROOM."
+  (let* ((nx (fluid-nx fl)) (a (+ (fluid-turn fl) (* 0.25 (sin (* 0.12 seconds))))) (rise (fluid-rise fl)) (c (cos rise)) (away (* 0.74 nx (fluid-away fl) (nth-value 1 (%fluid-room w)))) (wide (* 0.5 (/ (float w 1.0) h)))
          (on (list (- (* c (cos a))) (- (sin rise)) (- (* c (sin a))))) (right (list (sin a) 0.0 (- (cos a))))
          (up (list (- (* (second right) (third on)) (* (third right) (second on))) (- (* (third right) (first on)) (* (first right) (third on))) (- (* (first right) (second on)) (* (second right) (first on)))))
          (up (if (minusp (second up)) (mapcar #'- up) up)))
-    (values (mapcar (lambda (m o) (- m (* away o))) (list (* nx 0.47) (* 0.5 (fluid-ny fl)) (* 0.5 (fluid-nz fl))) on) right up on (* 0.5 (/ (float w 1.0) h)) 0.5)))
+    (values (mapcar (lambda (m o) (- m (* away o))) (list (* nx 0.52) (* 0.46 (fluid-ny fl)) (* 0.5 (fluid-nz fl))) on)
+            right up (let ((aside (* wide (%fluid-room w)))) (mapcar (lambda (o r) (- o (* aside r))) on right)) wide 0.5)))
 
 (defun %fluid-onto (p eye right up on wide tall w h)
   "Where the place P is on the screen: x, y, and how far."
   (flet ((dot (a b) (loop for x in a for y in b sum (* x y))))
-    (let* ((v (mapcar #'- p eye)) (z (max 1.0 (dot v on)))) (values (* w 0.5 (+ 1.0 (/ (dot v right) z wide))) (* h 0.5 (- 1.0 (/ (dot v up) z tall))) z))))
+    ;; ON may be turned aside, along RIGHT
+    (let* ((v (mapcar #'- p eye)) (aside (dot on right)) (z (max 1.0 (- (dot v on) (* aside (dot v right)))))) (values (* w 0.5 (+ 1.0 (/ (- (/ (dot v right) z) aside) wide))) (* h 0.5 (- 1.0 (/ (dot v up) z tall))) z))))
 
 (defun %fluid-ticks (fl onto h)
   "Numbers along the three edges of the box that are lowest or furthest left on the screen, in ball's widths from its middle, and the axes' names."
@@ -513,12 +526,13 @@
         (let* ((onto (lambda (p) (%fluid-onto p eye right up on wide tall w h)))
                (screen (append (loop for i from -1 below 3 append (multiple-value-bind (x y) (funcall onto (loop for c in ball for k below 3 collect (if (= i k) (+ c (* 1.55 d)) c))) (list x y))) (list w h (/ (/ 1.0 3) (* wind wind) 1.0) 0.0)))
                (sight (apply #'kiln-gpu:floats
-                             (append eye (list (/ 1.0 1.5 wind)) (mapcar (lambda (x) (* x wide)) right) (list pw) (mapcar (lambda (x) (* x tall)) up) (list ph) on (list (if smoke 1.0 1.5)) ball screen)))
+                             (append eye (list (/ 1.0 1.5 wind)) (mapcar (lambda (x) (* x wide)) right) (list pw) (mapcar (lambda (x) (* x tall)) up) (list ph) on (list (if smoke 1.0 4.0)) ball screen)))
                (wobble (* 0.02 (sin (* 1.7 seconds))))
                (blow (kiln-gpu:floats (fluid-tau fl) wind (* wind (+ (fluid-lean-y fl) wobble)) (* wind (+ (fluid-lean-z fl) (* 0.7 wobble))) (fluid-eddies fl))))
           (%fluid-ticks fl onto h)
-          (dolist (k (fluid-stepping fl)) (%fluid-run p k (list (fluid-f fl) (fluid-flags fl) (fluid-u fl)) blow groups))
-          (incf (fluid-clock fl) (/ (* (fluid-steps fl) wind) d))
+          (dotimes (i (if (< (fluid-clock fl) +fluid-ready+) 4 1))
+            (dolist (k (fluid-stepping fl)) (%fluid-run p k (list (fluid-f fl) (fluid-flags fl) (fluid-u fl)) blow groups))
+            (incf (fluid-clock fl) (/ (* (fluid-steps fl) wind) d)) (incf (fluid-stepped fl) (fluid-steps fl)))
           (%fluid-run p (fluid-pushing fl) (list (fluid-f fl) (fluid-flags fl) (fluid-force fl)) (apply #'kiln-gpu:floats (mapcar (lambda (c) (- (floor c) 32)) (subseq ball 0 3))) 4096)
           (%fluid-run p (fluid-gathering-force fl) (list (fluid-force fl) (fluid-results fl)) nil 1)
           (when (zerop (mod (fluid-frames fl) 8))
