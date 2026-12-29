@@ -303,7 +303,7 @@ they are up."
        0)))
   *nvrd*)
 
-(defun %nvd-core-update (words windows &key (wait t) (cursors 0))
+(defun %nvd-core-update (words windows &key (wait t))
   "WORDS on the core channel, then UPDATE interlocked with the WINDOWS mask, its completion
 notified; WAIT for that."
   (let ((core (%nvd-get :core)) (sync (%nvd-get :sync)))
@@ -311,7 +311,7 @@ notified; WAIT for that."
     (%nvg-r32 sync)
     (%nvd-push core (append words
                             (%nvd-m #x20C #x1000)            ; notify, at offset 0
-                            (%nvd-m #x218 cursors windows)
+                            (%nvd-m #x218 0 windows)
                             (%nvd-m #x200 1)
                             (%nvd-m #x20C 0)))
     (when wait (%nvd-core-wait))))
@@ -385,10 +385,11 @@ the next vertical blank; its notifier the one after the last."
       (nv-rm-alloc (getf *nvc* :client) +nvd-root+ handle #xC67A (%nvc-params #x10 (list 0 head)))
       (push handle (getf *nvrd* :chan-handles)))
     (nv-pointer-move x y)
-    ;; the bounds that let a head have one are its mode's (%NVD-VIEWPORT): asked for later, the update never ends
+    ;; the bounds that let a head have one are its mode's (%NVD-VIEWPORT).  This update is not interlocked with
+    ;; the cursor's: that one, the move above, has gone already, and the core would wait for another for ever
     (%nvd-core-update (append (%nvd-m (+ b #x9C) #x800001CF #x000072FF)      ; 64 x 64 ARGB; it as it is, the rest less by its alpha
                               (%nvd-m (+ b #x88) +nvrd-vram+) (%nvd-m (+ b #x90) (ash pa -8)))
-                      0 :cursors (ash 1 head))
+                      0)
     (setf (getf *nvrd* :pointer) pa)))
 
 (defun nv-pointer-down ()
