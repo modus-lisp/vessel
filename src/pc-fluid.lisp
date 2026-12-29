@@ -260,9 +260,9 @@
   (lambda (in)
     (destructuring-bind (u v s r kind . color) in
       (flet ((kind (k) (< (abs (- kind (float k 1.0))) 0.5)) (solid (c) (append c (list 1.0))))
-        (let* ((ink (fetch 0 (min-whole (+ (* (to-integer v) +letters-wide+) (to-integer u)) (cl:1- letters))))
+        (let* ((ink (fetch 0 (within (+ (* (to-integer v) +letters-wide+) (to-integer u)) 0 (cl:1- letters)))) ; at an edge V may be a row off
                ;; a slice's cell and those around it
-               (cx (* s (float nx 1.0))) (cy (* (- 1.0 r) (float ny 1.0))) (x (min-whole (+ 1 (to-integer cx)) (cl:- nx 2))) (y (min-whole (+ 1 (to-integer cy)) (cl:- ny 2)))
+               (cx (* s (float nx 1.0))) (cy (* (- 1.0 r) (float ny 1.0))) (x (within (+ 1 (to-integer cx)) 1 (cl:- nx 2))) (y (within (+ 1 (to-integer cy)) 1 (cl:- ny 2)))
                (ball (let ((o (- (list cx cy) (uniform 1 6 2)))) (< (dot o o) (* (uniform 1 9) (uniform 1 9))))) (z (cl:floor nz 2)))
           (flet ((air (x y) (fetch-four 1 (* 4 (%flow-cell (list x y z) nx ny)))))
             (let* ((here (subseq (air x y) 0 3)) (speed (%speed-color (clamp (* (uniform 1 4) (magnitude (+ here 1.0e-7))) 0.0 1.0)))
@@ -280,7 +280,7 @@
                       (choose (kind 4) (solid (%speed-color s))
                         (choose (kind 5) (solid (%turn-color s))
                           (append (subseq color 0 3) (list (choose known (max line under) 0.0))))))))))))))))
-(defun min-whole (a n) (choose (< a n) a n))
+(defun within (a low high) "A whole number, no less than LOW and no more than HIGH." (let ((a (choose (< a high) a high))) (choose (< a low) low a)))
 
 (in-package :cl-user)
 
