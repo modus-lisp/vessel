@@ -348,6 +348,7 @@
       (let ((seq (%submit)) (t0 (get-internal-real-time)))
         (cl-user::nvg-sync seq)
         (incf *waited* (- (get-internal-real-time) t0)))
+      (unless cl-user::*nvq* (cl-user::nvp-tick))           ; the card rests; with the whole screen drawn on, the desk is never idle to do it
       (cond (screens
              (gpu-view-wait view)                         ; the one before is on the screen, so the one before that is free
              (cl-user::%nv3-show to)

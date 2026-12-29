@@ -48,17 +48,21 @@
          (f (loop for p in places collect (fetch 0 p))) (held (is flag 2)))
     (only-when (opposite (is flag 1)))
     (destructuring-bind (r . u) (%lbm-moments f)
-      (let* ((r (choose held 0.0 r)) (u (choose held (uniform 1 1 3) u)) (balance (%lbm-balance r u)) (off (mapcar #'- f balance))
+      (let* ((r (choose held 0.0 r)) (u (choose held (uniform 1 1 3) u)) (balance (%lbm-balance r u)) (rho (+ r 1.0))
+             ;; what the populations carry past what they would at rest, whose own part is known: R/3 each way and RHO U U.
+             ;; So the 19 differences are never all there at once, and a Kepler card's 63 registers are enough
              (stress (loop for (a b) in '((0 0) (1 1) (2 2) (0 1) (0 2) (1 2))
-                           collect (%lbm-sum (loop for x in off for e in *lbm-e* for s = (cl:* (nth a e) (nth b e)) unless (zerop s) collect (if (plusp s) x (- x))))))
+                           collect (let ((s (- (%lbm-sum (loop for x in f for e in *lbm-e* for s = (cl:* (nth a e) (nth b e)) unless (zerop s) collect (if (plusp s) x (- x))))
+                                               (* rho (nth a u) (nth b u)))))
+                                     (if (cl:= a b) (- s (* r (cl:/ 1.0 3))) s))))
              (size (sqrt (+ (dot (subseq stress 0 3) (subseq stress 0 3)) (* 2.0 (dot (subseq stress 3) (subseq stress 3))) 1.0e-20)))
              (tau (uniform 1 0)) (omega (choose held 1.0 (/ 2.0 (+ tau (sqrt (+ (* tau tau) (* (uniform 1 4) size)))))))
              ;; sound: what of the stress presses alike from all sides goes to rest at once, not as slowly as what shears, or
              ;; waves of a few cells ring in the box for good, and the ball's colour flickers.  It is in the still
              ;; population and the twelve along two axes only
              (press (* (- 1.0 omega) (%lbm-sum (subseq stress 0 3))))
-             (new (loop for x in f for o in off for e in *lbm-e*
-                        collect (let ((x (- x (* omega o))))
+             (new (loop for x in f for b in balance for e in *lbm-e*
+                        collect (let ((x (+ x (* omega (- b x)))))
                                   (ecase (count 0 e) (3 (+ x (* 0.5 press))) (2 x) (1 (- x (* (cl:/ 1.0 24) press))))))))
         (when shown (loop for v in (append u (list r)) for i from 0 do (store 2 (+ (* 4 n) i) v)))
         (store 0 n (first new))
@@ -196,6 +200,7 @@
   "A point of the scene: the box's far walls with a line each ball's width, its edges, the ball in the colours of the
    air's pressure on it, before them what %FLOW-SEE saw (buffer 0), and the axes over all."
   (lambda (in)
+    (as-written)                                            ; 43 registers; 73 the other way, and a Kepler card has 63
     (destructuring-bind (u v) in
       (multiple-value-bind (eye d lo hi near far) (%flow-ray u v nx ny nz)
         (multiple-value-bind (hit ball) (%flow-ball eye d)
@@ -348,6 +353,8 @@
     (labels ((storage (n) (let ((b (kiln-gpu:gpu-storage n))) (push b buffers) b))
              (plain (n) (let ((b (kiln-gpu:gpu-buffer n))) (push b buffers) b))
              (kernel (name function) (kiln-gpu:gpu-compute (list (list* name one function)) name)))
+      (handler-bind ((error (lambda (e) (declare (ignore e))      ; no room on the card, say: what was taken goes back
+                              (loop while buffers do (kiln-gpu:gpu-free (pop buffers))) (ignore-errors (kiln-gpu:gpu-view-remove view)))))
       (setf (fluid-f fl) (storage (* 76 cells)) (fluid-flags fl) (storage cells) (fluid-u fl) (storage (* 16 cells)) (fluid-turning fl) (storage (* 4 cells)) (fluid-picture fl) (storage (* 16 points))
             (fluid-force fl) (storage (* 16 262144)) (fluid-tally fl) (storage (/ cells 4)) (fluid-results fl) (storage 2048)
             (fluid-letters fl) (plain ink) (fluid-static fl) (plain (* 48 900)) (fluid-live fl) (plain (* 48 400)) (fluid-ticks fl) (plain (* 48 220)) (fluid-history fl) (plain (fluid-drags fl))
@@ -361,7 +368,7 @@
             (fluid-scene fl) (kiln-gpu:gpu-pipeline (list (cons "corner" 'kiln-shader::%flow-corner) (cons "point" (kiln-shader::%flow-point nx ny nz))) "corner" "point" :blend :none)
             (fluid-marking fl) (kiln-gpu:gpu-pipeline (list (cons "corner" 'kiln-shader::%mark-corner) (cons "point" (kiln-shader::%mark-point nx ny nz (length ink)))) "corner" "point" :blend :alpha))
       (fluid-restart fl)
-      fl)))
+      fl))))
 
 (defun %fluid-run (p kernel buffers constants x &optional (y 1))
   (kiln-gpu:gpu-use p kernel) (loop for b in buffers for i from 0 do (kiln-gpu:gpu-bind p b i))
@@ -462,7 +469,7 @@
     (kiln-gpu:gpu-write (fluid-static fl) (marks-words m))
     (setf (fluid-laid fl) (list w h))))
 
-(defun %fluid-temperature () (and *nvq* (ash (logand (nv-r #x20460) #x1FFF8) -8)))
+(defun %fluid-temperature () (if *nvq* (ash (logand (nv-r #x20460) #x1FFF8) -8) (let ((c (nvp-temperature))) (and (< c 200) c))))
 
 (defun %fluid-live (fl)
   "The numbers beside the names."
@@ -596,8 +603,8 @@
               (setq w (min nw *t4-w*) h (min nh *t4-h*)) (glass:fb-resize fb w h #x0B0F17) (when view (kiln-gpu:gpu-view-resize view w h))))))
 
 (defun %fluid-on-desk (desk dw dh)
-  "On the menu where the card has the registers for it (from Ampere on)."
-  (when (and (nvw-screen) *nvq*)
+  "On the menu of every card KILN-GPU works on."
+  (when (nvw-screen)
     (%kiln-desk-register-app desk "Fluid" (lambda (fb) (%fluid-window desk fb)) :width (min 1360 (- dw 80)) :height (min 820 (- dh 100)))))
 
 (pushnew '%fluid-on-desk *kiln-desk-setup-hooks*)
