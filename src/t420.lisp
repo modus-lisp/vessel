@@ -255,7 +255,13 @@
                 (let ((sx (+ x c)) (sy (+ y r)))
                   (when (and (< -1 sx *t4-w*) (< -1 sy *t4-h*))
                     (setf (mem-ref (%t4-px-addr sx sy) :u32) (%t4-desk-pixel sx sy)))))))))
+    (%t4-pointer-drawn)
     (setf *t4-under* nil)))
+
+(defun %t4-pointer-drawn ()
+  "The patch the pointer is drawn in changed, for a screen shown by flips: its part on the screen."
+  (let ((x (max 0 *t4-under-x*)) (y (max 0 *t4-under-y*)))
+    (%t4-drawn x y (- (min *t4-w* (+ *t4-under-x* (* 11 *t4-scale*))) x) (- (min *t4-h* (+ *t4-under-y* (* 16 *t4-scale*))) y))))
 
 (defun %t4-pointer-show ()
   (when *t4-hw-pointer*                     ; the display engine draws it: one register write
@@ -270,7 +276,8 @@
               (case (char line (floor c k))
                 (#\2 (setf (mem-ref (%t4-px-addr sx sy) :u32) #x000000))
                 (#\1 (setf (mem-ref (%t4-px-addr sx sy) :u32) #xffffff))))))))
-    (setf *t4-under-x* x *t4-under-y* y *t4-under* t)))
+    (setf *t4-under-x* x *t4-under-y* y *t4-under* t)
+    (%t4-pointer-drawn)))
 
 ;;; --- the 8042: keyboard and aux (mouse) ------------------------------------------------------
 

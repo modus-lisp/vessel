@@ -114,4 +114,5 @@
 
 (defun nvr-window-give () "The desk's again, whole."
   (nv-disp-flip (getf *nv-desk* :front))
+  (nv-desk-changed 0 0 (getf (nvr-desk-surface) :w) (getf (nvr-desk-surface) :h))
   (setf (getf *nv-desk* :held) nil))

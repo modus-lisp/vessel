@@ -609,21 +609,42 @@ first mode set from its EDID; flips timed in each; the console put back.  Each s
   "Functions of nothing that answer what lies over the desk's picture, pictures of the card's own: a list of
 (surface x y w h to-x to-y) each.")
 
+(defun %nv-box-union (a b)
+  "The box around boxes A and B, each (X0 Y0 X1 Y1) or NIL."
+  (if (and a b)
+      (list (min (first a) (first b)) (min (second a) (second b)) (max (third a) (third b)) (max (fourth a) (fourth b)))
+      (or a b)))
+
+(defun nv-desk-changed (x0 y0 x1 y1)
+  "*T4-PRESENT* of a desk on the card's display: this box was drawn, for the next NV-DESK-FRAME."
+  (setf (getf *nv-desk* :dirty) (%nv-box-union (getf *nv-desk* :dirty) (list x0 y0 x1 y1))))
+
 (defun nv-desk-frame ()
-  "A frame hook: the desk's frame to the back buffer, then flip.  Skipped while the last flip is
-still to come: the next frame carries what this one had."
+  "A frame hook: what the desk drew to the back buffer, then flip.  The back buffer is a frame behind the
+one shown, so it gets what changed for that one too.  Nothing when nothing changed.  Skipped while the last
+flip is still to come: the next frame carries what this one had."
+  (%t4-present)                                             ; the pointer may have moved since the desk drew
   (let ((d *nv-desk*))
     (when (and d (not (getf d :held)))                      ; not while a view has the whole screen
       (if (not (nv-disp-flipped-p))
           (incf (getf *nv-desk* :skipped))
-          (let ((src (getf d :src)) (back (getf d :back)))
-            (nv-copy-rect src 0 0 back 0 0 (getf src :w) (getf src :h))
-            (dolist (f *nv-overlays*)
-              (loop for (s x y w h to-x to-y) in (ignore-errors (funcall f)) do (nv-copy-rect s x y back to-x to-y w h)))
-            (nvr-ce-sync)
-            (nv-disp-flip back)
-            (setf (getf *nv-desk* :back) (getf d :front) (getf *nv-desk* :front) back)
-            (incf (getf *nv-desk* :frames)))))))
+          (let* ((src (getf d :src)) (back (getf d :back)) (w (getf src :w)) (h (getf src :h))
+                 (over (loop for f in *nv-overlays* append (ignore-errors (funcall f)))) (laid (mapcar #'cdr over))
+                 (dirty (if (and *t4-present* (equal laid (getf d :laid)))
+                            (getf d :dirty)
+                            (list 0 0 w h))))               ; what lay over the desk moved
+            (when (or dirty over)
+              (let ((box (%nv-box-union dirty (getf d :stale))))
+                (when box
+                  (destructuring-bind (x0 y0 x1 y1) box
+                    (let ((x0 (max 0 x0)) (y0 (max 0 y0)) (x1 (min w x1)) (y1 (min h y1)))
+                      (when (and (< x0 x1) (< y0 y1)) (nv-copy-rect src x0 y0 back x0 y0 (- x1 x0) (- y1 y0)))))))
+              (loop for (s x y w h to-x to-y) in over do (nv-copy-rect s x y back to-x to-y w h))
+              (nvr-ce-sync)
+              (nv-disp-flip back)
+              (setf (getf *nv-desk* :back) (getf d :front) (getf *nv-desk* :front) back
+                    (getf *nv-desk* :stale) dirty (getf *nv-desk* :dirty) nil (getf *nv-desk* :laid) laid)
+              (incf (getf *nv-desk* :frames))))))))
 
 (defun %nv-desk-blank (w h)
   "A black screen of W x H in system memory, which the desk draws in from now on: the surface."
@@ -647,11 +668,12 @@ desk: its screen is black and the size of the raster, whatever the firmware's wa
       (nv-copy-rect src 0 0 a 0 0 w h)
       (nvr-ce-sync)
       (let ((s (nv-disp-show a :mode mode)))
-        (setq *nv-desk* (list :src src :front a :back b :frames 0 :skipped 0))
+        (setq *nv-desk* (list :src src :front a :back b :frames 0 :skipped 0 :dirty nil :stale (list 0 0 w h) :laid nil)
+              *t4-present* 'nv-desk-changed)
         (pushnew 'nv-desk-frame *kiln-frame-hooks*)
         (format nil "desk ~A~@[, mode ~A~]" s (and mode (nv-mode-name mode)))))))
 
 (defun nv-desk-stop ()
   "The desk no longer sent to the card (it keeps drawing in system memory)."
   (setq *kiln-frame-hooks* (remove 'nv-desk-frame *kiln-frame-hooks*))
-  (setq *nv-desk* nil))
+  (setq *nv-desk* nil *t4-present* nil))
