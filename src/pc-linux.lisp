@@ -437,13 +437,19 @@
            (net (modus-int::linux-outside hosts :connect 'modus-int::%pcl-connect :resolve find)))
       ;; a shell is of use without a network
       (when (and hosts (eq (first *pcl-ran*) :claude) (= (length *pcl-lost*) (length hosts))) (error "no address for ~A: is the network up?" (first hosts)))
+      (setq modus-int::*lx-more* (lambda (name) (and (%pcl-host-p name) (%pcl-under-p name) (< (length modus-int::*lx-hosts*) 200) (funcall find name))))
       (lambda (f ip port) (%pcl-hosts-now find) (funcall net f ip port)))))
+(defun %pcl-under-p (name)
+  "Whether NAME is one of the settings' hosts, or a subdomain of one."
+  (some (lambda (h) (let ((at (- (length name) (length h)))) (and (>= at 0) (string= h (subseq name at)) (or (= at 0) (char= #\. (char name (- at 1)))))))
+        (%pcl-get :hosts)))
 (defun %pcl-hosts-now (find)
   "Before each new socket of the program: the hosts are the settings', changed since it started or not."
   (let ((hosts (%pcl-get :hosts)))
     (unless (equal hosts (second *pcl-ran*))
       (setq *pcl-lost* (remove-if-not (lambda (h) (member h hosts :test #'string=)) *pcl-lost*)
-            modus-int::*lx-hosts* (mapcar (lambda (h) (or (assoc h modus-int::*lx-hosts* :test #'string=) (cons h (funcall find h)))) hosts)
+            modus-int::*lx-hosts* (append (mapcar (lambda (h) (or (assoc h modus-int::*lx-hosts* :test #'string=) (cons h (funcall find h)))) hosts)
+                                          (remove-if-not (lambda (x) (and (%pcl-under-p (car x)) (not (member (car x) hosts :test #'string=)))) modus-int::*lx-hosts*))
             *pcl-ran* (list (first *pcl-ran*) hosts (third *pcl-ran*))))))
 (defun %pcl-run (past)
   "Run the program the settings name until it ends: how."
@@ -507,7 +513,7 @@
   "Up to three hosts the program asked for by name and may not reach, the latest first."
   (let ((l nil))
     (loop for x in modus-int::*lx-log* for n from 0 below 500
-          do (when (and (eq (car x) :name) (%pcl-host-p (second x)) (not (member (second x) (%pcl-get :hosts) :test #'string=)))
+          do (when (and (eq (car x) :name) (%pcl-host-p (second x)) (not (%pcl-under-p (second x))))
                (pushnew (second x) l :test #'string=)))
     (let ((l (nreverse l))) (subseq l 0 (min 3 (length l))))))
 (defun %pcl-state ()
