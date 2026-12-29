@@ -269,6 +269,7 @@
               ((>= b 32) (push b line)
                (conch:chan-write chan (make-array 1 :element-type '(unsigned-byte 8) :initial-element b))))))))
 
+(defvar *t4h-commands* nil "((NAME . FUNCTION of the channel and the words after it) ...): other files' commands.")
 (defun %t4h-session (command chan)
   (handler-case
       (let* ((text (string-trim '(#\Space #\Newline #\Return) (or command ""))) (w (%t4r-words text '(#\Space))))
@@ -278,6 +279,8 @@
                (%t4h-put chan (or (cdr (assoc (second w) '(("efi" . :efi) ("sum" . :sum) ("core" . :core)) :test #'string=))
                                   (error "put efi, sum or core"))
                          (parse-integer (third w))))
+              ((assoc (first w) *t4h-commands* :test #'string=)
+               (apply (cdr (assoc (first w) *t4h-commands* :test #'string=)) chan (cdr w)))
               ((string= text "try") (%t4h-try chan))
               ((string= text "restart") (%t4h-say chan "restarting~%")
                (sb-thread:with-mutex (*t4h-lock*) (push (list (lambda () (modus-int::%sleep-ms 300) (pc-restart)) nil nil nil) *t4h-jobs*)) 0)
