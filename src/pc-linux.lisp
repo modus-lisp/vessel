@@ -408,13 +408,14 @@
         (setq modus-int::*lxd-other* (%pcl-disk files))
         (let ((kept (modus-int::linux-keep tree '("/home" "/work"))))
           (%pcl-line "~D files from the last time." (first kept)))
+        (modus-int::linux-directory tree "/run/modus" #o700)              ; where the windows' server is
         (setq *pcl-tree* tree)))))
 
 ;;; ---- the thread --------------------------------------------------------------------------------------
 (defun %pcl-rest (ns)
   "Nothing in the program can go on, for NS so far: sleep, longer the longer it lasts, but look at once at a key."
   (let ((end (cond ((< ns 50000000) 1) ((< ns 1000000000) 4) (t 10))))
-    (loop repeat end until (or *pcl-keys* *pcl-size*) do (modus-int::%sleep-ms 1))))
+    (loop repeat end until (or *pcl-keys* *pcl-size* (modus-int::wl-news-p)) do (modus-int::%sleep-ms 1))))
 (defun %pcl-past-p ()
   "Whether there is a conversation to go on with."
   (let ((n (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts "/home/.claude/projects/-work") nil)))
@@ -453,6 +454,7 @@
             *pcl-ran* (list (first *pcl-ran*) hosts (third *pcl-ran*))))))
 (defun %pcl-run (past)
   "Run the program the settings name until it ends: how."
+  (%pcl-wayland *kiln-desk*)
   (setq *pcl-ran* (%pcl-wanted) *pcl-since* (get-internal-real-time))
   (setf (glass-term::terminal-title *pcl-tm*) nil)
   (let* ((claude (eq (first *pcl-ran*) :claude))
@@ -460,7 +462,7 @@
          (lx (modus-int::linux-start (third (assoc (first *pcl-ran*) *pcl-programs*)) (if (and claude past) (list "--continue") nil)
                                      :files *pcl-tree* :cwd "/work" :limit 1000 :net (or *pcl-net* (%pcl-net))
                                      :tty (list (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-rows *pcl-tm*) '%pcl-read '%pcl-write (first pixels) (second pixels))
-                                     :env (append *pcl-env* '("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home" "SHELL=/bin/bash" "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8"
+                                     :env (append *pcl-env* '("XDG_RUNTIME_DIR=/run/modus" "WAYLAND_DISPLAY=wayland-0" "XDG_SESSION_TYPE=wayland" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home" "SHELL=/bin/bash" "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8"
                                                               "PS1=\\[\\e]0;\\w\\a\\]\\w\\$ "          ; the shell's window is called what its directory is
                                                               "DISABLE_AUTOUPDATER=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")))))
     (setq *pcl-linux* lx)
@@ -692,6 +694,40 @@
                         dirty))))
               nil nil #'fit t nil nil nil nil
               (lambda () (%pcl-title panel)) #'flip))))
+
+;;; ---- programs' own windows ----------------------------------------------------------------------------
+;;; modus's x64-linux-wayland.lisp is the server they draw through.  Each of their windows is one of the desk's, with
+;;; the desk's frame, and a title that says where it comes from.
+
+(defun %pcl-window-title (win) (let ((s (modus-int::wlwin-title win))) (concatenate 'string "Linux ABI: " (if (string= s "") "a window" s))))
+(defun %pcl-window-app (win)
+  (lambda (fb)
+    (modus-int::wl-tell win :size (glass:fb-width fb) (glass:fb-height fb))
+    (values (lambda (down ks) (modus-int::wl-tell win :key down ks))
+            (lambda (mask x y) (modus-int::wl-tell win :pointer mask x y))
+            (lambda () (let ((box (modus-int::wl-draw win (glass:fb-pixels fb) (glass:fb-width fb) (glass:fb-height fb)))) (when box (glass:fb-touch fb)) box))
+            nil
+            (lambda () (setf (modus-int::wlwin-host win) nil) (modus-int::wl-tell win :close))
+            (lambda (w h)
+              (glass:fb-resize fb w h) (modus-int::wl-relayer-later win)
+              (unless (and (= w (modus-int::wlwin-shown-w win)) (= h (modus-int::wlwin-shown-h win))) (modus-int::wl-tell win :size w h)))
+            t nil nil nil nil
+            (lambda () (%pcl-window-title win)))))
+(defun %pcl-windows (what win)
+  "WL-HOST: on the programs' thread, WIN opened, closed, or has another size."
+  (let ((desk *kiln-desk*))
+    (case what
+      (:open (%pcl-desk (lambda ()
+               (let ((label "Linux ABI: window"))
+                 (glass.wm:wm-register-app desk label (%pcl-window-app win) :width (modus-int::wlwin-w win) :height (modus-int::wlwin-h win) :format :xrgb)
+                 (unwind-protect (setf (modus-int::wlwin-host win) (glass.wm:wm-open desk label))
+                   (setf (glass.wm::wm-apps desk) (remove label (glass.wm::wm-apps desk) :key #'first :test #'equal)))))))
+      (:close (let ((s (shiftf (modus-int::wlwin-host win) nil))) (when s (%pcl-desk (lambda () (when (member s (glass.wm::wm-surfaces desk)) (glass.wm::wm-close desk s)))))))
+      (:size (let ((s (modus-int::wlwin-host win))) (when s (%pcl-desk (lambda () (glass.wm::wm-resize desk s (modus-int::wlwin-w win) (modus-int::wlwin-h win))))))))))
+(defun %pcl-wayland (desk)
+  "Let programs open windows on DESK."
+  (when (typep desk 'glass.wm::wm)
+    (setq modus-int::*wl-screen* (cons (glass:fb-width (glass.wm::wm-fb desk)) (glass:fb-height (glass.wm::wm-fb desk))) modus-int::*wl-host* '%pcl-windows)))
 
 (defun %pcl-on-desk (desk dw dh)
   (when (and (ignore-errors (%pcl-file :linux-programs)) (%pcl-file :linux-files))
