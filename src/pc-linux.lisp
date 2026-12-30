@@ -736,7 +736,7 @@
                    (rest (find-if (lambda (x) (let* ((name (subseq path (1+ (or (position #\/ path :from-end t) -1)))) (n (length (first x)))) (and (>= (length name) n) (string= (first x) (subseq name 0 n))))) *pcl-tweaks*))
                    (getf how :more))
            :cwd (pcs-cwd s) :limit 1000 :net (or *pcl-net* (first (pcs-net s))) (if (getf how :tty) :tty :out) (or (getf how :tty) (getf how :out))
-           :env (append *pcl-env* (pcs-env s) '("XDG_RUNTIME_DIR=/run/modus" "WAYLAND_DISPLAY=wayland-0" "XDG_SESSION_TYPE=wayland" "ELECTRON_OZONE_PLATFORM_HINT=wayland" "GTK_CSD=0" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/modus/bus"
+           :env (append *pcl-env* (pcs-env s) '("XDG_RUNTIME_DIR=/run/modus" "WAYLAND_DISPLAY=wayland-0" "XDG_SESSION_TYPE=wayland" "ELECTRON_OZONE_PLATFORM_HINT=wayland" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/modus/bus"
                                                 "PULSE_SERVER=unix:/run/modus/pulse" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home"
                                                 "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8"))
            nil)))
@@ -762,7 +762,7 @@
 (defun %pcl-guest-ended (g how)
   (setf (pcs-guests *pcl*) (remove g (pcs-guests *pcl*)))
   (t4-log "~A: ~A ended: ~S" (pcs-name *pcl*) (second (pcg-program g)) how)
-  (unless (equal how '(:exit 0))
+  (if (equal how '(:exit 0)) (%pcl-desk (lambda () (%pcl-word nil)))
     (let* ((said (map 'string #'code-char (pcg-said g))) (end (position-if (lambda (c) (< 32 (char-code c) 127)) said :from-end t))
            (last (and end (subseq said (let ((p (position #\Newline said :end end :from-end t))) (if p (1+ p) 0)) (1+ end)))))
       (loop for a = 0 then (1+ b) for b = (and (< a (length said)) (or (position #\Newline said :start a) (length said))) while b
@@ -792,7 +792,7 @@
   "End everything in the environment."
   (when *pcl-linux* (let ((lx (shiftf *pcl-linux* nil))) (modus-int::linux-stop lx) (modus-int::db-forget lx)))
   (setf (pcs-guests *pcl*) nil)
-  (dolist (c (pcs-consoles *pcl*)) (setf (pcc-lx c) nil) (%pcl-with (c) (%pcl-calm))))
+  (dolist (c (pcs-consoles *pcl*)) (setf (pcc-lx c) nil) (%pcl-with (c) (%pcl-calm) (%pcl-line ""))))
 (defun %pcl-ended (how)
   "The program of the console at hand ended: what now?"
   (let* ((c *pcl-con*) (program (pcc-program c)) (claude (eq (first program) :claude)) (ran (- (get-internal-real-time) (pcc-since c))))
@@ -1065,7 +1065,7 @@
     (%pcl-wake s)
     (if (eq :console (third program)) (%pcl-console s program)
         (progn (%pcl-locked (setf (pcs-starts s) (append (pcs-starts s) (list program))))
-               (%pcl-word (format nil "~A: starting ~A..." (pcs-name s) (second program)) 20)))
+               (%pcl-word (format nil "~A: starting ~A..." (pcs-name s) (second program)) 90)))
     t))
 (defun %pcl-settings-window (s)
   (let* ((label (concatenate 'string (pcs-name s) ": settings")) (old (find label (glass.wm::wm-surfaces *kiln-desk*) :key #'glass.wm::surf-label :test #'equal)))
