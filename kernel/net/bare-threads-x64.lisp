@@ -205,6 +205,15 @@
     (%jit-call (%bt-stub))
     0))
 
+(defun %bt-hold (i)
+  "As bare-threads.lisp's.  The preempt word may be set already; and a slot preempted in
+   here comes back with a new slice, so once more until there is none."
+  (let ((dl (+ (%bt-percpu i) #x3F00)))
+    (loop
+      (%gc-write64 dl 0)
+      (%gc-write64 #x10000D40 0)
+      (when (zerop (%gc-read64 dl)) (return 0)))))
+
 ;;; ------------------------------------------------------------------ records
 
 (defun %bt-prepare-record (i core sp-entry)

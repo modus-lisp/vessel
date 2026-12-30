@@ -529,10 +529,21 @@
 (declaim (overridable %bt-slot-p))
 (defun %bt-slot-p () (>= (percpu-ref 16) (%bt-first-slot)))
 
+(declaim (overridable %bt-hold))
+(defun %bt-hold (i)
+  "Slot I, the caller, is about to leave: its slice does not end from here to the switch.
+   A slot preempted between the words that say how it leaves and the switch itself was
+   resumed as RUNNING, whatever it had written, so it was never picked again; and the words
+   of %BT-SWITCH were by then those of main's last switch, so slot and main went on on each
+   other's stacks (a PC desk died so in 1 start of 20 to 80 with SSH connecting)."
+  (%gc-write64 (+ (%bt-percpu i) #x3F00) 0)
+  0)
+
 (defun %bt-block (addr val deadline)
   "Block this slot until the u32 at ADDR is not VAL (ADDR 0: no condition) or the
    CNTVCT DEADLINE passes (0: none), running other slots meanwhile."
   (let* ((i (percpu-ref 16)) (rec (%bt-rec i)))
+    (%bt-hold i)
     (%gc-write64 (+ rec #x30) addr)
     (setf (mem-ref (+ rec #x50) :u32) val)
     (%gc-write64 (+ rec #x58) deadline)
@@ -547,6 +558,7 @@
    wait (net/tcp-conns.lisp %NET-IDLE)."
   (if (%bt-slot-p)
       (let* ((i (percpu-ref 16)) (rec (%bt-rec i)))
+        (%bt-hold i)
         (setf (mem-ref (+ rec #x60) :u32) 1)
         (%bt-switch i (mem-ref (+ rec #x20) :u32))
         t)
@@ -581,6 +593,7 @@
              (v (handler-case (funcall fn) (error () :error))))
         (setf (svref *bt-funs* i) nil)
         (%bt-publish-result i v)))
+    (%bt-hold i)
     (mfence)
     (setf (mem-ref (+ rec #x60) :u32) 4)
     (setf (mem-ref (+ rec #x08) :u32) 0)
