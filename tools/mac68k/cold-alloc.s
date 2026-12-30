@@ -17,6 +17,7 @@
 	.set HDEPTH,    0x7AB1000D
 	.set HFR,       0x7AB1000E
 	.set HMAX,      0x7AB1000F
+	.set STKEND,    0x7AB10010      | the first stub that is not sticky
 | the table
 	.set CUR,       0               | the sweep's cursor (0: the top)
 	.set CANDN,     4               | candidates gathered (-2 not yet, -1 too many)
@@ -36,8 +37,8 @@ cold_alloc:
 	bsr.w   area
 	move.l  %d6,%d3
 	sub.l   ZONE(%a3),%d3           | the sticky zone's bottom
-	tst.w   8(%a1)                  | I: bit 15, a sticky body
-	bpl.s   nonst
+	cmpa.l  #STKEND,%a1             | the sticky bodies' stubs come first
+	bcc.s   nonst
 	move.l  SCUR(%a3),%d4
 	bne.s   st1
 	move.l  %d6,%d4
@@ -116,8 +117,8 @@ clear:	movem.l %d1-%d3/%d6/%a0-%a2,-(%sp)
 	bra.s   c_test
 c_loop:	cmpi.w  #0x4EF9,(%a0)
 	bne.s   c_next
-	tst.w   14(%a0)
-	bmi.s   c_next                  | sticky
+	cmpa.l  #STKEND,%a0
+	bcs.s   c_next                  | sticky
 	move.l  2(%a0),%d0              | the body
 	move.l  %d0,%d6
 	add.l   10(%a0),%d6             | its end
