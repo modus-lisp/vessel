@@ -41,7 +41,9 @@
         .equ    HJHI, -1212                 |   [HJLO, HJHI), above the kind map
         .equ    HK7, -1216                  | RELOCATE: kind 7's long add
         .equ    HKIND, -1220                |   and the kind being applied
-        .equ    JITMIN, 0x40000             | 256 KB
+        .ifndef JITMIN
+        .equ    JITMIN, 0x100000            | 1 MB: a session's cold code and the JIT's
+        .endif                              |  (a DEFUN loads 759 KB: under 576, !COLD-FULL)
         .ifndef JITMAX                      | (mac68k-chain.py MAC68K_CHAIN_DEFS can
         .equ    JITMAX, 0x400000            |  set these: a measuring run's bigger
         .endif                              |  area)  4 MB
@@ -345,7 +347,7 @@ splash: movem.l %d3-%d6/%a3-%a4, -(%sp)
 | GUARD, then the kind map -- a byte per 8 bytes of [region, guard's end),
 | 64 KB-aligned, since its move is added to the high words of the x7/8
 | sites.  First the JIT's code area comes off the top: an eighth of the
-| room, 256 KB to 4 MB (HJLO, HJHI).  So a semispace is 4/9 of what is left
+| room, 1 MB to 4 MB (HJLO, HJHI).  So a semispace is 4/9 of what is left
 | after that, in 64 KB units.  HHALF,
 | HKMAP, HEXTRA; NE when the partition leaves less than 512 KB a semispace.
 hsize:  tst.l   44(%a2)
@@ -359,7 +361,7 @@ hsize:  tst.l   44(%a2)
         sub.l   %d1, %d0                | the room
         bmi     8f
         lsr.l   #JITSHIFT, %d0          | the JIT's code area: an eighth of it,
-        and.l   #0xFFFF0000, %d0        |   in 64 KB, from 256 KB to 4 MB, at TOP
+        and.l   #0xFFFF0000, %d0        |   in 64 KB, from 1 MB to 4 MB, at TOP
         cmp.l   #JITMIN, %d0
         bhs     1f
         move.l  #JITMIN, %d0
