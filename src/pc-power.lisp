@@ -109,10 +109,10 @@
             (lambda ()
               (when dirty
                 (setq dirty nil)
-                (glass:fb-fill fb #x10141a)
+                (glass:fb-fill fb #x21262d)
                 (glass:fb-text fb 16 20 "Everything is saved." :size 15 :color #xf0f0f0)
-                (glass:fb-text fb 16 46 "This computer does not turn off by itself:" :size 13 :color #xb0b8c0)
-                (glass:fb-text fb 16 66 "hold its power button down for five seconds." :size 13 :color #xb0b8c0)
+                (glass:fb-text fb 16 46 "This computer does not turn off by itself:" :size 13 :color #xbfc5cd)
+                (glass:fb-text fb 16 66 "hold its power button down for five seconds." :size 13 :color #xbfc5cd)
                 t)))))
 
 (defun %pcw-menu-shut-down (desk)

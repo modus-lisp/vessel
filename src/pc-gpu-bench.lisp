@@ -206,7 +206,7 @@
     (labels ((start () (setq left (%gb-steps) done nil dirty t shown nil))
              (text (x y s &optional (color #xe8ecf0)) (glass:fb-text fb x y s :size 13 :color color))
              (draw ()
-               (glass:fb-fill fb #x10141a)
+               (glass:fb-fill fb #x21262d)
                (glass:fb-text fb 16 14 card :size 17 :color #xffffff)
                (text 200 44 "here" #x8a94a0) (text 330 44 "published" #x8a94a0)
                (let ((y 68))
@@ -216,7 +216,7 @@
                      (cond ((stringp value) (text 200 y value #xff9080))
                            (t (text 200 y (format nil "~D ~A" (round value) unit))
                               (when published
-                                (text 330 y (format nil "~D ~A" published whose) #xb0b8c0)
+                                (text 330 y (format nil "~D ~A" published whose) #xbfc5cd)
                                 (text 510 y (format nil "~D%" (round (* 100 value) published)))))))
                    (incf y 24))
                  (if left (text 16 y (format nil "~A ..." (first (first left))) #x8a94a0)

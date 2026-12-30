@@ -20,14 +20,14 @@
 ;;;; Registered on the desk through app.lisp's *KILN-DESK-SETUP-HOOKS*.
 
 (defparameter +mem-cols+ 480 "Columns the strip cuts the young semispace into.")
-(defparameter +mem-bg+ #x10141a)
+(defparameter +mem-bg+ #x21262d)
 (defparameter +mem-ink+ #xe6ebf2)
-(defparameter +mem-dim+ #x8a94a3)
-(defparameter +mem-button+ #x2f3b4d)
+(defparameter +mem-dim+ #xa3aab4)
+(defparameter +mem-button+ #x3c4655)
 (defparameter +mem-accent+ #x5abe82)
-(defparameter +mem-empty+ #x1c222b)
+(defparameter +mem-empty+ #x282e35)
 (defparameter +mem-colors+
-  (vector #x6ab0ff #xffb454 #x5fd38a #xc78bff #xff7a90 #x4fd1c5 #xe6d35a #x8a94a3))
+  (vector #x6ab0ff #xffb454 #x5fd38a #xc78bff #xff7a90 #x4fd1c5 #xe6d35a #xa3aab4))
 (defparameter +mem-kinds+
   (vector "conses" "strings" "vectors" "structs" "functions" "numbers" "symbols" "other"))
 

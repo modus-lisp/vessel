@@ -65,7 +65,7 @@
             (lambda ()
               (when dirty
                 (setf dirty nil)
-                (glass:fb-fill fb #x10141a)
+                (glass:fb-fill fb #x21262d)
                 (loop for entry in *kiln-actions*
                       for c in cells
                       for i from 0

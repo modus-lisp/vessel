@@ -401,7 +401,7 @@ something is chosen every key is the choice's."
                        (push '%shot-note-close *kiln-frame-queue*)))
                 (unless (equal lines shown)
                   (setq shown lines)
-                  (glass:fb-fill fb #x10141a)
+                  (glass:fb-fill fb #x21262d)
                   (when *shot-thumb*
                     (destructuring-bind (w h px) *shot-thumb*
                       (let ((x0 (floor (- (glass:fb-width fb) w) 2)) (y0 (* 10 k)))

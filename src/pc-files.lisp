@@ -313,9 +313,9 @@
                (destructuring-bind (height kind . data) r
                  (ecase kind
                    (:head (text 14 (+ y (- height 28) 2) (first data) 16 #xe6ebf2))
-                   (:note (text 14 y (first data) 12 #x8a94a3))
+                   (:note (text 14 y (first data) 12 #xa3aab4))
                    (:report
-                    (text 14 y (second data) 13 (ecase (first data) (:ok #x5fd38a) (:skip #x8a94a3) (:fail #xff7a90)))
+                    (text 14 y (second data) 13 (ecase (first data) (:ok #x5fd38a) (:skip #xa3aab4) (:fail #xff7a90)))
                     (let ((s (substitute #\Space #\Newline (third data))))
                       (text 14 (+ y 16) (subseq s 0 (min 90 (length s))) 12 #xb8c0cc)))
                    (:button
@@ -323,7 +323,7 @@
                     (text 22 (+ y 5) (first data) 12 #xe6ebf2))
                    (:avail
                     (let* ((e (first data)) (st (getf e :state)))
-                      (text 14 y (getf e :name) 13 (if (eq st :installed) #x8a94a3 #xe6ebf2))
+                      (text 14 y (getf e :name) 13 (if (eq st :installed) #xa3aab4 #xe6ebf2))
                       (text 200 (+ y 1)
                             (case st
                               (:installed "installed")
@@ -362,7 +362,7 @@
                           top (min top (last-top)))))
                 (when dirty
                   (setq dirty nil)
-                  (glass:fb-fill fb #x10141a)
+                  (glass:fb-fill fb #x21262d)
                   (let ((y 12) (end (- (glass:fb-height fb) 4)))
                     (dolist (r (nthcdr top rows))
                       (when (> (+ y (first r)) end) (return))
@@ -370,7 +370,7 @@
                       (incf y (first r))))
                   t))
               nil nil
-              (lambda (w h) (glass:fb-resize fb w h #x10141a) (setq rows nil dirty t))
+              (lambda (w h) (glass:fb-resize fb w h #x21262d) (setq rows nil dirty t))
               t))))
 
 (defun %pcf-split (s)

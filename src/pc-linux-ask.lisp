@@ -329,7 +329,7 @@
                      (setq x (- x 24 (glass:text-width p :size 13 :font plain)))
                      (push (cons (list :go p) (%pcq-button fb x 36 p :on (string= p dir))) hits) (setq x (- x 8))))
                  (glass:fb-text fb 74 43 (if (string= dir "") "/" (%pcq-see dir)) :size 13 :color +t4s-ink+ :font plain)
-                 (glass:fb-rect fb 16 (- y 4) (- w 32) (- bottom y) #x0b0f14)
+                 (glass:fb-rect fb 16 (- y 4) (- w 32) (- bottom y) #x1a1e24)
                  (cond ((not (listp list)) (glass:fb-text fb 24 y "..." :size 13 :color +t4s-dim+ :font plain))
                        ((null l) (glass:fb-text fb 24 y (if folders "no folders here" "nothing to choose here") :size 13 :color +t4s-dim+ :font plain)))
                  (loop for x in (nthcdr top l) repeat rows
@@ -340,7 +340,7 @@
                             (push (list x 16 (- y 4) (- w 32) 24) hits) (setq y (+ y 24))))
                  (when save
                    (glass:fb-text fb 16 (- h 84) "Name" :size 13 :color +t4s-ink+ :font (glass:default-font t))
-                   (glass:fb-rect fb 74 (- h 90) (- w 90) 26 #x0b0f14)
+                   (glass:fb-rect fb 74 (- h 90) (- w 90) 26 #x1a1e24)
                    (glass:fb-text fb 82 (- h 84) (concatenate 'string (%pcq-see name) "_") :size 13 :color +t4s-ink+ :font plain))
                  (let ((no (%pcq-button fb 16 (- h 42) "Cancel")))
                    (push (cons :no no) hits)

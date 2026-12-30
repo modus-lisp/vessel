@@ -327,11 +327,11 @@
 
 ;;; ---- the Settings window -------------------------------------------------------------------
 
-(defparameter +bg+ #x10141a)
-(defparameter +paper+ #x1c222b)
+(defparameter +bg+ #x21262d)
+(defparameter +paper+ #x282e35)
 (defparameter +ink+ #xe6ebf2)
-(defparameter +dim+ #x8b949e)
-(defparameter +button+ #x2f3b4d)
+(defparameter +dim+ #xa3aab4)
+(defparameter +button+ #x3c4655)
 (defparameter +accent+ #x5abe82)
 (defparameter +warn+ #xe0a800)
 

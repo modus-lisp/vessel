@@ -303,7 +303,7 @@
                                                           (symbol-value '*kiln-time-zone*))
                                                      (symbol-value '*kiln-time-zone*)
                                                      0))
-                    (glass:fb-fill fb #x10141a)
+                    (glass:fb-fill fb #x21262d)
                     (glass:fb-text fb 16 20 (format nil "~2,'0d:~2,'0d:~2,'0d" h m s)
                                    :size 40 :color #xe6ebf2))
                   t))))))
@@ -314,8 +314,8 @@
 (defun %kiln-activity-graph (fb x y w h key scale color)
   "The samples' KEY, newest at the right, as bars of W x H at X Y; SCALE is the full height's value
    (a number, or a key whose sample value it is)."
-  (glass:fb-rect fb x y w h #x181e27)
-  (dotimes (q 4) (glass:fb-hline fb x (+ y (floor (* q h) 4)) w #x222a35))
+  (glass:fb-rect fb x y w h #x282e35)
+  (dotimes (q 4) (glass:fb-hline fb x (+ y (floor (* q h) 4)) w #x343b45))
   (let ((n (min *kiln-activity-n* +kiln-activity-len+)))
     (dotimes (k n)
       (let* ((sm (%kiln-activity-sample k))
@@ -347,11 +347,11 @@
                       *kiln-activity-drew* (floor (* 5 (glass:fb-width fb) (glass:fb-height fb)) 4))
                 (let* ((w (glass:fb-width fb)) (h (glass:fb-height fb)) (gw (- w 24))
                        (sm (%kiln-activity-sample 0))
-                       (fg #xe6ebf2) (dim #x8a94a3))
+                       (fg #xe6ebf2) (dim #xa3aab4))
                  (flet ((right (y text)            ; dim, flush with the graphs' right edge
                           (glass:fb-text fb (max 12 (- w 12 (glass:text-width text :size 12))) y text
                                          :size 12 :color dim)))
-                  (glass:fb-fill fb #x10141a)
+                  (glass:fb-fill fb #x21262d)
                   (if (null sm)
                       (glass:fb-text fb 12 12 "Measuring..." :size 14 :color dim)
                       (let ((up (floor (get-internal-real-time) internal-time-units-per-second)))
@@ -408,7 +408,7 @@
               (unless closed
                 (setf closed t)
                 (setf *kiln-stats-viewers* (max 0 (1- *kiln-stats-viewers*)))))
-            (lambda (w h) (glass:fb-resize fb w h #x10141a) (setf seen -1)))))
+            (lambda (w h) (glass:fb-resize fb w h #x21262d) (setf seen -1)))))
 
 (defun %kiln-keysym-char (ks)
   "The character an X11 KEYSYM types, or NIL."
@@ -894,7 +894,7 @@
         ;; first, :EOF at the end), and the unfinished last line of what it printed
         (remote nil) (inbox (list nil)) (partial "") (pump nil)
         (font (or *kiln-mono-font* (glass:default-font))) (size 14) (lh 18) (margin 8)
-        (ink #xe8e8e8) (dim #x9aa0a6) (paper #x16181c) (caret #xe0a800))
+        (ink #xe8e8e8) (dim #xa3aab4) (paper #x21262d) (caret #xe0a800))
     (labels ((add (l) (setf lines (append lines (list l)))
                      (when (> (length lines) 400) (setf lines (last lines 400))))
              (prompt () (cond (remote "$ ") ((string= pending "") "> ") (t ". ")))
@@ -1212,7 +1212,7 @@
 (defun %kiln-apply-desk-size (desk sw sh dw dh)
   "The desk is now DW x DH desk pixels on a SW x SH screen: clear the screen, resize the window
    manager's (it lays its windows out again), and show all of it."
-  (%kiln-sys 1002 0 (+ sw (* sh 65536)) #x1E2530)
+  (%kiln-sys 1002 0 (+ sw (* sh 65536)) #x2f353e)
   (if (%wm-desk-p desk)
       (%wm-call "WM-RESIZE-SCREEN" desk dw dh)
       (glass:fb-resize (%kiln-desk-fb desk) dw dh))
@@ -1289,7 +1289,7 @@
     (when (fboundp '%kiln-copy-text)
       (setf glass.desk:*desk-copy* (symbol-function '%kiln-copy-text)))
     (format t "~&kiln: ~Dx~D screen, desk ~Dx~D at ~Dx, media from ~A~%" sw sh dw dh k mdir)
-    (%kiln-sys 1002 0 (+ sw (* sh 65536)) #x1E2530)
+    (%kiln-sys 1002 0 (+ sw (* sh 65536)) #x2f353e)
     ;; TOUCH-SIZED CHROME: a 34-point title bar to drag by, 44-point menu rows (iOS's
     ;; minimum touch target), 16-point labels
     (unless (%wm-desk-p desk)
@@ -1338,7 +1338,7 @@
                                            (funcall (find-symbol "MAKE-MEDIA-WINDOW" "WARP-MEDIA-GLASS") fb lib)
                                          (values on-key on-pointer dirty-p copy-p close-fn
                                                  (lambda (w h)
-                                                   (glass:fb-resize fb w h #x0c0e12)
+                                                   (glass:fb-resize fb w h #x21262d)
                                                    (let ((resync (find-symbol "RESYNC" "WARP")))
                                                      (when (and resync consumer) (funcall resync consumer)))))))
                                      :width dw :height 440 :format *kiln-media-format*))))

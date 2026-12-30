@@ -954,7 +954,7 @@
                             (push (list (list kind arg) x y w 24) hits)
                             (+ x w 8)))
                         (box (y what shown label)
-                          (glass:fb-rect fb 120 (- y 4) 330 24 #x0b0f14)
+                          (glass:fb-rect fb 120 (- y 4) 330 24 #x1a1e24)
                           (when (eq into what) (glass:fb-rect fb 120 (+ y 19) 330 1 +t4s-accent+))
                           (glass:fb-text fb 126 (+ y 1) (if (or (eq into what) (plusp (length shown)))
                                                             (concatenate 'string (subseq shown (max 0 (- (length shown) 44))) (if (eq into what) "_" ""))
