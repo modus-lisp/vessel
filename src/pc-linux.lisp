@@ -219,6 +219,7 @@
 (defvar *pcl-thread* nil)
 (defvar *pcl-kept* nil "What LINUX.DAT has, a tree, once read.")
 (defvar *pcl-rest-ms* 1)
+(defvar *pcq-hold* nil "The window that holds the pointer: a PCQHOLD, or NIL.  The desk's thread only.")
 (defvar *pcq-news* nil "True while there are notes or questions of programs on the desk, or were a moment ago (pc-linux-ask.lisp).")
 
 (defmacro %pcl-locked (&body body) `(sb-thread:with-mutex (*pcl-lock*) ,@body))
@@ -259,6 +260,7 @@
   (when (some #'%pcl-wants-p *pcl-spaces*) (setq modus-int::*lx-stop* t))
   (when *pcq-news* (%pcq-show))                                            ; pc-linux-ask.lisp
   (%pcq-clipboard)
+  (when *pcq-hold* (%pcq-hold-tick))
   (let ((job *pcl-job*))
     (when job
       (setq *pcl-job* nil)
@@ -802,9 +804,10 @@
     (modus-int::wl-tell win :size (glass:fb-width fb) (glass:fb-height fb))
     (values (let ((command nil))
               (lambda (down ks)
-                (if (member ks '(#xffeb #xffec)) (setq command down)       ; the desk's own key: programs do not see it
-                    (let ((ks (if command (cdr (assoc ks *pcl-command*)) ks))) (when ks (modus-int::wl-tell win :key down ks))))))
-            (lambda (mask x y) (modus-int::wl-tell win :pointer mask x y))
+                (cond ((member ks '(#xffeb #xffec)) (setq command down) (when down (%pcq-let-go win)))      ; the desk's own key: programs do not see it
+                      ((%pcq-held-key win down ks))
+                      (t (let ((ks (if command (cdr (assoc ks *pcl-command*)) ks))) (when ks (modus-int::wl-tell win :key down ks)))))))
+            (lambda (mask x y) (%pcq-pointer win mask x y))
             (lambda () (let ((box (modus-int::wl-draw win (glass:fb-pixels fb) (glass:fb-width fb) (glass:fb-height fb)))) (when box (glass:fb-touch fb)) box))
             nil
             (lambda () (when (shiftf (modus-int::wlwin-host win) nil) (modus-int::wl-tell win :close)))
@@ -827,7 +830,9 @@
                  (glass.wm:wm-register-app desk label (%pcl-window-app win whose) :width (modus-int::wlwin-w win) :height (modus-int::wlwin-h win) :format :xrgb)
                  (unwind-protect (setf (modus-int::wlwin-host win) (glass.wm:wm-open desk label))
                    (setf (glass.wm::wm-apps desk) (remove label (glass.wm::wm-apps desk) :key #'first :test #'equal)))))))
+      (:hold (%pcl-desk (lambda () (%pcq-hold win))))
       (:close (let ((s (shiftf (modus-int::wlwin-host win) nil))) (when s (%pcl-desk (lambda ()
+                                                                               (%pcq-dropped win)
                                                                                (when (member s (glass.wm::wm-surfaces desk))
                                                                                  (let ((keys (eq s (glass.wm::wm-focus desk))))
                                                                                    (glass.wm::wm-close desk s) (when keys (%pcl-keys-back desk (%pcl-whose win))))))))))

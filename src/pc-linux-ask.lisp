@@ -9,6 +9,10 @@
 ;;;; THE CLIPBOARD is the desk's (glass/clipboard): what a program copies is there for every window, and what is
 ;;;; there can be pasted into a program's window, with Command-C and -V as in the desk's own.
 ;;;;
+;;;; THE POINTER can be held by a program's window (a game, mostly): it is hidden and does not move, the program is told
+;;;; how far the mouse went, and every key pressed and let go; or it is kept inside the window.  Command, or the Windows
+;;;; key, takes it back, and a plate says so.
+;;;;
 ;;;; The programs' thread only says that there is news (%PCQ-HOST), and the desk looks at what there is when it
 ;;;; ticks (%PCQ-SHOW), a few times a second at most: a program that tells much slows nobody down.  A directory
 ;;;; is read on the programs' thread, whose files they are.
@@ -62,6 +66,77 @@
     (when (and cb (/= *pcq-serial* (glass:clipboard-serial cb)))
       (setq *pcq-serial* (glass:clipboard-serial cb))
       (let ((text (glass:clipboard-text cb))) (modus-int::wl-clip (and text (modus-int::db-utf8 text)))))))
+
+;;; ---- the pointer held ----
+
+(defstruct pcqhold win surf lock (x 0) (y 0) (px 0) (py 0) home (keys nil))
+(defvar *pcq-last* '(nil 0 0) "(WINDOW x y) of the pointer as a program heard of it last.")
+(defvar *pcq-plate* nil "(PLATE UNTIL . WINDOW): the words about the pointer, WM-NOTICE's function or NIL when they were taken away.")
+
+(defun %pcq-pointer (win mask x y) (setq *pcq-last* (list win x y)) (modus-int::wl-tell win :pointer mask x y))
+(defun %pcq-plate (win)
+  "Say whose the pointer is, and how to get it back; for the same window not every time."
+  (let ((now (get-internal-real-time)) (second internal-time-units-per-second))
+    (unless (and *pcq-plate* (eq win (cddr *pcq-plate*)) (< now (+ (second *pcq-plate*) (* 60 second))))
+      (%pcq-unplate)
+      (setq *pcq-plate* (list* (glass.wm:wm-notice *kiln-desk* (concatenate 'string (%pcl-whose win) " has the pointer.  Command, or the Windows key, takes it back."))
+                               (+ now (* 5 second)) win)))))
+(defun %pcq-unplate () (when (car *pcq-plate*) (funcall (shiftf (car *pcq-plate*) nil) nil)))
+(defun %pcq-hold (win)
+  "WLWIN-HELD of WIN changed: do as it says, if WIN has the keys."
+  (%pcq-dropped win)
+  (let ((how (modus-int::wlwin-held win)) (s (modus-int::wlwin-host win)))
+    (when how
+      (if (or *pcq-hold* *t4-pointer-filter* (null s) (not (eq s (glass.wm::wm-focus *kiln-desk*)))) (modus-int::wl-tell win :let-go)
+          (let ((lock (eq how :lock)) (last (if (eq win (car *pcq-last*)) *pcq-last* (list win 0 0))))
+            (setq *pcq-hold* (make-pcqhold :win win :surf s :lock lock :x (second last) :y (third last) :px *t4-px* :py *t4-py* :home (cons *t4-px* *t4-py*)))
+            (when lock (%t4-pointer-hide) (setq *t4-pointer-off* t *t4-raw-keys* t *t4u-repeat* nil) (%t4-pointer-show))
+            (setq *t4-pointer-filter* '%pcq-held-event)
+            (%pcq-plate win))))))
+(defun %pcq-dropped (win)
+  "The pointer is the desk's again, if WIN held it."
+  (let ((h *pcq-hold*))
+    (when (and h (eq win (pcqhold-win h)))
+      (setq *pcq-hold* nil *t4-pointer-filter* nil)
+      (%pcq-unplate)
+      (when (pcqhold-lock h)
+        (dolist (ks (pcqhold-keys h)) (modus-int::wl-tell win :key nil ks))    ; the keys are said as they are typed from here on
+        (%t4-pointer-hide)
+        (let ((x (car (pcqhold-home h))) (y (cdr (pcqhold-home h))))
+          (setq *t4-px* x *t4-py* y *t4-pointer-off* nil *t4-raw-keys* nil *t4u-repeat* nil
+                *t4-events* (mapcar (lambda (e) (if (= 12 (ldb (byte 8 40) e)) (%pcq-event (ash e -48) x y) e)) *t4-events*)))
+        (%t4-pointer-show)))))
+(defun %pcq-event (mask x y) (+ (ash mask 48) (%t4-event 12 x y)))
+(defun %pcq-let-go (win)
+  "Take the pointer back from WIN."
+  (when (and *pcq-hold* (eq win (pcqhold-win *pcq-hold*))) (%pcq-dropped win) (modus-int::wl-tell win :let-go)))
+(defun %pcq-hold-tick ()
+  (let ((h *pcq-hold*))
+    (when (and (car *pcq-plate*) (> (get-internal-real-time) (second *pcq-plate*))) (%pcq-unplate))
+    (unless (eq (pcqhold-surf h) (glass.wm::wm-focus *kiln-desk*)) (%pcq-let-go (pcqhold-win h)))))
+(defun %pcq-held-event (e)
+  "*T4-POINTER-FILTER* while a window holds the pointer."
+  (let ((h *pcq-hold*) (x (ldb (byte 20 0) e)) (y (ldb (byte 20 20) e)) (mask (ash e -48)))
+    (if (pcqhold-lock h)
+        (progn
+          (incf (pcqhold-x h) (round (- x (pcqhold-px h)) *t4-scale*)) (incf (pcqhold-y h) (round (- y (pcqhold-py h)) *t4-scale*))
+          ;; nothing waits: back to the middle of the screen, so the next motion has room
+          (if *t4-events* (setf (pcqhold-px h) x (pcqhold-py h) y)
+              (setf *t4-px* (floor *t4-w* 2) *t4-py* (floor *t4-h* 2) (pcqhold-px h) *t4-px* (pcqhold-py h) *t4-py*))
+          (modus-int::wl-tell (pcqhold-win h) :pointer mask (pcqhold-x h) (pcqhold-y h) t)
+          nil)
+        (let* ((s (pcqhold-surf h)) (sx (glass.wm::sx s)) (sy (glass.wm::sy s))
+               (nx (max sx 0 (min x (+ sx (glass.wm::surf-cw s) -1) (- *t4-w* 1)))) (ny (max sy 0 (min y (+ sy (glass.wm::surf-ch s) -1) (- *t4-h* 1)))))
+          (unless (and (= x nx) (= y ny) ) (%t4-pointer-hide) (setf *t4-px* nx *t4-py* ny) (%t4-pointer-show))
+          (%pcq-event mask nx ny)))))
+(defun %pcq-held-key (win down ks)
+  "A key while WIN holds the pointer: told as it is, once.  Whether it does."
+  (let ((h *pcq-hold*))
+    (when (and h (pcqhold-lock h) (eq win (pcqhold-win h)))
+      (when (if down (not (member ks (pcqhold-keys h))) t)
+        (setf (pcqhold-keys h) (if down (cons ks (pcqhold-keys h)) (remove ks (pcqhold-keys h))))
+        (modus-int::wl-tell win :key down ks))
+      t)))
 
 ;;; ---- notes ----
 

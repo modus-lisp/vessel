@@ -626,13 +626,19 @@
   "A function of (KEYSYM TYPE) asked about every key before the desk or a game has it, TYPE 4, 8 or 9 (see above); true
    when it takes the key for itself (Print Screen: pc-screenshot.lisp).")
 
+(defvar *t4-pointer-filter* nil
+  "A function of (event), asked about every pointer event (type 12) before the desk: the event the desk gets, or NIL for
+   none.  While a program's window holds the pointer (pc-linux-ask.lisp).")
+
 (defun %t4-next-event ()
   (loop
     (unless *t4-events* (%t4-poll))
     (let* ((e (if *t4-events* (pop *t4-events*) 0)) (type (ldb (byte 8 40) e)))
-      (unless (and *t4-key-filter* (or (= type 4) (= type 8) (= type 9))
-                   (funcall *t4-key-filter* (logand e #xFFFFFFFFFF) type))
-        (return e)))))
+      (cond ((and *t4-key-filter* (or (= type 4) (= type 8) (= type 9))
+                  (funcall *t4-key-filter* (logand e #xFFFFFFFFFF) type)))
+            ((and (= type 12) *t4-pointer-filter*)
+             (let ((e (funcall *t4-pointer-filter* e))) (when e (return e))))
+            (t (return e))))))
 
 (defvar *t4-remote-on* t
   "Whether remote access is on (t420-remote.lisp): while NIL, *T4-REMOTE-TICK* is not called.")
