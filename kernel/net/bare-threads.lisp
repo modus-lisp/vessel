@@ -535,7 +535,7 @@
    A slot preempted between the words that say how it leaves and the switch itself was
    resumed as RUNNING, whatever it had written, so it was never picked again; and the words
    of %BT-SWITCH were by then those of main's last switch, so slot and main went on on each
-   other's stacks (a PC desk died so in 1 start of 20 to 80 with SSH connecting)."
+   other's stacks (test/x64-threads/leave.l stopped a small image so every time)."
   (%gc-write64 (+ (%bt-percpu i) #x3F00) 0)
   0)
 
@@ -590,7 +590,11 @@
     (%gc-write64 (+ rec #x00) 1)
     (%with-computation-state ((* i 1099511627776))
       (let* ((fn (svref *bt-funs* i))
-             (v (handler-case (funcall fn) (error () :error))))
+             ;; T, not ERROR: a condition that is no error (STORAGE-CONDITION) ends here too.
+             ;; With no handler left the way out is a jump to address 0, and that fault lands
+             ;; on the MAIN thread's handler.  (A RETURN-FROM to a block that is gone still
+             ;; does: no handler takes one, on the main thread either.)
+             (v (handler-case (funcall fn) (t () :error))))
         (setf (svref *bt-funs* i) nil)
         (%bt-publish-result i v)))
     (%bt-hold i)
