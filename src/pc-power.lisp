@@ -103,16 +103,16 @@
 
 (defun %pcw-still-on (fb)
   "What Shut Down shows when the computer is still on."
-  (let ((dirty t))
+  (let ((drawn nil))                                       ; the look it was drawn in
     (values (lambda (code down) (declare (ignore code down)) nil)
             (lambda (mask x y) (declare (ignore mask x y)) nil)
             (lambda ()
-              (when dirty
-                (setq dirty nil)
-                (glass:fb-fill fb #x21262d)
-                (glass:fb-text fb 16 20 "Everything is saved." :size 15 :color #xf0f0f0)
-                (glass:fb-text fb 16 46 "This computer does not turn off by itself:" :size 13 :color #xbfc5cd)
-                (glass:fb-text fb 16 66 "hold its power button down for five seconds." :size 13 :color #xbfc5cd)
+              (unless (eq drawn glass:*look*)
+                (setq drawn glass:*look*)
+                (glass:fb-fill fb (glass:look :paper))
+                (glass:fb-text fb 16 20 "Everything is saved." :size 15 :color (glass:look :ink))
+                (glass:fb-text fb 16 46 "This computer does not turn off by itself:" :size 13 :color (glass:look :soft))
+                (glass:fb-text fb 16 66 "hold its power button down for five seconds." :size 13 :color (glass:look :soft))
                 t)))))
 
 (defun %pcw-menu-shut-down (desk)

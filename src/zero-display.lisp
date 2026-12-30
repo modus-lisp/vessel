@@ -327,13 +327,10 @@
 
 ;;; ---- the Settings window -------------------------------------------------------------------
 
-(defparameter +bg+ #x21262d)
-(defparameter +paper+ #x282e35)
-(defparameter +ink+ #xe6ebf2)
-(defparameter +dim+ #xa3aab4)
-(defparameter +button+ #x3c4655)
-(defparameter +accent+ #x5abe82)
-(defparameter +warn+ #xe0a800)
+(define-symbol-macro +bg+ (glass:look :paper))
+(define-symbol-macro +ink+ (glass:look :ink))
+(define-symbol-macro +dim+ (glass:look :dim))
+(define-symbol-macro +warn+ (glass:look :busy))
 
 (defun settings-app (fb)
   "The Settings window: the screen, its resolution, density and margins.  A desk make-fn."
@@ -343,9 +340,8 @@
            (hits '()) (dirty t) (was nil) (shown-left nil))
       (labels ((text (x y s &key (size 14) (color +ink+) bold)
                  (glass:fb-text fb x y s :size size :color color :font (glass:default-font bold)))
-               (button (x y w h label kind &key on (size 14))
-                 (glass:fb-rect fb x y w h (if on +accent+ +button+))
-                 (text (+ x 10) (+ y (floor (- h size) 2) -1) label :size size :color (if on +bg+ +ink+))
+               (button (x y w h label kind &key on default)
+                 (glass:fb-button fb x y w h label :on on :default default)
                  (push (list kind x y w h) hits))
                (redraw ()
                  ;; compact: each label beside its controls, so the window fits a 640x400 desk
@@ -363,23 +359,23 @@
                      (dolist (r (resolutions))
                        (when (> (+ x 104) w) (setf x cx) (incf y 28))
                        (button x y 98 24 (format nil "~D x ~D" (first r) (second r)) (list :res r)
-                               :on (equal r (subseq choice 0 2)) :size 12)
+                               :on (equal r (subseq choice 0 2)))
                        (incf x 104)))
                    (incf y 32)
                    ;; density
                    (text 12 (+ y 5) "Chrome" :size 13 :bold t)
                    (loop for d in '(1 2 3) for x from cx by 52
                          do (button x y 46 24 (format nil "~Dx" d) (list :density d)
-                                    :on (= d (third choice)) :size 12))
+                                    :on (= d (third choice))))
                    (incf y 32)
                    ;; margins, two to a row
                    (text 12 (+ y 5) "Margins" :size 13 :bold t)
                    (loop for name in '("Top" "Bottom" "Left" "Right") for i from 3
                          for x = (if (evenp (- i 3)) cx (+ cx 172))
                          do (text x (+ y 5) name :size 12 :color +dim+)
-                            (button (+ x 52) y 26 24 "-" (list :margin i -8) :size 12)
+                            (button (+ x 52) y 26 24 "-" (list :margin i -8))
                             (text (+ x 84) (+ y 5) (format nil "~D" (nth i choice)) :size 12)
-                            (button (+ x 112) y 26 24 "+" (list :margin i 8) :size 12)
+                            (button (+ x 112) y 26 24 "+" (list :margin i 8))
                             (when (oddp (- i 3)) (incf y 28)))
                    (text cx (+ y 2) "for a TV that cuts off the edges" :size 11 :color +dim+)
                    (incf y 24)
@@ -387,12 +383,12 @@
                    (let ((left (pending-left)))
                      (if left
                          (progn
-                           (button 12 y 80 28 "Keep" (list :keep) :on t)
-                           (button 100 y 80 28 "Go back" (list :revert))
+                           (button 16 (+ y 2) 76 24 "Keep" (list :keep) :default t)
+                           (button 104 (+ y 2) 76 24 "Go back" (list :revert))
                            (text 192 (+ y 7) (format nil "Going back in ~D s" left)
                                  :size 13 :color +warn+ :bold t))
-                         (button 12 y 80 28 "Apply" (list :apply)
-                                 :on (not (equal choice (settings)))))))
+                         (button 16 (+ y 2) 76 24 "Apply" (list :apply)
+                                 :default (not (equal choice (settings)))))))
                  (setf shown-left (pending-left)))
                (press (x y)
                  (let ((h (find-if (lambda (h) (destructuring-bind (k hx hy hw hh) h

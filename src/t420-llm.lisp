@@ -162,7 +162,8 @@
         (painted nil) (painted-for nil)                    ; what each line shows, and in which size and state
         (wrapped nil) (wrapped-to 0)                       ; those of the answer's own paragraphs that are done, and where they end
         (body (glass:default-font)) (bold (glass:default-font t))
-        (size 17) (lh 24) (margin 16) (bar 44) (ink #x1c1c1e) (soft #x8a8a8e) (paper #xffffff) (mine #x0a5fd0))
+        (size 17) (lh 24) (margin 16) (bar 44))
+    (symbol-macrolet ((ink (glass:look :ink)) (soft (glass:look :soft)) (paper (glass:look :well)) (mine (glass:look :warm)))
     (labels ((width () (- (glass:fb-width fb) (* 2 margin)))
              (name (path) (subseq path (1+ (or (position #\/ path :from-end t) -1))))
              (lines (text)
@@ -202,18 +203,18 @@
                  (funcall draw)))
              (redraw ()
                (let* ((w (glass:fb-width fb)) (h (glass:fb-height fb)) (top 40) (room (max 1 (floor (- h top bar) lh)))
-                      (now (list w h loading files)))
+                      (now (list w h loading files glass:*look*)))
                  (unless (equal now painted-for)
                    (glass:fb-fill fb paper)
                    (setf painted-for now painted (make-array (+ room 2) :initial-element nil)))
                  (let ((s (status)))
                    (paint 0 (list s trouble part) 0 top
                           (lambda ()
-                            (glass:fb-text fb margin 10 s :size 14 :color (if trouble #xc02020 soft) :font body)
-                            (when loading (glass:fb-rect fb margin 32 (round (* part (width))) 3 mine)))))
+                            (glass:fb-text fb margin 10 s :size 14 :color (if trouble (glass:look :bad) soft) :font body)
+                            (when loading (glass:fb-rect fb margin 32 (round (* part (width))) 3 soft)))))
                  (if files
                      (loop for f in files for y from top by (* 2 lh)
-                           do (glass:fb-text fb margin (+ y 8) (name f) :size size :color mine :font bold))
+                           do (glass:fb-text fb margin (+ y 8) (name f) :size size :color ink :font bold))
                      (let* ((rs (all-rows)) (n (length rs)))
                        (setf up (max 0 (min up (- n room))) rs (nthcdr (max 0 (- n room up)) rs))
                        (loop for i from 1 to room for y from top by lh for row = (pop rs)
@@ -227,11 +228,11 @@
                            do (setq shown (subseq shown 1)))
                      (paint (+ room 1) (list shown said) (- h bar) bar
                             (lambda ()
-                              (glass:fb-rect fb 0 (- h bar) w 1 #xd8d8dc)
+                              (glass:fb-rect fb 0 (- h bar) w 1 (glass:look :line))
                               (if (or said (plusp (length input)))
                                   (glass:fb-text fb margin (- h 32) shown :size size :color ink :font body)
                                   (glass:fb-text fb (+ margin 6) (- h 32) "Say something, then Enter" :size size :color soft :font body))
-                              (glass:fb-rect fb (+ margin 1 (glass:text-width shown :size size :font body)) (- h 34) 2 22 #xe0a800))))))))
+                              (glass:fb-rect fb (+ margin 1 (glass:text-width shown :size size :font body)) (- h 34) 2 22 (glass:look :warm)))))))))
       (cond (*llm* (setq talk (llm-talk)))
             ((and files (null (rest files))) (choose (first files))))
       (values (lambda (down ks)
@@ -267,8 +268,10 @@
                 (when talk
                   (setf (llm-talk-answering talk) nil *llm-shown* nil)
                   (illatio::free-context (llm-talk-ctx talk)) (setf talk nil)))
-              nil
-              t))))
+              (lambda (w h)
+                ;; what was said is wrapped to the width it was said in; the next answer to the new one
+                (glass:fb-resize fb w h) (setf painted-for nil dirty t))
+              t)))))
 
 (defun %t4-chat-on-desk (desk dw dh)
   (declare (ignore dw dh))

@@ -46,7 +46,7 @@
 (defun %kiln-actions-app (fb)
   "The Actions window's content: the buttons, and a press on one runs its form."
   (let* ((cells (%kiln-actions-cells (glass:fb-width fb) (glass:fb-height fb) (length *kiln-actions*)))
-         (dirty t) (pressed nil) (was-down nil))
+         (dirty t) (pressed nil) (was-down nil) (drawn nil))         ; DRAWN: the look it was drawn in
     (values nil
             (lambda (mask x y)
               (let ((down (logbitp 0 mask)))
@@ -63,16 +63,14 @@
                       ((and (not down) was-down)
                        (setf was-down nil pressed nil dirty t)))))
             (lambda ()
-              (when dirty
-                (setf dirty nil)
-                (glass:fb-fill fb #x21262d)
+              (when (or dirty (not (eq drawn glass:*look*)))
+                (setf dirty nil drawn glass:*look*)
+                (glass:fb-fill fb (glass:look :paper))
                 (loop for entry in *kiln-actions*
                       for c in cells
                       for i from 0
                       do (destructuring-bind (x y bw bh) c
-                           (glass:fb-rect fb x y bw bh (if (eql i pressed) #x4b6a94 #x2d4a6b))
-                           (glass:fb-text fb (+ x 8) (+ y (floor bh 2) -8) (first entry)
-                                          :size 16 :color #xe6ebf2)))
+                           (glass:fb-button fb x y bw bh (first entry) :on (eql i pressed) :size 14)))
                 t))
             nil nil nil nil nil
             ;; DRAG-P: no drag is the buttons' -- a drag across them scrolls the phone's rack

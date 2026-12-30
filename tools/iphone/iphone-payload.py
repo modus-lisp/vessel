@@ -21,9 +21,9 @@ scribe/src/font.lisp scribe/src/woff.lisp scribe/src/tables/hmtx.lisp scribe/src
 scribe/src/tables/post.lisp scribe/src/tables/name.lisp scribe/src/cmap.lisp scribe/src/tables/cmap-0.lisp
 scribe/src/tables/cmap-4.lisp scribe/src/tables/cmap-12.lisp scribe/src/cff.lisp scribe/src/var.lisp
 scribe/src/glyf.lisp scribe/src/raster.lisp scribe/src/shape.lisp scribe/src/otl.lisp scribe/src/hint.lisp
-scribe/src/match.lisp scribe/src/color.lisp scribe/src/threads.lisp glass/src/text.lisp glass/src/desk.lisp
-glass/src/desk-apps.lisp glass/src/media-radio.lisp glass/src/wm/package.lisp glass/src/wm/chrome.lisp
-glass/src/wm/wm.lisp glass/src/wm/rack.lisp glass/src/term.lisp glass/src/repl.lisp""".split()
+scribe/src/match.lisp scribe/src/color.lisp scribe/src/threads.lisp glass/src/text.lisp glass/src/openlook.lisp
+glass/src/look.lisp glass/src/desk.lisp glass/src/station-clock.lisp glass/src/desk-apps.lisp glass/src/media-radio.lisp
+glass/src/wm/package.lisp glass/src/wm/chrome.lisp glass/src/wm/workspace.lisp glass/src/wm/wm.lisp glass/src/wm/rack.lisp glass/src/term.lisp glass/src/repl.lisp""".split()
 FONTS = ["scribe/fonts/LiberationSans-Regular.ttf", "scribe/fonts/LiberationSans-Bold.ttf",
          "glass/fonts/IosevkaTerm-Regular.ttf"]
 LEAN_DROP = ("cram/", "brotli-pure/")
@@ -34,7 +34,6 @@ if LEAN:
     del sys.argv[1]
     FILES = [f for f in FILES if f not in LEAN_OUT
              and not (f.startswith(LEAN_DROP) and not f.endswith("/packages.lisp"))]
-    FILES.insert(FILES.index("glass/src/desk-apps.lisp") + 1, "glass/src/station-clock.lisp")
     FONTS = FONTS[:2]
 HERE = os.path.dirname(os.path.abspath(__file__))
 def repo_path(rel):
