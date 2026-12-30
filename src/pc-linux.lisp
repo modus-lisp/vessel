@@ -12,6 +12,11 @@
 ;;;; there is no "space/linux" on the menu.  WINDOWS.IMG, beside them, is another such archive, with Wine in it
 ;;;; (kiln/bin/desk-windows makes it), for "space/windows".
 ;;;;
+;;;; LINUX.STO, if there is one (make-store), is where the contents of all but small files are.  Then nothing
+;;;; is read at the start: the archives' files too are read by the page, and /spaces/KEY/system in what is
+;;;; kept is the environment's whole file system, with what apk installed.  LINUX.DAT belongs to it from
+;;;; then on; one is of no use without the other.
+;;;;
 ;;;; ENVIRONMENTS (*PCL-SPACES*).  Each has a window, programs, a file system, settings and hosts of its own, and
 ;;;; they run side by side; no process of one sees one of another's.  All that is kept is in LINUX.DAT: /home
 ;;;; and /work there are Linux's, /spaces/windows has Windows' /home and /wine, whose drive_c is C:.
@@ -603,7 +608,7 @@
   "On the programs' thread, none of this environment's running: what the settings asked for."
   (when (member what '(:sign-out :erase))
     (%pcl-say "~C[2J~C[H" (code-char 27) (code-char 27))
-    (%pcl-line (if (eq what :erase) "Erasing ~{~A~^ and ~}..." "Erasing the login...") (mapcar #'car (pcs-shares *pcl*)))
+    (%pcl-line (if (eq what :erase) "Erasing ~{~A~^ and ~}~A..." "Erasing the login...") (mapcar #'car (pcs-shares *pcl*)) (if *pcl-store* ", and programs that were added" ""))
     (modus-int::linux-forget *pcl-tree*
       (if (eq what :erase) (apply #'%pcl-paths (mapcar #'car (pcs-shares *pcl*)))
           ;; where Claude Code keeps it, or a key made with it
@@ -765,7 +770,9 @@
                      (when *pcl-tree*
                        (text (+ x 6) (+ y 5) (if *pcl-store* (format nil "all files, the disk: ~D of ~D MB" (ash (- modus-int::*lxs-size* modus-int::*lxs-free*) -8) (ash modus-int::*lxs-size* -8))
                                                          (format nil "~:[/home and C:~;/home and /work~], the disk: ~D of ~D MB" linux (ceiling modus-int::*lxd-at* 2048) (floor modus-int::*lxd-half* 2048))) :color +t4s-dim+ :size 11)))
-                   (text 120 (+ y 30) (if linux "On this disk, the login too, and not encrypted.  Signing out here erases it here only." "On this disk, not encrypted.  Erasing makes C: what it was at first.") :color +t4s-dim+ :size 11)
+                   (text 120 (+ y 30) (cond ((not linux) "On this disk, not encrypted.  Erasing makes C: what it was at first.")
+                                              (*pcl-store* "On this disk, the login too, not encrypted.  Erasing takes added programs too.")
+                                              (t "On this disk, the login too, and not encrypted.  Signing out here erases it here only.")) :color +t4s-dim+ :size 11)
                    (incf y 60)
                    (let ((x (button 120 y "Done" :done :on (not (changed-p)))))
                      (setq x (button x y (if *pcl-linux* "Restart the program" "Start the program") :restart :on (changed-p)))
