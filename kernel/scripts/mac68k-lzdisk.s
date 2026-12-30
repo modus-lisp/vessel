@@ -12,7 +12,7 @@
 | the image reads it as it would read any boot disk.  Nothing in the image
 | knows.
 |
-| THE BLOCKS.  The tail from disk byte VBASE, in BLOCK (64 KB) pieces, each a
+| THE BLOCKS.  The tail from disk byte VBASE, in BLOCK pieces (64 KB, or 2^BLOCKSHIFT), each a
 | raw LZMA1 stream (lc 2 lp 1 pb 2) against a PRESET DICTIONARY: the image's
 | resident code, [LOAD, DICTEND) in RAM, which nothing writes once it runs
 | (scripts/mac68k-lzma.inc's DICTEND).  So a block packs nearly as well as the
@@ -32,6 +32,13 @@
 | 2 and polls every half second (scripts/mac68k-disk2.s's way).  The drive it
 | finds is the one the blocks are read from (RDRIVE, RREF).
 |
+| RAMTAIL (--defsym RAMTAIL=1): every compressed block is in RAM, and TABLE[i]
+| is its address.  The blocks the boot floppy has room for ride in the blob the
+| boot blocks read; FIND reads the rest -- R2LEN bytes after the label on disk 2
+| -- to R2ADDR.  A block is then unpacked from RAM: no floppy read after boot,
+| no CBUF, and a small block (64 KB) costs only its unpacking.  For a threaded
+| image, whose session touches many small streams all over the tail.
+|
 | INSTALL (the first byte; called by the loader once the image is unpacked):
 | _DrvrInstall at a free unit (39 -- SCSI ID 7 is the Mac -- or the first free
 | from 40), a locked, non-ejectable drive numbered past every drive in the
@@ -42,10 +49,16 @@
 |
 | Assemble: m68k-linux-gnu-as -m68020 -I scripts (it .includes the decoder).
 
-        .equ    BLOCK, 0x10000          | 64 KB a block: a position's high word
+        .ifndef BLOCKSHIFT
+        .equ    BLOCKSHIFT, 16          | 64 KB a block (--defsym BLOCKSHIFT=17: 128 KB)
+        .endif
+        .equ    BLOCK, 1 << BLOCKSHIFT
         .equ    PROBS_OFF, 32           | in BUFS: 20 bytes under the probabilities
         .equ    CBUF_OFF, PROBS_OFF + 16384
-        .equ    CACHE_OFF, CBUF_OFF + BLOCK + 2048
+        .ifndef CBUFSIZE
+        .equ    CBUFSIZE, BLOCK + 2048  | the compressed block's sectors (--defsym:
+        .endif                          |   the largest block's, from the builder)
+        .equ    CACHE_OFF, CBUF_OFF + CBUFSIZE
         .ifndef NCACHE
         .equ    NCACHE, 1               | blocks kept unpacked (--defsym NCACHE=n)
         .endif
@@ -130,7 +143,8 @@ install:
         move.w  refnum(%pc), 8(%a0)     | dQRefNum
         clr.w   10(%a0)                 | dQFSID
         move.l  nblk(%pc), %d0          | its size in blocks: VBASE + the tail
-        swap    %d0
+        moveq   #BLOCKSHIFT, %d1
+        lsl.l   %d1, %d0
         add.l   vbase(%pc), %d0
         lsr.l   #8, %d0
         lsr.l   #1, %d0
@@ -179,8 +193,8 @@ ploop:  tst.l   %d7
         sub.l   vbase(%pc), %d4         | the position in the tail
         bcs     perr                    | before it: never read once booted
         move.l  %d4, %d1
-        clr.w   %d1
-        swap    %d1                     | D1 = the block
+        moveq   #BLOCKSHIFT, %d0
+        lsr.l   %d0, %d1                | D1 = the block
         cmp.l   nblk(%pc), %d1
         bcc     perr
         and.l   #BLOCK-1, %d4           | D4 = the offset in it
@@ -198,9 +212,9 @@ ploop:  tst.l   %d7
         add.l   %d4, %a0
         add.l   %d1, %d5
         sub.l   %d1, %d7
-        subq.l  #1, %d1
 2:      move.b  (%a0)+, (%a4)+
-        dbra    %d1, 2b                 | a word count: under 64 KB a block
+        subq.l  #1, %d1                 | a long count: a block can pass 64 KB
+        bne     2b
         bra     ploop
 pdone:  move.l  %d6, 40(%a2)            | ioActCount
         add.l   %d6, 16(%a3)            | dCtlPosition
@@ -244,6 +258,10 @@ fetch:  lea     nreq(%pc), %a0
         move.l  #-1, (%a0,%d2.l*4)      | (a failed unpack leaves it empty)
         move.l  %d2, -(%sp)             | the slot
         move.l  %d1, -(%sp)             | the block
+        .ifdef  RAMTAIL
+        lea     table(%pc), %a0         | the compressed block is in RAM
+        move.l  (%a0,%d1.l*4), %a2
+        .else
         lea     table(%pc), %a0
         move.l  (%a0,%d1.l*4), %d2      | the block's first byte on the floppy
         move.l  4(%a0,%d1.l*4), %d3     | and its end
@@ -274,12 +292,13 @@ fetch:  lea     nreq(%pc), %a0
         add.l   #CBUF_OFF, %a2          |   place in its sector
         and.l   #511, %d2
         add.l   %d2, %a2
+        .endif
         lea     bufs(%pc), %a3
         add.l   #PROBS_OFF, %a3
         move.l  dictend(%pc), -16(%a3)  | DICTEND: the resident code's end
         move.l  4(%sp), %d0             | the slot's buffer
-        swap    %d0
-        clr.w   %d0                     | x 64 KB
+        moveq   #BLOCKSHIFT, %d1
+        lsl.l   %d1, %d0                | x BLOCK
         lea     bufs(%pc), %a5
         add.l   #CACHE_OFF, %a5
         add.l   %d0, %a5
@@ -302,8 +321,8 @@ fhit:   lea     tick(%pc), %a0          | D2 the slot: used now
         lea     cuse(%pc), %a0
         move.l  %d0, (%a0,%d2.l*4)
         move.l  %d2, %d0
-        swap    %d0
-        clr.w   %d0
+        moveq   #BLOCKSHIFT, %d1
+        lsl.l   %d1, %d0
         lea     bufs(%pc), %a1
         add.l   #CACHE_OFF, %a1
         add.l   %d0, %a1                | A1 = its buffer
@@ -338,6 +357,24 @@ fwait:  move.l  0x16A, %d1              | Ticks: half a second
 ffound: lea     rdrive(%pc), %a0
         move.w  6(%a3), (%a0)           | dQDrive
         move.w  8(%a3), 2(%a0)          | dQRefNum
+        .ifdef  RAMTAIL
+        | the blocks this disk holds, after its label, into RAM at R2ADDR: from
+        | here on nothing is read from a floppy
+        move.l  r2len(%pc), %d0
+        beq     1f
+        bsr     pbinit
+        move.w  6(%a3), 22(%a0)
+        move.w  8(%a3), 24(%a0)
+        move.l  r2addr(%pc), 32(%a0)    | ioBuffer
+        move.l  r2len(%pc), 36(%a0)     | ioReqCount
+        move.l  labeloff(%pc), %d0
+        add.l   #512, %d0
+        move.l  %d0, 46(%a0)            | ioPosOffset: after the label
+        .word   0xA002                  | _Read
+        tst.w   %d0
+        bne     fwait                   | a bad read: try again
+1:
+        .endif
         movem.l (%sp)+, %d0-%d7/%a0-%a6
         rts
 
@@ -482,6 +519,8 @@ cblk:   .rept   NCACHE                  | the block in each cache slot, or -1
 cuse:   .space  4 * NCACHE              | each slot's last use (TICK)
 labeloff: .long 0                       | the label sector's byte on its floppy
 setid:  .long   0                       | this set's id, in the label
+r2addr: .long   0                       | RAMTAIL: where the label disk's blocks go
+r2len:  .long   0                       |   and how many bytes (0: all in the blob)
 fbuf:   .long   0                       | FIND's buffer
 rdrive: .word   0                       | the floppy's drive number
 rref:   .word   0                       |   and its driver's refNum
