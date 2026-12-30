@@ -574,7 +574,7 @@
       (funcall *kiln-terminal-takeover* conn chan host)
       (intern (format nil "CONNECTED-TO-~:@(~A~)" host) "KEYWORD"))))
 
-;; The Terminal's typeface: Liberation Mono when the image carries it (kiln zero's core build
+;; The Terminal's typeface: Go Mono when the image carries it (kiln zero's core build
 ;; loads it beside the desk's two faces), else the desk's own.
 (defvar *kiln-mono-font* nil)
 (defvar *kiln-desk* nil "The running desk, so an app can be registered on it from a REPL.")

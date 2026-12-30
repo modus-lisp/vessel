@@ -24,7 +24,7 @@ scribe/src/glyf.lisp scribe/src/raster.lisp scribe/src/shape.lisp scribe/src/otl
 scribe/src/match.lisp scribe/src/color.lisp scribe/src/threads.lisp glass/src/text.lisp glass/src/openlook.lisp
 glass/src/look.lisp glass/src/desk.lisp glass/src/station-clock.lisp glass/src/desk-apps.lisp glass/src/media-radio.lisp
 glass/src/wm/package.lisp glass/src/wm/chrome.lisp glass/src/wm/workspace.lisp glass/src/wm/wm.lisp glass/src/wm/rack.lisp glass/src/term.lisp glass/src/repl.lisp""".split()
-FONTS = ["scribe/fonts/LiberationSans-Regular.ttf", "scribe/fonts/LiberationSans-Bold.ttf",
+FONTS = ["scribe/fonts/Go-Regular.ttf", "scribe/fonts/Go-Bold.ttf",
          "glass/fonts/IosevkaTerm-Regular.ttf"]
 LEAN_DROP = ("cram/", "brotli-pure/")
 LEAN_OUT = """glass/src/rfb.lisp glass/src/zrle.lisp glass/src/media-radio.lisp

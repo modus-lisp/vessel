@@ -200,7 +200,7 @@
   '((#\⚙ . "•") (#\↪ . "→") (#\✗ . "×") (#\… . "...") (#\— . "-") (#\– . "-")
     (#\“ . "\"") (#\” . "\"") (#\‘ . "'") (#\’ . "'") (#\→ . "->") (#\• . "-") (#\× . "x"))
   "What to draw for a character the font may not have, tried in order until one it has: the agent's
-   status line uses ⚙ and ↪, which Liberation Sans lacks and drew as boxes.")
+   status line uses ⚙ and ↪, which the desk's font lacks and drew as boxes.")
 
 (defun %has-glyph (font ch)
   (let ((g (ignore-errors (scribe:font-glyph-index font (char-code ch))))) (and g (plusp g))))
