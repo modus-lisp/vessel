@@ -41,9 +41,14 @@
                  (next (c) (let ((s (+ fat (floor c 128))))
                              (unless (eql s cached) (setq cv (%pcf-sector s) cached s))
                              (logand (%pcf-u32 cv (* 4 (mod c 128))) #x0FFFFFFF)))
-                 (run (c) (let ((n 1))          ; the clusters in a row from C, NIL when the chain goes elsewhere
-                            (loop (let ((x (next (+ c n -1))))
-                                    (cond ((= x (+ c n)) (incf n)) ((>= x #x0FFFFFF8) (return n)) (t (return nil))))))))
+                 (run (c) (let ((n 1))          ; the clusters in a row from C, NIL when the chain goes elsewhere: 2 GB are 524288
+                            (loop (let ((s (floor (+ c n -1) 128)))
+                                    (unless (%pcd-read (+ fat s) 64) (return nil))
+                                    (loop for i fixnum from (- (+ c n -1) (* 128 s)) below 8192
+                                          do (let ((x (logand (mem-ref (+ #x30000 (* 4 i)) :u32) #x0FFFFFFF)))
+                                               (cond ((= x (+ c n)) (setq n (+ n 1)))
+                                                     ((>= x #x0FFFFFF8) (return-from run n))
+                                                     (t (return-from run nil))))))))))
           (let ((c (%pcf-u32 b 44)) (steps 0) (found nil))
             (loop
               (when (or (< c 2) (>= c #x0FFFFFF8) (> (incf steps) 64)) (return))

@@ -293,7 +293,9 @@
   (%pcl-locked (push string *pcl-keys*)) (length string))
 
 ;;; ---- the disk ---------------------------------------------------------------------------------------
-(defun %pcl-file (kind) (unless (assoc kind *pcu*) (pc-slots-find)) (assoc kind *pcu*))
+(defun %pcl-file (kind)
+  "The file KIND, or NIL.  They are looked for once: who makes one looks again."
+  (unless *pcu* (pc-slots-find)) (assoc kind *pcu*))
 (defun %pcl-transfer (what lba sectors address)
   "On the desk's thread: SECTORS at LBA of the disk from or to ADDRESS."
   (loop while (> sectors 0)
@@ -437,7 +439,7 @@
                (%t4h-desk (lambda ()                               ; its first page says that it is a store: none yet
                             (dotimes (i 8192) (setf (mem-ref (+ #x30000 (* 4 i)) :u32) 0))
                             (%pcl-fat-write (second file) 64) (%pcl-fat-sync) (%pcu-size file bytes)))
-               (%t4h-say chan "LINUX.STO: made, ~D bytes; the desk's next start uses it~%" bytes)))))
+               (%t4h-say chan "LINUX.STO: made, ~D bytes~:[~;; used from the desk's next start on~]~%" bytes *pcl-at*)))))
   0)
 (defun %pcl-ssh-put (chan &optional (n "0")) (%pcl-put-archive chan (parse-integer n) :linux-programs "LINUX.IMG"))
 (defun %pcl-ssh-put-windows (chan &optional (n "0")) (%pcl-put-archive chan (parse-integer n) :windows-programs "WINDOWS.IMG"))
