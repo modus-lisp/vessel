@@ -39,6 +39,11 @@
 | no CBUF, and a small block (64 KB) costs only its unpacking.  For a threaded
 | image, whose session touches many small streams all over the tail.
 |
+| RAMPART (--defsym RAMPART=1): the first KRAM blocks -- the hottest, for the
+| tail is in load order -- are in RAM, in the blob the boot blocks read, and
+| TABLE[i] is their address; the rest are on the floppy as without it.  For a
+| threaded image on a 4 MB Mac, which has no room for all of them.
+|
 | INSTALL (the first byte; called by the loader once the image is unpacked):
 | _DrvrInstall at a free unit (39 -- SCSI ID 7 is the Mac -- or the first free
 | from 40), a locked, non-ejectable drive numbered past every drive in the
@@ -262,6 +267,12 @@ fetch:  lea     nreq(%pc), %a0
         lea     table(%pc), %a0         | the compressed block is in RAM
         move.l  (%a0,%d1.l*4), %a2
         .else
+        .ifdef  RAMPART
+        lea     table(%pc), %a0
+        move.l  (%a0,%d1.l*4), %a2
+        cmp.l   kram(%pc), %d1
+        bcs     fram                    | one of the blocks in RAM: A2 its address
+        .endif
         lea     table(%pc), %a0
         move.l  (%a0,%d1.l*4), %d2      | the block's first byte on the floppy
         move.l  4(%a0,%d1.l*4), %d3     | and its end
@@ -293,6 +304,7 @@ fetch:  lea     nreq(%pc), %a0
         and.l   #511, %d2
         add.l   %d2, %a2
         .endif
+fram:
         lea     bufs(%pc), %a3
         add.l   #PROBS_OFF, %a3
         move.l  dictend(%pc), -16(%a3)  | DICTEND: the resident code's end
@@ -521,6 +533,7 @@ labeloff: .long 0                       | the label sector's byte on its floppy
 setid:  .long   0                       | this set's id, in the label
 r2addr: .long   0                       | RAMTAIL: where the label disk's blocks go
 r2len:  .long   0                       |   and how many bytes (0: all in the blob)
+kram:   .long   0                       | RAMPART: how many blocks, from the first, are in RAM
 fbuf:   .long   0                       | FIND's buffer
 rdrive: .word   0                       | the floppy's drive number
 rref:   .word   0                       |   and its driver's refNum
