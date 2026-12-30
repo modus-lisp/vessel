@@ -456,6 +456,7 @@
 (defun %pcl-read-programs ()
   "Half a MB more of the environment's archive; at its end, its files.  Whether that was the end."
   (let* ((file (%pcl-desk (lambda () (%pcl-file (pcs-archive *pcl*))))) (at (pcs-at *pcl*)) (s (pcs-got *pcl*)) (bytes (if file (fourth file) 0)) (sectors (ceiling bytes 512)))
+    (when (and (null at) (> bytes 4096)) (error "~A came after the first of these windows was opened: restart the desk" (pcs-put *pcl*)))
     (unless (and at (> bytes 4096) (%pcl-desk (lambda () (%pcl-file :linux-files)))) (error "~A and LINUX.DAT are not both on this disk" (pcs-put *pcl*)))
     (when (< s sectors)
       (%pcl-desk (lambda () (%pcl-transfer :read (+ (second file) s) (min 1024 (- sectors s)) (+ at (* 512 s)))))
