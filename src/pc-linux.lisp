@@ -1,4 +1,5 @@
-;;;; pc-linux.lisp -- Linux programs in a window of the x64 desk, with no Linux under it: Claude Code, or a shell.
+;;;; pc-linux.lisp -- Linux programs in a window of the x64 desk, with no Linux under it: Claude Code, or a shell;
+;;;; and Windows programs, by a Wine that is such a program.
 ;;;;
 ;;;; The programs are those made for Linux/x86-64.  They run in ring 3, each in a space of its own
 ;;;; (modus net/x64-spaces.lisp) and each of their system calls is answered by a Lisp function (modus
@@ -8,7 +9,12 @@
 ;;;; THE DISK.  LINUX.IMG is an archive of the programs (kiln/bin/desk-linux makes it), read once.
 ;;;; LINUX.DAT is where /home and /work stay: the settings, the conversations, and THE LOGIN, which whoever
 ;;;; can read this disk has.  Each must be one run of clusters, as the desk's versions are.  Without them
-;;;; there is no "space/linux" on the menu.
+;;;; there is no "space/linux" on the menu.  WINDOWS.IMG, beside them, is another such archive, with Wine in it
+;;;; (kiln/bin/desk-windows makes it), for "space/windows".
+;;;;
+;;;; ENVIRONMENTS (*PCL-SPACES*).  Each has a window, programs, a file system, settings and hosts of its own, and
+;;;; they run side by side; no process of one sees one of another's.  All that is kept is in LINUX.DAT: /home
+;;;; and /work there are Linux's, /spaces/windows has Windows' /home and /wine, whose drive_c is C:.
 ;;;;
 ;;;; THE WINDOW is called "space/linux: " and what the program calls itself (the shell: its directory).  The
 ;;;; button in its title bar turns it over to its settings (%PCL-PANEL): which program, the hosts it can
@@ -39,14 +45,17 @@
 ;;; and hears that it is connected once the proxy has said 200 to our CONNECT.  So the list of hosts holds as
 ;;; before, no program sees the proxy's password, and the proxy, not this network, finds the hosts' addresses:
 ;;; each host has a made-up one here (198.18.0.0/15, kept for tests), which only stands for its name.
-(defvar *pcl-proxy* nil "(ADDRESS PORT AUTHORIZATION): where connections go, or NIL: to the hosts themselves.")
-(defvar *pcl-proxy-said* nil "Why the proxy made no tunnel, the last time it did not.")
+(defstruct (pclway (:conc-name pcy-))
+  "How the programs of an environment reach others."
+  (net nil)                                        ; modus's LXNET: the hosts
+  (proxy nil)                                      ; (ADDRESS PORT AUTHORIZATION): where connections go, or NIL: to the hosts themselves
+  (said nil))                                      ; why the proxy made no tunnel, the last time it did not
 (defun %pcl-ascii (s) (map '(simple-array (unsigned-byte 8) (*)) #'char-code s))
-(defun %pcl-tunnel (ip port)
+(defun %pcl-tunnel (way ip port)
   "The request for a tunnel to the host IP stands for."
-  (let ((host (car (find-if (lambda (h) (member ip (cdr h))) *lx-hosts*))) (crlf (coerce '(#\Return #\Newline) 'string)))
+  (let ((host (car (find-if (lambda (h) (member ip (cdr h))) (lxw-hosts (pcy-net way))))) (crlf (coerce '(#\Return #\Newline) 'string)))
     (%pcl-ascii (format nil "CONNECT ~A:~D HTTP/1.1~AHost: ~A:~D~A~@[Proxy-Authorization: Basic ~A~]~A" host port crlf host port crlf
-                        (third *pcl-proxy*) (if (third *pcl-proxy*) (concatenate 'string crlf crlf) crlf)))))
+                        (third (pcy-proxy way)) (if (third (pcy-proxy way)) (concatenate 'string crlf crlf) crlf)))))
 (defun %pcl-answer (head)
   "What the octets HEAD, a proxy's answer so far, come to: NIL, not whole yet; or T, a tunnel, and where its octets
    begin; or :NO and the reason."
@@ -56,11 +65,11 @@
           (cond ((not (and sp (> (length line) (+ sp 3)) (string= "HTTP/1." (subseq line 0 (min 7 (length line)))))) (values :no "an answer that is not HTTP"))
                 ((char= #\2 (char line (+ sp 1))) (values t (+ end 4)))
                 (t (values :no (remove-if-not (lambda (c) (< 31 (char-code c) 127)) (subseq line (+ sp 1) (min (length line) (+ sp 70)))))))))))
-(defun %pcl-connect (f ip port)
+(defun %pcl-connect (f ip port way)
   "A connection of the desk's for the socket F of a program: see LXN-CONNECT.  It never waits."
-  (let ((ask (and *pcl-proxy* (%pcl-tunnel ip port))) (head nil)      ; HEAD: the proxy's answer so far, once asked
+  (let ((ask (and (pcy-proxy way) (%pcl-tunnel way ip port))) (head nil)      ; HEAD: the proxy's answer so far, once asked
         (c (make-instance 'tcp-conn :lport (+ 49152 (setq *tcp-port-next* (logand (+ *tcp-port-next* 1) #x3FFF)))
-                                    :rip (if *pcl-proxy* (first *pcl-proxy*) ip) :rport (if *pcl-proxy* (second *pcl-proxy*) port) :state :syn-sent :snd-nxt (%pcl-u32)))
+                                    :rip (if (pcy-proxy way) (first (pcy-proxy way)) ip) :rport (if (pcy-proxy way) (second (pcy-proxy way)) port) :state :syn-sent :snd-nxt (%pcl-u32)))
         (unsent nil) (waiting 0) (since (%now-ms)))
     (setf (lxf-busy f) t)
     (with-net-lock (push c *tcp-conns*) (%tcp-emit c #x02))
@@ -87,9 +96,9 @@
                (when (and (null ok) (or (tc-rx-eof c) (> (- (%now-ms) since) 40000))) (setq ok :no more "no answer"))
                (case ok
                  ((nil))
-                 (:no (setq *pcl-proxy-said* more) (say-goodbye) (gone) (return-from %pcl-poll nil))
+                 (:no (setf (pcy-said way) more) (say-goodbye) (gone) (return-from %pcl-poll nil))
                  (t (setf (lxf-busy f) nil (lxf-gen f) (+ 1 (lxf-gen f)))
-                    (when ask (setq ask nil *pcl-proxy-said* nil) (when (> (length head) more) (lx-give f (subseq head more))) (setq head nil))))))
+                    (when ask (setq ask nil) (setf (pcy-said way) nil) (when (> (length head) more) (lx-give f (subseq head more))) (setq head nil))))))
            (unless (lxf-busy f)
              (when (and (plusp (fill-pointer (tc-rx c))) (< (reduce #'+ (mapcar #'length (lxf-data f))) 200000)) (lx-give f (tcpc-read c :timeout-ms 0)))
              (when (and (tc-rx-eof c) (zerop (fill-pointer (tc-rx c))) (not (lxf-eof f))) (lx-hang-up f)))
@@ -113,8 +122,47 @@
 (in-package :cl-user)
 
 (defparameter *pcl-hosts* '("api.anthropic.com" "platform.claude.com") "What Claude Code needs for work and to log in.")
-(defparameter *pcl-programs* '((:claude "Claude Code" "/bin/claude") (:shell "Shell" "/bin/bash")) "(KEY NAME PATH) each.")
-(defvar *pcl-set* nil "The settings: a plist, :PROGRAM, :HOSTS (who can be reached, by HTTPS) :MB (memory for programs) and :PROXY (NIL, or [user:password@]host:port).")
+(defstruct (pcspace (:conc-name pcs-))
+  "An environment."
+  (key nil) (name "") (archive nil) (put "")       ; "space/linux", the title's beginning; its file's key among *PCU-NAMES*, and name
+  (programs nil) (hosts nil) (env nil)             ; (KEY NAME PATH ARGUMENT ...) each; whom it may reach at first
+  (shares nil)                                     ; (its directory . where that is in what is kept)
+  (set nil)                                        ; the settings: a plist, :PROGRAM, :HOSTS (who can be reached, by HTTPS), :MB (memory for all programs: Linux's counts) and :PROXY (NIL, or [user:password@]host:port)
+  (at nil) (got 0) (tree nil)                      ; the archive's address, how many sectors of it were read, the files
+  (state nil)                                      ; NIL: its window was not opened yet; else see %PCL-STEP
+  (linux nil) (ran nil) (since 0) (went-on nil) (past t)  ; the first process while one runs; %PCL-WANTED of it, or of the last one; whether it went on with the last conversation; whether the next is to
+  (next nil)                                       ; what the settings want done once the program has ended: :RESTART, :SIGN-OUT or :ERASE
+  (way nil) (lost nil)                             ; the network's PCLWAY; hosts that no address was found for
+  (tm nil) (keys nil) (size nil) (out nil)         ; the terminal: it stays when its window is closed, and so does what runs in it; strings typed, newest first; (COLUMNS . ROWS) when the program must hear of a new size; vectors for the screen, newest first
+  (url nil) (qr nil)                               ; the address to sign in at, while the screen shows one; (ADDRESS . its QR code), the last one drawn
+  (called nil) (hits nil))                         ; (what the program calls itself . the window's title for it); what can be pressed in the settings: ((KIND ARGUMENT) X Y WIDTH HEIGHT) each
+(defvar *pcl-spaces*
+  (list (make-pcspace :key :linux :name "space/linux" :archive :linux-programs :put "LINUX.IMG" :hosts *pcl-hosts*
+                      :programs '((:claude "Claude Code" "/bin/claude") (:shell "Shell" "/bin/bash"))
+                      :shares '(("/home" . "/home") ("/work" . "/work"))
+                      :env '("SHELL=/bin/bash" "PS1=\\[\\e]0;\\w\\a\\]\\w\\$ "     ; the shell's window is called what its directory is
+                             "DISABLE_AUTOUPDATER=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"))
+        (make-pcspace :key :windows :name "space/windows" :archive :windows-programs :put "WINDOWS.IMG"
+                      :programs '((:cmd "Command Prompt" "/usr/bin/wine" "cmd") (:files "Files" "/usr/bin/wine" "winefile"))
+                      :shares '(("/home" . "/spaces/windows/home") ("/wine" . "/spaces/windows/wine"))
+                      :env '("USER=user" "WINEPREFIX=/wine" "WINEDEBUG=-all" "WINEDLLOVERRIDES=mscoree,mshtml="))))
+(defvar *pcl* (first *pcl-spaces*) "The environment at hand; Linux's, for who does not say.")
+(define-symbol-macro *pcl-programs* (pcs-programs *pcl*))
+(define-symbol-macro *pcl-set* (pcs-set *pcl*))
+(define-symbol-macro *pcl-tree* (pcs-tree *pcl*))
+(define-symbol-macro *pcl-linux* (pcs-linux *pcl*))
+(define-symbol-macro *pcl-ran* (pcs-ran *pcl*))
+(define-symbol-macro *pcl-since* (pcs-since *pcl*))
+(define-symbol-macro *pcl-next* (pcs-next *pcl*))
+(define-symbol-macro *pcl-lost* (pcs-lost *pcl*))
+(define-symbol-macro *pcl-tm* (pcs-tm *pcl*))
+(define-symbol-macro *pcl-keys* (pcs-keys *pcl*))
+(define-symbol-macro *pcl-size* (pcs-size *pcl*))
+(define-symbol-macro *pcl-out* (pcs-out *pcl*))
+(define-symbol-macro *pcl-url* (pcs-url *pcl*))
+(define-symbol-macro *pcl-qr* (pcs-qr *pcl*))
+(define-symbol-macro *pcl-called* (pcs-called *pcl*))
+(define-symbol-macro *pcl-hits* (pcs-hits *pcl*))
 (defun %pcl-get (key) (getf *pcl-set* key))
 (defun %pcl-host-p (s)
   "Whether S can be a host's name."
@@ -148,29 +196,26 @@
             do (let ((v (loop for k from 0 below 3 sum (ash (if (< (+ i k) n) (char-code (char s (+ i k))) 0) (- 16 (* 8 k))))))
                  (dotimes (k 4) (write-char (if (<= (+ i k) n) (char abc (ldb (byte 6 (- 18 (* 6 k))) v)) #\=) o)))))))
 (defun %pcl-settings ()
-  "On the desk's thread: *PCL-SET* from the data volume, what is missing or makes no sense there being the usual."
-  (let* ((s (t4-setting :linux)) (s (and (listp s) (evenp (length s)) s)) (hosts (getf s :hosts :none)))
-    (setq *pcl-set* (list :program (if (assoc (getf s :program) *pcl-programs*) (getf s :program) :claude)
-                          :hosts (if (listp hosts) (remove-if-not '%pcl-host-p hosts) (copy-list *pcl-hosts*))
-                          :mb (if (member (getf s :mb) '(1024 2048 3072)) (getf s :mb) 2048)
-                          :proxy (and (%pcl-proxy-parts (getf s :proxy)) (getf s :proxy))))))
+  "On the desk's thread: the environments' settings from the data volume, what is missing or makes no sense there being the usual."
+  (dolist (*pcl* *pcl-spaces*)
+    (unless *pcl-set*
+      (let* ((s (t4-setting (pcs-key *pcl*))) (s (and (listp s) (evenp (length s)) s)) (hosts (getf s :hosts :none)))
+        (setq *pcl-set* (list :program (if (assoc (getf s :program) *pcl-programs*) (getf s :program) (first (first *pcl-programs*)))
+                              :hosts (if (listp hosts) (remove-if-not '%pcl-host-p hosts) (copy-list (pcs-hosts *pcl*)))
+                              :mb (if (member (getf s :mb) '(1024 2048 3072)) (getf s :mb) 2048)
+                              :proxy (and (%pcl-proxy-parts (getf s :proxy)) (getf s :proxy))))))))
 (defun %pcl-wanted () "What a program started now would have." (list (%pcl-get :program) (%pcl-get :hosts) (%pcl-get :proxy)))
 (defun %pcl-set (key value)
   "Whether the data volume keeps it."
   (setq *pcl-set* (let ((s (copy-list *pcl-set*))) (setf (getf s key) value) s))
-  (t4-setting-keep :linux *pcl-set*))
+  (t4-setting-keep (pcs-key *pcl*) *pcl-set*))
 (defvar *pcu-names*) (defvar *pcu*)
-(dolist (n '(("LINUX   IMG" . :linux-programs) ("LINUX   DAT" . :linux-files))) (pushnew n *pcu-names* :key #'cdr))
+(dolist (n '(("LINUX   IMG" . :linux-programs) ("LINUX   DAT" . :linux-files) ("WINDOWS IMG" . :windows-programs))) (pushnew n *pcu-names* :key #'cdr))
 
-(defvar *pcl-tm* nil "The terminal: it stays when its window is closed, and so does what runs in it.")
 (defvar *pcl-lock* nil)
-(defvar *pcl-keys* nil "Strings typed, newest first.")
-(defvar *pcl-size* nil "(COLUMNS . ROWS) when the program must hear of a new size.")
-(defvar *pcl-out* nil "Vectors for the screen, newest first.")
 (defvar *pcl-job* nil "(THUNK DONE VALUE ERROR): what the thread waits for the desk to do.")
 (defvar *pcl-thread* nil)
-(defvar *pcl-linux* nil "The first process while one runs.")
-(defvar *pcl-tree* nil "The program's files, once read.")
+(defvar *pcl-kept* nil "What LINUX.DAT has, a tree, once read.")
 (defvar *pcl-rest-ms* 1)
 
 (defmacro %pcl-locked (&body body) `(sb-thread:with-mutex (*pcl-lock*) ,@body))
@@ -183,8 +228,6 @@
     (setq *pcl-job* job)
     (loop until (second job) do (modus-int::%sleep-ms 1))
     (if (fourth job) (error "~A" (fourth job)) (third job))))
-(defvar *pcl-url* nil "The address to sign in at, while the screen shows one.")
-(defvar *pcl-qr* nil "(ADDRESS . its QR code), the last one drawn.")
 (defparameter *pcl-sign-in* (map 'vector #'char-code "/oauth/authorize?"))
 (defun %pcl-look (v)
   "An address to sign in at in the bytes V, which is one piece of the screen's."
@@ -204,20 +247,23 @@
              (dotimes (r n) (dotimes (c n) (when (= 1 (aref m r c)) (glass:fb-rect fb (+ x (* k (+ c 4))) (+ y (* k (+ r 4))) k k 0))))))
          t)
         (t (setq *pcl-url* nil) (setf (glass-term::terminal-drawn-chars tm) nil) nil)))
-(defvar *pcl-next* nil "What the settings want done once the program has ended: :RESTART, :SIGN-OUT or :ERASE.")
+(defun %pcl-wants-p (s)
+  "Whether the environment S has something for the programs' thread to do, besides running."
+  (case (pcs-state s) ((nil) nil) (:run (pcs-next s)) ((:ask :sorry) (or (pcs-next s) (pcs-keys s))) (t t)))
 (defun %pcl-tick ()
   "On the desk's thread, every millisecond or so: the job, and what the program wrote into the terminal."
   (setq *pcl-desk-thread* sb-thread:*current-thread*)
-  (when (and *pcl-next* *pcl-linux*) (setq modus-int::*lx-stop* t))
+  (when (some #'%pcl-wants-p *pcl-spaces*) (setq modus-int::*lx-stop* t))
   (let ((job *pcl-job*))
     (when job
       (setq *pcl-job* nil)
       (handler-case (setf (third job) (funcall (first job)))
         (error (e) (setf (fourth job) (or (ignore-errors (princ-to-string e)) "an error"))))
       (setf (second job) t)))
-  (when *pcl-out*
-    (let ((l (nreverse (%pcl-locked (shiftf *pcl-out* nil)))) (tm *pcl-tm*))
-      (dolist (v l) (%pcl-look v) (dotimes (i (length v)) (glass-term::feed-byte tm (aref v i)))))))
+  (dolist (*pcl* *pcl-spaces*)
+    (when *pcl-out*
+      (let ((l (nreverse (%pcl-locked (shiftf *pcl-out* nil)))) (tm *pcl-tm*))
+        (dolist (v l) (%pcl-look v) (dotimes (i (length v)) (glass-term::feed-byte tm (aref v i))))))))
 
 (defun %pcl-write (v) (%pcl-locked (push v *pcl-out*)) (length v))
 (defun %pcl-say (fmt &rest args)
@@ -269,6 +315,7 @@
 
 ;;; ---- the two files, over the network -------------------------------------------------------------------
 ;;;     ssh desk put-linux N   N bytes from standard input: LINUX.IMG, made when the disk has none
+;;;     ssh desk put-windows N the same for WINDOWS.IMG
 ;;;     ssh desk make-state    LINUX.DAT, 256 MB of zeroes; one that is there stays as it is
 ;;; The one thing in the desk that writes the FAT.  *PCD-ALSO* names the sectors, one step at a time, and
 ;;; each step that takes a cluster or a name looks once more that it is free.  A chain is on the disk, in
@@ -341,10 +388,10 @@
         (%pcl-chain f start count)
         (%t4h-desk (lambda () (%pcl-name f (car (rassoc kind *pcu-names*)) start) (pc-slots-find)))
         (or (%t4h-desk (lambda () (%pcl-file kind))) (error "~A was made and is not there" kind)))))
-(defun %pcl-put-linux (chan bytes)
+(defun %pcl-put-archive (chan bytes kind name)
   (when *pcl-thread* (error "the window was opened since the start: restart first"))
-  (unless (< 4096 bytes 2000000000) (error "~D bytes cannot be LINUX.IMG" bytes))
-  (let* ((file (%pcl-place :linux-programs (+ bytes 67108864))) (piece 131072) (t0 (get-internal-real-time))
+  (unless (< 4096 bytes 2000000000) (error "~D bytes cannot be ~A" bytes name))
+  (let* ((file (%pcl-place kind (+ bytes 67108864))) (piece 131072) (t0 (get-internal-real-time))
          (buf (make-array piece :element-type '(unsigned-byte 8))) (at 0) (a 1) (b 0))
     (when (> bytes (* 512 (third file))) (error "~D bytes do not fit its place on the disk" bytes))
     (%t4h-desk (lambda () (%pcu-size file 0)))
@@ -360,7 +407,7 @@
                                                            (loop for i fixnum from 0 below n do (setq a (+ a (mem-ref (+ #x30000 i) :u8)) b (+ b a)))
                                                            (setq a (mod a 65521) b (mod b 65521))))))))
     (%t4h-desk (lambda () (%pcu-size file bytes)))
-    (%t4h-say chan "LINUX.IMG: ~D bytes, adler32 ~D, ~D s~%" bytes (+ (* 65536 b) a) (round (- (get-internal-real-time) t0) internal-time-units-per-second))
+    (%t4h-say chan "~A: ~D bytes, adler32 ~D, ~D s~%" name bytes (+ (* 65536 b) a) (round (- (get-internal-real-time) t0) internal-time-units-per-second))
     0))
 (defun %pcl-make-state (chan)
   (let ((old (%t4h-desk (lambda () (%pcl-file :linux-files)))))
@@ -373,53 +420,65 @@
           (%t4h-desk (lambda () (%pcl-fat-sync) (%pcu-size file 268435456)))
           (%t4h-say chan "LINUX.DAT: made, 268435456 bytes~%"))))
   0)
-(defun %pcl-ssh-put (chan &optional (n "0")) (%pcl-put-linux chan (parse-integer n)))
-(dolist (c '(("put-linux" . %pcl-ssh-put) ("make-state" . %pcl-make-state)))
+(defun %pcl-ssh-put (chan &optional (n "0")) (%pcl-put-archive chan (parse-integer n) :linux-programs "LINUX.IMG"))
+(defun %pcl-ssh-put-windows (chan &optional (n "0")) (%pcl-put-archive chan (parse-integer n) :windows-programs "WINDOWS.IMG"))
+(dolist (c '(("put-linux" . %pcl-ssh-put) ("put-windows" . %pcl-ssh-put-windows) ("make-state" . %pcl-make-state)))
   (setq *t4h-commands* (cons c (remove (car c) *t4h-commands* :key #'car :test #'string=))))
 
 ;;; ---- memory and files --------------------------------------------------------------------------------
 (defun %pcl-memory (bytes)
-  "Room for an archive of BYTES at the top of the largest free RAM above 4 GB, and the programs' memory below
-   it: the archive's address.  pc-nv.lisp takes its 256 MB from the bottom."
+  "Room for archives of BYTES at the top of the largest free RAM above 4 GB, and the programs' memory below
+   it: the archives' address.  pc-nv.lisp takes its 256 MB from the bottom."
   (let ((lo 0) (hi 0) (mb #x100000))
     (dolist (r (%pc-memmap))
       (destructuring-bind (type a b) r
         (when (= type 7) (let ((a (max a (ash 1 32)))) (when (> (- b a) (- hi lo)) (setq lo a hi b))))))
     (let* ((big (* 2 mb)) (top (* big (floor hi big))) (at (- top (* big (ceiling bytes big))))
-           (from (max (* big (ceiling (+ lo (* 256 mb)) big)) (- at (* mb (%pcl-get :mb))))))
+           (from (max (* big (ceiling (+ lo (* 256 mb)) big)) (- at (* mb (getf (pcs-set (first *pcl-spaces*)) :mb))))))
       (when (< (- at from) (* 700 mb)) (error "Linux programs need 1.5 GB of memory above the first 4: this machine has ~D MB" (floor (- hi lo) mb)))
       (setq modus-int::*sp-pool-lo* (modus-int::sp-map-ram from top) modus-int::*sp-pool-hi* at)
       at)))
-(defvar *pcl-at* nil "The archive's address, once it has one.")
+(defvar *pcl-at* nil "The archives' address, once they have one.")
 (defun %pcl-prepare ()
-  "Once: the memory, the programs, the files of the last time."
+  "Once: the memory, with a place in it for each archive on the disk."
   (when (< (t4-entropy-ready) 100) (error "this machine has not gathered enough randomness yet: move the mouse a while, then Enter"))
   (setq modus-int::*sp-entropy* (lambda (n) (modus-int::%modus-hardware-entropy n))
         modus-int::*lx-rest* '%pcl-rest)
   ;; not the ports of before a restart by force: the other side may still have those connections
   (setq *tcp-port-next* (logand (%pcl-u32) #x3FFF))
-  (let* ((programs (%pcl-desk (lambda () (%pcl-file :linux-programs)))) (files (%pcl-desk (lambda () (%pcl-file :linux-files))))
-         (bytes (if programs (fourth programs) 0)) (sectors (ceiling bytes 512)))
-    (unless (and files (> bytes 4096)) (error "LINUX.IMG and LINUX.DAT are not both on this disk"))
-    (let ((at (or *pcl-at* (setq *pcl-at* (%pcl-memory bytes)))) (shown -1))
-      (modus-int::sp-init)
-      (loop for s from 0 below sectors by 1024
-            do (let ((s s)) (%pcl-desk (lambda () (%pcl-transfer :read (+ (second programs) s) (min 1024 (- sectors s)) (+ at (* 512 s))))))
-               (let ((p (floor (* 100 (+ s 1024)) sectors)))
-                 (when (> p shown) (setq shown p) (%pcl-say "~CReading the programs: ~D%" #\Return (min p 100)))))
+  (let* ((big 2097152) (rooms (mapcar (lambda (s) (let ((f (%pcl-desk (lambda () (%pcl-file (pcs-archive s)))))) (if (and f (> (fourth f) 4096)) (* big (ceiling (fourth f) big)) 0))) *pcl-spaces*))
+         (at (%pcl-memory (reduce #'+ rooms))))
+    (setq *pcl-at* at)
+    (loop for s in *pcl-spaces* for room in rooms when (> room 0) do (setf (pcs-at s) at) (incf at room))
+    (modus-int::sp-init)))
+(defun %pcl-read-programs ()
+  "Half a MB more of the environment's archive; at its end, its files.  Whether that was the end."
+  (let* ((file (%pcl-desk (lambda () (%pcl-file (pcs-archive *pcl*))))) (at (pcs-at *pcl*)) (s (pcs-got *pcl*)) (bytes (if file (fourth file) 0)) (sectors (ceiling bytes 512)))
+    (unless (and at (> bytes 4096) (%pcl-desk (lambda () (%pcl-file :linux-files)))) (error "~A and LINUX.DAT are not both on this disk" (pcs-put *pcl*)))
+    (when (< s sectors)
+      (%pcl-desk (lambda () (%pcl-transfer :read (+ (second file) s) (min 1024 (- sectors s)) (+ at (* 512 s)))))
+      (setf (pcs-got *pcl*) (setq s (min sectors (+ s 1024))))
+      (let ((p (floor (* 100 s) sectors))) (when (> p (floor (* 100 (max 0 (- s 1024))) sectors)) (%pcl-say "~CReading the programs: ~D%" #\Return p))))
+    (when (>= s sectors)
       (modus-int::sp-zero (+ at bytes) (- (* 4096 (ceiling bytes 4096)) bytes))
-      (let ((tree (modus-int::linux-tree (modus-int::linux-archive at))))
-        (setq modus-int::*lxd-other* (%pcl-disk files))
-        (let ((kept (modus-int::linux-keep tree '("/home" "/work"))))
-          (%pcl-line "~D files from the last time." (first kept)))
-        (modus-int::linux-directory tree "/run/modus" #o700)              ; where the windows' server is
-        (setq *pcl-tree* tree)))))
+      (unless *pcl-kept*
+        (setq modus-int::*lxd-other* (%pcl-disk (%pcl-desk (lambda () (%pcl-file :linux-files)))))
+        (let* ((tree (modus-int::linux-tree nil)) (kept (modus-int::linux-keep tree '("/home" "/work" "/spaces"))))
+          (%pcl-line "~D files from the last time." (first kept))
+          (setq *pcl-kept* tree)))
+      (%pcl-files) t)))
+(defun %pcl-files ()
+  "The environment's tree: its archive's files, and in it the directories that are kept."
+  (let ((tree (modus-int::linux-tree (modus-int::linux-archive (pcs-at *pcl*)))))
+    (loop for (path . at) in (pcs-shares *pcl*) do (modus-int::linux-share tree path *pcl-kept* at))
+    (modus-int::linux-directory tree "/run/modus" #o700)                  ; where the windows' server is
+    (setq *pcl-tree* tree)))
 
 ;;; ---- the thread --------------------------------------------------------------------------------------
 (defun %pcl-rest (ns)
-  "Nothing in the program can go on, for NS so far: sleep, longer the longer it lasts, but look at once at a key."
+  "Nothing in the programs can go on, for NS so far: sleep, longer the longer it lasts, but look at once at a key."
   (let ((end (cond ((< ns 50000000) 1) ((< ns 1000000000) 4) (t 10))))
-    (loop repeat end until (or *pcl-keys* *pcl-size* (modus-int::wl-news-p)) do (modus-int::%sleep-ms 1))))
+    (loop repeat end until (or modus-int::*lx-stop* (some (lambda (s) (or (pcs-keys s) (pcs-size s))) *pcl-spaces*) (modus-int::wl-news-p)) do (modus-int::%sleep-ms 1))))
 (defun %pcl-past-p ()
   "Whether there is a conversation to go on with."
   (let ((n (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts "/home/.claude/projects/-work") nil)))
@@ -428,97 +487,115 @@
                thereis (and (> (length k) 6) (string= ".jsonl" (subseq k (- (length k) 6))))))))
 (defvar *pcl-env* nil "More of the program's environment, NAME=VALUE each, for a test.")
 (defvar *pcl-net* nil "In place of the desk's network, for a test.")
-(defvar *pcl-ran* nil "%PCL-WANTED of the program that runs, or ran last.")
-(defvar *pcl-since* 0)
-(defvar *pcl-lost* nil "Hosts that no address was found for.")
 (defun %pcl-net ()
-  (let* ((hosts (second *pcl-ran*)) (proxy (%pcl-proxy-parts (third *pcl-ran*))) (made 0))
-    (setq *pcl-lost* nil modus-int::*pcl-proxy-said* nil
-          modus-int::*pcl-proxy* (and proxy (list (or (%pcl-quad (first proxy))
-                                                      (handler-case (first (modus-int::%pcl-resolve (first proxy))) (error () (error "no address for the proxy, ~A" (first proxy)))))
-                                                  (second proxy) (and (third proxy) (%pcl-base64 (third proxy))))))
-    (let* ((find (if proxy (lambda (h) (declare (ignore h)) (list (+ #xC6120000 (incf made))))
-                     (lambda (h) (handler-case (modus-int::%pcl-resolve h) (error () (push h *pcl-lost*) nil)))))
-           (net (modus-int::linux-outside hosts :connect 'modus-int::%pcl-connect :resolve find)))
-      ;; a shell is of use without a network
-      (when (and hosts (eq (first *pcl-ran*) :claude) (= (length *pcl-lost*) (length hosts))) (error "no address for ~A: is the network up?" (first hosts)))
-      (setq modus-int::*lx-more* (lambda (name) (and (%pcl-host-p name) (%pcl-under-p name) (< (length modus-int::*lx-hosts*) 200) (funcall find name))))
-      (lambda (f ip port) (%pcl-hosts-now find) (funcall net f ip port)))))
+  (let* ((s *pcl*) (hosts (second *pcl-ran*)) (proxy (%pcl-proxy-parts (third *pcl-ran*))) (made 0) (way (modus-int::make-pclway)))
+    (setq *pcl-lost* nil)
+    (when proxy
+      (setf (modus-int::pcy-proxy way)
+            (list (or (%pcl-quad (first proxy))
+                      (handler-case (first (modus-int::%pcl-resolve (first proxy))) (error () (error "no address for the proxy, ~A" (first proxy)))))
+                  (second proxy) (and (third proxy) (%pcl-base64 (third proxy))))))
+    (let ((find (if proxy (lambda (h) (declare (ignore h)) (list (+ #xC6120000 (incf made))))
+                    (lambda (h) (handler-case (modus-int::%pcl-resolve h) (error () (push h (pcs-lost s)) nil))))))
+      (multiple-value-bind (net whom) (modus-int::linux-outside hosts :connect (lambda (f ip port) (modus-int::%pcl-connect f ip port way)) :resolve find)
+        ;; a shell is of use without a network
+        (when (and hosts (eq (first *pcl-ran*) :claude) (= (length *pcl-lost*) (length hosts))) (error "no address for ~A: is the network up?" (first hosts)))
+        (setf (modus-int::pcy-net way) whom (pcs-way s) way
+              (modus-int::lxw-more whom) (lambda (name) (let ((*pcl* s)) (and (%pcl-host-p name) (%pcl-under-p name) (< (length (modus-int::lxw-hosts whom)) 200) (funcall find name)))))
+        (lambda (f ip port) (let ((*pcl* s)) (%pcl-hosts-now find whom) (funcall net f ip port)))))))
 (defun %pcl-under-p (name)
   "Whether NAME is one of the settings' hosts, or a subdomain of one."
   (some (lambda (h) (let ((at (- (length name) (length h)))) (and (>= at 0) (string= h (subseq name at)) (or (= at 0) (char= #\. (char name (- at 1)))))))
         (%pcl-get :hosts)))
-(defun %pcl-hosts-now (find)
+(defun %pcl-hosts-now (find whom)
   "Before each new socket of the program: the hosts are the settings', changed since it started or not."
-  (let ((hosts (%pcl-get :hosts)))
+  (let ((hosts (%pcl-get :hosts)) (now (modus-int::lxw-hosts whom)))
     (unless (equal hosts (second *pcl-ran*))
       (setq *pcl-lost* (remove-if-not (lambda (h) (member h hosts :test #'string=)) *pcl-lost*)
-            modus-int::*lx-hosts* (append (mapcar (lambda (h) (or (assoc h modus-int::*lx-hosts* :test #'string=) (cons h (funcall find h)))) hosts)
-                                          (remove-if-not (lambda (x) (and (%pcl-under-p (car x)) (not (member (car x) hosts :test #'string=)))) modus-int::*lx-hosts*))
-            *pcl-ran* (list (first *pcl-ran*) hosts (third *pcl-ran*))))))
-(defun %pcl-run (past)
-  "Run the program the settings name until it ends: how."
+            *pcl-ran* (list (first *pcl-ran*) hosts (third *pcl-ran*)))
+      (setf (modus-int::lxw-hosts whom)
+            (append (mapcar (lambda (h) (or (assoc h now :test #'string=) (cons h (funcall find h)))) hosts)
+                    (remove-if-not (lambda (x) (and (%pcl-under-p (car x)) (not (member (car x) hosts :test #'string=)))) now))))))
+(defun %pcl-start ()
+  "Start the program the settings name."
   (%pcl-wayland *kiln-desk*)
   (setq *pcl-ran* (%pcl-wanted) *pcl-since* (get-internal-real-time))
   (setf (glass-term::terminal-title *pcl-tm*) nil)
-  (let* ((claude (eq (first *pcl-ran*) :claude))
-         (pixels (%pcl-pixels))
-         (lx (modus-int::linux-start (third (assoc (first *pcl-ran*) *pcl-programs*)) (if (and claude past) (list "--continue") nil)
-                                     :files *pcl-tree* :cwd "/work" :limit 1000 :net (or *pcl-net* (%pcl-net))
-                                     :tty (list (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-rows *pcl-tm*) '%pcl-read '%pcl-write (first pixels) (second pixels))
-                                     :env (append *pcl-env* '("XDG_RUNTIME_DIR=/run/modus" "WAYLAND_DISPLAY=wayland-0" "XDG_SESSION_TYPE=wayland" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home" "SHELL=/bin/bash" "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8"
-                                                              "PS1=\\[\\e]0;\\w\\a\\]\\w\\$ "          ; the shell's window is called what its directory is
-                                                              "DISABLE_AUTOUPDATER=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")))))
-    (setq *pcl-linux* lx)
-    (unwind-protect (modus-int::linux-go lx) (setq *pcl-linux* nil) (modus-int::linux-stop lx))))
+  (let* ((s *pcl*) (program (assoc (first *pcl-ran*) *pcl-programs*)) (pixels (%pcl-pixels))
+         (past (setf (pcs-went-on s) (and (eq (first program) :claude) (pcs-past s) (%pcl-past-p)))))
+    (setq *pcl-linux*
+          (modus-int::linux-start (third program) (append (cdddr program) (if past (list "--continue") nil))
+                                  :files *pcl-tree* :cwd (if (assoc "/work" (pcs-shares s) :test #'string=) "/work" "/home") :limit 1000 :net (or *pcl-net* (%pcl-net))
+                                  :tty (list (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-rows *pcl-tm*)
+                                             (lambda () (let ((*pcl* s)) (%pcl-read))) (lambda (v) (let ((*pcl* s)) (%pcl-write v))) (first pixels) (second pixels))
+                                  :env (append *pcl-env* (pcs-env s) '("XDG_RUNTIME_DIR=/run/modus" "WAYLAND_DISPLAY=wayland-0" "XDG_SESSION_TYPE=wayland" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home"
+                                                                       "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8")))
+          (pcs-state s) :run)))
 (defun %pcl-paths (&rest dirs)
   "The paths of all that is in DIRS."
   (loop for d in dirs for n = (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts d) nil)
         nconc (when (and n (modus-int::lxn-kids n))
                 (loop for k being the hash-keys of (modus-int::lxn-kids n) collect (concatenate 'string d "/" k)))))
 (defun %pcl-chore (what)
-  "On the program's thread, none running: what the settings asked for."
+  "On the programs' thread, none of this environment's running: what the settings asked for."
   (when (member what '(:sign-out :erase))
     (%pcl-say "~C[2J~C[H" (code-char 27) (code-char 27))
-    (%pcl-line (if (eq what :erase) "Erasing /home and /work..." "Erasing the login..."))
+    (%pcl-line (if (eq what :erase) "Erasing ~{~A~^ and ~}..." "Erasing the login...") (mapcar #'car (pcs-shares *pcl*)))
     (modus-int::linux-forget *pcl-tree*
-      (if (eq what :erase) (%pcl-paths "/home" "/work")
+      (if (eq what :erase) (apply #'%pcl-paths (mapcar #'car (pcs-shares *pcl*)))
           ;; where Claude Code keeps it, or a key made with it
           (cons "/home/.claude/.credentials.json"
                 (remove-if-not (lambda (p) (search "/.claude.json" p)) (%pcl-paths "/home" "/home/.claude" "/home/.claude/backups")))))
+    (when (eq what :erase) (%pcl-files))                                  ; as it was at first
     (%pcl-line "Done.")))
-(defun %pcl-wait-key ()
-  "The next key's character, in lower case; or NIL, the settings want something."
-  (loop (let ((s (%pcl-typed))) (cond (*pcl-next* (return nil)) (s (return (char-downcase (char s 0)))) (t (modus-int::%sleep-ms 20))))))
+(defun %pcl-ended (how)
+  "The program ended, or was: what now?"
+  (let ((s *pcl*) (claude (eq (first *pcl-ran*) :claude)))
+    (setq *pcl-linux* nil)
+    (%pcl-say "~C[?1049l~C[?25h~C[?1000l~C[?1002l~C[?1003l~C[?1006l~C[?2004l~C[0m" #1=(code-char 27) #1# #1# #1# #1# #1# #1# #1#)
+    (t4-log "~A: ~A ended: ~S" (pcs-name s) (first *pcl-ran*) how)
+    (cond (*pcl-next* (setf (pcs-past s) t (pcs-state s) :start))
+          ((and (pcs-went-on s) (not (equal how '(:exit 0))) (< (- (get-internal-real-time) *pcl-since*) (* 5 internal-time-units-per-second)))
+           (setf (pcs-past s) nil (pcs-state s) :start))                  ; nothing to go on with after all
+          (t (%pcl-line "")
+             (%pcl-line "~A ended~:[: ~S~;.~*~]  Enter: ~:[start it again.~;go on.  N: a new conversation.~]"
+                        (second (assoc (first *pcl-ran*) *pcl-programs*)) (equal how '(:exit 0)) (second how) claude)
+             (setf (pcs-state s) :ask)))))
+(defun %pcl-step ()
+  "On the programs' thread: what the environment wants, or a part of it that takes a moment.  Its state:
+   :NEW, nothing is there yet; :READ, its archive is being read; :START; :RUN; :ASK, its program ended, and a key
+   starts the next one; :SORRY, something was wrong, and a key tries it again."
+  (let ((s *pcl*))
+    (handler-case
+        (ecase (pcs-state s)
+          (:new (unless *pcl-at* (%pcl-prepare)) (setf (pcs-got s) 0 (pcs-state s) :read))
+          (:read (when (%pcl-read-programs) (setf (pcs-state s) :start)))
+          (:start (%pcl-chore (shiftf *pcl-next* nil)) (%pcl-start))
+          (:run (modus-int::linux-stop *pcl-linux*) (%pcl-ended '(:exit :stopped)))
+          (:ask (let ((typed (if *pcl-next* nil (%pcl-typed))))
+                  (setf (pcs-past s) (not (and typed (char-equal #\n (char typed 0)))) (pcs-state s) :start)))
+          (:sorry (%pcl-typed) (setf (pcs-state s) (if *pcl-tree* :start :new))))
+      (error (e)
+        (t4-log "~A: ~A" (pcs-name s) e)
+        (when *pcl-linux* (ignore-errors (modus-int::linux-stop *pcl-linux*)) (setq *pcl-linux* nil))
+        (%pcl-line "~A" (or (ignore-errors (princ-to-string e)) "an error"))
+        (%pcl-line "Enter: once more.")
+        (setf (pcs-state s) :sorry)))))
 (defun %pcl-main ()
-  (let ((past t))
-    (loop
-      (handler-case
-          (progn
-            (unless *pcl-tree* (%pcl-prepare))
-            (%pcl-chore (shiftf *pcl-next* nil))
-            (let* ((t0 (get-internal-real-time)) (claude (eq (%pcl-get :program) :claude)) (go-on (and claude past (%pcl-past-p))) (r (%pcl-run go-on)))
-              (%pcl-say "~C[?1049l~C[?25h~C[?1000l~C[?1002l~C[?1003l~C[?1006l~C[?2004l~C[0m" #1=(code-char 27) #1# #1# #1# #1# #1# #1# #1#)
-              (t4-log "linux: ~A ended: ~S" (first *pcl-ran*) r)
-              (cond (*pcl-next* (setq past t))
-                    ((and go-on (not (equal r '(:exit 0))) (< (- (get-internal-real-time) t0) (* 5 internal-time-units-per-second)))
-                     (setq past nil))                                     ; nothing to go on with after all
-                    (t (%pcl-line "")
-                       (%pcl-line "~A ended~:[: ~S~;.~*~]  Enter: ~:[start it again.~;go on.  N: a new conversation.~]"
-                                  (second (assoc (first *pcl-ran*) *pcl-programs*)) (equal r '(:exit 0)) (second r) claude)
-                       (setq past (not (eql #\n (%pcl-wait-key))))))))
-        (error (e)
-          (t4-log "linux: ~A" e)
-          (%pcl-line "~A" (or (ignore-errors (princ-to-string e)) "an error"))
-          (%pcl-line "Enter: once more.")
-          (%pcl-wait-key))))))
+  (loop
+    (setq modus-int::*lx-stop* nil)                                       ; %PCL-TICK sets it for as long as one wants something
+    (dolist (*pcl* *pcl-spaces*) (when (%pcl-wants-p *pcl*) (%pcl-step)))
+    (let ((run (remove nil (mapcar #'pcs-linux *pcl-spaces*))))
+      (if (null run) (unless (some #'%pcl-wants-p *pcl-spaces*) (modus-int::%sleep-ms 20))
+          (multiple-value-bind (lx how) (modus-int::linux-go-on run)
+            (when lx (let ((*pcl* (find lx *pcl-spaces* :key #'pcs-linux))) (%pcl-ended how))))))))
 
 ;;; ---- the settings, on the window's other side --------------------------------------------------------
 (defvar +t4s-bg+) (defvar +t4s-ink+) (defvar +t4s-dim+) (defvar +t4s-button+) (defvar +t4s-accent+)     ; t420-settings.lisp
 (defun %pcl-refused ()
   "Up to three hosts the program asked for by name and may not reach, the latest first."
   (let ((l nil))
-    (loop for x in modus-int::*lx-log* for n from 0 below 500
+    (loop for x in (and (pcs-way *pcl*) (modus-int::lxw-log (modus-int::pcy-net (pcs-way *pcl*)))) for n from 0 below 500
           do (when (and (eq (car x) :name) (%pcl-host-p (second x)) (not (%pcl-under-p (second x))))
                (pushnew (second x) l :test #'string=)))
     (let ((l (nreverse l))) (subseq l 0 (min 3 (length l))))))
@@ -530,7 +607,6 @@
           (format nil "~A runs: ~D process~:*~[~;~:;es~], ~D MB, ~:[~D h ~D min~;~*~D min~]" name (length all)
                   (ash (loop for p in all sum (or (ignore-errors (modus-int::space-used (modus-int::lx-space p))) 0)) -8)
                   (< min 60) (floor min 60) (mod min 60))))))
-(defvar *pcl-hits* nil "What can be pressed in the settings: ((KIND ARGUMENT) X Y WIDTH HEIGHT) each.")
 (defun %pcl-panel (done)
   "The settings: (values DRAW KEY PRESS), functions of the framebuffer, of a key and of a point.  DONE closes them."
   (let ((typed "") (proxy "") (into :host) (sure nil) (sure-at 0) (said nil))
@@ -554,7 +630,7 @@
                  (:add (add (or x typed)))
                  (:into (setq into x))
                  (:proxy (if x (use) (keep :proxy nil)))
-                 (:usual (keep :hosts (copy-list *pcl-hosts*)))
+                 (:usual (keep :hosts (copy-list (pcs-hosts *pcl*))))
                  (:mb (keep :mb x))
                  ((:sign-out :erase)
                   (cond ((not (sure-p kind)) (setq sure kind sure-at (get-internal-real-time)))
@@ -563,7 +639,7 @@
                  (:restart (setq *pcl-next* :restart) (funcall done))
                  (:done (funcall done))))
              (draw (fb)
-               (let ((y 16) (hosts (%pcl-get :hosts)))
+               (let ((y 16) (hosts (%pcl-get :hosts)) (linux (eq (pcs-key *pcl*) :linux)) (said-no (and (pcs-way *pcl*) (modus-int::pcy-said (pcs-way *pcl*)))))
                  (setq *pcl-hits* nil)
                  (flet ((text (x y s &key (color +t4s-ink+) bold (size 13)) (glass:fb-text fb x y s :size size :color color :font (glass:default-font bold)))
                         (button (x y label kind &key on warn arg)
@@ -594,7 +670,7 @@
                      (incf y 28))
                    (unless hosts (text 120 y "none: the program is offline" :color +t4s-dim+) (incf y 28))
                    (box y :host typed "a host to add")
-                   (let ((x (button 460 (- y 4) "Add" :add))) (unless (equal hosts *pcl-hosts*) (button x (- y 4) "Usual ones" :usual)))
+                   (let ((x (button 460 (- y 4) "Add" :add))) (unless (equal hosts (pcs-hosts *pcl*)) (button x (- y 4) "Usual ones" :usual)))
                    (incf y 28)
                    (text 120 y "These, by HTTPS, and nothing else.  Every program in the window has the same." :color +t4s-dim+ :size 11)
                    (incf y 18)
@@ -611,19 +687,20 @@
                                 (button 460 (- y 4) "Remove" :proxy))
                            (t (box y :proxy (%pcl-hidden proxy) "none.  host:port, or user:password@host:port") (button 460 (- y 4) "Use" :proxy :arg t)))
                      (incf y 28)
-                     (cond ((and now modus-int::*pcl-proxy-said*) (text 120 y (format nil "The proxy said: ~A" modus-int::*pcl-proxy-said*) :color #xf2c14e :size 12) (incf y 18))
+                     (cond ((and now said-no) (text 120 y (format nil "The proxy said: ~A" said-no) :color #xf2c14e :size 12) (incf y 18))
                            (now (text 120 y "The desk makes the tunnels: no program sees the proxy or its password." :color +t4s-dim+ :size 11) (incf y 18))))
                    (incf y 6)
-                   (text 16 (+ y 4) "Memory" :bold t)
-                   (let ((x 120)) (dolist (mb '(1024 2048 3072)) (setq x (button x y (format nil "~D GB" (ash mb -10)) :mb :on (= mb (%pcl-get :mb)) :arg mb)))
-                     (when *pcl-at* (text (+ x 6) (+ y 5) "from the desk's next start" :color +t4s-dim+ :size 11)))
-                   (incf y 38)
+                   (when linux
+                     (text 16 (+ y 4) "Memory" :bold t)
+                     (let ((x 120)) (dolist (mb '(1024 2048 3072)) (setq x (button x y (format nil "~D GB" (ash mb -10)) :mb :on (= mb (%pcl-get :mb)) :arg mb)))
+                       (when *pcl-at* (text (+ x 6) (+ y 5) "from the desk's next start" :color +t4s-dim+ :size 11)))
+                     (incf y 38))
                    (text 16 (+ y 4) "Kept" :bold t)
-                   (let ((x (button 120 y (if (sure-p :sign-out) "Sure?  Sign out" "Sign out") :sign-out :warn (sure-p :sign-out))))
+                   (let ((x (if linux (button 120 y (if (sure-p :sign-out) "Sure?  Sign out" "Sign out") :sign-out :warn (sure-p :sign-out)) 120)))
                      (setq x (button x y (if (sure-p :erase) "Sure?  Erase all" "Erase all") :erase :warn (sure-p :erase)))
                      (when *pcl-tree*
-                       (text (+ x 6) (+ y 5) (format nil "/home and /work: ~D of ~D MB" (ceiling modus-int::*lxd-at* 2048) (floor modus-int::*lxd-half* 2048)) :color +t4s-dim+ :size 11)))
-                   (text 120 (+ y 30) "On this disk, the login too, and not encrypted.  Signing out here erases it here only." :color +t4s-dim+ :size 11)
+                       (text (+ x 6) (+ y 5) (format nil "~:[/home and C:~;/home and /work~], the disk: ~D of ~D MB" linux (ceiling modus-int::*lxd-at* 2048) (floor modus-int::*lxd-half* 2048)) :color +t4s-dim+ :size 11)))
+                   (text 120 (+ y 30) (if linux "On this disk, the login too, and not encrypted.  Signing out here erases it here only." "On this disk, not encrypted.  Erasing makes C: what it was at first.") :color +t4s-dim+ :size 11)
                    (incf y 60)
                    (let ((x (button 120 y "Done" :done :on (not (changed-p)))))
                      (setq x (button x y (if *pcl-linux* "Restart the program" "Start the program") :restart :on (changed-p)))
@@ -643,7 +720,6 @@
       (values #'draw #'key #'press))))
 
 ;;; ---- the window ---------------------------------------------------------------------------------------
-(defvar *pcl-called* nil "(what the program calls itself . the window's title for it).")
 (defun %pcl-title (settings-p)
   "The desk's word first: a program can say what it likes about itself, not whose window it is."
   (let ((name (cond (settings-p :settings) (t (or (and *pcl-linux* *pcl-tm* (glass-term::terminal-title *pcl-tm*)) (first *pcl-ran*) (%pcl-get :program))))))
@@ -652,8 +728,13 @@
                      ((stringp name) (string-trim " " (remove-if-not (lambda (c) (< 31 (char-code c) #x250)) name)))
                      (t (second (assoc name *pcl-programs*))))))
         (when (or (null s) (string= s "")) (setq s (second (assoc (first *pcl-ran*) *pcl-programs*))))
-        (setq *pcl-called* (cons name (concatenate 'string "space/linux: " (subseq s 0 (min 80 (length s))))))))
+        (setq *pcl-called* (cons name (concatenate 'string (pcs-name *pcl*) ": " (subseq s 0 (min 80 (length s))))))))
     (cdr *pcl-called*)))
+(defun %pcl-app-of (s)
+  "The app of the environment S: whatever the desk calls of it finds S in *PCL*."
+  (lambda (fb)
+    (values-list (mapcar (lambda (f) (if (functionp f) (lambda (&rest a) (let ((*pcl* s)) (apply f a))) f))
+                         (let ((*pcl* s)) (multiple-value-list (%pcl-app fb)))))))
 (defun %pcl-app (fb)
   "The desk's app contract: (values on-key on-pointer tick copy-p close resize text-p ... title-fn props-fn)."
   (unless *pcl-lock* (setq *pcl-lock* (sb-thread:make-mutex :name "linux")))
@@ -675,6 +756,7 @@
       (glass:fb-fill fb (glass-term::pal 0))
       (fit (glass:fb-width fb) (glass:fb-height fb))
       (pushnew '%pcl-tick *t4-wait-hooks*)
+      (unless (pcs-state *pcl*) (setf (pcs-state *pcl*) :new))
       (unless (and *pcl-thread* (sb-thread:thread-alive-p *pcl-thread*))
         (setq *pcl-thread* (sb-thread:make-thread '%pcl-main :name "linux")))
       (values (lambda (down ks)
@@ -703,8 +785,10 @@
 ;;; modus's x64-linux-wayland.lisp is the server they draw through.  Each of their windows is one of the desk's, with
 ;;; the desk's frame, and a title that says where it comes from.
 
-(defun %pcl-window-title (win) (let ((s (modus-int::wlwin-title win))) (concatenate 'string "space/linux: " (if (string= s "") "a window" s))))
-(defun %pcl-window-app (win)
+(defun %pcl-whose (win) "The name of the environment WIN's program is in."
+  (let ((s (find (modus-int::wlc-top (modus-int::wlwin-client win)) *pcl-spaces* :key #'pcs-linux))) (if s (pcs-name s) "a space")))
+(defun %pcl-window-title (whose win) (let ((s (modus-int::wlwin-title win))) (concatenate 'string whose ": " (if (string= s "") "a window" s))))
+(defun %pcl-window-app (win whose)
   (lambda (fb)
     (modus-int::wl-tell win :size (glass:fb-width fb) (glass:fb-height fb))
     (values (lambda (down ks) (modus-int::wl-tell win :key down ks))
@@ -716,14 +800,14 @@
               (glass:fb-resize fb w h) (modus-int::wl-relayer-later win)
               (unless (and (= w (modus-int::wlwin-shown-w win)) (= h (modus-int::wlwin-shown-h win))) (modus-int::wl-tell win :size w h)))
             t nil nil nil nil
-            (lambda () (%pcl-window-title win)))))
+            (lambda () (%pcl-window-title whose win)))))
 (defun %pcl-windows (what win)
   "WL-HOST: on the programs' thread, WIN opened, closed, or has another size."
   (let ((desk *kiln-desk*))
     (case what
       (:open (%pcl-desk (lambda ()
-               (let ((label "space/linux: window"))
-                 (glass.wm:wm-register-app desk label (%pcl-window-app win) :width (modus-int::wlwin-w win) :height (modus-int::wlwin-h win) :format :xrgb)
+               (let* ((whose (%pcl-whose win)) (label (concatenate 'string whose ": window")))
+                 (glass.wm:wm-register-app desk label (%pcl-window-app win whose) :width (modus-int::wlwin-w win) :height (modus-int::wlwin-h win) :format :xrgb)
                  (unwind-protect (setf (modus-int::wlwin-host win) (glass.wm:wm-open desk label))
                    (setf (glass.wm::wm-apps desk) (remove label (glass.wm::wm-apps desk) :key #'first :test #'equal)))))))
       (:close (let ((s (shiftf (modus-int::wlwin-host win) nil))) (when s (%pcl-desk (lambda () (when (member s (glass.wm::wm-surfaces desk)) (glass.wm::wm-close desk s)))))))
@@ -734,6 +818,7 @@
     (setq modus-int::*wl-screen* (cons (glass:fb-width (glass.wm::wm-fb desk)) (glass:fb-height (glass.wm::wm-fb desk))) modus-int::*wl-host* '%pcl-windows)))
 
 (defun %pcl-on-desk (desk dw dh)
-  (when (and (ignore-errors (%pcl-file :linux-programs)) (%pcl-file :linux-files))
-    (%kiln-desk-register-app desk "space/linux" '%pcl-app :width (min dw 860) :height (min (- dh 80) 640))))
+  (dolist (s *pcl-spaces*)
+    (when (and (ignore-errors (%pcl-file (pcs-archive s))) (%pcl-file :linux-files))
+      (%kiln-desk-register-app desk (pcs-name s) (%pcl-app-of s) :width (min dw 860) :height (min (- dh 80) 640)))))
 (setq *kiln-desk-setup-hooks* (append (remove '%pcl-on-desk *kiln-desk-setup-hooks*) (list '%pcl-on-desk)))
