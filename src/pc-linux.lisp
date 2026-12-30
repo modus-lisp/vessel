@@ -498,6 +498,20 @@
       (when (< (- at from) (* 700 mb)) (error "Linux programs need 1.5 GB of memory above the first 4: this machine has ~D MB" (floor (- hi lo) mb)))
       (setq modus-int::*sp-pool-lo* (modus-int::sp-map-ram from top) modus-int::*sp-pool-hi* at)
       at)))
+(defvar *pcl-lent* nil "The desk's fonts as LINUX-LEND has them: one copy, for all environments.")
+(defun %pcl-fonts ()
+  "The desk's own fonts, (NAME . bytes) each."
+  (append (loop for (family name) in '((:sans "Sans") (:serif "Serif") (:mono "Mono"))
+                nconc (loop for (weight style what) in '((:regular :roman "Regular") (:bold :roman "Bold") (:regular :italic "Italic") (:bold :italic "BoldItalic"))
+                            for f = (gethash (list family weight style) scribe::*font-cache*)
+                            when (scribe::font-p f) collect (cons (format nil "Liberation~A-~A.ttf" name what) (scribe::font-data f))))
+          (let ((f (gethash "Twemoji.ttf" scribe::*fallback-cache*))) (when (scribe::font-p f) (list (cons "Twemoji.ttf" (scribe::font-data f)))))))
+(defun %pcl-lend (fonts at)
+  "Put FONTS at the address AT."
+  (setq *pcl-lent* (loop for (name . data) in fonts for n = (length data) for end = (* 4096 (ceiling n 4096))
+                         do (modus-int::sp-zero (+ at (- end 4096)) 4096)
+                            (loop for i from 0 below n do (setf (mem-ref (+ at i) :u8) (aref data i)))
+                         collect (list name at n) do (incf at end))))
 (defvar *pcl-at* nil "The archives' address, once they have one.")
 (defvar *pcl-store* nil "LINUX.STO as *PCU* has it, if it was there when the first window was opened: no archive is read then, but by the page.")
 (defun %pcl-prepare ()
@@ -509,9 +523,10 @@
   (setq *tcp-port-next* (logand (%pcl-u32) #x3FFF))
   (setq *pcl-store* (let ((f (%pcl-desk (lambda () (%pcl-file :linux-store))))) (and f (> (fourth f) 0) f)))
   (let* ((big 2097152) (rooms (mapcar (lambda (s) (let ((f (if *pcl-store* nil (%pcl-desk (lambda () (%pcl-file (pcs-archive s))))))) (if (and f (> (fourth f) 4096)) (* big (ceiling (fourth f) big)) 0))) *pcl-spaces*))
-         (at (%pcl-memory (reduce #'+ rooms))))
+         (fonts (%pcl-fonts)) (at (%pcl-memory (reduce #'+ fonts :key (lambda (f) (* 4096 (ceiling (length (cdr f)) 4096))) :initial-value (reduce #'+ rooms)))))
     (setq *pcl-at* at)
     (loop for s in *pcl-spaces* for room in rooms when (> room 0) do (setf (pcs-at s) at) (incf at room))
+    (%pcl-lend fonts at)
     (modus-int::sp-init)))
 (defun %pcl-read-kept ()
   "What is kept, once."
@@ -571,6 +586,7 @@
   "The environment's tree: its archive's files, or TREE, and in it the directories that are kept."
   (let ((tree (or tree (modus-int::linux-tree (modus-int::linux-archive (pcs-at *pcl*))))))
     (loop for (path . at) in (pcs-shares *pcl*) do (modus-int::linux-share tree path *pcl-kept* at))
+    (when *pcl-lent* (modus-int::linux-lend tree "/usr/share/fonts/modus" *pcl-lent*))
     (modus-int::linux-directory tree "/run/modus" #o700)                  ; where the windows' server is, and the bus
     (modus-int::linux-directory tree "/run/dbus" #o755)
     (setq *pcl-tree* tree)))
