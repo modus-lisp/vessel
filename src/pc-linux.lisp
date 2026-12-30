@@ -487,7 +487,7 @@
 (defun %pcl-rest (ns)
   "Nothing in the programs can go on, for NS so far: sleep, longer the longer it lasts, but look at once at a key."
   (let ((end (cond ((< ns 50000000) 1) ((< ns 1000000000) 4) (t 10))))
-    (loop repeat end until (or modus-int::*lx-stop* (some (lambda (s) (or (pcs-keys s) (pcs-size s))) *pcl-spaces*) (modus-int::wl-news-p) modus-int::*db-news*) do (modus-int::%sleep-ms 1))))
+    (loop repeat end until (or modus-int::*lx-stop* (some (lambda (s) (or (pcs-keys s) (pcs-size s))) *pcl-spaces*) (modus-int::wl-news-p) modus-int::*db-news* modus-int::*snd-news*) do (modus-int::%sleep-ms 1))))
 (defun %pcl-past-p ()
   "Whether there is a conversation to go on with."
   (let ((n (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts "/home/.claude/projects/-work") nil)))
@@ -530,6 +530,7 @@
   (%pcl-wayland *kiln-desk*)
   (setq *pcl-ran* (%pcl-wanted) *pcl-since* (get-internal-real-time))
   (setf (glass-term::terminal-title *pcl-tm*) nil)
+  (setq modus-int::*snd-host* (and glass.desk::*media-mixer* '%pcq-sound))      ; no speaker, no sound
   (let* ((s *pcl*) (program (assoc (first *pcl-ran*) *pcl-programs*)) (pixels (%pcl-pixels))
          (past (setf (pcs-went-on s) (and (eq (first program) :claude) (pcs-past s) (%pcl-past-p)))))
     (setf *pcl-linux*
@@ -537,7 +538,7 @@
                                   :files *pcl-tree* :cwd (pcs-cwd s) :limit 1000 :net (or *pcl-net* (%pcl-net))
                                   :tty (list (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-rows *pcl-tm*)
                                              (lambda () (let ((*pcl* s)) (%pcl-read))) (lambda (v) (let ((*pcl* s)) (%pcl-write v))) (first pixels) (second pixels))
-                                  :env (append *pcl-env* (pcs-env s) '("XDG_RUNTIME_DIR=/run/modus" "WAYLAND_DISPLAY=wayland-0" "XDG_SESSION_TYPE=wayland" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/modus/bus" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home"
+                                  :env (append *pcl-env* (pcs-env s) '("XDG_RUNTIME_DIR=/run/modus" "WAYLAND_DISPLAY=wayland-0" "XDG_SESSION_TYPE=wayland" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/modus/bus" "PULSE_SERVER=unix:/run/modus/pulse" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home"
                                                                        "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8")))
           (pcs-state s) :run)))
 (defun %pcl-paths (&rest dirs)
@@ -837,6 +838,26 @@
                                                                                  (let ((keys (eq s (glass.wm::wm-focus desk))))
                                                                                    (glass.wm::wm-close desk s) (when keys (%pcl-keys-back desk (%pcl-whose win))))))))))
       (:size (let ((s (modus-int::wlwin-host win))) (when s (%pcl-desk (lambda () (glass.wm::wm-resize desk s (modus-int::wlwin-w win) (modus-int::wlwin-h win))))))))))
+;;; Their sound: modus's x64-linux-sound.lisp has the streams, and each is a source of the desk's mixer.
+(defvar *pcq-sounds* nil "(STREAM MIXER . SOURCE) of those that play.")
+(defvar *pcq-cushion* nil "*KILN-CUSHION* as it was, while programs play; or NIL.")
+(defun %pcq-sound (what s)
+  "*SND-HOST*, on the programs' thread."
+  ;; a game's sound goes with its picture: a tenth of a second waits for the speaker then, not 0.4
+  (when (and (eq what :open) (null *pcq-cushion*)) (setq *pcq-cushion* *kiln-cushion* *kiln-cushion* (min *kiln-cushion* 4800)))
+  (case what
+    (:open (let* ((m glass.desk::*media-mixer*) (n (and m (glass:mixer-frame-samples m))) (v (and m (make-array n :element-type '(signed-byte 16) :initial-element 0)))
+                  (c (modus-int::snds-client s)) (name (modus-int::sndc-name c)))
+             (when m
+               (push (list* s m (glass:mixer-add-source m (lambda ()          ; on the desk's thread, every 20 ms
+                                                            (setq modus-int::*snd-delay* (floor (* 1000000 (or (glass:mixer-output-latency m) 0)) (glass:mixer-rate m)))
+                                                            (and (plusp (modus-int::snd-take s v n)) v))
+                                                        :name (concatenate 'string (%pcq-whose (modus-int::sndc-top c)) (if (string= name "") "" ": ") name)))
+                     *pcq-sounds*))))
+    (:close (let ((x (assoc s *pcq-sounds*)))
+              (when x
+                (setq *pcq-sounds* (remove x *pcq-sounds*)) (glass:mixer-remove-source (cadr x) (cddr x))
+                (when (and *pcq-cushion* (null *pcq-sounds*)) (setq *kiln-cushion* (shiftf *pcq-cushion* nil))))))))
 (defun %pcl-wayland (desk)
   "Let programs open windows on DESK."
   (when (typep desk 'glass.wm::wm)
