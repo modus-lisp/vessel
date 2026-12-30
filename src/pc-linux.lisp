@@ -212,7 +212,7 @@
   (setq *pcl-set* (let ((s (copy-list *pcl-set*))) (setf (getf s key) value) s))
   (t4-setting-keep (pcs-key *pcl*) *pcl-set*))
 (defvar *pcu-names*) (defvar *pcu*)
-(dolist (n '(("LINUX   IMG" . :linux-programs) ("LINUX   DAT" . :linux-files) ("WINDOWS IMG" . :windows-programs))) (pushnew n *pcu-names* :key #'cdr))
+(dolist (n '(("LINUX   IMG" . :linux-programs) ("LINUX   DAT" . :linux-files) ("LINUX   STO" . :linux-store) ("WINDOWS IMG" . :windows-programs))) (pushnew n *pcu-names* :key #'cdr))
 
 (defvar *pcl-lock* nil)
 (defvar *pcl-job* nil "(THUNK DONE VALUE ERROR): what the thread waits for the desk to do.")
@@ -324,6 +324,8 @@
 ;;;     ssh desk put-linux N   N bytes from standard input: LINUX.IMG, made when the disk has none
 ;;;     ssh desk put-windows N the same for WINDOWS.IMG
 ;;;     ssh desk make-state    LINUX.DAT, 256 MB of zeroes; one that is there stays as it is
+;;;     ssh desk make-store N  LINUX.STO, N MB (2048) for what programs write, the next start uses it: all of an
+;;;                            environment's files stay then, those apk installs too
 ;;; The one thing in the desk that writes the FAT.  *PCD-ALSO* names the sectors, one step at a time, and
 ;;; each step that takes a cluster or a name looks once more that it is free.  A chain is on the disk, in
 ;;; every copy of the FAT, before a name refers to it: a power cut leaves lost clusters at worst.
@@ -427,9 +429,19 @@
           (%t4h-desk (lambda () (%pcl-fat-sync) (%pcu-size file 268435456)))
           (%t4h-say chan "LINUX.DAT: made, 268435456 bytes~%"))))
   0)
+(defun %pcl-make-store (chan &optional (n "2048"))
+  (let ((mb (parse-integer n)) (old (%t4h-desk (lambda () (%pcl-file :linux-store)))))
+    (cond ((and old (> (fourth old) 0)) (%t4h-say chan "LINUX.STO is there: ~D bytes, left as it is~%" (fourth old)))
+          ((not (<= 64 mb 4000)) (error "64 to 4000 MB"))
+          (t (let* ((file (%pcl-place :linux-store (* mb 1048576))) (bytes (min (* mb 1048576) (* 512 (third file)))))
+               (%t4h-desk (lambda ()                               ; its first page says that it is a store: none yet
+                            (dotimes (i 8192) (setf (mem-ref (+ #x30000 (* 4 i)) :u32) 0))
+                            (%pcl-fat-write (second file) 64) (%pcl-fat-sync) (%pcu-size file bytes)))
+               (%t4h-say chan "LINUX.STO: made, ~D bytes; the desk's next start uses it~%" bytes)))))
+  0)
 (defun %pcl-ssh-put (chan &optional (n "0")) (%pcl-put-archive chan (parse-integer n) :linux-programs "LINUX.IMG"))
 (defun %pcl-ssh-put-windows (chan &optional (n "0")) (%pcl-put-archive chan (parse-integer n) :windows-programs "WINDOWS.IMG"))
-(dolist (c '(("put-linux" . %pcl-ssh-put) ("put-windows" . %pcl-ssh-put-windows) ("make-state" . %pcl-make-state)))
+(dolist (c '(("put-linux" . %pcl-ssh-put) ("put-windows" . %pcl-ssh-put-windows) ("make-state" . %pcl-make-state) ("make-store" . %pcl-make-store)))
   (setq *t4h-commands* (cons c (remove (car c) *t4h-commands* :key #'car :test #'string=))))
 
 ;;; ---- memory and files --------------------------------------------------------------------------------
@@ -446,6 +458,7 @@
       (setq modus-int::*sp-pool-lo* (modus-int::sp-map-ram from top) modus-int::*sp-pool-hi* at)
       at)))
 (defvar *pcl-at* nil "The archives' address, once they have one.")
+(defvar *pcl-store* nil "LINUX.STO as *PCU* has it, if it was there when the first window was opened: no archive is read then, but by the page.")
 (defun %pcl-prepare ()
   "Once: the memory, with a place in it for each archive on the disk."
   (when (< (t4-entropy-ready) 100) (error "this machine has not gathered enough randomness yet: move the mouse a while, then Enter"))
@@ -453,13 +466,55 @@
         modus-int::*lx-rest* '%pcl-rest)
   ;; not the ports of before a restart by force: the other side may still have those connections
   (setq *tcp-port-next* (logand (%pcl-u32) #x3FFF))
-  (let* ((big 2097152) (rooms (mapcar (lambda (s) (let ((f (%pcl-desk (lambda () (%pcl-file (pcs-archive s)))))) (if (and f (> (fourth f) 4096)) (* big (ceiling (fourth f) big)) 0))) *pcl-spaces*))
+  (setq *pcl-store* (let ((f (%pcl-desk (lambda () (%pcl-file :linux-store))))) (and f (> (fourth f) 0) f)))
+  (let* ((big 2097152) (rooms (mapcar (lambda (s) (let ((f (if *pcl-store* nil (%pcl-desk (lambda () (%pcl-file (pcs-archive s))))))) (if (and f (> (fourth f) 4096)) (* big (ceiling (fourth f) big)) 0))) *pcl-spaces*))
          (at (%pcl-memory (reduce #'+ rooms))))
     (setq *pcl-at* at)
     (loop for s in *pcl-spaces* for room in rooms when (> room 0) do (setf (pcs-at s) at) (incf at room))
     (modus-int::sp-init)))
+(defun %pcl-read-kept ()
+  "What is kept, once."
+  (unless *pcl-kept*
+    (setq modus-int::*lxd-other* (%pcl-disk (%pcl-desk (lambda () (%pcl-file :linux-files))))
+          modus-int::*lxs-disk* (and *pcl-store* (%pcl-disk *pcl-store*)))
+    (let* ((tree (modus-int::linux-tree nil)) (kept (modus-int::linux-keep tree '("/home" "/work" "/spaces"))))
+      (%pcl-line "~D files from the last time." (first kept))
+      (setq *pcl-kept* tree))))
+
+;;; With a store an environment has a whole file system of its own that stays, /spaces/KEY/system: the
+;;; archive's files at first, each read when it is used, and whatever became of them.  Another archive on
+;;; the disk begins it anew: programs of the one and libraries of the other would not fit together.
+(defun %pcl-own (what) (format nil "/spaces/~A/~A" (string-downcase (symbol-name (pcs-key *pcl*))) what))
+(defun %pcl-words (tree path)
+  "The lines of the small file PATH."
+  (let ((n (modus-int::lx-walk tree (modus-int::lx-parts path) t)))
+    (and n (eq (modus-int::lxn-kind n) :file) (< 0 (modus-int::lxn-size n) 65536)
+         (let ((s (map 'string #'code-char (modus-int::lx-node-bytes n 0 (modus-int::lxn-size n)))))
+           (loop for a = 0 then (1+ b) while (< a (length s)) for b = (or (position #\Newline s :start a) (length s)) when (< a b) collect (subseq s a b))))))
+(defun %pcl-read-tree (&optional anew)
+  "The environment's file system; ANEW: as its archive has it, whatever it was."
+  (let ((file (%pcl-desk (lambda () (%pcl-file (pcs-archive *pcl*))))) (number (1+ (position *pcl* *pcl-spaces*))) (system (%pcl-own "system")) (stamp (%pcl-own "stamp")) (had nil))
+    (unless (and file (> (fourth file) 4096) (%pcl-desk (lambda () (%pcl-file :linux-files)))) (error "~A and LINUX.DAT are not both on this disk" (pcs-put *pcl*)))
+    (setq modus-int::*lxs-bases* (cons (cons number (%pcl-disk file)) (remove number modus-int::*lxs-bases* :key #'car)))
+    (%pcl-read-kept)
+    (let ((is (format nil "~D ~D" (fourth file) (modus-int::linux-base-sum number))))
+      (multiple-value-bind (old dir name) (modus-int::lx-walk *pcl-kept* (modus-int::lx-parts system) nil)
+        (when (and old (or anew (not (equal is (first (%pcl-words *pcl-kept* stamp))))))
+          (setq had (%pcl-words old "/etc/apk/world"))
+          (modus-int::lx-kept :unname dir name) (remhash name (modus-int::lxn-kids dir))))
+      (modus-int::linux-kept-directory *pcl-kept* (%pcl-own ""))
+      (multiple-value-bind (tree new) (modus-int::linux-root *pcl-kept* system (lambda () (modus-int::linux-base number)))
+        (when new
+          (modus-int::linux-kept-file *pcl-kept* stamp is)
+          (let ((more (set-difference had (%pcl-words tree "/etc/apk/world") :test #'equal)))
+            (unless anew (when had (%pcl-line "~A is another one: the programs begin with it." (pcs-put *pcl*))))
+            (when more (%pcl-line "To have again what was added:  apk add~{ ~A~}" more))))
+        (%pcl-line "")
+        (%pcl-files tree)
+        t))))
 (defun %pcl-read-programs ()
   "Half a MB more of the environment's archive; at its end, its files.  Whether that was the end."
+  (when *pcl-store* (return-from %pcl-read-programs (%pcl-read-tree)))
   (let* ((file (%pcl-desk (lambda () (%pcl-file (pcs-archive *pcl*))))) (at (pcs-at *pcl*)) (s (pcs-got *pcl*)) (bytes (if file (fourth file) 0)) (sectors (ceiling bytes 512)))
     (when (and (null at) (> bytes 4096)) (error "~A came after the first of these windows was opened: restart the desk" (pcs-put *pcl*)))
     (unless (and at (> bytes 4096) (%pcl-desk (lambda () (%pcl-file :linux-files)))) (error "~A and LINUX.DAT are not both on this disk" (pcs-put *pcl*)))
@@ -469,15 +524,11 @@
       (let ((p (floor (* 100 s) sectors))) (when (> p (floor (* 100 (max 0 (- s 1024))) sectors)) (%pcl-say "~CReading the programs: ~D%" #\Return p))))
     (when (>= s sectors)
       (modus-int::sp-zero (+ at bytes) (- (* 4096 (ceiling bytes 4096)) bytes))
-      (unless *pcl-kept*
-        (setq modus-int::*lxd-other* (%pcl-disk (%pcl-desk (lambda () (%pcl-file :linux-files)))))
-        (let* ((tree (modus-int::linux-tree nil)) (kept (modus-int::linux-keep tree '("/home" "/work" "/spaces"))))
-          (%pcl-line "~D files from the last time." (first kept))
-          (setq *pcl-kept* tree)))
+      (%pcl-read-kept)
       (%pcl-line "") (%pcl-files) t)))
-(defun %pcl-files ()
-  "The environment's tree: its archive's files, and in it the directories that are kept."
-  (let ((tree (modus-int::linux-tree (modus-int::linux-archive (pcs-at *pcl*)))))
+(defun %pcl-files (&optional tree)
+  "The environment's tree: its archive's files, or TREE, and in it the directories that are kept."
+  (let ((tree (or tree (modus-int::linux-tree (modus-int::linux-archive (pcs-at *pcl*))))))
     (loop for (path . at) in (pcs-shares *pcl*) do (modus-int::linux-share tree path *pcl-kept* at))
     (modus-int::linux-directory tree "/run/modus" #o700)                  ; where the windows' server is, and the bus
     (modus-int::linux-directory tree "/run/dbus" #o755)
@@ -556,7 +607,7 @@
           ;; where Claude Code keeps it, or a key made with it
           (cons "/home/.claude/.credentials.json"
                 (remove-if-not (lambda (p) (search "/.claude.json" p)) (%pcl-paths "/home" "/home/.claude" "/home/.claude/backups")))))
-    (when (eq what :erase) (%pcl-files))                                  ; as it was at first
+    (when (eq what :erase) (if *pcl-store* (%pcl-read-tree t) (%pcl-files)))                                  ; as it was at first
     (%pcl-line "Done.")))
 (defun %pcl-ended (how)
   "The program ended, or was: what now?"
@@ -710,7 +761,8 @@
                    (let ((x (if linux (button 120 y (if (sure-p :sign-out) "Sure?  Sign out" "Sign out") :sign-out :warn (sure-p :sign-out)) 120)))
                      (setq x (button x y (if (sure-p :erase) "Sure?  Erase all" "Erase all") :erase :warn (sure-p :erase)))
                      (when *pcl-tree*
-                       (text (+ x 6) (+ y 5) (format nil "~:[/home and C:~;/home and /work~], the disk: ~D of ~D MB" linux (ceiling modus-int::*lxd-at* 2048) (floor modus-int::*lxd-half* 2048)) :color +t4s-dim+ :size 11)))
+                       (text (+ x 6) (+ y 5) (if *pcl-store* (format nil "all files, the disk: ~D of ~D MB" (ash (- modus-int::*lxs-size* modus-int::*lxs-free*) -8) (ash modus-int::*lxs-size* -8))
+                                                         (format nil "~:[/home and C:~;/home and /work~], the disk: ~D of ~D MB" linux (ceiling modus-int::*lxd-at* 2048) (floor modus-int::*lxd-half* 2048))) :color +t4s-dim+ :size 11)))
                    (text 120 (+ y 30) (if linux "On this disk, the login too, and not encrypted.  Signing out here erases it here only." "On this disk, not encrypted.  Erasing makes C: what it was at first.") :color +t4s-dim+ :size 11)
                    (incf y 60)
                    (let ((x (button 120 y "Done" :done :on (not (changed-p)))))
