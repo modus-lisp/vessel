@@ -797,12 +797,17 @@
             (lambda (mask x y) (modus-int::wl-tell win :pointer mask x y))
             (lambda () (let ((box (modus-int::wl-draw win (glass:fb-pixels fb) (glass:fb-width fb) (glass:fb-height fb)))) (when box (glass:fb-touch fb)) box))
             nil
-            (lambda () (setf (modus-int::wlwin-host win) nil) (modus-int::wl-tell win :close))
+            (lambda () (when (shiftf (modus-int::wlwin-host win) nil) (modus-int::wl-tell win :close)))
             (lambda (w h)
               (glass:fb-resize fb w h) (modus-int::wl-relayer-later win)
               (unless (and (= w (modus-int::wlwin-shown-w win)) (= h (modus-int::wlwin-shown-h win))) (modus-int::wl-tell win :size w h)))
             t nil nil nil nil
-            (lambda () (%pcl-window-title whose win)))))
+            (lambda () (%pcl-window-title whose win)) nil
+            (lambda () (modus-int::wl-tell win :close)))))          ; the close box asks the program: it may have a question first
+(defun %pcl-keys-back (desk whose)
+  "The window that had the keys is gone: they go to the top one of the environment WHOSE."
+  (let ((s (find-if (lambda (s) (let ((l (glass.wm::surf-label s))) (or (equal l whose) (equal l (concatenate 'string whose ": window"))))) (glass.wm::stack desk))))
+    (when s (glass.wm::%focus desk s))))
 (defun %pcl-windows (what win)
   "WL-HOST: on the programs' thread, WIN opened, closed, or has another size."
   (let ((desk *kiln-desk*))
@@ -812,7 +817,10 @@
                  (glass.wm:wm-register-app desk label (%pcl-window-app win whose) :width (modus-int::wlwin-w win) :height (modus-int::wlwin-h win) :format :xrgb)
                  (unwind-protect (setf (modus-int::wlwin-host win) (glass.wm:wm-open desk label))
                    (setf (glass.wm::wm-apps desk) (remove label (glass.wm::wm-apps desk) :key #'first :test #'equal)))))))
-      (:close (let ((s (shiftf (modus-int::wlwin-host win) nil))) (when s (%pcl-desk (lambda () (when (member s (glass.wm::wm-surfaces desk)) (glass.wm::wm-close desk s)))))))
+      (:close (let ((s (shiftf (modus-int::wlwin-host win) nil))) (when s (%pcl-desk (lambda ()
+                                                                               (when (member s (glass.wm::wm-surfaces desk))
+                                                                                 (let ((keys (eq s (glass.wm::wm-focus desk))))
+                                                                                   (glass.wm::wm-close desk s) (when keys (%pcl-keys-back desk (%pcl-whose win))))))))))
       (:size (let ((s (modus-int::wlwin-host win))) (when s (%pcl-desk (lambda () (glass.wm::wm-resize desk s (modus-int::wlwin-w win) (modus-int::wlwin-h win))))))))))
 (defun %pcl-wayland (desk)
   "Let programs open windows on DESK."

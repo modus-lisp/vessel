@@ -803,14 +803,14 @@
   (if (%wm-desk-p desk) (%wm-call "WM-OPEN" desk label) (glass.desk:desk-open desk label)))
 
 (defun %kiln-desk-front (desk label)
-  "LABEL's window in front: on glass.wm an open one is raised, else a new one is opened (and on
+  "LABEL's window in front, with the keys: on glass.wm an open one is raised, else a new one is opened (and on
    glass.desk, which cannot be asked for its windows, one is always opened).  The window."
   (let ((s (and (%wm-desk-p desk)
                 (find label (%wm-call "WM-SURFACES" desk)
                       :test (lambda (l w) (equal l (or (and (%wm-sym "SURF-LABEL") (%wm-call "SURF-LABEL" w))
                                                              (%wm-call "SURF-TITLE" w))))))))
     (if s
-        (progn (%wm-call "WM-RAISE" desk s) s)
+        (progn (%wm-call "WM-RAISE" desk s) (%wm-call "%FOCUS" desk s) s)          ; with the keys, as a new one has them
         (%kiln-desk-open desk label))))
 
 (defvar *kiln-desk-first-windows* nil
