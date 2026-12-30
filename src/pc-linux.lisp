@@ -219,6 +219,7 @@
 (defvar *pcl-thread* nil)
 (defvar *pcl-kept* nil "What LINUX.DAT has, a tree, once read.")
 (defvar *pcl-rest-ms* 1)
+(defvar *pcq-news* nil "True while there are notes or questions of programs on the desk, or were a moment ago (pc-linux-ask.lisp).")
 
 (defmacro %pcl-locked (&body body) `(sb-thread:with-mutex (*pcl-lock*) ,@body))
 (defvar *pcl-desk-thread* nil "The desk's thread, once it has ticked.")
@@ -256,6 +257,7 @@
   "On the desk's thread, every millisecond or so: the job, and what the program wrote into the terminal."
   (setq *pcl-desk-thread* sb-thread:*current-thread*)
   (when (some #'%pcl-wants-p *pcl-spaces*) (setq modus-int::*lx-stop* t))
+  (when *pcq-news* (%pcq-show))                                            ; pc-linux-ask.lisp
   (let ((job *pcl-job*))
     (when job
       (setq *pcl-job* nil)
@@ -474,14 +476,15 @@
   "The environment's tree: its archive's files, and in it the directories that are kept."
   (let ((tree (modus-int::linux-tree (modus-int::linux-archive (pcs-at *pcl*)))))
     (loop for (path . at) in (pcs-shares *pcl*) do (modus-int::linux-share tree path *pcl-kept* at))
-    (modus-int::linux-directory tree "/run/modus" #o700)                  ; where the windows' server is
+    (modus-int::linux-directory tree "/run/modus" #o700)                  ; where the windows' server is, and the bus
+    (modus-int::linux-directory tree "/run/dbus" #o755)
     (setq *pcl-tree* tree)))
 
 ;;; ---- the thread --------------------------------------------------------------------------------------
 (defun %pcl-rest (ns)
   "Nothing in the programs can go on, for NS so far: sleep, longer the longer it lasts, but look at once at a key."
   (let ((end (cond ((< ns 50000000) 1) ((< ns 1000000000) 4) (t 10))))
-    (loop repeat end until (or modus-int::*lx-stop* (some (lambda (s) (or (pcs-keys s) (pcs-size s))) *pcl-spaces*) (modus-int::wl-news-p)) do (modus-int::%sleep-ms 1))))
+    (loop repeat end until (or modus-int::*lx-stop* (some (lambda (s) (or (pcs-keys s) (pcs-size s))) *pcl-spaces*) (modus-int::wl-news-p) modus-int::*db-news*) do (modus-int::%sleep-ms 1))))
 (defun %pcl-past-p ()
   "Whether there is a conversation to go on with."
   (let ((n (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts "/home/.claude/projects/-work") nil)))
@@ -531,7 +534,7 @@
                                   :files *pcl-tree* :cwd (pcs-cwd s) :limit 1000 :net (or *pcl-net* (%pcl-net))
                                   :tty (list (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-rows *pcl-tm*)
                                              (lambda () (let ((*pcl* s)) (%pcl-read))) (lambda (v) (let ((*pcl* s)) (%pcl-write v))) (first pixels) (second pixels))
-                                  :env (append *pcl-env* (pcs-env s) '("XDG_RUNTIME_DIR=/run/modus" "WAYLAND_DISPLAY=wayland-0" "XDG_SESSION_TYPE=wayland" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home"
+                                  :env (append *pcl-env* (pcs-env s) '("XDG_RUNTIME_DIR=/run/modus" "WAYLAND_DISPLAY=wayland-0" "XDG_SESSION_TYPE=wayland" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/modus/bus" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home"
                                                                        "TERM=xterm-256color" "COLORTERM=truecolor" "FORCE_COLOR=3" "LANG=C.UTF-8")))
           (pcs-state s) :run)))
 (defun %pcl-paths (&rest dirs)
@@ -554,6 +557,7 @@
 (defun %pcl-ended (how)
   "The program ended, or was: what now?"
   (let ((s *pcl*) (claude (eq (first *pcl-ran*) :claude)))
+    (modus-int::db-forget *pcl-linux*)
     (setq *pcl-linux* nil)
     (%pcl-say "~C[?1049l~C[?25h~C[?1000l~C[?1002l~C[?1003l~C[?1006l~C[?2004l~C[0m" #1=(code-char 27) #1# #1# #1# #1# #1# #1# #1#)
     (t4-log "~A: ~A ended: ~S" (pcs-name s) (first *pcl-ran*) how)
@@ -826,7 +830,8 @@
 (defun %pcl-wayland (desk)
   "Let programs open windows on DESK."
   (when (typep desk 'glass.wm::wm)
-    (setq modus-int::*wl-screen* (cons (glass:fb-width (glass.wm::wm-fb desk)) (glass:fb-height (glass.wm::wm-fb desk))) modus-int::*wl-host* '%pcl-windows)))
+    (setq modus-int::*wl-screen* (cons (glass:fb-width (glass.wm::wm-fb desk)) (glass:fb-height (glass.wm::wm-fb desk))) modus-int::*wl-host* '%pcl-windows modus-int::*db-host* '%pcq-host
+          modus-int::*db-settings* '(("org.freedesktop.appearance" "color-scheme" "u" 1)))))               ; the desk is dark
 
 (defun %pcl-on-desk (desk dw dh)
   (dolist (s *pcl-spaces*)
