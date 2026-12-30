@@ -279,9 +279,16 @@
             (when (zerop s) (return-from %bt-init 0))
             (%gc-write64 tt s))
           (%gc-write64 #x10000DA8 (%bt-page))
-          ;; no carved thread regions: the collector's region walk (table +0x58 band,
-          ;; +0x60 count) has nothing to visit
+          ;; No carved thread regions and no lock arena.  The collector counts the regions in
+          ;; +0x60, but it reads the arena's base and frontier at the band's (+0x58) +0xBC00
+          ;; without asking whether there is a band: with 0 there, those were the words at
+          ;; #xBC00, in RAM the firmware leaves as it likes, and a collection walked, and wrote
+          ;; into, whatever they named (test/x64-threads/gc-room.l).  So the band is the thread
+          ;; page, where these words are 0: no arena.
           (%gc-write64 (+ tt #x60) 0)
+          (%gc-write64 (+ (%bt-page) #xBC00) 0)
+          (%gc-write64 (+ (%bt-page) #xBC08) 0)
+          (%gc-write64 (+ tt #x58) (%bt-page))
           (let ((rec0 (%bt-rec 0)))
             (%gc-write64 (+ rec0 #x00) 1)
             (%gc-write64 (+ rec0 #x38) 0)
