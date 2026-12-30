@@ -1159,6 +1159,7 @@
   (let ((s (find (modus-int::wlc-top (modus-int::wlwin-client win)) *pcl-spaces* :key #'pcs-linux))) (if s (pcs-name s) "a space")))
 (defun %pcl-window-title (whose win) (let ((s (modus-int::wlwin-title win))) (concatenate 'string whose ": " (if (string= s "") "a window" s))))
 (defparameter *pcl-command* '((#x61 . 1) (#x63 . 3) (#x76 . 22) (#x78 . 24) (#x7a . 26)) "With Command, or the Windows key, held these are Control's: all, copy, paste, cut, undo.")
+(defun %pcl-full-p (win) (let ((s (modus-int::wlwin-host win))) (and s (glass.wm::surf-saved-geom s) t)))
 (defun %pcl-window-app (win whose)
   (lambda (fb)
     (modus-int::wl-tell win :size (glass:fb-width fb) (glass:fb-height fb))
@@ -1173,7 +1174,9 @@
             (lambda () (when (shiftf (modus-int::wlwin-host win) nil) (modus-int::wl-tell win :close)))
             (lambda (w h)
               (glass:fb-resize fb w h) (modus-int::wl-relayer-later win)
-              (unless (and (= w (modus-int::wlwin-shown-w win)) (= h (modus-int::wlwin-shown-h win))) (modus-int::wl-tell win :size w h)))
+              (let ((full (%pcl-full-p win)))
+                (unless (and (= w (modus-int::wlwin-shown-w win)) (= h (modus-int::wlwin-shown-h win)) (eq full (modus-int::wlwin-full win)))
+                  (modus-int::wl-tell win :size w h full))))
             t nil nil nil nil
             (lambda () (%pcl-window-title whose win)) nil
             (lambda () (modus-int::wl-tell win :close)))))          ; the close box asks the program: it may have a question first
@@ -1181,9 +1184,23 @@
   "The window that had the keys is gone: they go to the top one of the environment WHOSE."
   (let ((s (find-if (lambda (s) (let ((l (glass.wm::surf-label s))) (and (> (length l) (length whose)) (string= whose (subseq l 0 (length whose))) (char= #\: (char l (length whose)))))) (glass.wm::stack desk))))
     (when s (glass.wm::%focus desk s))))
+(defun %pcl-pull (desk win edge)
+  "WIN's program asks that the button held down in WIN now moves it, or with EDGE pulls it there: 1 the top, 2 the bottom, 4 the
+left, 8 the right, or two of them.  Only while its window has the pressed button: a program does not move windows by itself."
+  (let ((s (modus-int::wlwin-host win)))
+    (when (and s (eq s (glass.wm::wm-grab desk)) (logtest 1 (glass.wm::wm-last-mask desk)) (not (glass.wm::rack-p desk)))
+      (let* ((seat (glass.wm::cur-seat desk)) (x (glass.wm::seat-px seat)) (y (glass.wm::seat-py seat))
+             (cx (glass.wm::sx s)) (cy (glass.wm::sy s)) (w (glass.wm::surf-cw s)) (h (glass.wm::surf-ch s)))
+        (setf (glass.wm::wm-grab desk) nil)
+        (modus-int::wl-tell win :pointer 0 (- x cx) (- y cy))          ; the rest of this press is the desk's
+        (setf (glass.wm::wm-drag desk)
+              (if edge
+                  (list s :corner (and (logtest 12 edge) x) (and (logtest 3 edge) y) w h (and (logtest 4 edge) (+ cx w)) (and (logtest 1 edge) (+ cy h)))
+                  (list s :move (- x cx) (- y cy))))))))
 (defun %pcl-windows (what win)
-  "WL-HOST: on the programs' thread, WIN opened, closed, or has another size."
+  "WL-HOST: on the programs' thread, WIN opened, closed, has another size, or is to be moved or pulled."
   (let ((desk *kiln-desk*))
+    (when (consp what) (return-from %pcl-windows (%pcl-desk (lambda () (%pcl-pull desk win (second what))))))
     (case what
       (:open (%pcl-desk (lambda ()
                (let* ((whose (%pcl-whose win)) (label (concatenate 'string whose ": window")))
@@ -1192,6 +1209,11 @@
                    (setf (glass.wm::wm-apps desk) (remove label (glass.wm::wm-apps desk) :key #'first :test #'equal)))
                  (%pcl-word nil)))))
       (:hold (%pcl-desk (lambda () (%pcq-hold win))))
+      (:move (%pcl-desk (lambda () (%pcl-pull desk win nil))))
+      ((:full :unfull)
+       (%pcl-desk (lambda ()
+                    (let ((s (modus-int::wlwin-host win)))
+                      (when (and s (not (glass.wm::rack-p desk)) (not (eq (eq what :full) (%pcl-full-p win)))) (glass.wm::wm-fullsize desk s))))))
       (:close (let ((s (shiftf (modus-int::wlwin-host win) nil))) (when s (%pcl-desk (lambda ()
                                                                                (%pcq-dropped win)
                                                                                (when (member s (glass.wm::wm-surfaces desk))
