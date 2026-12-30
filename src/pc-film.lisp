@@ -17,6 +17,7 @@
 
 (defstruct (film (:conc-name film-))
   box                                   ; (x y w h) of the screen, W and H even once shrunk
+  (unmoved 0)                           ; so many pictures in a row changed much and moved nowhere
   (shrink 1)                            ; that many pixels of the screen, across and down, make one of the film
   px                                    ; that part as it was at the last picture, X8R8G8B8
   dirty                                 ; its macroblocks changed since the coder last looked, a bit each
@@ -296,7 +297,15 @@ half as wide and half as high, a quarter of the work (3 and 4 go further).  True
   "Code the planes as they are: a key frame the first time, then what DIRTY says."
   (let ((y (film-y f)) (u (film-u f)) (v (film-v f)) (w (floor (third (film-box f)) (film-shrink f))) (h (floor (fourth (film-box f)) (film-shrink f))))
     (if (film-enc f)
-        (values (funcall (%film-fn "VP8" "ENCODE-INTER-FRAME") (film-enc f) y u v :qi *film-qi* :clean-qi *film-clean-qi* :dirty dirty) nil)
+        ;; the search for a scroll or a drag of the whole picture costs near as much as the coding, so while a large
+        ;; part of the picture changes and does not move (a film in a film) only one picture in four is searched
+        (let ((large (> (* 8 (count 1 dirty)) (length dirty))) (n (film-unmoved f)))
+          (multiple-value-bind (data coded deferred moved)
+              (funcall (%film-fn "VP8" "ENCODE-INTER-FRAME") (film-enc f) y u v :qi *film-qi* :clean-qi *film-clean-qi* :dirty dirty
+                       :motion (if (and large (> n 3) (/= 0 (mod n 4))) :none nil))
+            (declare (ignore coded deferred))
+            (setf (film-unmoved f) (if (or moved (not large)) 0 (1+ n)))
+            (values data nil)))
         (let ((enc (funcall (%film-fn "VP8" "MAKE-ENCODER") w h)))
           (multiple-value-bind (data ry ru rv) (funcall (%film-fn "VP8" "ENCODE-GRAY-FRAME") y w h :qi *film-qi* :u u :v v)
             ;; through EVAL: a structure's slot writers are SETF expansions here, not functions (app.lisp %KILN-DESK-OPEN-AT)

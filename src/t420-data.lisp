@@ -302,6 +302,8 @@
     (%t4fs-chan "CHANNEL-SEND" *t4fs-turn* t))
   (and *t4fs-ask* t))
 
+(defvar *t4fs-serving* nil "True while the main thread does a thread's operation.")
+
 (defun %t4fs-serve ()
   "The desk's idle hook: run what threads asked for, here on the main thread."
   (when *t4fs-ask*
@@ -310,7 +312,7 @@
         (unless ok (return))
         (let ((seq (first req)))
           (%t4fs-chan "CHANNEL-SEND" *t4fs-answer*
-                      (handler-case (list seq :ok (apply #'%t4fs-cab-here (rest req)))
+                      (handler-case (list seq :ok (let ((*t4fs-serving* t)) (apply #'%t4fs-cab-here (rest req))))
                         (error (e) (list seq :error (princ-to-string e))))
                       :timeout 5))))))
 
@@ -332,17 +334,30 @@
                      (error "data volume: ~A" (third a)))))))
       (%t4fs-chan "CHANNEL-SEND" *t4fs-turn* token))))
 
+(defparameter *t4fs-part* 1048576
+  "The most bytes a thread and the main thread hand each other at once: well under what a channel
+   holds.  More than that was an error, and a write that is an error is done again byte by byte,
+   one a frame: a film over 4 MB was a day in the writing (2026-12-30).")
+
+(defun %t4fs-ask-write (path pos seq start end)
+  "SEQ[START,END) into PATH at POS, for a thread, in parts."
+  (loop for from = start then to
+        for to = (min end (+ from *t4fs-part*))
+        do (let ((v (make-array (- to from) :element-type '(unsigned-byte 8))))
+             (replace v seq :start2 from :end2 to)
+             (%t4fs-ask-main :write-bytes (list path (+ pos (- from start)) v 0 (- to from))))
+        until (>= to end))
+  (- end start))
+
 (defun %t4fs-cab (op &rest args)
   "MODUS-INT::*CAB-CALL* over the data volume: the protocol cl-fileio's %CAB speaks.  On a thread
    the main thread does it (%T4FS-ASK-MAIN)."
   (if (%t4fs-thread-p)
-      (%t4fs-ask-main op (if (eq op :write-bytes)
-                             ;; (path pos seq start end): the slice alone, as a simple byte vector
-                             (destructuring-bind (path pos seq start end) args
-                               (let ((v (make-array (- end start) :element-type '(unsigned-byte 8))))
-                                 (replace v seq :start2 start :end2 end)
-                                 (list path pos v 0 (- end start))))
-                             args))
+      (case op
+        (:write-bytes (apply #'%t4fs-ask-write args))
+        (:parts t)
+        (:read-part (destructuring-bind (path pos n) args (%t4fs-ask-main op (list path pos (min n *t4fs-part*)))))
+        (t (%t4fs-ask-main op args)))
       (%t4fs-alone (lambda () (apply #'%t4fs-cab-here op args)))))
 
 (defun %t4fs-card-media (path)
@@ -368,6 +383,18 @@
 
 (defun %t4fs-cab-here (op &rest args)
   "%T4FS-CAB's work, on the main thread."
+  ;; the file layer's reading by parts (cl-fileio %CAB-FD-PART): (BYTES START END).  The whole file is
+  ;; in memory here anyway, so on the main thread it is handed over as it is; a thread gets a copy of
+  ;; the N bytes it asked for, which must fit the channel.
+  (case op
+    (:parts (return-from %t4fs-cab-here t))
+    (:read-part
+     (return-from %t4fs-cab-here
+       (destructuring-bind (path pos n) args
+         (let* ((all (%t4fs-cab-here :read path)) (len (length all)) (from (min pos len)))
+           (if *t4fs-serving*
+               (let ((part (subseq all from (min len (+ from n))))) (list part 0 (length part)))
+               (list all from len)))))))
   (when (eq op :volume)                         ; pc-volumes.lisp: a thread's operation on one of its volumes
     (return-from %t4fs-cab-here (apply '%pcv-here args)))
   (let ((m (and args (stringp (first args)) (%t4fs-card-media (%t4fs-norm (first args))))))

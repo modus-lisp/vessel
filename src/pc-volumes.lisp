@@ -120,9 +120,13 @@
          (%t4fs-ask-main :volume (list name op (list (first args) (second args) (min (third args) 1048576)))))
         ((eq op :write-bytes)
          (destructuring-bind (path pos seq start end) args
-           (let ((v (make-array (- end start) :element-type '(unsigned-byte 8))))
-             (replace v seq :start2 start :end2 end)
-             (%t4fs-ask-main :volume (list name op (list path pos v 0 (- end start)))))))
+           (loop for from = start then to        ; in parts, as %T4FS-ASK-WRITE
+                 for to = (min end (+ from *t4fs-part*))
+                 do (let ((v (make-array (- to from) :element-type '(unsigned-byte 8))))
+                      (replace v seq :start2 from :end2 to)
+                      (%t4fs-ask-main :volume (list name op (list path (+ pos (- from start)) v 0 (- to from)))))
+                 until (>= to end))
+           (- end start)))
         (t (%t4fs-ask-main :volume (list name op args)))))
 
 (defun pc-volume-mount (name &optional write)
