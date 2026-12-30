@@ -116,6 +116,8 @@
         ((string= name "monitor")               ; t420-dvi.lisp
          (cond ((string-equal v "yes") (setf (symbol-value '*t4-dvi*) t) "a second screen shows the desk too")
                ((string-equal v "no") (setf (symbol-value '*t4-dvi*) nil) "a second screen is left alone")))
+        ((string= name "look")                  ; pc-look.lisp
+         (cond ((string-equal v "dark") "light on dark") ((string-equal v "light") "black on white, as OpenWindows")))
         ((string= name "peas")
          (cond ((string-equal v "yes") "installed") ((string-equal v "no") "left alone")))
         ((string= name "volumes") "partitions of the boot disk to mount")      ; pc-volumes.lisp
