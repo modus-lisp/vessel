@@ -6,6 +6,9 @@
 ;;;; A link is never opened by itself: it is shown, whole, with a QR code for a phone, and can be copied.  The
 ;;;; files to choose from are the environment's own, not the desk's.
 ;;;;
+;;;; THE CLIPBOARD is the desk's (glass/clipboard): what a program copies is there for every window, and what is
+;;;; there can be pasted into a program's window, with Command-C and -V as in the desk's own.
+;;;;
 ;;;; The programs' thread only says that there is news (%PCQ-HOST), and the desk looks at what there is when it
 ;;;; ticks (%PCQ-SHOW), a few times a second at most: a program that tells much slows nobody down.  A directory
 ;;;; is read on the programs' thread, whose files they are.
@@ -43,6 +46,22 @@
         (loop while (< (+ lo 1) hi) do (let ((m (floor (+ lo hi) 2))) (if (<= (apply #'glass.wm::%cap-text-width (subseq s at m) font) width) (setq lo m) (setq hi m))))
         (let ((end (if (>= lo n) n (or (let ((p (position #\Space s :end lo :from-end t))) (and p (> p at) p)) lo))))
           (push (subseq s at end) l) (setq at end))))))
+
+;;; ---- the clipboard ----
+
+(defvar *pcq-copied* nil "(top . bytes) of a text a program copied, which is not on the desk's clipboard yet.")
+(defvar *pcq-serial* 0 "The desk's clipboard as the programs know it.")
+(defun %pcq-copied (top bytes) "*WL-CLIP-HOST*, on the programs' thread." (setq *pcq-copied* (cons top bytes)))
+(defun %pcq-clipboard ()
+  "On the desk's thread, at every tick: what is new on one side goes to the other."
+  (let ((new (shiftf *pcq-copied* nil)))
+    (when new
+      (let ((text (modus-int::db-text-of (substitute 32 0 (cdr new)))) (cb (glass:session-clipboard)))
+        (when text (setq *pcq-serial* (glass:clipboard-set cb text :owner (car new) :name (%pcq-whose (car new))))))))
+  (let ((cb glass:*session-clipboard*))
+    (when (and cb (/= *pcq-serial* (glass:clipboard-serial cb)))
+      (setq *pcq-serial* (glass:clipboard-serial cb))
+      (let ((text (glass:clipboard-text cb))) (modus-int::wl-clip (and text (modus-int::db-utf8 text)))))))
 
 ;;; ---- notes ----
 
@@ -195,7 +214,7 @@
       (sort l (lambda (a b) (if (eq (second a) (second b)) (string-lessp (first a) (first b)) (second a)))))))
 (defun %pcq-see (name) "NAME, a character for each byte, as it is read."
   (if (every (lambda (c) (< (char-code c) 128)) name) name
-      (let ((s (catch 'modus-int::db-over (modus-int::db-text (map 'vector #'char-code name) 0 (length name))))) (if (and (stringp s) (string/= s "a string that is not UTF-8")) s name))))
+      (or (modus-int::db-text-of (map 'vector #'char-code name)) name)))
 (defun %pcq-globs (ask)
   "The endings the first filter lets through, or NIL for all files."
   (let* ((now (modus-int::db-option ask "current_filter")) (f (or now (first (modus-int::db-option ask "filters")))) (l nil))

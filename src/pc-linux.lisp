@@ -258,6 +258,7 @@
   (setq *pcl-desk-thread* sb-thread:*current-thread*)
   (when (some #'%pcl-wants-p *pcl-spaces*) (setq modus-int::*lx-stop* t))
   (when *pcq-news* (%pcq-show))                                            ; pc-linux-ask.lisp
+  (%pcq-clipboard)
   (let ((job *pcl-job*))
     (when job
       (setq *pcl-job* nil)
@@ -795,10 +796,14 @@
 (defun %pcl-whose (win) "The name of the environment WIN's program is in."
   (let ((s (find (modus-int::wlc-top (modus-int::wlwin-client win)) *pcl-spaces* :key #'pcs-linux))) (if s (pcs-name s) "a space")))
 (defun %pcl-window-title (whose win) (let ((s (modus-int::wlwin-title win))) (concatenate 'string whose ": " (if (string= s "") "a window" s))))
+(defparameter *pcl-command* '((#x61 . 1) (#x63 . 3) (#x76 . 22) (#x78 . 24) (#x7a . 26)) "With Command, or the Windows key, held these are Control's: all, copy, paste, cut, undo.")
 (defun %pcl-window-app (win whose)
   (lambda (fb)
     (modus-int::wl-tell win :size (glass:fb-width fb) (glass:fb-height fb))
-    (values (lambda (down ks) (modus-int::wl-tell win :key down ks))
+    (values (let ((command nil))
+              (lambda (down ks)
+                (if (member ks '(#xffeb #xffec)) (setq command down)       ; the desk's own key: programs do not see it
+                    (let ((ks (if command (cdr (assoc ks *pcl-command*)) ks))) (when ks (modus-int::wl-tell win :key down ks))))))
             (lambda (mask x y) (modus-int::wl-tell win :pointer mask x y))
             (lambda () (let ((box (modus-int::wl-draw win (glass:fb-pixels fb) (glass:fb-width fb) (glass:fb-height fb)))) (when box (glass:fb-touch fb)) box))
             nil
@@ -830,7 +835,7 @@
 (defun %pcl-wayland (desk)
   "Let programs open windows on DESK."
   (when (typep desk 'glass.wm::wm)
-    (setq modus-int::*wl-screen* (cons (glass:fb-width (glass.wm::wm-fb desk)) (glass:fb-height (glass.wm::wm-fb desk))) modus-int::*wl-host* '%pcl-windows modus-int::*db-host* '%pcq-host
+    (setq modus-int::*wl-screen* (cons (glass:fb-width (glass.wm::wm-fb desk)) (glass:fb-height (glass.wm::wm-fb desk))) modus-int::*wl-host* '%pcl-windows modus-int::*db-host* '%pcq-host modus-int::*wl-clip-host* '%pcq-copied
           modus-int::*db-settings* '(("org.freedesktop.appearance" "color-scheme" "u" 1)))))               ; the desk is dark
 
 (defun %pcl-on-desk (desk dw dh)
