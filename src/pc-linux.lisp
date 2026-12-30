@@ -126,6 +126,7 @@
   "An environment."
   (key nil) (name "") (archive nil) (put "")       ; "space/linux", the title's beginning; its file's key among *PCU-NAMES*, and name
   (programs nil) (hosts nil) (env nil)             ; (KEY NAME PATH ARGUMENT ...) each; whom it may reach at first
+  (cwd "/home")                                    ; where a program starts
   (shares nil)                                     ; (its directory . where that is in what is kept)
   (set nil)                                        ; the settings: a plist, :PROGRAM, :HOSTS (who can be reached, by HTTPS), :MB (memory for all programs: Linux's counts) and :PROXY (NIL, or [user:password@]host:port)
   (at nil) (got 0) (tree nil)                      ; the archive's address, how many sectors of it were read, the files
@@ -139,11 +140,12 @@
 (defvar *pcl-spaces*
   (list (make-pcspace :key :linux :name "space/linux" :archive :linux-programs :put "LINUX.IMG" :hosts *pcl-hosts*
                       :programs '((:claude "Claude Code" "/bin/claude") (:shell "Shell" "/bin/bash"))
-                      :shares '(("/home" . "/home") ("/work" . "/work"))
+                      :cwd "/work" :shares '(("/home" . "/home") ("/work" . "/work"))
                       :env '("SHELL=/bin/bash" "PS1=\\[\\e]0;\\w\\a\\]\\w\\$ "     ; the shell's window is called what its directory is
                              "DISABLE_AUTOUPDATER=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"))
         (make-pcspace :key :windows :name "space/windows" :archive :windows-programs :put "WINDOWS.IMG"
                       :programs '((:cmd "Command Prompt" "/usr/bin/wine" "cmd") (:files "Files" "/usr/bin/wine" "winefile"))
+                      :cwd "/wine/drive_c"
                       :shares '(("/home" . "/spaces/windows/home") ("/wine" . "/spaces/windows/wine"))
                       :env '("USER=user" "WINEPREFIX=/wine" "WINEDEBUG=-all" "WINEDLLOVERRIDES=mscoree,mshtml="))))
 (defvar *pcl* (first *pcl-spaces*) "The environment at hand; Linux's, for who does not say.")
@@ -222,9 +224,9 @@
 (defvar *pcl-desk-thread* nil "The desk's thread, once it has ticked.")
 (defun %pcl-desk (thunk)
   "THUNK's value, run on the desk's thread, which has the disk; its error signalled here.  That thread itself
-   (a command over SSH) does it at once: it would wait for itself."
+   (a command over SSH) does it at once: it would wait for itself.  The environment at hand is the same there."
   (when (eq sb-thread:*current-thread* *pcl-desk-thread*) (return-from %pcl-desk (funcall thunk)))
-  (let ((job (list thunk nil nil nil)))
+  (let ((job (list (let ((s *pcl*)) (lambda () (let ((*pcl* s)) (funcall thunk)))) nil nil nil)))
     (setq *pcl-job* job)
     (loop until (second job) do (modus-int::%sleep-ms 1))
     (if (fourth job) (error "~A" (fourth job)) (third job))))
@@ -466,7 +468,7 @@
         (let* ((tree (modus-int::linux-tree nil)) (kept (modus-int::linux-keep tree '("/home" "/work" "/spaces"))))
           (%pcl-line "~D files from the last time." (first kept))
           (setq *pcl-kept* tree)))
-      (%pcl-files) t)))
+      (%pcl-line "") (%pcl-files) t)))
 (defun %pcl-files ()
   "The environment's tree: its archive's files, and in it the directories that are kept."
   (let ((tree (modus-int::linux-tree (modus-int::linux-archive (pcs-at *pcl*)))))
@@ -523,9 +525,9 @@
   (setf (glass-term::terminal-title *pcl-tm*) nil)
   (let* ((s *pcl*) (program (assoc (first *pcl-ran*) *pcl-programs*)) (pixels (%pcl-pixels))
          (past (setf (pcs-went-on s) (and (eq (first program) :claude) (pcs-past s) (%pcl-past-p)))))
-    (setq *pcl-linux*
+    (setf *pcl-linux*
           (modus-int::linux-start (third program) (append (cdddr program) (if past (list "--continue") nil))
-                                  :files *pcl-tree* :cwd (if (assoc "/work" (pcs-shares s) :test #'string=) "/work" "/home") :limit 1000 :net (or *pcl-net* (%pcl-net))
+                                  :files *pcl-tree* :cwd (pcs-cwd s) :limit 1000 :net (or *pcl-net* (%pcl-net))
                                   :tty (list (glass-term::terminal-cols *pcl-tm*) (glass-term::terminal-rows *pcl-tm*)
                                              (lambda () (let ((*pcl* s)) (%pcl-read))) (lambda (v) (let ((*pcl* s)) (%pcl-write v))) (first pixels) (second pixels))
                                   :env (append *pcl-env* (pcs-env s) '("XDG_RUNTIME_DIR=/run/modus" "WAYLAND_DISPLAY=wayland-0" "XDG_SESSION_TYPE=wayland" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/home"
