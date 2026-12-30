@@ -44,8 +44,8 @@
 (defun desk-fonts ()
   "glass's faces from the payload's bytes (glass/text would read them from scribe's
    directory; the phone has no files)."
-  (let ((r (modus-int::iphone-file "LiberationSans-Regular.ttf"))
-        (b (modus-int::iphone-file "LiberationSans-Bold.ttf"))
+  (let ((r (modus-int::iphone-file "Go-Regular.ttf"))
+        (b (modus-int::iphone-file "Go-Bold.ttf"))
         (m (modus-int::iphone-file "IosevkaTerm-Regular.ttf")))
     (when r (setf glass::*font-regular* (scribe:open-font r)))
     (when b (setf glass::*font-bold* (scribe:open-font b)))

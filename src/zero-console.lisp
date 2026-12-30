@@ -29,7 +29,7 @@
 
 (defun %kiln-console-app (fb)
   "The Console window (see the file's header).  The desk's app contract: (values on-key
-   on-pointer tick copy-p close text-p)."
+   on-pointer tick copy-p close resize text-p)."
   (let* ((font (or *kiln-mono-font* (glass:default-font)))
          (count-fn (%kiln-ring-fn "SERIAL-RING-COUNT"))
          (bytes-fn (%kiln-ring-fn "SERIAL-RING-BYTES"))
@@ -93,7 +93,7 @@
       (glass-term:resize-terminal-px tm (glass:fb-width fb) (glass:fb-height fb))
       (setf (glass-term:terminal-fb tm) fb
             (glass-term::terminal-drawn-chars tm) nil)
-      (glass:fb-fill fb (glass-term::pal 0))
+      (glass:fb-fill fb (glass:look :well))
       ;; start with the last few KB of the console, not all 64 KB of it
       (let* ((now (funcall count-fn))
              (boot (funcall (%kiln-ring-fn "SERIAL-RING-BOOT-START"))))
@@ -108,4 +108,5 @@
                 (glass-term:terminal-take-dirty tm))
               nil
               (lambda () nil)
+              (lambda (w h) (glass-term:resize-terminal-px tm w h))
               t))))

@@ -20,14 +20,11 @@
 ;;;; Registered on the desk through app.lisp's *KILN-DESK-SETUP-HOOKS*.
 
 (defparameter +mem-cols+ 480 "Columns the strip cuts the young semispace into.")
-(defparameter +mem-bg+ #x10141a)
-(defparameter +mem-ink+ #xe6ebf2)
-(defparameter +mem-dim+ #x8a94a3)
-(defparameter +mem-button+ #x2f3b4d)
-(defparameter +mem-accent+ #x5abe82)
-(defparameter +mem-empty+ #x1c222b)
-(defparameter +mem-colors+
-  (vector #x6ab0ff #xffb454 #x5fd38a #xc78bff #xff7a90 #x4fd1c5 #xe6d35a #x8a94a3))
+(define-symbol-macro +mem-bg+ (glass:look :paper))
+(define-symbol-macro +mem-ink+ (glass:look :ink))
+(define-symbol-macro +mem-dim+ (glass:look :dim))
+(define-symbol-macro +mem-accent+ (glass:look :good))
+(define-symbol-macro +mem-empty+ (glass:look :well))
 (defparameter +mem-kinds+
   (vector "conses" "strings" "vectors" "structs" "functions" "numbers" "symbols" "other"))
 
@@ -363,9 +360,8 @@
                                 (if (<= (glass:text-width (concatenate 'string (subseq s 0 mid) "...") :size size) w)
                                     (setq lo mid) (setq hi (1- mid)))))
                      (concatenate 'string (subseq s 0 lo) "..."))))
-             (button (x y w h label kind &key on (size 12))
-               (glass:fb-rect fb x y w h (if on +mem-accent+ +mem-button+))
-               (text (+ x 8) (+ y (floor (- h size) 2) -1) label :size size :color (if on +mem-bg+ +mem-ink+))
+             (button (x y w h label kind &key on)
+               (glass:fb-button fb x y w h label :on on)
                (push (list kind x y w h) hits))
              (mb (b) (format nil "~,1F MB" (/ b 1048576.0)))
              (kb (b) (if (< b 1048576) (format nil "~,1F KB" (/ b 1024.0)) (mb b)))
@@ -558,7 +554,7 @@
                            (incf cum b)
                            (let ((top (max y (- (+ y h) (max 1 (round (* h cum) cap))))))
                              (when (< top yy)
-                               (glass:fb-rect fb x0 top (max 1 (- x1 x0)) (- yy top) (svref +mem-colors+ k))
+                               (glass:fb-rect fb x0 top (max 1 (- x1 x0)) (- yy top) (glass:look-series k))
                                (setq yy top))))))))
                  ;; the selection
                  (unless (whole-p)
@@ -572,7 +568,7 @@
                      (when (> (svref tot k) 0)
                        (let ((s (format nil "~A ~A" (svref +mem-kinds+ k) (mb (svref tot k)))))
                          (when (> (+ cx 14 (glass:text-width s :size 11)) (+ x w)) (setq cx x y (+ y 15)))
-                         (glass:fb-rect fb cx (+ y 3) 9 9 (svref +mem-colors+ k))
+                         (glass:fb-rect fb cx (+ y 3) 9 9 (glass:look-series k))
                          (text (+ cx 13) y s :size 11 :color +mem-dim+)
                          (incf cx (+ 26 (glass:text-width s :size 11)))))))
                  (+ y 18)))
@@ -586,7 +582,7 @@
                             (text cx y head :size 11 :color +mem-dim+)
                             (when numeric (push (list (list :sort i) cx y 70 14) hits))))
                  (incf y 16)
-                 (glass:fb-rect fb x (- y 2) w 1 +mem-button+)
+                 (glass:fb-groove fb x (- y 3) w)
                  (let ((rh 17) (n (length rows)))
                    (loop for r from scroll below n
                          for ry from y by rh
@@ -638,7 +634,7 @@
                           (unless (whole-p)
                             (button (- w 120) y 108 20 "Whole space" (list :all)))
                           (incf y 26)
-                          (when status (text 12 y status :size 12 :color #xffb454) (incf y 18))
+                          (when status (text 12 y status :size 12 :color (glass:look :busy)) (incf y 18))
                           (when views (table (first views) 12 y (- w 24) (- h y 8))))
                          (t (text 12 y (or status "Snapshot collects, then holds every object made until the young space has the MB chosen.")
                                   :size 12 :color +mem-dim+)

@@ -6,7 +6,7 @@
 ;;;; things a bare desk has to give it:
 ;;;;
 ;;;;   FONTS.  gesso finds a face by family name among the system's font files, and this machine has
-;;;;   none: the desk's own Liberation Sans faces (GLASS::*FONT-REGULAR* / *FONT-BOLD*, which kiln
+;;;;   none: the desk's own faces (GLASS::*FONT-REGULAR* / *FONT-BOLD*, which kiln
 ;;;;   loaded) go into gesso's font cache under the names warren asks for.
 ;;;;
 ;;;;   PREVIEWS.  warren decodes a picture on a thread of its own, which this desk does not have; the

@@ -137,7 +137,7 @@
       (glass-term:resize-terminal-px tm (glass:fb-width fb) (glass:fb-height fb))
       (setf (glass-term:terminal-fb tm) fb
             (glass-term::terminal-drawn-chars tm) nil)
-      (glass:fb-fill fb (glass-term::pal 0))
+      (glass:fb-fill fb (glass:look :well))
       (feed (format nil "Lisp, edited with quill: Emacs keys, Up and C-r for history.~%~
                          (ssh \"user@host\") makes this window that host's terminal.~%"))
       (prompt)

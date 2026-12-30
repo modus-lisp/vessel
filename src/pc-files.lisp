@@ -116,6 +116,8 @@
         ((string= name "monitor")               ; t420-dvi.lisp
          (cond ((string-equal v "yes") (setf (symbol-value '*t4-dvi*) t) "a second screen shows the desk too")
                ((string-equal v "no") (setf (symbol-value '*t4-dvi*) nil) "a second screen is left alone")))
+        ((string= name "look")                  ; pc-look.lisp
+         (cond ((string-equal v "dark") "light on dark") ((string-equal v "light") "black on white, as OpenWindows")))
         ((string= name "peas")
          (cond ((string-equal v "yes") "installed") ((string-equal v "no") "left alone")))
         ((string= name "volumes") "partitions of the boot disk to mount")      ; pc-volumes.lisp
@@ -310,30 +312,29 @@
              (draw (r y)
                (destructuring-bind (height kind . data) r
                  (ecase kind
-                   (:head (text 14 (+ y (- height 28) 2) (first data) 16 #xe6ebf2))
-                   (:note (text 14 y (first data) 12 #x8a94a3))
+                   (:head (text 14 (+ y (- height 28) 2) (first data) 16 (glass:look :ink)))
+                   (:note (text 14 y (first data) 12 (glass:look :dim)))
                    (:report
-                    (text 14 y (second data) 13 (ecase (first data) (:ok #x5fd38a) (:skip #x8a94a3) (:fail #xff7a90)))
+                    (text 14 y (second data) 13 (ecase (first data) (:ok (glass:look :good)) (:skip (glass:look :dim)) (:fail (glass:look :bad))))
                     (let ((s (substitute #\Space #\Newline (third data))))
-                      (text 14 (+ y 16) (subseq s 0 (min 90 (length s))) 12 #xb8c0cc)))
+                      (text 14 (+ y 16) (subseq s 0 (min 90 (length s))) 12 (glass:look :soft))))
                    (:button
-                    (glass:fb-rect fb 14 (+ y 2) 140 20 #x2a3442)
-                    (text 22 (+ y 5) (first data) 12 #xe6ebf2))
+                    (glass:fb-button fb 14 (+ y 1) 140 22 (first data)))
                    (:avail
                     (let* ((e (first data)) (st (getf e :state)))
-                      (text 14 y (getf e :name) 13 (if (eq st :installed) #x8a94a3 #xe6ebf2))
+                      (text 14 y (getf e :name) 13 (if (eq st :installed) (glass:look :dim) (glass:look :ink)))
                       (text 200 (+ y 1)
                             (case st
                               (:installed "installed")
                               (:newer "another build is in the desk")
                               (t (format nil "click to install~@[, with ~{~A~^, ~}~]" (getf e :needs))))
-                            12 (if (eq st :available) #x5fd38a #x6b7482))))
+                            12 (if (eq st :available) (glass:look :good) (glass:look :dim)))))
                    (:peas
                     (let ((x 14))
                       (dolist (p data)
                         (destructuring-bind (name id card) p
-                          (let ((e (text x y name 12 (if card #x5fd38a #xe6ebf2))))
-                            (when id (text (+ (max (round e) (+ x 4)) 6) (+ y 1) (subseq id 0 (min 6 (length id))) 10 #x6b7482))))
+                          (let ((e (text x y name 12 (if card (glass:look :good) (glass:look :ink)))))
+                            (when id (text (+ (max (round e) (+ x 4)) 6) (+ y 1) (subseq id 0 (min 6 (length id))) 10 (glass:look :dim)))))
                         (incf x column))))))))
       (values (lambda (down ks)
                 (when down
@@ -360,7 +361,7 @@
                           top (min top (last-top)))))
                 (when dirty
                   (setq dirty nil)
-                  (glass:fb-fill fb #x10141a)
+                  (glass:fb-fill fb (glass:look :paper))
                   (let ((y 12) (end (- (glass:fb-height fb) 4)))
                     (dolist (r (nthcdr top rows))
                       (when (> (+ y (first r)) end) (return))
@@ -368,7 +369,7 @@
                       (incf y (first r))))
                   t))
               nil nil
-              (lambda (w h) (glass:fb-resize fb w h #x10141a) (setq rows nil dirty t))
+              (lambda (w h) (glass:fb-resize fb w h (glass:look :paper)) (setq rows nil dirty t))
               t))))
 
 (defun %pcf-split (s)

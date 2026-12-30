@@ -399,16 +399,16 @@ something is chosen every key is the choice's."
                       ((> (get-internal-real-time) gone)
                        (setq gone (+ gone (* 3600 internal-time-units-per-second)))
                        (push '%shot-note-close *kiln-frame-queue*)))
-                (unless (equal lines shown)
-                  (setq shown lines)
-                  (glass:fb-fill fb #x10141a)
+                (unless (and (equal lines (rest shown)) (eq (first shown) glass:*look*))
+                  (setq shown (cons glass:*look* lines))
+                  (glass:fb-fill fb (glass:look :paper))
                   (when *shot-thumb*
                     (destructuring-bind (w h px) *shot-thumb*
                       (let ((x0 (floor (- (glass:fb-width fb) w) 2)) (y0 (* 10 k)))
                         (dotimes (y h) (dotimes (x w) (glass:fb-put fb (+ x0 x) (+ y0 y) (aref px (+ (* y w) x))))))))
                   (let ((y (- (glass:fb-height fb) (* 40 k))))
-                    (glass:fb-text fb (* 10 k) y (first lines) :size (* 13 k) :color #xf0f0f0)
-                    (glass:fb-text fb (* 10 k) (+ y (* 18 k)) (second lines) :size (* 11 k) :color #xa0a8b0))
+                    (glass:fb-text fb (* 10 k) y (first lines) :size (* 13 k) :color (glass:look :ink))
+                    (glass:fb-text fb (* 10 k) (+ y (* 18 k)) (second lines) :size (* 11 k) :color (glass:look :dim)))
                   t))))))
 
 (defun %shot-note-close ()

@@ -23,17 +23,17 @@
 (in-package #:kiln-operandi)
 
 (defparameter +bar-h+ 48 "The message bar's height, in desk pixels: a touch target and a margin.")
-(defparameter +bg+ #x0e1117)
-(defparameter +bar-bg+ #x161b24)
-(defparameter +field-bg+ #x232a36)
-(defparameter +hint+ #x8a94a6)
+(define-symbol-macro +bg+ (glass:look :paper))
+(define-symbol-macro +bar-bg+ (glass:look :row))
+(define-symbol-macro +field-bg+ (glass:look :well))
+(define-symbol-macro +hint+ (glass:look :dim))
 (defparameter +you-bg+ #x2f6feb)
 (defparameter +you-ink+ #xffffff)
-(defparameter +bot-bg+ #x1f2630)
-(defparameter +bot-ink+ #xe6e9ef)
+(define-symbol-macro +bot-bg+ (glass:look :head))
+(define-symbol-macro +bot-ink+ (glass:look :ink))
 (defparameter +err-bg+ #x4a1f24)
 (defparameter +err-ink+ #xffd7d9)
-(defparameter +think-ink+ #x8a94a6)
+(define-symbol-macro +think-ink+ (glass:look :dim))
 
 (defparameter +size+ 16 "Message text, px.")
 (defparameter +lh+ 21 "Its line height.")
@@ -200,7 +200,7 @@
   '((#\⚙ . "•") (#\↪ . "→") (#\✗ . "×") (#\… . "...") (#\— . "-") (#\– . "-")
     (#\“ . "\"") (#\” . "\"") (#\‘ . "'") (#\’ . "'") (#\→ . "->") (#\• . "-") (#\× . "x"))
   "What to draw for a character the font may not have, tried in order until one it has: the agent's
-   status line uses ⚙ and ↪, which Liberation Sans lacks and drew as boxes.")
+   status line uses ⚙ and ↪, which the desk's font lacks and drew as boxes.")
 
 (defun %has-glyph (font ch)
   (let ((g (ignore-errors (scribe:font-glyph-index font (char-code ch))))) (and g (plusp g))))

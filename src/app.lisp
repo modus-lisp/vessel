@@ -289,24 +289,9 @@
       (setf (glass::mixer-output-latency mixer) q))))
 
 (defun %kiln-clock-app (fb)
-  "A second window for the desk: the time, redrawn once a second."
-  (let ((last -1))
-    (values nil nil
-            (lambda ()
-              (let ((now (get-universal-time)))
-                (when (/= now last)
-                  (setf last now)
-                  (multiple-value-bind (s m h)
-                      ;; the platform's zone when it names one (hours west, as CL counts
-                      ;; them): modus has no zone database and decodes in GMT otherwise
-                      (decode-universal-time now (if (and (boundp '*kiln-time-zone*)
-                                                          (symbol-value '*kiln-time-zone*))
-                                                     (symbol-value '*kiln-time-zone*)
-                                                     0))
-                    (glass:fb-fill fb #x10141a)
-                    (glass:fb-text fb 16 20 (format nil "~2,'0d:~2,'0d:~2,'0d" h m s)
-                                   :size 40 :color #xe6ebf2))
-                  t))))))
+  "Clock: glass's dial, in the platform's zone when it names one (hours west, as CL counts them): modus
+   has no zone database and decodes in GMT otherwise."
+  (glass.desk:clock-app fb :zone (or (and (boundp '*kiln-time-zone*) (symbol-value '*kiln-time-zone*)) 0)))
 
 ;;; ACTIVITY: what the desk is doing -- the processor's busy share and the heap over the last two
 ;;; minutes, the loop's figures for the last second, and the open windows.  While a window is open
@@ -314,8 +299,8 @@
 (defun %kiln-activity-graph (fb x y w h key scale color)
   "The samples' KEY, newest at the right, as bars of W x H at X Y; SCALE is the full height's value
    (a number, or a key whose sample value it is)."
-  (glass:fb-rect fb x y w h #x181e27)
-  (dotimes (q 4) (glass:fb-hline fb x (+ y (floor (* q h) 4)) w #x222a35))
+  (glass:fb-pane fb x y w h)
+  (dotimes (q 4) (glass:fb-hline fb x (+ y (floor (* q h) 4)) w (glass:look :grid)))
   (let ((n (min *kiln-activity-n* +kiln-activity-len+)))
     (dotimes (k n)
       (let* ((sm (%kiln-activity-sample k))
@@ -347,11 +332,11 @@
                       *kiln-activity-drew* (floor (* 5 (glass:fb-width fb) (glass:fb-height fb)) 4))
                 (let* ((w (glass:fb-width fb)) (h (glass:fb-height fb)) (gw (- w 24))
                        (sm (%kiln-activity-sample 0))
-                       (fg #xe6ebf2) (dim #x8a94a3))
+                       (fg (glass:look :ink)) (dim (glass:look :dim)))
                  (flet ((right (y text)            ; dim, flush with the graphs' right edge
                           (glass:fb-text fb (max 12 (- w 12 (glass:text-width text :size 12))) y text
                                          :size 12 :color dim)))
-                  (glass:fb-fill fb #x10141a)
+                  (glass:fb-fill fb (glass:look :paper))
                   (if (null sm)
                       (glass:fb-text fb 12 12 "Measuring..." :size 14 :color dim)
                       (let ((up (floor (get-internal-real-time) internal-time-units-per-second)))
@@ -359,7 +344,7 @@
                         (glass:fb-text fb 12 24 (format nil "~D% busy" (getf sm :busy)) :size 22 :color fg)
                         (right 12 (format nil "~D passes/s, mean ~D ms, max ~D ms"
                                           (getf sm :passes) (getf sm :mean) (getf sm :max)))
-                        (%kiln-activity-graph fb 12 54 gw 64 :busy 100 #x5fd38a)
+                        (%kiln-activity-graph fb 12 54 gw 64 :busy 100 (glass:look-series 2))
                         ;; MEMORY: the young pair (region 0) and, generational, the old space
                         (glass:fb-text fb 12 128 (if (getf sm :old) "Memory: young" "Memory") :size 13 :color dim)
                         (glass:fb-text fb 12 144 (format nil "~D of ~D MB" (getf sm :used) (getf sm :size))
@@ -371,10 +356,10 @@
                               (right 148 (format nil "~D minor, ~D major, ~D KB promoted"
                                                  (getf sm :minors) (getf sm :majors) (getf sm :promoted))))
                             (right 148 (format nil "~D collection~:P in the last second" (getf sm :gc))))
-                        (%kiln-activity-graph fb 12 174 gw 48 :used :size #x6ab0ff)
+                        (%kiln-activity-graph fb 12 174 gw 48 :used :size (glass:look-series 0))
                         (let ((y 230))
                           (when (getf sm :old)    ; the old space, filling toward its room
-                            (%kiln-activity-graph fb 12 y gw 20 :old :old-cap #xc78bff)
+                            (%kiln-activity-graph fb 12 y gw 20 :old :old-cap (glass:look-series 3))
                             (incf y 28))
                           ;; DISPLAY: frames shown a second -- the desk draws only what changed, so
                           ;; a still desk is 0 fps and the figure is what moved; Activity's own
@@ -386,7 +371,7 @@
                               (setf peak (max peak (or (getf (%kiln-activity-sample k) :fps) 0))))
                             (let ((top (* 30 (max 1 (ceiling peak 30)))))   ; 30, 60, 90 ...
                               (right y (format nil "scale ~D fps; slowest pass ~D ms" top (getf sm :max)))
-                              (%kiln-activity-graph fb 12 (+ y 46) gw 40 :fps top #xffb454)))
+                              (%kiln-activity-graph fb 12 (+ y 46) gw 40 :fps top (glass:look-series 1))))
                           (incf y 96)
                           (glass:fb-text fb 12 y
                                          (format nil "Last second: input ~D ms (~D events), windows ~D ms, show ~D ms, hooks ~D ms"
@@ -408,7 +393,7 @@
               (unless closed
                 (setf closed t)
                 (setf *kiln-stats-viewers* (max 0 (1- *kiln-stats-viewers*)))))
-            (lambda (w h) (glass:fb-resize fb w h #x10141a) (setf seen -1)))))
+            (lambda (w h) (glass:fb-resize fb w h (glass:look :paper)) (setf seen -1)))))
 
 (defun %kiln-keysym-char (ks)
   "The character an X11 KEYSYM types, or NIL."
@@ -440,130 +425,6 @@
                             (progn (push row rows) (setf row (string ch))))))))
       (push row rows)
       (nreverse rows))))
-
-(defun %kiln-notes-app (fb)
-  "Somewhere to type, looking like the phone's own notes: 17-point text on white, the first line
-   a bold title, words wrapped whole, a thin gold caret.  The caret goes where you tap (and follows
-   a drag), typing and Backspace work at it, a hardware keyboard's arrows move it, and the view
-   scrolls to keep it in sight."
-  (let ((lines (vector "")) (cl 0) (cc 0) (top-row 0) (dirty t)
-        (body (glass:default-font)) (bold (glass:default-font t))
-        (size 17) (lh 23) (tsize 22) (tlh 30) (margin 16) (top 14)
-        (ink #x1c1c1e) (paper #xffffff) (caret #xe0a800)
-        (layout nil))                     ; the visual rows, rebuilt when the text changes
-    (labels ((style (li) (if (zerop li) (values bold tsize tlh) (values body size lh)))
-             (rows ()
-               ;; #((line start text font size height) ...): every visual row in order; a line's
-               ;; rows partition it exactly, so START is the column its first character is at
-               (or layout
-                   (setf layout
-                         (let ((w (- (glass:fb-width fb) (* 2 margin))) (out '()))
-                           (dotimes (li (length lines) (coerce (nreverse out) 'vector))
-                             (multiple-value-bind (font sz h) (style li)
-                               (let ((start 0))
-                                 (dolist (r (%kiln-wrap (aref lines li) w sz font))
-                                   (push (list li start r font sz h) out)
-                                   (incf start (length r))))))))))
-             (changed () (setf layout nil dirty t))
-             (caret-row ()
-               ;; the row holding the caret: the last row of its line that starts at or before it
-               (let ((rs (rows)) (best 0))
-                 (dotimes (k (length rs) best)
-                   (destructuring-bind (li start &rest _) (aref rs k)
-                     (declare (ignore _))
-                     (when (and (= li cl) (<= start cc)) (setf best k))))))
-             (row-x (row col)
-               ;; the x of column COL of ROW (COL relative to the line)
-               (destructuring-bind (li start text font sz h) row
-                 (declare (ignore li h))
-                 (+ margin (glass:text-width (subseq text 0 (max 0 (min (length text) (- col start))))
-                                             :size sz :font font))))
-             (col-at (row x)
-               ;; the column of ROW nearest the x coordinate X: the closest character boundary
-               (destructuring-bind (li start text font sz h) row
-                 (declare (ignore li h))
-                 (let ((best 0) (bestd most-positive-fixnum) (w 0)
-                       ;; a wrapped row's trailing space belongs before the next row, not after
-                       (n (if (and (plusp (length text)) (char= (char text (1- (length text))) #\Space))
-                              (1- (length text)) (length text))))
-                   (loop for k from 0 to n
-                         do (let ((d (abs (- (+ margin w) x))))
-                              (when (< d bestd) (setf best k bestd d)))
-                            (when (< k n)
-                              (incf w (glass:text-width (string (char text k)) :size sz :font font))))
-                   (+ start best))))
-             (place (k x)
-               ;; the caret onto visual row K at x X
-               (let ((r (aref (rows) k))) (setf cl (first r) cc (col-at r x) dirty t)))
-             (visible-count (from)
-               (let ((room (- (glass:fb-height fb) top margin)) (used 0) (n 0) (rs (rows)))
-                 (loop for k from from below (length rs)
-                       do (incf used (sixth (aref rs k)))
-                          (when (> used room) (return))
-                          (incf n))
-                 (max 1 n)))
-             (scroll-to-caret ()
-               (let ((k (caret-row)))
-                 (when (< k top-row) (setf top-row k))
-                 (loop while (>= k (+ top-row (visible-count top-row))) do (incf top-row))))
-             (redraw ()
-               (scroll-to-caret)
-               (glass:fb-fill fb paper)
-               (let ((rs (rows)) (ck (caret-row)) (y top))
-                 (loop for k from top-row below (min (length rs) (+ top-row (visible-count top-row)))
-                       do (destructuring-bind (li start text font sz h) (aref rs k)
-                            (declare (ignore li start))
-                            (glass:fb-text fb margin (+ y (floor (- h (* 1.2 sz)) 2)) text
-                                           :size sz :color ink :font font)
-                            (when (= k ck)
-                              (glass:fb-rect fb (1+ (row-x (aref rs k) cc))
-                                             (+ y (floor (- h (* 1.25 sz)) 2)) 2 (round (* 1.25 sz)) caret))
-                            (incf y h)))))
-             (row-at-y (py)
-               ;; the visual row at local y PY, counting from the first shown; past the end, the last
-               (let ((rs (rows)) (y top))
-                 (loop for k from top-row below (length rs)
-                       do (incf y (sixth (aref rs k)))
-                          (when (< py y) (return-from row-at-y k)))
-                 (1- (length rs))))
-             (edit (ks)
-               (let* ((line (aref lines cl)) (ch (%kiln-keysym-char ks)))
-                 (cond
-                   ((= ks #xff08)                                  ; BackSpace
-                    (cond ((plusp cc)
-                           (setf (aref lines cl) (concatenate 'string (subseq line 0 (1- cc)) (subseq line cc)))
-                           (decf cc))
-                          ((plusp cl)                              ; join with the line above
-                           (let ((prev (aref lines (1- cl))))
-                             (setf (aref lines (1- cl)) (concatenate 'string prev line)
-                                   lines (concatenate 'vector (subseq lines 0 cl) (subseq lines (1+ cl))))
-                             (decf cl) (setf cc (length prev))))))
-                   ((= ks #xff51)                                  ; Left
-                    (cond ((plusp cc) (decf cc))
-                          ((plusp cl) (decf cl) (setf cc (length (aref lines cl))))))
-                   ((= ks #xff53)                                  ; Right
-                    (cond ((< cc (length line)) (incf cc))
-                          ((< cl (1- (length lines))) (incf cl) (setf cc 0))))
-                   ((or (= ks #xff52) (= ks #xff54))               ; Up, Down: the row above or below
-                    (let* ((k (caret-row)) (x (row-x (aref (rows) k) cc))
-                           (k2 (+ k (if (= ks #xff52) -1 1))))
-                      (when (< -1 k2 (length (rows))) (place k2 x))))
-                   ((eql ch #\Newline)                            ; split the line at the caret
-                    (setf lines (concatenate 'vector (subseq lines 0 cl)
-                                             (vector (subseq line 0 cc) (subseq line cc))
-                                             (subseq lines (1+ cl))))
-                    (incf cl) (setf cc 0))
-                   (ch
-                    (setf (aref lines cl) (concatenate 'string (subseq line 0 cc) (string ch) (subseq line cc)))
-                    (incf cc))))
-               (changed)))
-      (values (lambda (down ks) (when down (edit ks)))
-              ;; a press puts the caret where it lands, and a drag carries it along
-              (lambda (mask x y)
-                (when (logbitp 0 mask) (place (row-at-y y) x)))
-              (lambda () (when dirty (setf dirty nil) (redraw) t))
-              nil nil nil
-              t))))                       ; it takes typing: focusing it brings up the keyboard
 
 ;;; THE TERMINAL: a Lisp listener in a window.  Enter evaluates what was typed once its
 ;;; parentheses balance (otherwise the input goes on, on the next line); what it printed and its
@@ -713,7 +574,7 @@
       (funcall *kiln-terminal-takeover* conn chan host)
       (intern (format nil "CONNECTED-TO-~:@(~A~)" host) "KEYWORD"))))
 
-;; The Terminal's typeface: Liberation Mono when the image carries it (kiln zero's core build
+;; The Terminal's typeface: Go Mono when the image carries it (kiln zero's core build
 ;; loads it beside the desk's two faces), else the desk's own.
 (defvar *kiln-mono-font* nil)
 (defvar *kiln-desk* nil "The running desk, so an app can be registered on it from a REPL.")
@@ -893,8 +754,8 @@
         ;; an SSH session in this window: (conn chan host), its reader's inbox (strings, newest
         ;; first, :EOF at the end), and the unfinished last line of what it printed
         (remote nil) (inbox (list nil)) (partial "") (pump nil)
-        (font (or *kiln-mono-font* (glass:default-font))) (size 14) (lh 18) (margin 8)
-        (ink #xe8e8e8) (dim #x9aa0a6) (paper #x16181c) (caret #xe0a800))
+        (font (or *kiln-mono-font* (glass:default-font))) (size 14) (lh 18) (margin 8))
+   (symbol-macrolet ((ink (glass:look :ink)) (dim (glass:look :dim)) (paper (glass:look :well)) (caret (glass:look :warm)))
     (labels ((add (l) (setf lines (append lines (list l)))
                      (when (> (length lines) 400) (setf lines (last lines 400))))
              (prompt () (cond (remote "$ ") ((string= pending "") "> ") (t ". ")))
@@ -987,7 +848,7 @@
               (lambda () (when remote (ignore-errors (funcall (%kiln-c "DISCONNECT") (first remote)))))
               ;; RESIZABLE: the lines are laid out from the framebuffer's size on every redraw
               (lambda (w h) (glass:fb-resize fb w h paper) (setf dirty t))
-              t))))                       ; it takes typing
+              t)))))                      ; it takes typing
 
 ;; THE FRAME QUEUE: steps that run one per frame, after the frame before them has been shown.  A
 ;; step that changes the screen (a button's highlight, a key typed into the Terminal) is drawn
@@ -1212,7 +1073,7 @@
 (defun %kiln-apply-desk-size (desk sw sh dw dh)
   "The desk is now DW x DH desk pixels on a SW x SH screen: clear the screen, resize the window
    manager's (it lays its windows out again), and show all of it."
-  (%kiln-sys 1002 0 (+ sw (* sh 65536)) #x1E2530)
+  (%kiln-sys 1002 0 (+ sw (* sh 65536)) #x363636)
   (if (%wm-desk-p desk)
       (%wm-call "WM-RESIZE-SCREEN" desk dw dh)
       (glass:fb-resize (%kiln-desk-fb desk) dw dh))
@@ -1289,7 +1150,7 @@
     (when (fboundp '%kiln-copy-text)
       (setf glass.desk:*desk-copy* (symbol-function '%kiln-copy-text)))
     (format t "~&kiln: ~Dx~D screen, desk ~Dx~D at ~Dx, media from ~A~%" sw sh dw dh k mdir)
-    (%kiln-sys 1002 0 (+ sw (* sh 65536)) #x1E2530)
+    (%kiln-sys 1002 0 (+ sw (* sh 65536)) #x363636)
     ;; TOUCH-SIZED CHROME: a 34-point title bar to drag by, 44-point menu rows (iOS's
     ;; minimum touch target), 16-point labels
     (unless (%wm-desk-p desk)
@@ -1338,11 +1199,11 @@
                                            (funcall (find-symbol "MAKE-MEDIA-WINDOW" "WARP-MEDIA-GLASS") fb lib)
                                          (values on-key on-pointer dirty-p copy-p close-fn
                                                  (lambda (w h)
-                                                   (glass:fb-resize fb w h #x0c0e12)
+                                                   (glass:fb-resize fb w h) (glass:fb-fill fb (glass:look :paper))
                                                    (let ((resync (find-symbol "RESYNC" "WARP")))
                                                      (when (and resync consumer) (funcall resync consumer)))))))
                                      :width dw :height 440 :format *kiln-media-format*))))
-    (%kiln-desk-register-app desk "Clock" #'%kiln-clock-app :width 260 :height 110)
+    (%kiln-desk-register-app desk "Clock" #'%kiln-clock-app :width 260 :height 200 :density-aware t)
     (%kiln-desk-register-app desk "Activity" #'%kiln-activity-app :width (min dw 460) :height (min dh 500))
     ;; THE STATION CLOCK (glass desk-apps): its second hand sweeps every frame -- a stutter in this
     ;; loop shows in it
@@ -1353,7 +1214,7 @@
                                    (funcall app fb :zone (and (boundp '*kiln-time-zone*)
                                                               (symbol-value '*kiln-time-zone*))))
                                  :width 300 :height 300 :density-aware t)))
-    (%kiln-desk-register-app desk "Notes" #'%kiln-notes-app
+    (%kiln-desk-register-app desk "Notes" #'glass.desk:notes-app
                                   :width (if media dw (min dw 420)) :height 300)
     ;; PAINT, glass's own (desk-apps), as the served desktop has it: a finger draws
     (let ((app (find-symbol "PAINT-APP" "GLASS.DESK")))
