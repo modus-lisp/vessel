@@ -36,6 +36,10 @@ local limit = tonumber(os.getenv("MAC_SECONDS") or "600")
 local state, t0, phase = "boot", 0, 0
 local tq, qx, qy = 0, -1, -1
 local lastpcl = -1
+local lastdrv = -1
+local lastreq = 0
+local lastfr = -1
+local retype = tonumber(os.getenv("RETYPE") or "8")
 
 -- FLOP2: insert disk 2 into the first floppy drive as soon as disk 1 leaves it
 if os.getenv("FLOP2") then
@@ -122,6 +126,33 @@ emu.register_frame_done(function()
   if os.getenv("SCREENROW") and t > 8.5 and mem:read_u16(0x106) ~= tonumber(os.getenv("SCREENROW")) then
     mem:write_u16(0x106, tonumber(os.getenv("SCREENROW")))
   end
+  -- DRVSTAT=the cold-code driver's address (mac68k-lzdisk.s): its counters every 30 s
+  if os.getenv("DRVSTAT") and math.floor(t / 30) ~= lastdrv then
+    lastdrv = math.floor(t / 30)
+    local d = tonumber(os.getenv("DRVSTAT"))
+    out:write(string.format("[drv %.0f s: %d unpacks, %d reads, %d block requests; PC=%X]\n", t,
+      mem:read_u32(d + 8), mem:read_u32(d + 12), mem:read_u32(d + 272), cpu.state["PC"].value))
+    local n = mem:read_u32(d + 272)
+    if n > lastreq and n - lastreq <= 1024 then
+      local t = {}
+      for i = lastreq, n - 1 do t[#t + 1] = tostring(mem:read_u8(d + 276 + (i % 1024))) end
+      out:write("[drv blocks: " .. table.concat(t, " ") .. "]\n")
+    end
+    if n < 1024 * 1024 then lastreq = n end
+    out:flush()
+  end
+  -- FRAMES=seconds: the PC and the A6 chain's return addresses, each that often
+  if os.getenv("FRAMES") and math.floor(t / tonumber(os.getenv("FRAMES"))) ~= lastfr then
+    lastfr = math.floor(t / tonumber(os.getenv("FRAMES")))
+    local r = {string.format("%X", cpu.state["PC"].value)}
+    local fp = cpu.state["A6"].value; local n = 0
+    while fp > 0x1000 and fp < 0x800000 and n < 60 do
+      r[#r + 1] = string.format("%X", mem:read_u32(fp + 4))
+      local nx = mem:read_u32(fp); if nx <= fp then break end
+      fp = nx; n = n + 1
+    end
+    out:write(string.format("[fr %.1f: %s]\n", t, table.concat(r, " ")))
+  end
   if os.getenv("PCLOG") and t > tonumber(os.getenv("PCLOG")) and math.floor(t * 20) ~= lastpcl then
     lastpcl = math.floor(t * 20)
     out:write(string.format("[pc %.2f PC=%X SR=%X A7=%X A5=%X D0=%X A0=%X A1=%X]\n", t, cpu.state["PC"].value,
@@ -151,8 +182,9 @@ emu.register_frame_done(function()
     local kb = manager.machine.natkeyboard
     local empty = true
     pcall(function() empty = kb.empty end)
-    if at_prompt() and t - t0 > 8 then
+    if at_prompt() and empty and t - t0 > retype then
       -- nothing echoed: the keyboard was not listening yet; type it again
+      -- (RETYPE seconds: on a slow Mac the first key's echo can load cold code)
       out:write(string.format("[%.1f s: retyping]\n", t)); out:flush()
       kb:post(forms[i - 1]); t0 = t
     elseif not at_prompt() and empty and t - tq > 1.0 then
@@ -164,6 +196,14 @@ emu.register_frame_done(function()
     local w = {}
     for k = 0, 0x28, 4 do w[#w + 1] = string.format("%X", u32(0x9200 + k)) end
     out:write("[console words 9200..: " .. table.concat(w, " ") .. string.format("] ScrnBase=%X\n", mem:read_u32(0x824)))
+    out:write(string.format("[pc %X; cold code floor %X, JIT top %X (low block +6068/+606C)]\n",
+                            cpu.state["PC"].value, u32(0x6068), u32(0x606C)))
+    if os.getenv("MAC_DUMP") then   -- the first MAC_DUMP_LEN bytes of RAM (default 4 MB), raw
+      local f = io.open(os.getenv("MAC_DUMP"), "wb")
+      local n = tonumber(os.getenv("MAC_DUMP_LEN") or "4194304")
+      for a = 0, n - 1, 4 do f:write(string.pack(">I4", mem:read_u32(a))) end
+      f:close()
+    end
     out:write(string.format("[stopped at %.1f s emulated]\n", t)); out:close()
     if samples then samples:close() end
     if loads then loads:close() end
