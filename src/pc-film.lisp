@@ -16,7 +16,8 @@
 (in-package :cl-user)
 
 (defstruct (film (:conc-name film-))
-  box                                   ; (x y w h) of the screen, W and H even
+  box                                   ; (x y w h) of the screen, W and H even once shrunk
+  (shrink 1)                            ; that many pixels of the screen, across and down, make one of the film
   px                                    ; that part as it was at the last picture, X8R8G8B8
   dirty                                 ; its macroblocks changed since the coder last looked, a bit each
   boxes                                 ; what was drawn since the last picture: ((x0 y0 x1 y1) ...), of the screen
@@ -54,9 +55,9 @@
 
 (defun %film-mark (f x0 y0 x1 y1)
   "The macroblocks of the box, of the film's own pixels, are to be coded."
-  (let ((d (film-dirty f)) (cols (ceiling (third (film-box f)) 16)))
-    (loop for r from (ash y0 -4) to (ash (- y1 1) -4)
-          do (fill d 1 :start (+ (* r cols) (ash x0 -4)) :end (+ (* r cols) (ash (- x1 1) -4) 1)))))
+  (let* ((d (film-dirty f)) (mb (* 16 (film-shrink f))) (cols (ceiling (third (film-box f)) mb)))
+    (loop for r from (floor y0 mb) to (floor (- y1 1) mb)
+          do (fill d 1 :start (+ (* r cols) (floor x0 mb)) :end (+ (* r cols) (floor (- x1 1) mb) 1)))))
 
 (defun %film-take (f src stride box)
   "BOX (x0 y0 x1 y1) of the screen, from the pixels SRC with STRIDE to a row, into the film's."
@@ -166,18 +167,19 @@
 (defun %film-begin (want)
   (handler-case
       (destructuring-bind (x y w h) (let ((b (getf want :box))) (if b (%shot-on-screen b) (list 0 0 *t4-w* *t4-h*)))
-        (let* ((x (max 0 x)) (y (max 0 y)) (w (* 2 (floor (- (min (+ x w) *t4-w*) x) 2))) (h (* 2 (floor (- (min (+ y h) *t4-h*) y) 2)))
+        (let* ((x (max 0 x)) (y (max 0 y)) (k (or (getf want :shrink) 1)) (e (* 2 k)) (mb (* 16 k))
+               (w (* e (floor (- (min (+ x w) *t4-w*) x) e))) (h (* e (floor (- (min (+ y h) *t4-h*) y) e)))
                (now (get-internal-real-time)))
-          (when (or (< w 16) (< h 16)) (error "that part of the screen is too small for a film"))
-          (let ((f (make-film :box (list x y w h) :px (make-array (* w h) :element-type '(unsigned-byte 32) :initial-element 0)
-                              :dirty (make-array (* (ceiling w 16) (ceiling h 16)) :element-type 'bit :initial-element 1)
+          (when (or (< w mb) (< h mb)) (error "that part of the screen is too small for a film"))
+          (let ((f (make-film :box (list x y w h) :shrink k :px (make-array (* w h) :element-type '(unsigned-byte 32) :initial-element 0)
+                              :dirty (make-array (* (ceiling w mb) (ceiling h mb)) :element-type 'bit :initial-element 1)
                               :boxes (list (list x y (+ x w) (+ y h))) :t0 now :pointer (getf want :pointer) :no-note (getf want :no-note)
                               :path (concatenate 'string (let ((d (getf want :folder))) (if d (ensure-directories-exist d) (%shot-folder)))
                                                  (%shot-name "film" "webm")))))
             (setq *film* f *kz-watch* '%film-drawn)
             (setf (film-notice f) (%wm-call "WM-NOTICE" *kiln-desk* "0:00" :dot t :button "Stop" :on-button 'film-stop))
             (bt:make-thread (lambda () (%film-thread f)) :name "film")
-            (t4-log "film: ~Dx~D to ~A" w h (film-path f)))))
+            (t4-log "film: ~Dx~D to ~A" (floor w k) (floor h k) (film-path f)))))
     (error (c) (setq *film* nil *kz-watch* nil *film-last* (list :error (princ-to-string c))) (t4-log "film: ~A" c))))
 
 (defun %film-over (f)
@@ -185,7 +187,7 @@
   (when (film-notice f) (funcall (film-notice f) nil))
   (setq *film* nil *kz-watch* nil
         *film-last* (append (if (film-failed f) (list :error (film-failed f)) (list :done t))
-                            (list :path (film-path f) :w (third (film-box f)) :h (fourth (film-box f)) :bytes (film-bytes f)
+                            (list :path (film-path f) :w (floor (third (film-box f)) (film-shrink f)) :h (floor (fourth (film-box f)) (film-shrink f)) :bytes (film-bytes f)
                                   :frames (film-frames f) :seconds (floor (film-at f) internal-time-units-per-second))))
   (t4-log "film: ~S" *film-last*)
   (unless (or *shot-wanted* *shot-busy*)
@@ -193,12 +195,12 @@
           *shot-thumb* (%shot-small (film-px f) (third (film-box f)) (fourth (film-box f)) (* 300 (%shot-density))))
     (unless (or *nv-whole* (film-no-note f)) (when *shot-note* (%shot-note-close)) (%shot-note-open))))
 
-(defun film-start (&key box folder (seconds 0) pointer no-note)
-  "A film of the screen, or of BOX (x y w h) of the desk, from SECONDS from now until (FILM-STOP).  True unless one is
-being taken."
+(defun film-start (&key box folder (seconds 0) pointer no-note (shrink 1))
+  "A film of the screen, or of BOX (x y w h) of the desk, from SECONDS from now until (FILM-STOP).  SHRINK 2 is
+half as wide and half as high, a quarter of the work (3 and 4 go further).  True unless one is being taken."
   (when (and (film-ready-p) (%wm-desk-p *kiln-desk*) (not *film*) (not *film-wanted*))
     (setq *film-wanted* (list :due (+ (get-internal-real-time) (* seconds internal-time-units-per-second)) :frames 2
-                              :box box :folder folder :pointer pointer :no-note no-note))
+                              :box box :folder folder :pointer pointer :no-note no-note :shrink (max 1 (min 4 shrink))))
     (pushnew '%film-frame *kiln-frame-hooks*)
     t))
 (defun film-stop ()
@@ -245,6 +247,44 @@ being taken."
 
 (defvar *film-clean-qi* 4 "What the coder had to code more coarsely than this is sharpened when nothing moves.")
 
+(defun %film-planes-shrunk (px sw k w h dirty y u v)
+  "%FILM-PLANES for a film of W x H whose every pixel is the mean of K x K of the picture PX, SW wide."
+  (declare (type (simple-array (unsigned-byte 32) (*)) px) (type (simple-array (unsigned-byte 8) (*)) y u v)
+           (type simple-bit-vector dirty) (type fixnum sw k w h) (optimize (speed 3) (safety 0)))
+  (let ((cols (ceiling w 16)) (cw (ash w -1)) (kk (* k k)) (half (ash (* k k) -1)))
+    (declare (type fixnum cols cw kk half))
+    (dotimes (m (length dirty))
+      (when (= 1 (sbit dirty m))
+        (multiple-value-bind (my mx) (floor m cols)
+          (declare (type fixnum my mx))
+          (loop for yy fixnum from (* 16 my) below (min h (+ 16 (* 16 my))) by 2
+                do (loop for xx fixnum from (* 16 mx) below (min w (+ 16 (* 16 mx))) by 2
+                         do (let ((cr 0) (cg 0) (cb 0) (c (+ (* (ash yy -1) cw) (ash xx -1))))
+                              (declare (type fixnum cr cg cb c))
+                              (dotimes (q 4)
+                                (let* ((ox (+ xx (logand q 1))) (oy (+ yy (ash q -1))) (rb 0) (g 0) (r 0) (b 0) (a (+ (* oy k sw) (* ox k))))
+                                  (declare (type fixnum ox oy rb r g b a))
+                                  ;; red and blue are summed in one word: at most 16 bytes each, so
+                                  ;; blue's sum stays below red's
+                                  (if (= k 2)
+                                      (let* ((c0 (aref px a)) (c1 (aref px (+ a 1))) (c2 (aref px (+ a sw))) (c3 (aref px (+ a sw 1))))
+                                        (declare (type fixnum c0 c1 c2 c3))
+                                        (setq rb (+ (logand #xFF00FF c0) (logand #xFF00FF c1) (logand #xFF00FF c2) (logand #xFF00FF c3))
+                                              g (+ (logand #xFF00 c0) (logand #xFF00 c1) (logand #xFF00 c2) (logand #xFF00 c3))
+                                              r (ash (+ (ash rb -16) 2) -2) b (ash (+ (logand #xFFFF rb) 2) -2) g (ash (+ (ash g -8) 2) -2)))
+                                      (progn
+                                        (dotimes (j k)
+                                          (dotimes (i k)
+                                            (let ((p (aref px (+ a i))))
+                                              (declare (type fixnum p))
+                                              (incf rb (logand #xFF00FF p)) (incf g (logand #xFF00 p))))
+                                          (incf a sw))
+                                        (setq r (floor (+ (ash rb -16) half) kk) g (floor (+ (ash g -8) half) kk) b (floor (+ (logand #xFFFF rb) half) kk))))
+                                  (setf (aref y (+ (* oy w) ox)) (ash (+ (* 16829 r) (* 33039 g) (* 6416 b) 1081344) -16))
+                                  (incf cr r) (incf cg g) (incf cb b)))
+                              (setf (aref u c) (ash (+ (* 28784 cb) (* -9714 cr) (* -19070 cg) 33685504) -18)
+                                    (aref v c) (ash (+ (* 28784 cr) (* -24103 cg) (* -4681 cb) 33685504) -18))))))))))
+
 (defun %film-add (f data key at)
   "DATA is the picture of the time AT, or of a millisecond after the one before."
   (setq at (setf (film-coded f) (max at (+ (film-coded f) (ceiling internal-time-units-per-second 1000)))))
@@ -254,7 +294,7 @@ being taken."
 
 (defun %film-code (f dirty)
   "Code the planes as they are: a key frame the first time, then what DIRTY says."
-  (let ((y (film-y f)) (u (film-u f)) (v (film-v f)) (w (third (film-box f))) (h (fourth (film-box f))))
+  (let ((y (film-y f)) (u (film-u f)) (v (film-v f)) (w (floor (third (film-box f)) (film-shrink f))) (h (floor (fourth (film-box f)) (film-shrink f))))
     (if (film-enc f)
         (values (funcall (%film-fn "VP8" "ENCODE-INTER-FRAME") (film-enc f) y u v :qi *film-qi* :clean-qi *film-clean-qi* :dirty dirty) nil)
         (let ((enc (funcall (%film-fn "VP8" "MAKE-ENCODER") w h)))
@@ -281,8 +321,7 @@ being taken."
 
 (defun %film-thread (f)
   (handler-case
-      (destructuring-bind (x y w h) (film-box f)
-        (declare (ignore x y))
+      (let* ((k (film-shrink f)) (sw (third (film-box f))) (w (floor sw k)) (h (floor (fourth (film-box f)) k)))
         (let ((mb (length (film-dirty f))) (zeros nil))
           (flet ((plane (n) (make-array n :element-type '(unsigned-byte 8) :initial-element 128)))
             (setf (film-y f) (plane (* w h)) (film-u f) (plane (ash (* w h) -2)) (film-v f) (plane (ash (* w h) -2))
@@ -292,7 +331,9 @@ being taken."
           (loop
             (cond ((film-full f)
                    (let ((dirty (film-dirty f)) (at (film-at f)))
-                     (%film-planes (film-px f) w h dirty (film-y f) (film-u f) (film-v f))
+                     (if (= k 1)
+                         (%film-planes (film-px f) w h dirty (film-y f) (film-u f) (film-v f))
+                         (%film-planes-shrunk (film-px f) sw k w h dirty (film-y f) (film-u f) (film-v f)))
                      (setf (film-dirty f) (copy-seq zeros)
                            (film-full f) nil)                       ; the desk may copy the next one now
                      (multiple-value-bind (data key) (%film-code f dirty) (%film-add f data key at))
