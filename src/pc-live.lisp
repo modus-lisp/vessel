@@ -408,7 +408,8 @@
              (let ((try (getf *lv-state* :try)))
                (cond (*lvs-trial* (%lvs-passed))
                      (t (when try (%lv-state-write :good try :prior (getf *lv-state* :good) :try nil) (%lv-sweep))
-                        (%lv-say "build ~D is in place" (getf try :build))))
+                        (%lv-say "build ~D is in place" (getf try :build))
+                        (setq *lv-ask* t)))     ; it may have a system too
                (%lv-now :idle)))))))
 
 (defvar *lv-quiet-at* 0 "When the desk was last seen busy (internal real time).")
@@ -490,7 +491,7 @@
                  (when (or back (not wants))
                    (apply #'row 34 :buttons (append (unless wants (list (list "Look now" :look)))
                                                     (when back (list (list (format nil "Go back to build ~D" back) :back))))))))
-        (t (row 6 :gap)))
+        (t (row 34 :gap)))                       ; as high as the buttons: nothing moves under the hand
       (when (and o (plusp (length (getf o :text)))) (row 22 :dim (getf o :text)))
       (dolist (r (%lvs-rows)) (apply #'row r))
       (row 26 :head "New releases")
@@ -500,7 +501,8 @@
         (dolist (k (and trust (cl-nostr.release:trust-keys trust)))
           (let ((w (cl-nostr.release:trust-why trust k)))
             (row 18 :text (format nil "~A  ~A" (%lv-key-name k) (cond ((eq w :owner) "owner") ((eq w :root) "made this system") (t "on an owner's list"))))))
-        (unless (and trust (cl-nostr.release:trust-keys trust)) (row 18 :dim "Nobody")))
+        (unless (and trust (cl-nostr.release:trust-keys trust)) (row 18 :dim "Nobody"))
+        (row 8 :gap))
       (when *lv-root* (row 30 :choice (if (eq (%lv-setting :update-root) :yes) :yes :no)
                            (list "The key that made this system" :yes) (list "Not that key" :no)))
       (when (fboundp 'pc-session-p)

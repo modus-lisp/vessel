@@ -66,7 +66,9 @@
                      (%lvs-stage (if (and (eql build (getf kept :build)) (equal (getf r :sha256) (getf kept :sha256)) (eq (getf kept :stage) :ready)) :ready :found)))
               (t4-log "updates: build ~D has a new system, and this disk no second version to put it in" build)))))
     (when (and (eq (getf *lvs* :stage) :found)
-               (or (eql *lvs-wanted* (getf *lvs* :build)) (eq (%lv-mode) :auto)))
+               (or (eql *lvs-wanted* (getf *lvs* :build)) (eq (%lv-mode) :auto)
+                   ;; half of it is there: somebody asked for it before the power went
+                   (and (eql build (getf kept :build)) (equal (getf r :sha256) (getf kept :sha256)) (eq (getf kept :stage) :writing) (eq (%lv-mode) :ask))))
       (%lvs-fetch))))
 
 ;;; ---- into the version not running ------------------------------------------------------------------------------
@@ -202,7 +204,9 @@
                 (22 :dim "It takes the place of the older version on this disk")
                 (34 :buttons ("Get it" :system))))
       (:fetching `((26 :head "New system")
-                   (30 :text ,(format nil "Build ~D: ~D of ~D parts are on the disk" build (or (getf *lvs* :done) 0) (or (getf *lvs* :of) 0)))))
+                   (20 :text ,(format nil "Build ~D: ~D of ~D parts are on the disk" build (or (getf *lvs* :done) 0) (or (getf *lvs* :of) 0)))
+                   ;; as high as the others, so that no button moves under the hand that asked for it
+                   (56 :dim "It starts next time; the desk goes on meanwhile")))
       (:ready `((26 :head "New system")
                 (20 :text ,(format nil "Build ~D is on the disk and starts next time" build))
                 (22 :dim ,(if (%lvs-programs-p) "Linux and Windows programs end at a restart; the desk's windows come back" "The desk's windows come back after a restart"))
