@@ -243,14 +243,35 @@
   (unless (pc-card-find) (error "the desk's files are not where they were put"))
   (pc-slots-find))
 
+(defun %bs-format-device (bytes)
+  "The data volume for fs-fat to format.  It writes a sector at a time, some thousand of them in a row, and a
+   USB 2 stick takes 3 ms for each write whatever its size: sectors that follow each other go together."
+  (let ((run (make-array 32768 :element-type '(unsigned-byte 8))) (at 0) (n 0))
+    (declare (fixnum at n))
+    (labels ((out ()
+               (when (plusp n)
+                 (dotimes (i (* 512 n)) (setf (mem-ref (+ #x30000 i) :u8) (aref run i)))
+                 (unless (t4d-lun-write 1 at n) (error "data volume: write of ~D sectors at ~D failed" n at))
+                 (setq n 0)))
+             (in (off b)
+               (cond ((and (zerop (mod off 512)) (= (length b) 512))
+                      (let ((lba (floor off 512)))
+                        (when (or (= n 64) (/= lba (+ at n))) (out))
+                        (when (zerop n) (setq at lba))
+                        (replace run b :start1 (* 512 n))
+                        (incf n)))
+                     (t (out) (%t4fs-write-bytes 1 off b)))
+               (length b)))
+      (%t4fs-fs "MAKE-FAT32-BLOCK-DEVICE" bytes (lambda (off n) (out) (%t4fs-read-bytes 1 off n)) #'in
+                (lambda () (out) (or (t4d-sync) (error "the disk did not flush")))))))
+
 (defun bs-data ()
   "The data volume, made at the first start."
   (or (t4-data-open)
-      (let ((bytes (third (%pcd-data))))
-        (%t4fs-fs "FAT32-FORMAT"
-                  (%t4fs-fs "MAKE-FAT32-BLOCK-DEVICE" bytes (lambda (off n) (%t4fs-read-bytes 1 off n)) (lambda (off b) (%t4fs-write-bytes 1 off b))
-                            (lambda () (or (t4d-sync) (error "the disk did not flush"))))
-                  :label "MODUS DATA")
+      (let ((d (%bs-format-device (third (%pcd-data)))))
+        (bs-hint "Making its volume for files.")
+        (%t4fs-fs "FAT32-FORMAT" d :label "MODUS DATA")
+        (%t4fs-fs "DEVICE-FLUSH" d)
         (or (t4-data-open) (error "the data volume: ~A" *t4-data-why*))))
   (t4-data-mount))
 
