@@ -200,7 +200,7 @@
   (error "~A: no filesystem namespace on bare metal (unix-domain sockets are hosted only)" what))
 (defun %sbs-bind-un (fd path) fd path (%bare-no-namespace "bind to a local socket"))
 (defun %sbs-connect-un (fd path) fd path (%bare-no-namespace "connect to a local socket"))
-(defun %sbs-peercred (fd) fd (%bare-no-namespace "peer credentials"))
+(defun %sbs-peercred (fd which) fd which (%bare-no-namespace "peer credentials"))
 
 ;;; ---- file streams over socket descriptors (mvm/cl-fileio.lisp's *NET-FD-CALL*) --------
 ;;; A CLOSED SOCKET IS STILL A SOCKET.  Descriptors are numbered from 2000 and never reused, so
