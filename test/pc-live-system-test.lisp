@@ -155,6 +155,16 @@
 (let ((r (release 3 "modus-3" "a3"))) (new-machine)
   (let ((set (%lv-set r))) (setf (getf (getf set :system) :build) 9) (check "a system of another build than the release's is refused" (handler-case (progn (%lvs-read set 3) nil) (error () t)))))
 
+;; a desk that dies on its way up
+(let ((resets 0) (dies nil))
+  (setf (symbol-function 'modus-int::io-out-byte) (lambda (p v) (when (and (= p #xCF9) (= v 6)) (incf resets)) nil)
+        (symbol-function 'kiln-t420-main) (lambda () (case dies ((nil) :left) (:no-vbe :no-vbe) (t (error "no desk")))))
+  (setq *running* '(2 t)) (kiln-t420-start) (check "a version on trial that starts does not restart" (= resets 0))
+  (setq dies t) (kiln-t420-start) (check "one that dies does" (= resets 1))
+  (setq dies :no-vbe) (kiln-t420-start) (check "and one without a screen" (= resets 2))
+  (setq dies t *running* '(1 nil))
+  (check "the good one never" (and (handler-case (progn (kiln-t420-start) nil) (error () t)) (= resets 2))))
+
 ;; the power cut at every write there is, from the look to the good one
 (let ((ok t) (starts 0) (cuts 0))
   (loop for cut from 1 to 200

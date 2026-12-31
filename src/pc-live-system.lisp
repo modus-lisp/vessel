@@ -13,7 +13,8 @@
 ;;;; machine by itself, for what runs in a Linux window ends with it.
 ;;;;
 ;;;; IF IT DOES NOT START, or its loop fails in its first minute, the next start is the old version's, which
-;;;; is untouched, with what was kept over it.  A minute cut short may have been the power, so it is tried once
+;;;; is untouched, with what was kept over it; a desk that dies on its way up restarts by itself, one that hangs
+;;;; needs the power button.  A minute cut short may have been the power, so it is tried once
 ;;;; more; an error in its loop is an answer.  Only after that minute is the new one the good one.
 ;;;;
 ;;;; KEPT, in pc-live.lisp's state:
@@ -127,6 +128,22 @@
            (t4-log "updates: build ~D's system is in version ~D, for the next start" build slot))
       (setq *pcu-writer* nil)
       (unless (eq (getf *lvs* :stage) :ready) (%lvs-stage :found)))))
+
+;;; ---- a start that fails --------------------------------------------------------------------------------------------
+(defun kiln-t420-start ()
+  "The desk, as the core starts it (kiln t420).  A version on trial whose desk dies on its way up restarts the
+   machine, which gives the one before it; the good version stays where it died, with a REPL, or it would do so for ever."
+  (if (nth-value 1 (pc-slot-running))
+      (let ((why (handler-case (let ((r (kiln-t420-main))) (and (eq r :no-vbe) r)) (serious-condition (e) e))))
+        (when why
+          ;; nothing is saved: whatever is wrong with this system, the disk is the other one's
+          (ignore-errors (format t "~&This system did not start here.  Starting the one before it.~%"))
+          (modus-int::%sleep-ms 3000)
+          (%lvs-reset)))
+      (kiln-t420-main)))
+(defun %lvs-reset ()
+  (modus-int::io-out-byte #xCF9 2) (modus-int::%sleep-ms 50) (modus-int::io-out-byte #xCF9 6)
+  (modus-int::%sleep-ms 500) (modus-int::io-out-byte #x64 #xFE))
 
 ;;; ---- each start ----------------------------------------------------------------------------------------------------
 (defun %lvs-on-trial-p ()
