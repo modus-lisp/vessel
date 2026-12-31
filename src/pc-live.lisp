@@ -281,7 +281,9 @@
   (multiple-value-bind (r why) (%lv-find)
     (cond ((null r)
            (%lv-now (if *lv-offer* :ready :idle))
-           (unless *lv-offer* (%lv-say "~:[build ~D is the newest there is~;a release was refused: ~A~]" why (or why (%lv-newest-here)))))
+           (unless *lv-offer*
+             (let* ((new (%lv-newest-here)) (left (and (null why) (member new (getf *lv-state* :bad)))))
+               (%lv-say "~:[build ~D is the newest there is~;a release was refused: ~A~]~:[~; and was not kept here~]" why (or why new) left))))
           (t (%lv-now :fetching)
              (%lv-fetch r)
              (let ((o *lv-offer*))
