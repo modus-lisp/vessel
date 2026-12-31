@@ -51,7 +51,18 @@
 (defvar *pcl-sources* "" "Which programs of ours this image has, a sum of them: kiln says it.  What another image froze is of no use.")
 (defun %pca-frozen-files () (let ((d (modus-int::linux-kept-directory *pcl-kept* "/spaces/android/frozen"))) (list (gethash "pages" (modus-int::lxn-kids d)) (gethash "state" (modus-int::lxn-kids d)) d)))
 (defun %pca-id () (format nil "~A ~D" *pcl-sources* (modus-int::linux-base-sum 3)))
-(defun %pca-live (top tree)
+(defun %pca-kids (tree path) "The table of what is in the directory PATH, an empty one if it is none."
+  (let ((d (modus-int::lx-walk tree (modus-int::lx-parts path) nil))) (or (and d (modus-int::lxn-kids d)) (make-hash-table :test 'equal))))
+(defun %pca-added (tree)
+  "The packages that were installed: /data/app has a directory with one named PACKAGE-something for each."
+  (let ((l nil))
+    (loop for name being the hash-keys of (%pca-kids tree "/data/app")
+          do (loop for x being the hash-keys of (%pca-kids tree (concatenate 'string "/data/app/" name)) for end = (position #\- x) when end do (pushnew (subseq x 0 end) l :test #'string=)))
+    l))
+(defun %pca-runs-p (top tree package)
+  (let* ((n (gethash package (%pca-kids tree "/data/data"))) (who (and n (car (modus-int::lxn-who n)))))
+    (and who (some (lambda (p) (and (not (modus-int::lx-dead p)) (eql who (modus-int::lx-uid p)))) (modus-int::lx-all top)))))
+(defun %pca-live-paths (top tree)
   "Which paths are the applications' own: their files, and the directories of those that do not run in TOP."
   (let ((uids nil) (l (list "/data/app" "/data/media")))
     (dolist (p (modus-int::lx-all top)) (unless (modus-int::lx-dead p) (pushnew (modus-int::lx-uid p) uids)))
@@ -60,20 +71,45 @@
         (when (and d (modus-int::lxn-kids d))
           (loop for name being the hash-keys of (modus-int::lxn-kids d) using (hash-value n)
                 do (let ((who (car (or (modus-int::lxn-who n) '(0 . 0))))) (when (and (>= who 10000) (not (member who uids))) (push (concatenate 'string dir "/" name) l)))))))
+    l))
+(defun %pca-adopt (tree paths more)
+  "What is at PATHS in TREE's /data is kept from now on, as what was there when Android first started is: an application that
+   was installed later has its directories in one that is only in what was frozen.  NIL, and nothing is done, if there is no
+   room for that and MORE bytes."
+  (let ((l nil) (n more))
+    (labels ((weigh (x) (if (modus-int::lxn-kids x) (loop for y being the hash-values of (modus-int::lxn-kids x) do (weigh y)) (incf n (* 4096 (ceiling (modus-int::lxn-size x) 4096))))))
+      (dolist (path paths)
+        (multiple-value-bind (x dir name) (modus-int::lx-walk tree (modus-int::lx-parts path) nil)
+          (declare (ignore dir))
+          (when x
+            (let ((to (modus-int::linux-kept-directory *pcl-kept* (concatenate 'string "/spaces/android" (subseq path 0 (position #\/ path :from-end t))))))
+              (unless (eq x (gethash name (modus-int::lxn-kids to))) (weigh x) (push (list to name x) l)))))))
+    (when (modus-int::lxs-room-p n) (dolist (x l) (apply #'%pca-name x)) t)))
+(defun %pca-drop (tree)
+  "The directories of applications that are no more are not kept."
+  (dolist (dir '("/data/data" "/data/user_de/0"))
+    (let ((to (modus-int::linux-kept-directory *pcl-kept* (concatenate 'string "/spaces/android" dir))) (now (%pca-kids tree dir)))
+      (dolist (name (loop for name being the hash-keys of (modus-int::lxn-kids to) unless (gethash name now) collect name)) (%pca-unname to name)))))
+(defun %pca-live (paths)
+  (let ((l paths))
     (lambda (path) (some (lambda (x) (let ((n (length x))) (and (>= (length path) n) (string= x path :end2 n) (or (= n (length path)) (char= #\/ (char path n)))))) l))))
 (defun %pca-unname (d name) (when (gethash name (modus-int::lxn-kids d)) (remhash name (modus-int::lxn-kids d)) (modus-int::lx-kept :unname d name)))
 (defun %pca-name (d name n) (%pca-unname d name) (setf (gethash name (modus-int::lxn-kids d)) n) (modus-int::lx-kept :name d name n) n)
 (defun %pca-freeze ()
   "All of Android to the store, as it is now: true, or NIL when it has to be tried later."
-  (let* ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (d (third (%pca-frozen-files))) (by (modus-int::linux-session *pcl-kept*)) (files nil) (t0 (get-internal-real-time)) (r nil))
+  (let* ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (d (third (%pca-frozen-files))) (by (modus-int::linux-session *pcl-kept*)) (files nil) (t0 (get-internal-real-time)) (r nil) (tree (pcs-tree *pcl*)) (paths (%pca-live-paths top tree)))
+    (dolist (p (%pca-added tree)) (when (%pca-runs-p top tree p) (setf (pca-why a) (format nil "~A runs" p)) (return-from %pca-freeze nil)))      ; its files would be frozen
+    (unless (%pca-adopt tree paths (let ((old (first (%pca-frozen-files)))) (if old (modus-int::lxn-size old) 400000000)))
+      (setf (pca-why a) "there is too little room on the disk") (return-from %pca-freeze nil))
     (unwind-protect
          (progn
            (setq files (mapcar (lambda (name) (%pca-name d name (modus-int::lx-new-node :data (vector)))) '("new-pages" "new-state"))
-                 r (handler-case (modus-int::linux-freeze top (first files) (second files) :by by :id (pca-id a) :kept (gethash "data" (modus-int::lxn-kids (pcs-tree *pcl*))) :at "/data" :live (%pca-live top (pcs-tree *pcl*)))
+                 r (handler-case (modus-int::linux-freeze top (first files) (second files) :by by :id (pca-id a) :kept (gethash "data" (modus-int::lxn-kids (pcs-tree *pcl*))) :at "/data" :live (%pca-live paths))
                      (modus-int::lx-not-now (e) (setf (pca-why a) (princ-to-string e)) nil)))
            (when r
              (loop for n in files for name in '("pages" "state") do (%pca-name d name n))
              (t4-log "~A: frozen, ~S, ~D ms" (pcs-name *pcl*) r (floor (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))
+             (%pca-drop tree)
              (setf (pca-frozen a) t)))
       (%pca-unname d "new-pages") (%pca-unname d "new-state")
       (modus-int::linux-stop by))
@@ -127,6 +163,12 @@
     (setf (pca-woken a) t (pca-frozen a) nil (pca-trial a) :woken (pca-calm a) nil)
     (let ((lx (shiftf (pcs-linux *pcl*) nil))) (modus-int::linux-stop lx) (modus-int::db-forget lx))
     (when (%pca-thaw) (setf (pca-frozen a) nil) t)))
+(defun %pca-anew ()
+  "It has been frozen again and nobody uses it: it is what was frozen now, and what it was before needs no room any more."
+  (let ((lx (shiftf (pcs-linux *pcl*) nil)))
+    (modus-int::linux-stop lx) (modus-int::db-forget lx)
+    (setf (pca-others (pcs-droid *pcl*)) nil)
+    (unless (%pca-thaw) (setf (pca-ready (pcs-droid *pcl*)) nil (pca-trial (pcs-droid *pcl*)) nil (pca-frozen (pcs-droid *pcl*)) nil) (%pca-boot))))
 (defun %pca-turn ()
   "Every few seconds, on the programs' thread: is it time to freeze it?"
   (let ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)))
@@ -215,9 +257,16 @@
             ((null x))
             ((or (pca-open a) (pca-jobs a)) (setf (pca-stale a) now))
             ((eq x :kill))
-            ((integerp x) (when (later 5) (setf (pca-stale a) :kill) (modus-int::android-ask top "activity" '("kill-all") (lambda (said) (declare (ignore said)) (setf (pca-stale a) (list (get-internal-real-time)))))))
+            ((integerp x) (when (later 5) (setf (pca-stale a) :kill)
+                            (dolist (p (%pca-added (pcs-tree *pcl*))) (modus-int::android-ask top "activity" (list "stop-app" p) #'list))
+                            (modus-int::android-ask top "activity" '("kill-all") (lambda (said) (declare (ignore said)) (setf (pca-stale a) (list (get-internal-real-time)))))))
             ((and (later 4) (modus-int::android-calm-p top))
-             (if (or (string= *pcl-sources* "") (%pca-freeze) (later 60)) (setf (pca-stale a) nil)))))))
+             (setf (pca-why a) nil)
+             (cond ((string= *pcl-sources* "") (setf (pca-stale a) nil))
+                   ((%pca-freeze) (setf (pca-stale a) nil) (%pca-anew))
+                   ((later 60)                     ; from the beginning
+                    (let ((s *pcl*) (why (pca-why a))) (when why (%pcl-desk (lambda () (%pcl-word (format nil "~A: what was installed is not kept over a restart yet: ~A." (pcs-name s) why) 20)))))
+                    (setf (pca-stale a) now))))))))
 (defun %pca-install (s name bytes)
   "On the desk's thread: the package BYTES, or where it is, is S's next."
   (%pcl-word (format nil "~A: installing ~A..." (pcs-name s) name) 120)

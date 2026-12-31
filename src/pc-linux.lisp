@@ -1067,7 +1067,8 @@
                      (when *pcl-tree*
                        (text (+ x 6) (+ y 5) (if *pcl-store* (format nil "all files, the disk: ~D of ~D MB" (ash (- modus-int::*lxs-size* modus-int::*lxs-free*) -8) (ash modus-int::*lxs-size* -8))
                                                          (format nil "~:[/home and C:~;/home and /work~], the disk: ~D of ~D MB" linux (ceiling modus-int::*lxd-at* 2048) (floor modus-int::*lxd-half* 2048))) :color +t4s-dim+ :size 11)))
-                   (text 120 (+ y 30) (cond ((not linux) "On this disk, not encrypted.  Erasing makes C: what it was at first.")
+                   (text 120 (+ y 30) (cond ((pcs-droid *pcl*) "On this disk, not encrypted.  Erasing takes what was installed too, and all it keeps.")
+                                              ((not linux) "On this disk, not encrypted.  Erasing makes C: what it was at first.")
                                               (*pcl-store* "On this disk, the login too, not encrypted.  Erasing takes added programs too.")
                                               (t "On this disk, the login too, and not encrypted.  Signing out here erases it here only.")) :color +t4s-dim+ :size 11)
                    (when shared (text 120 (+ y 48) (format nil "~{~A~^ and ~} ~:[is~;are~] space/~(~A~)'s too, and not erased here." shared (rest shared) (%pcl-like *pcl*)) :color +t4s-dim+ :size 11) (incf y 18))
