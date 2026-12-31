@@ -173,8 +173,23 @@
 ;;; A package comes from an address that somebody typed in, or from a file that was opened; or an application that installs
 ;;; others did it.  What Android then knows it only has in its memory and in files that are frozen: so when no window is open
 ;;; it is frozen again.
+(defvar *pca-roots* nil "Whom Android believes that a server is who it says, as seal has them: the desk has no list of its own.")
+(defun %pca-roots (tree)
+  "On the programs' thread."
+  (or *pca-roots*
+      (let ((d (modus-int::lx-walk tree (modus-int::lx-parts "/apex/com.android.conscrypt/cacerts") t)))
+        (setq *pca-roots*
+              (seal:make-trust-store-from-pem
+                (with-output-to-string (o)
+                  (loop for n being the hash-values of (if d (modus-int::lxn-kids d) (error "Android has no list of authorities"))
+                        when (< 0 (modus-int::lxn-size n) 65536)
+                          do (loop for x across (modus-int::lx-node-bytes n 0 (modus-int::lxn-size n)) do (write-char (code-char x) o)) (terpri o))))))))
 (defun %pca-put (job)
+  "On the programs' thread: JOB, a name and the bytes of a package, or the address where it is."
   (destructuring-bind (name . bytes) job
+    (when (stringp bytes)
+      (let ((s *pcl*) (roots (%pca-roots (pcs-tree *pcl*)))) (sb-thread:make-thread (lambda () (%pca-fetch s name bytes roots)) :name "package"))
+      (return-from %pca-put nil))
     (let ((s *pcl*))
       (flet ((word (text) (%pcl-desk (lambda () (%pcl-word text 20)))))
         (modus-int::android-install (pcs-linux s) bytes
@@ -195,13 +210,13 @@
             ((and (later 4) (modus-int::android-calm-p top))
              (if (or (string= *pcl-sources* "") (%pca-freeze) (later 60)) (setf (pca-stale a) nil)))))))
 (defun %pca-install (s name bytes)
-  "On the desk's thread: the package BYTES is S's next."
+  "On the desk's thread: the package BYTES, or where it is, is S's next."
   (%pcl-word (format nil "~A: installing ~A..." (pcs-name s) name) 120)
   (%pcl-locked (setf (pca-jobs (pcs-droid s)) (append (pca-jobs (pcs-droid s)) (list (cons name bytes)))))
   (unless (eq :up (pcs-state s)) (%pcl-launch s '(:android "Get Android ready" :screen))) t)
-(defun %pca-fetch (s address)
+(defun %pca-fetch (s name address roots)
   "In a thread of its own: the package at ADDRESS, which begins with https://, is fetched and installed."
-  (let ((name (let ((p (subseq address 0 (position-if (lambda (c) (find c "?#")) address)))) (subseq p (+ 1 (position #\/ p :from-end t))))) (parts nil) (n 0) (said 0))
+  (let ((parts nil) (n 0) (said 0) (seal.http:*trust-store* roots))
     (flet ((word (text) (%lv-on-desk (lambda () (%pcl-word text 30)))))
       (handler-case
           (progn
@@ -240,7 +255,7 @@
     (labels ((go-on ()
                (cond ((not (and (> (length address) 12) (eql 0 (search "https://" address)) (find #\/ address :start 9))) (setq said "An address begins with https:// and ends in a file's name."))
                      ((%pcl-get :proxy) (setq said "Everything of this space goes through its proxy, and this cannot yet."))
-                     (t (let ((address address)) (sb-thread:make-thread (lambda () (%pca-fetch s address)) :name "package")) (funcall done))))
+                     (t (let ((p (subseq address 0 (position-if (lambda (c) (find c "?#")) address)))) (%pca-install s (subseq p (+ 1 (position #\/ p :from-end t))) address)) (funcall done))))
              (draw (fb)
                (setq hits nil)
                (flet ((text (x y s &key (color +t4s-ink+) bold (size 13)) (glass:fb-text fb x y s :size size :color color :font (glass:default-font bold)))
