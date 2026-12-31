@@ -123,27 +123,27 @@
            (%lv-on-desk (lambda ()
                           (pc-slot-try)
                           (%lv-state-write :system (list :build build :sha256 (getf r :sha256) :slot slot :from *lv-build* :stage :ready))))
-           (setq *lvs-wanted* nil)
            (%lvs-stage :ready)
            (t4-log "updates: build ~D's system is in version ~D, for the next start" build slot))
-      (setq *pcu-writer* nil)
+      (setq *pcu-writer* nil *lvs-wanted* nil)          ; half a system is asked for again by itself: %LVS-LOOK
       (unless (eq (getf *lvs* :stage) :ready) (%lvs-stage :found)))))
 
 ;;; ---- a start that fails --------------------------------------------------------------------------------------------
 (defun kiln-t420-start ()
   "The desk, as the core starts it (kiln t420).  A version on trial whose desk dies on its way up restarts the
-   machine, which gives the one before it; the good version stays where it died, with a REPL, or it would do so for ever."
+   machine, which gives the one before it; the good version stays where it died, with a REPL, or it would do so for ever.
+   Whatever is wrong with this system can be wrong with its conditions and types, or with bringing in a function that
+   has not run yet: so no handler, which asks what the error is, and all of it here."
   (if (nth-value 1 (pc-slot-running))
-      (let ((why (handler-case (let ((r (kiln-t420-main))) (and (eq r :no-vbe) r)) (serious-condition (e) e))))
-        (when why
-          ;; nothing is saved: whatever is wrong with this system, the disk is the other one's
-          (ignore-errors (format t "~&This system did not start here.  Starting the one before it.~%"))
-          (modus-int::%sleep-ms 3000)
-          (%lvs-reset)))
+      (let ((up nil))
+        (unwind-protect (setq up (not (eq (kiln-t420-main) :no-vbe)))
+          (unless up
+            ;; nothing is saved: the disk is the other version's
+            (unwind-protect (format t "~&This system did not start here.  Starting the one before it.~%")
+              (modus-int::%sleep-ms 3000)
+              (modus-int::io-out-byte #xCF9 2) (modus-int::%sleep-ms 50) (modus-int::io-out-byte #xCF9 6)
+              (modus-int::%sleep-ms 500) (modus-int::io-out-byte #x64 #xFE)))))
       (kiln-t420-main)))
-(defun %lvs-reset ()
-  (modus-int::io-out-byte #xCF9 2) (modus-int::%sleep-ms 50) (modus-int::io-out-byte #xCF9 6)
-  (modus-int::%sleep-ms 500) (modus-int::io-out-byte #x64 #xFE))
 
 ;;; ---- each start ----------------------------------------------------------------------------------------------------
 (defun %lvs-on-trial-p ()
@@ -234,8 +234,10 @@
                  (34 :buttons ("Try it again" :again)))))
       (:found `((26 :head "New system")
                 (20 :text ,(format nil "Build ~D also has a new system, for the next start" build))
-                (22 :dim "It takes the place of the older version on this disk")
-                (34 :buttons ("Get it" :system))))
+                ,@(if (eql build *lvs-wanted*)
+                      '((56 :dim "Asking for it..."))
+                      '((22 :dim "It takes the place of the older version on this disk")
+                        (34 :buttons ("Get it" :system))))))
       (:fetching `((26 :head "New system")
                    (20 :text ,(format nil "Build ~D: ~D of ~D parts are on the disk" build (or (getf *lvs* :done) 0) (or (getf *lvs* :of) 0)))
                    ;; as high as the others, so that no button moves under the hand that asked for it
