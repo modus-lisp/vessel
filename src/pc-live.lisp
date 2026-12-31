@@ -330,7 +330,7 @@
   (let ((hooks (copy-list *kiln-desk-setup-hooks*)))
     (dolist (p peas)
       (pea-vouch (pea-id p))            ; the set's hash, which the release signs, vouches for these bytes
-      (pea-install-in-memory p)
+      (pea-install-in-memory p :quiet t)
       (pea-preload-clear))
     (set-difference *kiln-desk-setup-hooks* hooks)))
 
