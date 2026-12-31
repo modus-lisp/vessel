@@ -9,7 +9,7 @@
 ;;;; at each start; /data, where the applications are and all they know, is in the store with LINUX.DAT.  So it needs LINUX.STO.
 ;;;; The first start takes a minute; how things are after it is kept there too, and every later one goes on from that.
 ;;;;
-;;;; WHAT IT REACHES.  Nobody: there is no network in it yet.
+;;;; WHAT IT REACHES.  Whom its settings name, as for each environment: nobody at first.
 
 (in-package :cl-user)
 
@@ -87,6 +87,7 @@
                    (top (modus-int::linux-thaw pages state :id (pca-id a) :kept (lambda (path) (values (modus-int::lx-walk data (cdr (modus-int::lx-parts path)) nil))))))
               (modus-int::android-again top)
               (setf (pcs-linux *pcl*) top (pcs-tree *pcl*) (modus-int::lx-root top) (pca-frozen a) t)
+              (%pca-net)
               (t4-log "~A: thawed, ~D ms" (pcs-name *pcl*) (floor (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))
               t)
           (error (e) (t4-log "~A: what was frozen is of no use: ~A" (pcs-name *pcl*) e) nil))))))
@@ -114,8 +115,8 @@
              (when (and (null seen) (plusp (modus-int::dr-shown d))) (setf (fourth x) now))
              (when (or (and seen (> (- now seen) (* 4 internal-time-units-per-second))) (> (- now since) (* 60 internal-time-units-per-second)))
                (setf (pca-trial a) :close)
-               (modus-int::android-close d (lambda (said) (declare (ignore said)) (modus-int::android-do top (concatenate 'string "cmd activity kill " package) (lambda (said) (declare (ignore said)) (setf (pca-trial a) :done (pca-calm a) nil))))))))
-          ((eq x :done) t))))
+               (modus-int::android-close d (lambda (said) (declare (ignore said)) (modus-int::android-do top (concatenate 'string "cmd activity kill " package) (lambda (said) (declare (ignore said)) (setf (pca-trial a) :done (pca-calm a) nil)))))))))
+    (eq x :done)))
 (defun %pca-turn ()
   "Every few seconds, on the programs' thread: is it time to freeze it?"
   (let ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)))
@@ -129,6 +130,10 @@
              (loop repeat 40 until (or (string= *pcl-sources* "") (%pca-freeze)) do (modus-int::linux-go-on (list top) :seconds 1/20))
              (setf (pca-tries a) (+ 1 (pca-tries a)))
              (if (pca-frozen a) (%pca-turn) (t4-log "~A: it could not be frozen: ~A" (pcs-name *pcl*) (pca-why a))))))))
+(defun %pca-net ()
+  "Whom Android's programs may reach: the settings say it, of each name and at any time."
+  (setf (pcs-net *pcl*) (multiple-value-list (%pcl-net)))
+  (let ((top (pcs-linux *pcl*)) (net (or *pcl-net* (first (pcs-net *pcl*))))) (dolist (p (cons top (modus-int::lx-all top))) (setf (modus-int::lx-net p) net))))
 (defun %pca-session ()
   "Android starts."
   (let ((a (pcs-droid *pcl*)))
@@ -141,6 +146,7 @@
     (setf (pcs-tree *pcl*) tree
           modus-int::*an-properties* (append (modus-int::android-properties (or (%pca-text tree "/system/build.prop.all") (error "ANDROID.IMG is not one of desk-android's"))) '(("ro.property_service.version" . "2")))
           (pcs-linux *pcl*) (modus-int::linux-session tree))
+    (%pca-net)
     (modus-int::android-begin (pcs-linux *pcl*))
     (modus-int::android-screen (pcs-linux *pcl*) (car +pca-first+) (cdr +pca-first+))
     (modus-int::an-packages (pcs-linux *pcl*)) (modus-int::an-spares (pcs-linux *pcl*))
