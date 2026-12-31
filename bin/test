@@ -2,7 +2,8 @@
 ;;;; bin/test — vessel's tests, offline: the event log (src/klog.lisp): the gift-wrap chain
 ;;;; to the baked npub, and a queue that never blocks with no relay answering; and the Palm desk's
 ;;;; handwriting and pen readings (test/palm-ink-test.lisp, palm-pen-test.lisp), and the answer to a ping
-;;;; (ping-test.lisp); updates taken by the running desk and its windows kept (pc-live-test.lisp, pc-session-test.lisp);
+;;;; (ping-test.lisp); updates taken by the running desk, new systems for the next start, and its windows kept
+;;;; (pc-live-test.lisp, pc-live-system-test.lisp, pc-session-test.lisp);
 ;;;; and calls with a keyword nothing takes, anywhere in src/ (keywords-test.lisp).  Each is its own process.
 ;;;; Exits 0 only if every check passed.  `bin/test --help'.
 
@@ -22,7 +23,7 @@
 (uiop:quit (handler-case (progn (handler-bind ((warning #'muffle-warning))
                                   (asdf:test-system "vessel"))
                                 (dolist (test '("test/palm-ink-test.lisp" "test/palm-pen-test.lisp" "test/ping-test.lisp"
-                                                "test/pc-live-test.lisp" "test/pc-session-test.lisp" "test/keywords-test.lisp"))
+                                                "test/pc-live-test.lisp" "test/pc-live-system-test.lisp" "test/pc-session-test.lisp" "test/keywords-test.lisp"))
                                   (let ((file (merge-pathnames test (uiop:pathname-parent-directory-pathname
                                                                      (uiop:pathname-directory-pathname *load-truename*)))))
                                     (setf (uiop:getenv "LISP_WORKSPACE")

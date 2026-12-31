@@ -421,13 +421,11 @@
         (funcall #'(setf modus-int::tc-rx-eof) t c)))))
 
 (defun %wk-tell ()
-  "The rest of the desk hears of a new address: the resolver, the clock, a gateway that gave up."
+  "The rest of the desk hears of a new address: the clock, a gateway that gave up."
   (let ((gw (find-package "T420-GATEWAY")))
-    (when gw
-      (ignore-errors (funcall (find-symbol "%DHCP-DNS-FIRST" gw)))
-      (when (and *t4-remote-on* (eq (symbol-value (find-symbol "*STATE*" gw)) :off))
-        (setf (symbol-value (find-symbol "*FIRST-TICK-AT*" gw)) nil
-              (symbol-value (find-symbol "*STATE*" gw)) :waiting))))
+    (when (and gw *t4-remote-on* (eq (symbol-value (find-symbol "*STATE*" gw)) :off))
+      (setf (symbol-value (find-symbol "*FIRST-TICK-AT*" gw)) nil
+            (symbol-value (find-symbol "*STATE*" gw)) :waiting)))
   (unless (eq *t4-clock-source* :sntp)
     (setq *t4-clock-retry-at* (list (+ 3 (floor (get-internal-real-time) internal-time-units-per-second))))))
 

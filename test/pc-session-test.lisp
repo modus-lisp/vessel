@@ -62,6 +62,11 @@
     (multiple-value-bind (wm opened) (start)
       (check "the third opens none of them" (not opened))
       (check "and still knows the places" (equal was-a (geometry (glass.wm:wm-open wm "A")))))
+    ;; a new system tried, the power gone, the old one, the power gone, tried again: the windows stay
+    (let ((wm (start))) (glass.wm:wm-open wm "A") (lasted))
+    (check "starts that try a new system are not counted"
+           (flet ((opened (trial) (progv '(*lvs-trial*) (list trial) (nth-value 1 (start)))))
+             (and (opened t) (opened nil) (opened t) (opened t) (opened nil) (not (opened nil)))))
     ;; a file from before there were places
     (clrhash *disk*)
     (t4-data-write "/SESSION/WINDOWS1.LSP" "(:session 1 :seq 4 :tries 0 :windows ((:app \"B\" :x 100 :y 90 :w 400 :h 300)) :end t)")

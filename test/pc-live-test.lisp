@@ -3,7 +3,7 @@
 ;;;;   LISP_WORKSPACE=... sbcl --script test/pc-live-test.lisp        (exits 0 iff all pass)
 (require :asdf)
 (asdf:initialize-source-registry `(:source-registry (:exclude "vendor" "deps" ".git" "test-data") (:tree ,(uiop:ensure-directory-pathname (sb-ext:posix-getenv "LISP_WORKSPACE"))) :inherit-configuration))
-(handler-bind ((warning #'muffle-warning)) (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system "cl-nostr/release") (asdf:load-system "glass/text")))
+(handler-bind ((warning #'muffle-warning)) (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system "cl-nostr/release") (asdf:load-system "glass/text") (asdf:load-system "cram")))
 (unless (find-package "CL-NOSTR.POOL") (defpackage :cl-nostr.pool (:export #:make-pool #:fetch-events #:close-pool)))
 (unless (find-package "CL-NOSTR.BLOSSOM") (defpackage :cl-nostr.blossom (:export #:blossom-fetch #:blossom-url)))
 (defvar *fails* 0)
@@ -46,6 +46,9 @@
                            (maphash (lambda (k v) (when (and (not (member k out :test #'string=)) (intersection (getf v :depends-on) (append names out) :test #'string=)) (push k out))) *pea-installed*)
                            (when (= n (length out)) (return out))))))
 (load (merge-pathnames "../src/pc-live.lisp" *load-truename*))
+;; the system of a release is pc-live-system-test.lisp's: here the disk has one version
+(defvar *pcu-kept* nil) (defvar *pcu-writer* nil) (defvar *pcu* nil) (defun pc-slot-running () nil)
+(load (merge-pathnames "../src/pc-live-system.lisp" *load-truename*))
 
 ;;; ---- whose, and from where: the settings file is read for the updates' thread too
 (let* ((key (make-string 64 :initial-element #\a)) (*settings* (list :update-owners (list key) :update-relays '("ws://relay") :updates :ask)))
