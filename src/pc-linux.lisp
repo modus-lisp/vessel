@@ -618,9 +618,10 @@
 
 ;;; ---- the thread --------------------------------------------------------------------------------------
 (defun %pcl-rest (ns)
-  "Nothing in the programs can go on, for NS so far: sleep, longer the longer it lasts, but look at once at a key."
+  "Nothing in the programs can go on, for NS so far: sleep, longer the longer it lasts, but
+   look at once at a key, and not past what they have the clock wake them for."
   (let ((end (cond ((< ns 50000000) 1) ((< ns 1000000000) 4) (t 10))))
-    (loop repeat end until (or modus-int::*lx-stop* (some (lambda (s) (some (lambda (c) (or (pcc-keys c) (pcc-size c))) (pcs-consoles s))) *pcl-spaces*) (modus-int::wl-news-p) (modus-int::android-news-p) modus-int::*db-news* modus-int::*snd-news*) do (modus-int::%sleep-ms 1))))
+    (loop repeat end until (or modus-int::*lx-stop* (>= (modus-int::lx-ns nil) modus-int::*lx-soon*) (some (lambda (s) (some (lambda (c) (or (pcc-keys c) (pcc-size c))) (pcs-consoles s))) *pcl-spaces*) (modus-int::wl-news-p) (modus-int::android-news-p) modus-int::*db-news* modus-int::*snd-news*) do (modus-int::%sleep-ms 1))))
 (defun %pcl-past-p ()
   "Whether there is a conversation to go on with."
   (let ((n (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts "/home/.claude/projects/-work") nil)))
