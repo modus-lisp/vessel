@@ -83,6 +83,10 @@
                                :signers (max 1 (or (%lv-setting :update-signers) 1))
                                :lists (loop for j in (getf *lv-state* :lists)
                                             for e = (ignore-errors (cl-nostr.event:json->event j)) when e collect e)))
+(defun pc-live-signed-p (pea)
+  "May PEA, which somebody on the network offers, be installed?  Where :update-owners names nobody, yes."
+  (or (null (%lv-setting :update-owners))
+      (and (intersection (pea-signers pea) (cl-nostr.release:trust-keys (%lv-trust)) :test #'string=) t)))
 (defun %lv-wants ()
   "What is missing before anything can be looked for, in words, or NIL."
   (cond ((null *lv-channel*) "this system was not made to be updated")

@@ -1506,4 +1506,8 @@
        ;; this loop, KILN-APP-MAIN returned, and the app ended with exit code 0 and nothing said
        (serious-condition (c) (incf *kiln-loop-errors*)
                               (format t "~&kiln: [~A] ~A: ~A~%" *kiln-phase* (type-of c)
-                                      (if (fboundp 'modus-int::%escape-describe) (modus-int::%escape-describe c) c))))))))
+                                      (if (fboundp 'modus-int::%escape-describe) (modus-int::%escape-describe c) c))
+                              ;; A PASS THAT FAILS BEFORE ITS WAIT, every time: the wait is where the platform's own work
+                              ;; is done, and without it nobody could reach the machine or take back what broke it
+                              (when (and (member *kiln-phase* '(:audio :tick :hooks)) (fboundp '%kiln-frame-wait))
+                                (ignore-errors (funcall '%kiln-frame-wait 16)))))))))

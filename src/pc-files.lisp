@@ -178,7 +178,7 @@
             (if (equal (getf (pea-installed (pea-name p)) :source-id) (pea-source-id p))
                 (%pcf-say :skip (first f) (format nil "~A is in the desk already" (pea-name p)))
                 (push (cons p (first f)) todo)))
-        (serious-condition (c) (%pcf-say :fail (first f) (format nil "not a pea: ~A" c)))))
+        (serious-condition (c) (%pcf-say :fail (first f) (format nil "not taken: ~A" c)))))
     (setq todo (nreverse todo))
     (loop
       (let ((x (find-if (lambda (x) (every #'pea-installed (pea-depends-on (car x)))) todo)))
@@ -251,6 +251,14 @@
       (maphash (lambda (k e) (declare (ignore k)) (push e out)) best))
     (setq *pcf-shelf* (sort out #'string< :key (lambda (x) (getf x :name))))))
 
+(defun %pcf-network-octets (file)
+  "The pea FILE of a server's, or an error: once the desk's settings name whose software it takes (:update-owners,
+   pc-live.lisp), a pea from the network must be signed by one of them.  Before that, the servers the settings name are believed."
+  (let ((v (%pcf-read-file file)))
+    (if (or (not (fboundp 'pc-live-signed-p)) (funcall 'pc-live-signed-p (pea-from-octets v)))
+        v
+        (error "not signed by anybody this system takes software from"))))
+
 (defun pea-get (name)
   "Install pea NAME from the network, and the peas it needs that the network has.  What became of
    each, as the Startup window reports it."
@@ -264,7 +272,7 @@
       (add name))
     (let ((before *pcf-report*))
       (pc-install-peas (mapcar (lambda (e) (let ((f (getf e :file))) (cons (format nil "~A: ~A" (getf e :server) (getf e :name))
-                                                                  (lambda () (%pcf-read-file f)))))
+                                                                  (lambda () (%pcf-network-octets f)))))
                                (reverse want)))
       (pea-available)
       (ldiff *pcf-report* before))))
