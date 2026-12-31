@@ -123,11 +123,13 @@
       (dolist (w (pca-open a)) (setf (pcap-view w) nil (pcap-screen w) nil) (unless (eq :over (pcap-state w)) (setf (pcap-state w) :wanted))))))
 
 ;;; ---- an application ----
-(defstruct (pcapp (:conc-name pcap-)) space program (state :wanted) (size nil) (sized 0) surf (screen nil) (view nil) (since (get-internal-real-time)) (shown nil) (why nil))
-;; STATE: :WANTED, it has no screen yet; :RUN; :CLOSE, its window is gone; :CLOSING; :OVER.  SIZE: its window's, since SIZED; the desk's thread sets those, and :CLOSE
+(defstruct (pcapp (:conc-name pcap-)) space program (state :wanted) (size nil) (sized 0) surf (screen nil) (view nil) (since (get-internal-real-time)) (shown nil) (why nil) (bare nil))
+;; STATE: :WANTED, it has no screen yet; :RUN; :CLOSE, its window is gone; :CLOSING; :OVER.  SIZE: its window's, since SIZED; the desk's thread sets those, and :CLOSE.  BARE: since when nothing is on its screen any more, or :ASKED
 (defun %pca-resized-p (w) (let ((d (pcap-screen w)) (z (pcap-size w))) (and d (eq :run (pcap-state w)) (> (- (get-internal-real-time) (pcap-sized w)) (floor internal-time-units-per-second 5)) (not (and (= (car z) (modus-int::dr-wide d)) (= (cdr z) (modus-int::dr-high d)))))))
+;; what is shown has gone: the application ended, or is between two of its pictures
+(defun %pca-bare-p (w) (and (eq :run (pcap-state w)) (or (pcap-shown w) (> (- (get-internal-real-time) (pcap-since w)) (* 30 internal-time-units-per-second))) (null (modus-int::dr-layers (pcap-screen w)))))
 (defun %pca-wants-p (s)
-  (let ((a (pcs-droid s))) (and a (pca-ready a) (some (lambda (w) (or (member (pcap-state w) '(:wanted :close)) (%pca-resized-p w))) (pca-open a)))))
+  (let ((a (pcs-droid s))) (and a (pca-ready a) (some (lambda (w) (or (member (pcap-state w) '(:wanted :close)) (%pca-resized-p w) (and (not (eq :asked (pcap-bare w))) (or (pcap-bare w) (%pca-bare-p w))))) (pca-open a)))))
 (defun %pca-step ()
   "On the programs' thread: what windows were opened, closed, or have another size."
   (let ((a (pcs-droid *pcl*)))
@@ -141,7 +143,16 @@
         (:close (setf (pcap-state w) :closing)
                 (let ((over (lambda (&rest x) (declare (ignore x)) (setf (pcap-state w) :over (pca-open a) (remove w (pca-open a))))))
                   (if (pcap-screen w) (progn (setf (pcap-view w) nil) (modus-int::android-close (pcap-screen w) over)) (funcall over))))
-        (:run (when (%pca-resized-p w) (modus-int::android-size (pcap-screen w) (car (pcap-size w)) (cdr (pcap-size w)))))))))
+        (:run (cond ((not (%pca-bare-p w)) (setf (pcap-bare w) nil))
+                    ((null (pcap-bare w)) (setf (pcap-bare w) (get-internal-real-time)))
+                    ((and (integerp (pcap-bare w)) (> (- (get-internal-real-time) (pcap-bare w)) (floor internal-time-units-per-second 2)))
+                     (setf (pcap-bare w) :asked)
+                     (modus-int::android-left (pcap-screen w)
+                       (lambda (any) (if any (setf (pcap-bare w) nil)
+                                         ;; it ended by itself, or was put away with the key for that
+                                         (if (pcap-shown w) (%pcl-desk (lambda () (when (pcap-surf w) (glass.wm::wm-close *kiln-desk* (pcap-surf w)))))
+                                             (setf (pcap-why w) (or (pcap-why w) "it ended before it showed anything"))))))))
+              (when (%pca-resized-p w) (modus-int::android-size (pcap-screen w) (car (pcap-size w)) (cdr (pcap-size w)))))))))
 (defun %pca-list ()
   "The desk's menu gets what can be started."
   (let ((s *pcl*))
@@ -177,7 +188,7 @@
                   (cond ((and v (modus-int::android-draw v (glass:fb-pixels fb) (glass:fb-width fb) (glass:fb-height fb))) (funcall shown) (setq drawn t) (glass:fb-touch fb) t)
                         ((or drawn (eql second said)) nil)
                         (t (setq said second) (%pca-waiting fb s (funcall since) (funcall why)) t))))
-              nil closed (and sized (lambda (w h) (funcall sized w h) (when seen (modus-int::android-tell seen :look)))) t nil nil nil nil nil (lambda () (%pcl-settings-window s))))))
+              nil closed (and sized (lambda (w h) (glass:fb-resize fb w h (glass:look :well)) (funcall sized w h) (when seen (modus-int::android-tell seen :look)))) t nil nil nil nil nil (lambda () (%pcl-settings-window s))))))
 (defun %pca-window (s)
   "On the desk's thread: S's first screen, on which nothing is; raised if it is open.  It shows how Android gets ready."
   (let* ((a (pcs-droid s)) (w (pca-surf a)))
