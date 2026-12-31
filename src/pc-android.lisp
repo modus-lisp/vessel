@@ -14,6 +14,9 @@
 (in-package :cl-user)
 
 (pushnew '("ANDROID IMG" . :android-programs) *pcu-names* :key #'cdr)
+(defun %pca-dpi (size)
+  "How many of an application's 160 to the inch go into SIZE's height: as many as a telephone has, however small this screen is."
+  (max 80 (min 160 (floor (* 160 (cdr size)) 864))))
 (defun %pca-size ()
   "On the desk's thread: (WIDTH . HEIGHT) of a new application's window, a telephone's that this screen has room for."
   (let ((h (* 16 (floor (max 480 (min 864 (- (glass.wm::screen-h *kiln-desk*) 100))) 16)))) (cons (* 16 (floor h 32)) h)))
@@ -353,7 +356,7 @@
 ;;; ---- an application ----
 (defstruct (pcapp (:conc-name pcap-)) space program (state :wanted) (size nil) (sized 0) surf (screen nil) (view nil) (since (get-internal-real-time)) (shown nil) (why nil) (bare nil))
 ;; STATE: :WANTED, it has no screen yet; :RUN; :CLOSE, its window is gone; :CLOSING; :OVER.  SIZE: its window's, since SIZED; the desk's thread sets those, and :CLOSE.  BARE: since when nothing is on its screen any more, or :ASKED
-(defun %pca-resized-p (w) (let ((d (pcap-screen w)) (z (pcap-size w))) (and d (eq :run (pcap-state w)) (> (- (get-internal-real-time) (pcap-sized w)) (floor internal-time-units-per-second 5)) (not (and (= (car z) (modus-int::dr-wide d)) (= (cdr z) (modus-int::dr-high d)))))))
+(defun %pca-resized-p (w) (let ((d (pcap-screen w)) (z (pcap-size w))) (and d (eq :run (pcap-state w)) (> (- (get-internal-real-time) (pcap-sized w)) (floor internal-time-units-per-second 5)) (not (modus-int::android-size-p d (car z) (cdr z))))))
 ;; what is shown has gone: the application ended, or is between two of its pictures
 (defun %pca-bare-p (w) (and (eq :run (pcap-state w)) (or (pcap-shown w) (> (- (get-internal-real-time) (pcap-since w)) (* 30 internal-time-units-per-second))) (null (modus-int::dr-layers (pcap-screen w)))))
 (defun %pca-wants-p (s)
@@ -366,7 +369,7 @@
   (let ((a (pcs-droid *pcl*)))
     (case (pcap-state w)
       (:wanted
-          (let ((d (modus-int::android-plug (modus-int::dr-of (pcs-linux *pcl*)) (car (pcap-size w)) (cdr (pcap-size w)))))
+          (let ((d (modus-int::android-plug (modus-int::dr-of (pcs-linux *pcl*)) (car (pcap-size w)) (cdr (pcap-size w)) :dpi (%pca-dpi (or (pca-size a) (pcap-size w))) :fine (if (%pcl-get :fine) 2 1))))
             (if (null d) (setf (pcap-why w) "too many are open" (pcap-state w) :sorry)
                 (progn (setf (pcap-screen w) d (pcap-view w) (modus-int::android-view d) (pcap-state w) :run)
                        (modus-int::android-open d (first (pcap-program w)) (lambda (said) (when (search "Error" said) (setf (pcap-why w) (%pcl-shown (substitute #\Space #\Newline said) 100)))))))))
