@@ -25,6 +25,7 @@
   (id nil) (frozen nil) (calm nil) (why nil)       ; which system this is; whether it is frozen on the disk; since when it has been calm; why it could not be frozen
   (ready nil) (open nil) (tries 0)                 ; whether applications can start; the PCAPPs that are open; how often it could not be frozen
   (trial nil) (woken nil)                          ; how far its trial is before it is frozen, %PCA-TRIAL; whether that was after it had been frozen once
+  (jobs nil) (mark nil) (stale nil)                ; packages to install, (name . bytes) each; ANDROID-CHANGED as it is frozen; since when it is not that any more, or :KILL, or (time) since it was cleared
   (disk nil))                                      ; ANDROID.IMG: what the desk says of the file, and the function that reads it
 (unless (find :android *pcl-spaces* :key #'pcs-key)
   (setq *pcl-spaces* (append *pcl-spaces* (list (make-pcspace :key :android :name "space/android" :archive :android-programs :put "ANDROID.IMG" :droid (make-pcandroid)
@@ -85,7 +86,7 @@
         (handler-case
             (let* ((data (modus-int::linux-kept-directory *pcl-kept* "/spaces/android/data"))
                    (top (modus-int::linux-thaw pages state :id (pca-id a) :kept (lambda (path) (values (modus-int::lx-walk data (cdr (modus-int::lx-parts path)) nil))))))
-              (modus-int::android-again top)
+              (modus-int::android-again top) (modus-int::linux-watch top :new t)
               (setf (pcs-linux *pcl*) top (pcs-tree *pcl*) (modus-int::lx-root top) (pca-frozen a) t)
               (%pca-net)
               (t4-log "~A: thawed, ~D ms" (pcs-name *pcl*) (floor (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))
@@ -124,10 +125,11 @@
   (let ((a (pcs-droid *pcl*)))
     (setf (pca-woken a) t (pca-frozen a) nil (pca-trial a) :woken (pca-calm a) nil)
     (let ((lx (shiftf (pcs-linux *pcl*) nil))) (modus-int::linux-stop lx) (modus-int::db-forget lx))
-    (when (%pca-thaw) (setf (pca-frozen a) nil) (modus-int::linux-watch (pcs-linux *pcl*)) t)))
+    (when (%pca-thaw) (setf (pca-frozen a) nil) t)))
 (defun %pca-turn ()
   "Every few seconds, on the programs' thread: is it time to freeze it?"
   (let ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)))
+    (when (and top (pca-ready a)) (%pca-keep))
     (when (and top (not (pca-ready a)))
       (cond ((or (pca-frozen a) (> (pca-tries a) 3)) (setf (pca-ready a) t) (%pca-list))
             ((or (consp (pca-trial a)) (eq :woken (pca-trial a))) (%pca-trial))
@@ -148,7 +150,7 @@
   "Android starts."
   (let ((a (pcs-droid *pcl*)))
     (setf (pca-since a) (get-internal-real-time) (pca-frozen a) nil (pca-calm a) nil (pca-id a) (%pca-id))
-    (setf (pca-tries a) 0 (pca-trial a) nil (pca-woken a) nil)
+    (setf (pca-tries a) 0 (pca-trial a) nil (pca-woken a) nil (pca-mark a) nil (pca-stale a) nil)
     (if (%pca-thaw) (%pca-turn) (%pca-boot))))
 (defun %pca-boot ()
   (let* ((a (pcs-droid *pcl*)) (tree (modus-int::linux-tree (append (modus-int::android-files) (modus-int::linux-base 3)))))
@@ -167,6 +169,98 @@
       (setf (pca-init a) nil (pca-ready a) nil)
       (dolist (w (pca-open a)) (setf (pcap-view w) nil (pcap-screen w) nil) (unless (eq :over (pcap-state w)) (setf (pcap-state w) :wanted))))))
 
+;;; ---- more applications ----
+;;; A package comes from an address that somebody typed in, or from a file that was opened; or an application that installs
+;;; others did it.  What Android then knows it only has in its memory and in files that are frozen: so when no window is open
+;;; it is frozen again.
+(defun %pca-put (job)
+  (destructuring-bind (name . bytes) job
+    (let ((s *pcl*))
+      (flet ((word (text) (%pcl-desk (lambda () (%pcl-word text 20)))))
+        (modus-int::android-install (pcs-linux s) bytes
+          (lambda (said)
+            (if (and said (search "Success" said)) (word (format nil "~A is installed, and in the menu of ~A." name (pcs-name s)))
+                (word (format nil "~A was not installed: ~A" name (%pcl-shown (substitute #\Space #\Newline (or said "Android has no installer")) 200))))))))))
+(defun %pca-keep ()
+  "Every few seconds, on the programs' thread, when Android is ready: if it has other applications than when it was frozen,
+   the menu follows, and as soon as no window is open it is cleared of what still runs and frozen again."
+  (let* ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)) (mark (modus-int::android-changed top)) (x (pca-stale a)))
+    (flet ((later (seconds) (> (- now (if (consp x) (car x) x)) (* seconds internal-time-units-per-second))))
+      (cond ((null (pca-mark a)) (setf (pca-mark a) mark))
+            ((not (equal mark (pca-mark a))) (setf (pca-mark a) mark (pca-stale a) now) (%pca-list))
+            ((null x))
+            ((or (pca-open a) (pca-jobs a)) (setf (pca-stale a) now))
+            ((eq x :kill))
+            ((integerp x) (when (later 5) (setf (pca-stale a) :kill) (modus-int::android-ask top "activity" '("kill-all") (lambda (said) (declare (ignore said)) (setf (pca-stale a) (list (get-internal-real-time)))))))
+            ((and (later 4) (modus-int::android-calm-p top))
+             (if (or (string= *pcl-sources* "") (%pca-freeze) (later 60)) (setf (pca-stale a) nil)))))))
+(defun %pca-install (s name bytes)
+  "On the desk's thread: the package BYTES is S's next."
+  (%pcl-word (format nil "~A: installing ~A..." (pcs-name s) name) 120)
+  (%pcl-locked (setf (pca-jobs (pcs-droid s)) (append (pca-jobs (pcs-droid s)) (list (cons name bytes)))))
+  (unless (eq :up (pcs-state s)) (%pcl-launch s '(:android "Get Android ready" :screen))) t)
+(defun %pca-fetch (s address)
+  "In a thread of its own: the package at ADDRESS, which begins with https://, is fetched and installed."
+  (let ((name (let ((p (subseq address 0 (position-if (lambda (c) (find c "?#")) address)))) (subseq p (+ 1 (position #\/ p :from-end t))))) (parts nil) (n 0) (said 0))
+    (flet ((word (text) (%lv-on-desk (lambda () (%pcl-word text 30)))))
+      (handler-case
+          (progn
+            (word (format nil "Fetching ~A..." name))
+            (loop with url = address repeat 6
+                  do (multiple-value-bind (code headers)
+                         (seal.http:request-into :get url
+                           (lambda (b from to)
+                             (push (subseq b from to) parts) (incf n (- to from))
+                             (when (> n 600000000) (error "it is too large"))
+                             (when (> (- (get-internal-real-time) said) (* 2 internal-time-units-per-second)) (setq said (get-internal-real-time)) (word (format nil "Fetching ~A: ~D KB" name (floor n 1000))))))
+                       (cond ((<= 200 code 299) (return))
+                             ((member code '(301 302 303 307 308))
+                              (setq url (seal.http::url-string (seal.http::merge-location (seal.http::parse-url url) (or (seal.http:header headers "location") (error "it is somewhere else, and nobody says where")))))
+                              (unless (eql 0 (search "https://" url)) (error "it is sent to an address that is not https")))
+                             (t (error "the server says ~D" code))))
+                  finally (error "it is sent from one address to another"))
+            (let ((bytes (make-array n :element-type '(unsigned-byte 8))) (at 0))
+              (dolist (p (nreverse parts)) (replace bytes p :start1 at) (incf at (length p)))
+              (unless (and (> n 4) (= 80 (aref bytes 0)) (= 75 (aref bytes 1))) (error "it is no package"))
+              (%lv-on-desk (lambda () (%pca-install s name bytes)))))
+        (error (e) (word (format nil "~A was not fetched: ~A" name e)))))))
+(defun %pca-package-p (path) (let ((n (length path))) (and (> n 4) (string-equal ".apk" (subseq path (- n 4))))))
+(defun %pca-opened (path)
+  "A file that Files opens: true if it is a package, which is installed then."
+  (let ((s (find-if #'pcs-droid *pcl-spaces*)))
+    (when (and s (%pca-package-p path) (pcs-menu s))
+      (handler-case
+          (with-open-file (f path :element-type '(unsigned-byte 8))
+            (let ((b (make-array (file-length f) :element-type '(unsigned-byte 8)))) (read-sequence b f) (%pca-install s (file-namestring path) b)))
+        (error (e) (%pcl-word (format nil "~A was not read: ~A" path e))))
+      t)))
+(defun %pca-install-panel (done)
+  "Where a package is: the values of %PCL-PANEL."
+  (let ((address "") (said nil) (hits nil) (s *pcl*))
+    (labels ((go-on ()
+               (cond ((not (and (> (length address) 12) (eql 0 (search "https://" address)) (find #\/ address :start 9))) (setq said "An address begins with https:// and ends in a file's name."))
+                     ((%pcl-get :proxy) (setq said "Everything of this space goes through its proxy, and this cannot yet."))
+                     (t (let ((address address)) (sb-thread:make-thread (lambda () (%pca-fetch s address)) :name "package")) (funcall done))))
+             (draw (fb)
+               (setq hits nil)
+               (flet ((text (x y s &key (color +t4s-ink+) bold (size 13)) (glass:fb-text fb x y s :size size :color color :font (glass:default-font bold)))
+                      (button (x y label kind default) (let ((w (glass:button-width label))) (glass:fb-button fb x y w 24 label :default default) (push (list kind x y w 24) hits) (+ x w 8))))
+                 (glass:fb-fill fb +t4s-bg+)
+                 (text 16 20 "Address" :bold t)
+                 (let ((most (floor (- (glass:fb-width fb) 130) 9))) (glass:fb-field fb 100 16 (- (glass:fb-width fb) 116) 24 (subseq address (max 0 (- (length address) most))) :on t :hint "https://"))
+                 (text 100 48 "A package, .apk.  One on a disk or a share is installed by opening it in Files." :color +t4s-dim+ :size 11)
+                 (let ((x (button (button (button 100 74 "Install" :go t) 74 "Paste" :paste nil) 74 "Cancel" :done nil))) (when said (text (+ x 6) 79 said :color (glass:look :busy) :size 12)))))
+             (paste () (let ((text (and glass:*session-clipboard* (glass:clipboard-text glass:*session-clipboard*)))) (when text (setq said nil address (concatenate 'string address (remove-if-not (lambda (c) (< 32 (char-code c) 127)) (subseq text 0 (min 500 (length text)))))))))
+             (key (down ks)
+               (when down
+                 (cond ((= ks #xff1b) (funcall done)) ((= ks #xff0d) (go-on))
+                       ((= ks #xff08) (when (plusp (length address)) (setq address (subseq address 0 (1- (length address))))))
+                       ((and (< 32 ks 127) (< (length address) 500)) (setq address (concatenate 'string address (string (code-char ks))) said nil)))))
+             (press (x y)
+               (let ((h (find-if (lambda (h) (destructuring-bind (k hx hy hw hh) h (declare (ignore k)) (and (<= hx x (+ hx hw -1)) (<= hy y (+ hy hh -1))))) hits)))
+                 (when h (ecase (first h) (:go (go-on)) (:paste (paste)) (:done (funcall done)))))))
+      (values #'draw #'key #'press))))
+
 ;;; ---- an application ----
 (defstruct (pcapp (:conc-name pcap-)) space program (state :wanted) (size nil) (sized 0) surf (screen nil) (view nil) (since (get-internal-real-time)) (shown nil) (why nil) (bare nil))
 ;; STATE: :WANTED, it has no screen yet; :RUN; :CLOSE, its window is gone; :CLOSING; :OVER.  SIZE: its window's, since SIZED; the desk's thread sets those, and :CLOSE.  BARE: since when nothing is on its screen any more, or :ASKED
@@ -174,9 +268,10 @@
 ;; what is shown has gone: the application ended, or is between two of its pictures
 (defun %pca-bare-p (w) (and (eq :run (pcap-state w)) (or (pcap-shown w) (> (- (get-internal-real-time) (pcap-since w)) (* 30 internal-time-units-per-second))) (null (modus-int::dr-layers (pcap-screen w)))))
 (defun %pca-wants-p (s)
-  (let ((a (pcs-droid s))) (and a (pca-ready a) (some (lambda (w) (or (member (pcap-state w) '(:wanted :close)) (%pca-resized-p w) (and (not (eq :asked (pcap-bare w))) (or (pcap-bare w) (%pca-bare-p w))))) (pca-open a)))))
+  (let ((a (pcs-droid s))) (and a (pca-ready a) (or (pca-jobs a) (some (lambda (w) (or (member (pcap-state w) '(:wanted :close)) (%pca-resized-p w) (and (not (eq :asked (pcap-bare w))) (or (pcap-bare w) (%pca-bare-p w))))) (pca-open a))))))
 (defun %pca-step ()
-  "On the programs' thread: what windows were opened, closed, or have another size."
+  "On the programs' thread: what windows were opened, closed, or have another size; and packages to install."
+  (let ((job (%pcl-locked (pop (pca-jobs (pcs-droid *pcl*)))))) (when job (%pca-put job)))
   (mapc #'%pca-step-window (copy-list (pca-open (pcs-droid *pcl*)))))
 (defun %pca-step-window (w)
   (let ((a (pcs-droid *pcl*)))
@@ -254,3 +349,5 @@
                                                     (lambda (fb) (sized (glass:fb-width fb) (glass:fb-height fb)) (funcall app fb)))
                                                   (car (pca-size a)) (cdr (pca-size a)) :xrgb)))
           (setf (pca-open a) (append (pca-open a) (list w)))))))
+(defvar *t4-openers* nil)
+(pushnew '%pca-opened *t4-openers*)

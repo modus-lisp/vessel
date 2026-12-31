@@ -12,6 +12,9 @@
 ;;;;   PREVIEWS.  warren decodes a picture on a thread of its own, which this desk does not have; the
 ;;;;   decode is made here and now instead (WARREN:*PREVIEW-FN*), for pictures up to 4 MB.
 ;;;;
+;;;; *T4-OPENERS* are asked first about a file that is opened: functions of its path, true from one that
+;;;; took it.
+;;;;
 ;;;; The root is warren's places: Data (the volume, "/") under Local, and each file share of the
 ;;;; settings under Network (t420-shares.lisp), mounted at /Volumes/NAME when it is chosen.
 ;;;;
@@ -49,6 +52,8 @@
             (values (%t4f "PIGMENT" "IMG-RGBA" img) (%t4f "PIGMENT" "IMG-W" img)
                     (%t4f "PIGMENT" "IMG-H" img))))))))
 
+(defvar *t4-openers* nil)
+
 (defun t420-files-app (fb)
   "The Files window: warren over FB, rooted at the data volume."
   (unless (t4-data-mounted-p) (t4-data-mount))
@@ -57,9 +62,11 @@
   ;; OPENING A FILE (Enter, a double-click) plays or shows it in Media, where warren can hand one
   ;; over and the desk has Media's library
   (let ((open (find-symbol "*OPEN-FN*" "WARREN")))
-    (when (and open (%t4-media-p))
+    (when (and open (or *t4-openers* (%t4-media-p)))
       (setf (symbol-value open)
-            (lambda (path) (%kiln-open-with (namestring path) *kiln-desk*)))))
+            (lambda (path)
+              (or (some (lambda (f) (funcall f (namestring path))) *t4-openers*)
+                  (when (%t4-media-p) (%kiln-open-with (namestring path) *kiln-desk*)))))))
   ;; PLACES: the data volume under Local, the settings' file shares under Network
   ;; (t420-shares.lisp) -- where warren has places; an older one starts at "/"
   (let ((places (find-symbol "*PLACES*" "WARREN")))
