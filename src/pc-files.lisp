@@ -126,6 +126,20 @@
         ((string= name "ssh")                   ; pc-update.lisp reads these two
          (cond ((string-equal v "yes") "a server, for the keys named here") ((string-equal v "no") "off")))
         ((string= name "ssh-key") (if (search "ssh-ed25519 " v) "a key that may come in" nil))
+        ((string= name "session")               ; pc-session.lisp
+         (cond ((string-equal v "on") "the open windows come back after a restart") ((string-equal v "off") "every start is afresh")))
+        ;; pc-live.lisp reads these: what to do with new releases, whose, where, how many must agree, and the image's own key
+        ((string= name "updates")
+         (cond ((string-equal v "off") "no new releases are looked for") ((string-equal v "ask") "new releases are fetched, and you say when")
+               ((string-equal v "auto") "new releases are used by themselves")))
+        ((string= name "update-owners")
+         (let ((w (%t4r-words v))) (and w (fboundp '%lv-hex) (every '%lv-hex w) (format nil "~D key~:P whose releases are trusted" (length w)))))
+        ((string= name "update-relays")
+         (let ((w (%t4r-words v))) (and w (every (lambda (u) (or (eql 0 (search "wss://" u)) (eql 0 (search "ws://" u)))) w) "where releases are looked for")))
+        ((string= name "update-signers")
+         (let ((n (ignore-errors (parse-integer v)))) (and n (plusp n) (format nil "~D keys must have released the same" n))))
+        ((string= name "update-root")
+         (cond ((string-equal v "yes") "the key that made this system is trusted for updates") ((string-equal v "no") "that key is not trusted for updates")))
         ((rassoc name *t4r-names* :test #'string=)      ; t420-remote.lisp reads them
          (let ((k (car (rassoc name *t4r-names* :test #'string=))))
            (when (%t4r-parse k v) (if (eq k :remote) (if (string-equal v "yes") "on" "off") "for remote access"))))
