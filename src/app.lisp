@@ -685,17 +685,12 @@
   "NIL, or a function of the desk that opens the windows of the last time, and answers whether it did.")
 
 (defun %kiln-desk-open-at (desk spec)
-  "Open SPEC, a label or (LABEL X Y) (*KILN-DESK-FIRST-WINDOWS*).  A label the desk has no app for
-   opens nothing."
-  (let* ((label (if (consp spec) (first spec) spec))
-         (w (%kiln-desk-open desk label))
-         (d (if (and (%wm-desk-p desk) (%wm-sym "WM-DENSITY")) (%wm-call "WM-DENSITY" desk) 1)))   ; pixels to a point
-    (when (and w (consp spec) (%wm-desk-p desk))
-      ;; through SETF: a structure's slot writers are SETF expansions on bare Modus, not functions
-      ;; (FDEFINITION of (SETF SURF-X) is a TYPE-ERROR there); once per window, at the start
-      (eval (list 'setf (list (%wm-sym "SURF-X") (list 'quote w)) (* d (second spec))
-                        (list (%wm-sym "SURF-Y") (list 'quote w)) (* d (third spec)))))
-    w))
+  "Open SPEC, a label or (LABEL X Y) (*KILN-DESK-FIRST-WINDOWS*): there, unless a hand has once put it elsewhere.
+   A label the desk has no app for opens nothing."
+  (if (and (consp spec) (%wm-desk-p desk))
+      (let ((d (if (%wm-sym "WM-DENSITY") (%wm-call "WM-DENSITY" desk) 1)))                         ; pixels to a point
+        (%wm-call "WM-OPEN" desk (first spec) :at (list (* d (second spec)) (* d (third spec)))))
+      (%kiln-desk-open desk (if (consp spec) (first spec) spec))))
 
 (defun %kiln-desk-key (desk down keysym)
   (if (%wm-desk-p desk) (%wm-call "WM-KEY" desk down keysym) (glass.desk:desk-key desk down keysym)))
@@ -1195,7 +1190,7 @@
                                          ;; turns), DRAG-P (in THEATER a swipe is the rack's) and its tenth,
                                          ;; FULLSCREEN-P (in THEATER it is shown over the whole screen)
                                          (values-list (multiple-value-list (funcall glass-media fb))))
-                                       :width dw :height (min dh 560) :format *kiln-media-format*))
+                                       :width (min dw 960) :height (min dh 620) :format *kiln-media-format*))
             (%kiln-desk-register-app desk "Media"
                                      (lambda (fb)
                                        ;; warp's sixth value is its consumer: resizing is the
@@ -1207,7 +1202,7 @@
                                                    (glass:fb-resize fb w h) (glass:fb-fill fb (glass:look :paper))
                                                    (let ((resync (find-symbol "RESYNC" "WARP")))
                                                      (when (and resync consumer) (funcall resync consumer)))))))
-                                     :width dw :height 440 :format *kiln-media-format*))))
+                                     :width (min dw 960) :height 440 :format *kiln-media-format*))))
     (%kiln-desk-register-app desk "Clock" #'%kiln-clock-app :width 260 :height 200 :density-aware t)
     (%kiln-desk-register-app desk "Activity" #'%kiln-activity-app :width (min dw 460) :height (min dh 500))
     ;; THE STATION CLOCK (glass desk-apps): its second hand sweeps every frame -- a stutter in this
@@ -1220,11 +1215,11 @@
                                                               (symbol-value '*kiln-time-zone*))))
                                  :width 300 :height 300 :density-aware t)))
     (%kiln-desk-register-app desk "Notes" #'glass.desk:notes-app
-                                  :width (if media dw (min dw 420)) :height 300)
+                                  :width (min dw 520) :height (min dh 400))
     ;; PAINT, glass's own (desk-apps), as the served desktop has it: a finger draws
     (let ((app (find-symbol "PAINT-APP" "GLASS.DESK")))
       (when (and app (fboundp app))
-        (%kiln-desk-register-app desk "Paint" (symbol-function app) :width dw :height (min dh 420))))
+        (%kiln-desk-register-app desk "Paint" (symbol-function app) :width (min dw 720) :height (min dh 500))))
     ;; the terminal-emulating Terminal (zero-term.lisp: glass/term + quill) where the image has it
     (%kiln-desk-register-app desk "Terminal"
                                   (if (fboundp '%kiln-vt-terminal-app)
@@ -1265,7 +1260,7 @@
     ;; WEB (browser.lisp), where the image has it: loom, the browser over weft
     (let ((app (and (find-package "KILN-BROWSER") (find-symbol "BROWSER-APP" "KILN-BROWSER"))))
       (when (and app (fboundp app))
-        (%kiln-desk-register-app desk "Web" (symbol-function app) :width dw :height (min dh 680))))
+        (%kiln-desk-register-app desk "Web" (symbol-function app) :width (min dw 1040) :height (min dh 720))))
     ;; PODCASTS (spool/desk), where the image has it: subscriptions, episodes and the player, in a
     ;; plain glass window; it plays into the desk's mixer where there is one
     (let ((app (and (find-package "SPOOL.DESK") (find-symbol "PODCASTS-APP" "SPOOL.DESK"))))
@@ -1274,11 +1269,11 @@
     ;; FILES (files.lisp), where the image has it: warren, the column file browser, over Documents/
     (let ((app (and (find-package "KILN-FILES") (find-symbol "FILES-APP" "KILN-FILES"))))
       (when (and app (fboundp app))
-        (%kiln-desk-register-app desk "Files" (symbol-function app) :width dw :height (min dh 560))))
+        (%kiln-desk-register-app desk "Files" (symbol-function app) :width (min dw 900) :height (min dh 560))))
     ;; OPERANDI (operandi.lisp), where the image has it: the agent's chat in a window, the phone's own input
     (let ((app (and (find-package "KILN-OPERANDI") (find-symbol "OPERANDI-APP" "KILN-OPERANDI"))))
       (when (and app (fboundp app))
-        (%kiln-desk-register-app desk "Operandi" (symbol-function app) :width dw :height (min dh 640))))
+        (%kiln-desk-register-app desk "Operandi" (symbol-function app) :width (min dw 720) :height (min dh 640))))
     ;; the platform's own windows
     (setq *kiln-desk-size* (cons dw dh))
     (dolist (f *kiln-desk-setup-hooks*)

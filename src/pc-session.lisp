@@ -11,6 +11,9 @@
 ;;;; Windows that bring the desk down must not do so for ever: each start counts itself in the file until it has
 ;;;; run for a minute, and a third in a row opens the usual windows instead; the file is then LAST.LSP.
 ;;;;
+;;;; With them, where the hand last left each application's window and at what size (glass.wm's WM-PLACES), open now
+;;;; or not: the next one opens there.  These are kept whatever is chosen below.
+;;;;
 ;;;; SETTING :session (the Updates window; settings.lisp; or CONFIG.TXT, session = off): :off keeps nothing.
 
 (in-package :cl-user)
@@ -30,52 +33,57 @@
        (not (eq (or (t4-setting :session)
                     (let ((c (and (fboundp 'pc-config) (funcall 'pc-config "session")))) (and c (string-equal c "off") :off)))
                 :off))))
+(defun %ps-places (desk) (and (%wm-sym "WM-PLACES") (%wm-call "WM-PLACES" desk)))
 
 (defun %ps-file (seq) (format nil "~AWINDOWS~D.LSP" *ps-dir* (+ 1 (mod seq 2))))
 (defun %ps-print (x) (let ((*package* (find-package :keyword)) (*print-pretty* nil) (*print-length* nil) (*print-level* nil)) (prin1-to-string x)))
 (defun %ps-read (file)
-  (let ((x (ignore-errors (let ((text (t4-data-read-string file)) (*read-eval* nil) (*package* (find-package :keyword)))
+  (let ((x (ignore-errors (let ((text (t4-data-read-string file)) (*read-eval* nil) (*package* (find-package :cl-user)))
                             (and text (read-from-string text))))))
     (and (consp x) (eql (getf x :session) 1) (eq (getf x :end) t) (integerp (getf x :seq)) (listp (getf x :windows)) x)))
 (defun %ps-newest ()
   (let ((a (%ps-read (%ps-file 0))) (b (%ps-read (%ps-file 1))))
     (cond ((null a) b) ((null b) a) ((> (getf a :seq) (getf b :seq)) a) (t b))))
 
-(defun %ps-write (windows-text tries)
+(defun %ps-write (windows places tries)
+  "WINDOWS and PLACES, printed.  Returns what they are together, to compare."
   (unless (t4-data-list *ps-dir*) (ignore-errors (t4-data-mkdir (string-right-trim "/" *ps-dir*))))
   (incf *ps-seq*)
   (t4-data-write (%ps-file *ps-seq*)
-                 (format nil "(:session 1 :seq ~D :tries ~D :windows ~A :end t)" *ps-seq* tries windows-text))
-  (when (fboundp 'pc-disk-sync) (funcall 'pc-disk-sync)))
+                 (format nil "(:session 1 :seq ~D :tries ~D :windows ~A :places ~A :end t)" *ps-seq* tries windows places))
+  (when (fboundp 'pc-disk-sync) (funcall 'pc-disk-sync))
+  (list windows places))
 
 (defun pc-session-save ()
   "The windows, on the disk, if they are not there as they are.  On the desk's thread.  True if it wrote."
   (let ((now (get-internal-real-time)))
     (setq *ps-seen* *kiln-input-at* *ps-at* now)
-    (when (and *kiln-desk* (%wm-desk-p *kiln-desk*) (%wm-sym "WM-WINDOWS-KEPT") (pc-session-p))
-      (let ((text (%ps-print (remove-if (lambda (w) (member (getf w :app) *ps-not* :test #'equal))
-                                        (%wm-call "WM-WINDOWS-KEPT" *kiln-desk*)))))
-        (unless (equal text *ps-text*)
-          (%ps-write text 0)
-          (setq *ps-text* text
+    (when (and *kiln-desk* (%wm-desk-p *kiln-desk*) (%wm-sym "WM-WINDOWS-KEPT") (t4-data-kept-p))
+      (let ((windows (%ps-print (and (pc-session-p)
+                                     (remove-if (lambda (w) (member (getf w :app) *ps-not* :test #'equal))
+                                                (%wm-call "WM-WINDOWS-KEPT" *kiln-desk*)))))
+            (places (%ps-print (%ps-places *kiln-desk*))))
+        (unless (equal (list windows places) *ps-text*)
+          (setq *ps-text* (%ps-write windows places 0)
                 *ps-ms* (round (* 1000 (- (get-internal-real-time) now)) internal-time-units-per-second))
           t)))))
 
 (defun pc-session-restore (desk)
-  "*KILN-DESK-RESTORE*: the windows of the last time.  NIL when there are none to open."
+  "*KILN-DESK-RESTORE*: the places of the last time, and its windows.  NIL when there are none to open."
   (setq *ps-begun* (get-internal-real-time) *ps-at* *ps-begun*)
-  (when (and (%wm-desk-p desk) (%wm-sym "WM-WINDOWS-REOPEN") (pc-session-p))
-    (let* ((s (%ps-newest)) (tries (or (getf s :tries) 0)) (windows (getf s :windows)))
+  (when (and (%wm-desk-p desk) (%wm-sym "WM-WINDOWS-REOPEN") (t4-data-kept-p))
+    (let* ((s (%ps-newest)) (tries (or (getf s :tries) 0)) (windows (and (pc-session-p) (getf s :windows))))
       (when s
         (setq *ps-seq* (getf s :seq))
-        (let ((text (%ps-print windows)))
+        (when (%wm-sym "WM-SET-PLACES") (%wm-call "WM-SET-PLACES" desk (getf s :places)))
+        (let ((text (%ps-print windows)) (places (%ps-print (%ps-places desk))))
           (cond ((null windows) nil)
                 ((>= tries 2)
                  (t4-log "session: its ~D windows were not up for a minute twice: left closed (~ALAST.LSP)" (length windows) *ps-dir*)
                  (t4-data-write (concatenate 'string *ps-dir* "LAST.LSP") text)
-                 (%ps-write "nil" 0)
+                 (%ps-write "nil" places 0)
                  nil)
-                (t (%ps-write text (+ 1 tries))
+                (t (%ps-write text places (+ 1 tries))
                    (let ((n (%wm-call "WM-WINDOWS-REOPEN" desk windows)))
                      (t4-log "session: ~D of ~D windows open again" n (length windows))
                      (plusp n)))))))))
