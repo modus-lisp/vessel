@@ -260,6 +260,10 @@
 ;;; query over UDP-SEND-TO / UDP-RECV.  No /etc/resolv.conf: *BARE-DNS-SERVERS*, in order.
 
 (defvar *bare-dns-servers* (list #x01010101 #x08080808) "Resolvers to ask, as host-order IPs.")
+(defvar *bare-dns-own* nil
+  "A function answering the resolver the network itself names (DHCP's), as a host-order IP, or NIL.
+   Asked at every lookup, before *BARE-DNS-SERVERS*: a network that blocks outside DNS still answers
+   its own, and a machine that moves to another network asks that one's.")
 (defvar *bare-dns-id* 0)
 
 (defun %dns-query (name)
@@ -299,10 +303,12 @@
         (setq p (+ p 10 rdlen))))))
 
 (defun bare-dns-lookup (name &key (timeout-ms 3000))
-  (let ((lport (%ephemeral-port)) (q (%dns-query name)))
+  (let* ((lport (%ephemeral-port)) (q (%dns-query name))
+         (own (and *bare-dns-own* (ignore-errors (funcall *bare-dns-own*))))
+         (servers (if own (cons own (remove own *bare-dns-servers*)) *bare-dns-servers*)))
     (udp-open lport)
     (unwind-protect
-         (dolist (server *bare-dns-servers* nil)
+         (dolist (server servers nil)
            (udp-send-to server 53 lport q (length q))
            (let ((r (udp-recv lport :timeout-ms timeout-ms)))
              (when r

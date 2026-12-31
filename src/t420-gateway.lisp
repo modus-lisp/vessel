@@ -118,22 +118,27 @@
   (setf (symbol-value (%glass-sym "*SESSION-ADMISSION-SERVICE*"))
         (funcall (%glass-sym "%MAKE-ADMISSION-SERVICE") :port 0 :running t)))
 
-(defun %pin-trust-store ()
-  "Parse the CA bundle HERE, on the desk's thread, and make it what :SYSTEM means (seal
-   *SYSTEM-TRUST-STORE*): the relays' TLS handshakes run on their own threads, and the files are
-   on the main thread's USB disk (t420-usb-disk.lisp %T4D-MAIN-ONLY).  A seal without the variable
-   is older than this: then the threads read the bundle, which that guard refuses."
-  (let ((v (find-symbol "*SYSTEM-TRUST-STORE*" "SEAL")))
-    (unless v (error "t420-gateway: this seal has no *SYSTEM-TRUST-STORE*; its relay threads would read the disk"))
-    (setf (symbol-value v) (%call "SEAL" "LOAD-SYSTEM-TRUST-STORE"))))
+;;; WHAT EVERY CONNECTION OF THE DESK NEEDS, with a gateway or without: Media's stations are heard
+;;; on a desk whose remote access is off.  So both are set as this file loads, not by START.
 
-(defun %dhcp-dns-first ()
-  "The resolver DHCP named, ahead of bare-sockets' public ones (*BARE-DNS-SERVERS*): a network
-   that blocks outside DNS still answers its own.  The address is the IP state block's +#x58."
-  (let ((v (find-symbol "*BARE-DNS-SERVERS*" "MODUS-INT"))
-        (dns (ignore-errors (cl-user::mem-ref (+ (%call "MODUS-INT" "E1000-STATE-BASE") #x58) :u32))))
-    (when (and v (boundp v) (integerp dns) (plusp dns))
-      (setf (symbol-value v) (cons dns (remove dns (symbol-value v)))))))
+(defun %trust-bundled-roots ()
+  "Make the roots kiln put in the image what seal's :SYSTEM means (*SYSTEM-TRUST-STORE*).  They are
+   parsed once, here, which is when the image is made (a third of a second), and the text is
+   dropped.  No thread that opens a connection then reads the disk, which is the main thread's
+   (t420-usb-disk.lisp %T4D-MAIN-ONLY)."
+  (let ((v (find-symbol "*SYSTEM-TRUST-STORE*" "SEAL")))
+    (when (and v zero-gateway::*ca-bundle*)
+      (setf (symbol-value v) (%call "SEAL" "MAKE-TRUST-STORE-FROM-PEM" zero-gateway::*ca-bundle*)
+            zero-gateway::*ca-bundle* nil))
+    (and v (symbol-value v) t)))
+
+(defun %dhcp-dns ()
+  "The resolver DHCP named on the network the desk is on now, or NIL: the IP state block's +#x58."
+  (let ((dns (cl-user::mem-ref (+ (modus-int::e1000-state-base) #x58) :u32)))
+    (and (plusp dns) dns)))
+
+(%trust-bundled-roots)
+(zero-gateway::%set-by-name "MODUS-INT" "*BARE-DNS-OWN*" #'%dhcp-dns)
 
 (defun %in-process (send ready)
   "glass-webrtc *GLASS-IN-PROCESS*: a viewer of this desk, attached with no socket."
@@ -182,10 +187,8 @@
     (funcall setenv "GLASS_NOSTR_ALLOW" owner)
     (when relays (funcall setenv "NOSTR_RELAYS" (format nil "~{~a~^,~}" relays)))
     (apply-turn turn)
-    (unless (zero-gateway::%install-ca-bundle)
+    (unless (%trust-bundled-roots)
       (error "t420-gateway: no CA bundle, so no relay's TLS certificate can be checked"))
-    (%pin-trust-store)
-    (%dhcp-dns-first)
     (zero-gateway::%install-payload)
     (flet ((set (pkg name v) (zero-gateway::%set-by-name pkg name v)))
       ;; read at LOAD by glass/nostr and the gateway, which for a core was build time
