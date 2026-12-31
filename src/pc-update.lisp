@@ -103,6 +103,16 @@
                  (incf lba sectors) (incf at n))))
     t))
 
+(defun %pcu-read (file offset v start end)
+  "FILE's octets from byte OFFSET (a sector's start) into V, START to END."
+  (let ((lba (+ (second file) (floor offset 512))) (at start))
+    (loop while (< at end)
+          do (let* ((n (min 32768 (- end at))) (sectors (ceiling n 512)))
+               (unless (%pcd-read lba sectors) (error "sector ~D unreadable" lba))
+               (dotimes (i n) (setf (aref v (+ at i)) (mem-ref (+ #x30000 i) :u8)))
+               (incf lba sectors) (incf at n)))
+    v))
+
 (defun %pcu-size (file bytes)
   "The length BYTES in FILE's directory entry."
   (destructuring-bind (kind lba sectors size at e) file
@@ -166,6 +176,7 @@
   (let ((r (pc-slot-running))) (%pcu-slot-write r (- 3 r))))
 
 (defvar *pcu-kept* nil)
+(defvar *pcu-writer* nil "Who writes the version not running, if anybody: :SSH, or :RELEASE (pc-live-system.lisp).")
 (defun %pcu-keep ()
   "A minute after the start: a version that was a try is the good one from now on."
   (setq *pcu-kept* t)
@@ -233,13 +244,17 @@
   (let* ((file (%t4h-desk (lambda () (pc-slots-find) (%pcu-file what)))) (piece 131072)
          (buf (make-array piece :element-type '(unsigned-byte 8))) (at 0) (t0 (get-internal-real-time)))
     (when (or (< bytes 20) (> bytes (* 512 (third file)))) (error "~D bytes do not fit its place on the disk" bytes))
-    (%t4h-desk (lambda () (%pcu-size file 0)))          ; half a file is never a version
-    (loop while (< at bytes)
-          do (let ((n (min piece (- bytes at))))
-               (conch::chan-read-into chan buf 0 n)
-               (let ((from at)) (%t4h-desk (lambda () (%pcu-write file from buf n))))
-               (incf at n)))
-    (%t4h-desk (lambda () (%pcu-size file bytes)))
+    (%t4h-desk (lambda () (when *pcu-writer* (error "that version is being written already")) (setq *pcu-writer* :ssh)))
+    (unwind-protect
+         (progn
+           (%t4h-desk (lambda () (%pcu-size file 0)))          ; half a file is never a version
+           (loop while (< at bytes)
+                 do (let ((n (min piece (- bytes at))))
+                      (conch::chan-read-into chan buf 0 n)
+                      (let ((from at)) (%t4h-desk (lambda () (%pcu-write file from buf n))))
+                      (incf at n)))
+           (%t4h-desk (lambda () (%pcu-size file bytes))))
+      (setq *pcu-writer* nil))
     (%t4h-say chan "~A: ~D bytes in ~D s~%" what bytes
               (round (- (get-internal-real-time) t0) internal-time-units-per-second))
     0))

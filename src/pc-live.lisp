@@ -23,7 +23,8 @@
 ;;;;   :LIVE    as above.
 ;;;;   :START   a structure's slots MOVE: code already here -- a window's functions, a thread's loop -- has
 ;;;;            the old places in it.  Kept, and installed by the next start, before there is any such code.
-;;;;   :IMAGE   they need functions of a newer modus than this one: a new image, which this does not bring.
+;;;;   :IMAGE   they need functions of a newer modus than this one: a new system, which the release may bring too
+;;;;            (pc-live-system.lisp).
 ;;;;
 ;;;; KEPT in /UPDATES on the data volume: the peas, and STATE1.LSP and STATE2.LSP, written in turn, so one
 ;;;; is whole whenever the power goes.  Every start installs what is kept over its image (PC-LIVE-BOOT).
@@ -38,17 +39,24 @@
 (defvar *lv-build* 0 "The build this image is (kiln t420 --build).")
 (defvar *lv-root* nil "The public key that signs this image's releases, 64 hex digits, or NIL.")
 
+(defvar *lv-core* nil "What this image was made of below its peas, a string of kiln t420's, or NIL: it does not say.")
 (defvar *lv-state* nil "What is kept (the newest of the STATE files), a plist.")
 (defvar *lv-image* nil "((PEA . SOURCE-ID) ...) as the image came, before anything kept was installed.")
 (defvar *lv-doing* :idle ":IDLE, :LOOKING, :FETCHING, :READY, :APPLYING, :TRIAL, or :RESTART (kept, for the next start).")
 (defvar *lv-note* "" "The last thing there was to say, for the window.")
 (defvar *lv-offer* nil "What was fetched: (:build N :sha256 S :how H :why W :run (PEA ...) :keep ((NAME . SHA) ...)).")
+(defvar *lv-looked* nil "The build whose set was last searched for a new system.")
 (defvar *lv-thread* nil)
 (defvar *lv-ask* nil "Set, the thread looks now.")
 (defvar *lv-beat* 0 "Passes of the desk's idle hook, for whoever wonders whether it is alive.")
 (defvar *lv-trial-at* nil "When the trial began (internal real time), and *LV-TRIAL-ERRORS* the loop's errors then.")
 (defvar *lv-trial-errors* 0)
 (defvar *lv-last* nil "What the last update here did: (:build N :ms M :peas K :structs (...)).")
+;; the whole system of a release: pc-live-system.lisp
+(defvar *lvs* nil "The system there is to have: (:build N :release R :system S :stage :found, :fetching or :ready :done K :of N).")
+(defvar *lvs-wanted* nil "The build somebody asked to have fetched.")
+(defvar *lvs-trial* nil "Whether what is on trial is the whole system.")
+(defvar *lvs-settled* nil "Whether this start has been compared with what was to start.")
 (defvar *lv-version* 0 "Counts changes of what the window shows.")
 (defparameter *lv-every* 3600 "Seconds between looks.")
 (defparameter *lv-trial* 60 "Seconds the desk must run with an update.")
@@ -118,7 +126,7 @@
   (%lv-on-desk
    (lambda ()
      (let ((s (list :lv 1 :seq (+ 1 (or (getf *lv-state* :seq) 0)))))
-       (dolist (k '(:good :prior :try :bad :lists))
+       (dolist (k '(:good :prior :try :bad :lists :system :before :bad-systems))
          (let ((v (getf changes k '%none)))
            (setq s (append s (list k (if (eq v '%none) (getf *lv-state* k) v))))))
        (setq s (append s '(:end t)))
@@ -133,7 +141,7 @@
   "Peas of neither the good update, the one before it nor the trial go."
   (let ((want (mapcar (lambda (x) (file-namestring (%lv-file (cdr x))))
                       (append (getf (getf *lv-state* :good) :peas) (getf (getf *lv-state* :prior) :peas)
-                              (getf (getf *lv-state* :try) :peas)))))
+                              (getf (getf *lv-state* :try) :peas) (getf (getf (getf *lv-state* :before) :good) :peas)))))
     (dolist (e (ignore-errors (t4-data-list *lv-dir*)))
       (let ((n (first e)))
         (when (and (not (second e)) (search ".pea" (string-downcase n)) (not (member n want :test #'string-equal)))
@@ -210,7 +218,7 @@
        (reduce #'max (getf *lv-state* :bad) :initial-value 0)))
 
 (defun %lv-find ()
-  "The release to take, or NIL and why not."
+  "The newest release there is above this image, or NIL and why not."
   (let* ((trust (%lv-trust)) (kept (length (cl-nostr.release:trust-lists trust))) (new nil))
     (dolist (e (%lv-events (cl-nostr.release:release-filters trust *lv-channel*)))
       (when (cl-nostr.release:trust-list trust e) (setq new t)))
@@ -219,7 +227,7 @@
       (%lv-state-write :lists (mapcar (lambda (x) (cl-nostr.event:event->json (cdr x))) (cl-nostr.release:trust-lists trust))))
     (cl-nostr.release:choose-release
      trust *lv-channel* (%lv-events (nth-value 1 (cl-nostr.release:release-filters trust *lv-channel*)))
-     :above (max (%lv-newest-here) (or (getf *lv-offer* :build) 0)))))
+     :above *lv-build*)))
 
 (defun %lv-blob (sha servers size)
   "The octets that hash to SHA, from the disk or one of SERVERS."
@@ -250,10 +258,10 @@
                     (and (> need room) (list (ceiling need 1000000) (floor room 1000000))))))))
     (when (and (short) (getf *lv-state* :prior)) (%lv-state-write :prior nil) (%lv-sweep))
     (let ((s (short))) (when s (error "build ~D needs ~D MB, and the data volume has ~D MB free" build (first s) (second s))))))
+(defun %lv-set (r) "Release R's set." (%lv-set-read (%lv-blob (getf r :sha256) (getf r :servers) (getf r :size))))
 (defun %lv-fetch (r)
-  "Release R's peas that matter here, checked and kept; *LV-OFFER*."
-  (let* ((servers (getf r :servers))
-         (set (%lv-set-read (%lv-blob (getf r :sha256) servers (getf r :size))))
+  "Release R's peas that matter here, checked and kept; *LV-OFFER*.  R's set."
+  (let* ((servers (getf r :servers)) (set (%lv-set r))
          (run (%lv-differ set (%lv-peas-here))) (keep (%lv-differ set *lv-image*)) (n 0) (parsed nil))
     (%lv-on-desk (lambda () (%lv-make-room (getf r :build) keep)))
     (dolist (e (getf set :peas))
@@ -274,24 +282,30 @@
     (multiple-value-bind (how why) (%lv-how parsed)
       (setq *lv-offer* (list :build (getf r :build) :sha256 (getf r :sha256) :text (getf r :text) :by (getf r :by)
                              :how how :why why :run parsed
-                             :keep (mapcar (lambda (e) (cons (getf e :name) (getf e :sha256))) keep))))))
+                             :keep (mapcar (lambda (e) (cons (getf e :name) (getf e :sha256))) keep))))
+    set))
 
+(defun %lv-rest () (%lv-now (if (member (getf *lv-offer* :how) '(:live :start)) :ready :idle)))
 (defun %lv-look ()
-  "One look: a release found is fetched, and what can be done with it said."
+  "One look: a release found is fetched, and what can be done with it said; then the system it may bring."
   (%lv-now :looking)
   (multiple-value-bind (r why) (%lv-find)
-    (cond ((null r)
-           (%lv-now (if *lv-offer* :ready :idle))
-           (unless *lv-offer*
-             (let* ((new (%lv-newest-here)) (left (and (null why) (member new (getf *lv-state* :bad)))))
-               (%lv-say "~:[build ~D is the newest there is~;a release was refused: ~A~]~:[~; and was not kept here~]" why (or why new) left))))
-          (t (%lv-now :fetching)
-             (%lv-fetch r)
-             (let ((o *lv-offer*))
-               (case (getf o :how)
-                 (:image (%lv-now :idle) (%lv-say "build ~D needs a new system on the disk: ~A" (getf o :build) (getf o :why)))
-                 (t (%lv-now :ready)
-                    (%lv-say "build ~D is ready~@[, for the next start: ~A~]" (getf o :build) (and (eq (getf o :how) :start) (getf o :why))))))))))
+    (let ((set nil))
+      (cond ((or (null r) (<= (getf r :build) (max (%lv-newest-here) (or (getf *lv-offer* :build) 0))))
+             (%lv-rest)
+             (unless *lv-offer*
+               (let* ((new (%lv-newest-here)) (left (and (null why) (member new (getf *lv-state* :bad)))))
+                 (%lv-say "~:[build ~D is the newest there is~;a release was refused: ~A~]~:[~; and was not kept here~]" why (or why new) left))))
+            (t (%lv-now :fetching)
+               (setq set (%lv-fetch r))
+               (let ((o *lv-offer*))
+                 (case (getf o :how)
+                   (:image (%lv-now :idle) (%lv-say "build ~D needs a new system on the disk: ~A" (getf o :build) (getf o :why)))
+                   (t (%lv-now :ready)
+                      (%lv-say "build ~D is ready~@[, for the next start: ~A~]" (getf o :build) (and (eq (getf o :how) :start) (getf o :why))))))))
+      (when (and r (or set (eq (getf *lvs* :stage) :found) (not (eql (getf r :build) *lv-looked*))))
+        (%lvs-look r (or set (%lv-set r)) (and (eql (getf r :build) (getf *lv-offer* :build)) (getf *lv-offer* :how)))
+        (setq *lv-looked* (getf r :build))))))
 
 (defun %lv-worker ()
   (let ((next 0))
@@ -307,10 +321,10 @@
               (wants
                 (%lv-say "~A" wants))
               (t (handler-case (%lv-look)
-                   (error (e) (%lv-now (if *lv-offer* :ready :idle)) (setq next (+ now 600)) (%lv-say "it did not come: ~A" e)))))))))))
+                   (error (e) (%lv-rest) (setq next (+ now 600)) (%lv-say "it did not come: ~A" e)))))))))))
 
 ;;; ---- taking it, on the desk's thread ---------------------------------------------------------------------------
-(defun %lv-try (o) (list :build (getf o :build) :sha256 (getf o :sha256) :peas (getf o :keep) :tries 0))
+(defun %lv-try (o) (list :over *lv-build* :build (getf o :build) :sha256 (getf o :sha256) :peas (getf o :keep) :tries 0))
 
 (defun %lv-menu-refresh (named)
   "The desk's menu opens the new functions where it had the old ones of the same name."
@@ -363,18 +377,22 @@
   "The trial failed: never again, and start without it."
   (let ((try (getf *lv-state* :try)))
     (setq *lv-trial-at* nil)
-    (%lv-say "build ~D does not work here (~A): starting without it" (getf try :build) why)
-    (%lv-state-write :try nil :bad (adjoin (getf try :build) (getf *lv-state* :bad)))
+    (cond (*lvs-trial* (%lvs-failed why))
+          (t (%lv-say "build ~D does not work here (~A): starting without it" (getf try :build) why)
+             (%lv-state-write :try nil :bad (adjoin (getf try :build) (getf *lv-state* :bad)))))
     ;; PC-RESTART may be of what does not work: the reset port alone then
     (ignore-errors (pc-restart))
     (modus-int::io-out-byte #xCF9 2) (modus-int::io-out-byte #xCF9 6)))
 
 (defun %lv-back-to ()
   "The build there would be without the one in place, or NIL: it is the image's own."
-  (and (getf *lv-state* :good) (null (getf *lv-state* :try)) (or (getf (getf *lv-state* :prior) :build) *lv-build*)))
+  (if (getf *lv-state* :good)
+      (and (null (getf *lv-state* :try)) (or (getf (getf *lv-state* :prior) :build) *lv-build*))
+      (%lvs-back-to)))
 (defun pc-live-back ()
   "The build in place out, for good, and the one before it in: by a restart."
   (let ((good (getf *lv-state* :good)))
+    (when (and (null good) (%lvs-back-to)) (return-from pc-live-back (%lvs-back)))
     (when (%lv-back-to)
       (%lv-say "back to build ~D: restarting" (%lv-back-to))
       (%lv-state-write :good (getf *lv-state* :prior) :prior nil :bad (adjoin (getf good :build) (getf *lv-state* :bad)))
@@ -388,9 +406,10 @@
             ((>= s *lv-trial*)
              (setq *lv-trial-at* nil)
              (let ((try (getf *lv-state* :try)))
-               (when try (%lv-state-write :good try :prior (getf *lv-state* :good) :try nil) (%lv-sweep))
-               (%lv-now :idle)
-               (%lv-say "build ~D is in place" (getf try :build))))))))
+               (cond (*lvs-trial* (%lvs-passed))
+                     (t (when try (%lv-state-write :good try :prior (getf *lv-state* :good) :try nil) (%lv-sweep))
+                        (%lv-say "build ~D is in place" (getf try :build))))
+               (%lv-now :idle)))))))
 
 (defvar *lv-quiet-at* 0 "When the desk was last seen busy (internal real time).")
 (defun %lv-quiet-p ()
@@ -401,6 +420,7 @@
 (defun pc-live-tick ()
   "An idle hook of the desk's."
   (incf *lv-beat*)
+  (%lvs-settle)
   (%lv-trial-tick)
   (when (and (null *lv-thread*) *lv-channel* (integerp (first *t4-ip*)) (>= (t4-entropy-ready) 100))
     (setq *lv-thread* (sb-thread:make-thread (lambda () (handler-case (%lv-worker) (error (e) (t4-log "updates: the thread ended: ~A" e))))
@@ -423,9 +443,13 @@
   (setq *lv-image* (%lv-peas-here))
   (when (t4-data-kept-p)
     (setq *lv-state* (%lv-state-read))
+    (when (%lvs-boot) (return-from pc-live-boot :system))
     (let ((good (getf *lv-state* :good)) (try (getf *lv-state* :try)))
       (when *lv-state*
-        ;; an image as new as what is kept has it in it
+        ;; what was kept over another image is not for this one; one as new as what is kept has it in it
+        (flet ((other (u) (and (getf u :over) (/= (getf u :over) *lv-build*))))
+          (when (other good) (setq good nil) (%lv-state-write :good nil :prior nil))
+          (when (other try) (setq try nil) (%lv-state-write :try nil)))
         (when (and good (<= (getf good :build) *lv-build*)) (setq good nil) (%lv-state-write :good nil :prior nil))
         (when (and try (<= (getf try :build) *lv-build*)) (setq try nil) (%lv-state-write :try nil))
         (when (and try (>= (getf try :tries) 2))
@@ -468,6 +492,7 @@
                                                     (when back (list (list (format nil "Go back to build ~D" back) :back))))))))
         (t (row 6 :gap)))
       (when (and o (plusp (length (getf o :text)))) (row 22 :dim (getf o :text)))
+      (dolist (r (%lvs-rows)) (apply #'row r))
       (row 26 :head "New releases")
       (row 34 :choice mode (list "Ignore" :off) (list "Fetch, then ask" :ask) (list "Use by themselves" :auto))
       (row 26 :head "Trusted")
@@ -488,6 +513,7 @@
     (:look (setq *lv-ask* t))
     (:apply (setq *lv-ask* nil)
      (handler-case (pc-live-apply) (serious-condition (e) (%lv-bad e))))
+    (:system (setq *lvs-wanted* (getf *lvs* :build) *lv-ask* t))
     (:restart (pc-restart))
     (:back (pc-live-back))
     ((:off :ask :auto) (unless (t4-setting-keep :updates what) (%lv-say "the setting could not be kept")) (unless (eq what :off) (setq *lv-ask* t)))
@@ -532,6 +558,6 @@
 
 (defun %lv-on-desk-setup (desk dw dh)
   (when *lv-channel*
-    (%kiln-desk-register-app desk "Updates" #'pc-updates-app :width (min dw 520) :height (min (- dh 60) 420))))
+    (%kiln-desk-register-app desk "Updates" #'pc-updates-app :width (min dw 520) :height (min (- dh 60) 500))))
 (pushnew '%lv-on-desk-setup *kiln-desk-setup-hooks*)
 (pushnew 'pc-live-tick *t4-idle-hooks*)
