@@ -10,7 +10,7 @@
 ;;;;
 ;;;; WHAT IT REACHES.  Nobody: there is no network in it yet.
 
-(in-package :modus-int)
+(in-package :cl-user)
 
 (pushnew '("ANDROID IMG" . :android-programs) *pcu-names* :key #'cdr)
 (defun %pca-size ()
@@ -37,14 +37,14 @@
   "Android starts."
   (let* ((a (pcs-droid *pcl*)) (tree (modus-int::linux-tree (append (modus-int::android-files) (modus-int::linux-base 3)))) (d nil))
     (modus-int::linux-share tree "/data" *pcl-kept* "/spaces/android/data")
-    (setq *pcl-tree* tree
+    (setf (pcs-tree *pcl*) tree
           modus-int::*an-properties* (append (modus-int::android-properties (or (%pca-text tree "/system/build.prop.all") (error "ANDROID.IMG is not one of desk-android's"))) '(("ro.property_service.version" . "2")))
-          *pcl-linux* (modus-int::linux-session tree))
-    (modus-int::android-begin *pcl-linux*)
-    (setq d (modus-int::android-screen *pcl-linux* (car (pca-size a)) (cdr (pca-size a))))
-    (modus-int::an-packages *pcl-linux*) (modus-int::an-spares *pcl-linux*)
+          (pcs-linux *pcl*) (modus-int::linux-session tree))
+    (modus-int::android-begin (pcs-linux *pcl*))
+    (setq d (modus-int::android-screen (pcs-linux *pcl*) (car (pca-size a)) (cdr (pca-size a))))
+    (modus-int::an-packages (pcs-linux *pcl*)) (modus-int::an-spares (pcs-linux *pcl*))
     (setf (pca-shown a) nil (pca-since a) (get-internal-real-time) (pca-view a) (modus-int::android-view d))
-    (setf (pca-init a) (modus-int::android-start *pcl-linux*))))
+    (setf (pca-init a) (modus-int::android-start (pcs-linux *pcl*)))))
 (defun %pca-over (s) (let ((a (pcs-droid s))) (when a (setf (pca-view a) nil (pca-init a) nil (pca-shown a) nil))))
 
 (defun %pca-waiting (fb s)

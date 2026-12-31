@@ -507,6 +507,9 @@
   (setq *t4h-commands* (cons c (remove (car c) *t4h-commands* :key #'car :test #'string=))))
 
 ;;; ---- memory and files --------------------------------------------------------------------------------
+(defun %pcl-pool-mb ()
+  "MB for the programs of all environments: the setting's, and what a whole Android wants besides, if there is one."
+  (+ (getf (pcs-set (first *pcl-spaces*)) :mb) (if (and *pcl-store* (%pcl-desk (lambda () (%pcl-file :android-programs)))) 3072 0)))
 (defun %pcl-memory (bytes)
   "Room for archives of BYTES at the top of the largest free RAM above 4 GB, and the programs' memory below
    it: the archives' address.  pc-nv.lisp takes its 256 MB from the bottom."
@@ -515,7 +518,7 @@
       (destructuring-bind (type a b) r
         (when (= type 7) (let ((a (max a (ash 1 32)))) (when (> (- b a) (- hi lo)) (setq lo a hi b))))))
     (let* ((big (* 2 mb)) (top (* big (floor hi big))) (at (- top (* big (ceiling bytes big))))
-           (from (max (* big (ceiling (+ lo (* 256 mb)) big)) (- at (* mb (getf (pcs-set (first *pcl-spaces*)) :mb))))))
+           (from (max (* big (ceiling (+ lo (* 256 mb)) big)) (- at (* mb (%pcl-pool-mb))))))
       (when (< (- at from) (* 700 mb)) (error "Linux programs need 1.5 GB of memory above the first 4: this machine has ~D MB" (floor (- hi lo) mb)))
       (setq modus-int::*sp-pool-lo* (modus-int::sp-map-ram from top) modus-int::*sp-pool-hi* at)
       at)))
