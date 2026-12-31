@@ -29,7 +29,8 @@
 ;;;; is whole whenever the power goes.  Every start installs what is kept over its image (PC-LIVE-BOOT).
 ;;;; An update is on TRIAL until the desk has run with it for a minute; a trial that a start finds not
 ;;;; passed twice is dropped, and what was good before is installed instead.  While the desk runs, one that makes its
-;;;; loop fail is marked bad and the machine restarts without it.  A bad one is not taken again.
+;;;; loop fail is marked bad and the machine restarts without it.  A bad one is not taken again.  The good one before
+;;;; the last is kept too, for whoever finds out later (PC-LIVE-BACK).
 
 (in-package :cl-user)
 
@@ -116,7 +117,7 @@
   (%lv-on-desk
    (lambda ()
      (let ((s (list :lv 1 :seq (+ 1 (or (getf *lv-state* :seq) 0)))))
-       (dolist (k '(:good :try :bad :lists))
+       (dolist (k '(:good :prior :try :bad :lists))
          (let ((v (getf changes k '%none)))
            (setq s (append s (list k (if (eq v '%none) (getf *lv-state* k) v))))))
        (setq s (append s '(:end t)))
@@ -128,9 +129,10 @@
 (defun %lv-file (sha) (concatenate 'string *lv-dir* (subseq sha 0 32) ".pea"))
 (defun %lv-sha (octets) (%pea-hex (pea-sha256 octets)))
 (defun %lv-sweep ()
-  "Peas of neither the good update nor the trial go."
+  "Peas of neither the good update, the one before it nor the trial go."
   (let ((want (mapcar (lambda (x) (file-namestring (%lv-file (cdr x))))
-                      (append (getf (getf *lv-state* :good) :peas) (getf (getf *lv-state* :try) :peas)))))
+                      (append (getf (getf *lv-state* :good) :peas) (getf (getf *lv-state* :prior) :peas)
+                              (getf (getf *lv-state* :try) :peas)))))
     (dolist (e (ignore-errors (t4-data-list *lv-dir*)))
       (let ((n (first e)))
         (when (and (not (second e)) (search ".pea" (string-downcase n)) (not (member n want :test #'string-equal)))
@@ -352,6 +354,17 @@
     (%lv-state-write :try nil :bad (adjoin (getf try :build) (getf *lv-state* :bad)))
     (pc-restart)))
 
+(defun %lv-back-to ()
+  "The build there would be without the one in place, or NIL: it is the image's own."
+  (and (getf *lv-state* :good) (null (getf *lv-state* :try)) (or (getf (getf *lv-state* :prior) :build) *lv-build*)))
+(defun pc-live-back ()
+  "The build in place out, for good, and the one before it in: by a restart."
+  (let ((good (getf *lv-state* :good)))
+    (when (%lv-back-to)
+      (%lv-say "back to build ~D: restarting" (%lv-back-to))
+      (%lv-state-write :good (getf *lv-state* :prior) :prior nil :bad (adjoin (getf good :build) (getf *lv-state* :bad)))
+      (pc-restart))))
+
 (defun %lv-trial-tick ()
   (when *lv-trial-at*
     (let ((errors (- *kiln-loop-errors* *lv-trial-errors*))
@@ -360,7 +373,7 @@
             ((>= s *lv-trial*)
              (setq *lv-trial-at* nil)
              (let ((try (getf *lv-state* :try)))
-               (when try (%lv-state-write :good try :try nil) (%lv-sweep))
+               (when try (%lv-state-write :good try :prior (getf *lv-state* :good) :try nil) (%lv-sweep))
                (%lv-now :idle)
                (%lv-say "build ~D is in place" (getf try :build))))))))
 
@@ -398,7 +411,7 @@
     (let ((good (getf *lv-state* :good)) (try (getf *lv-state* :try)))
       (when *lv-state*
         ;; an image as new as what is kept has it in it
-        (when (and good (<= (getf good :build) *lv-build*)) (setq good nil) (%lv-state-write :good nil))
+        (when (and good (<= (getf good :build) *lv-build*)) (setq good nil) (%lv-state-write :good nil :prior nil))
         (when (and try (<= (getf try :build) *lv-build*)) (setq try nil) (%lv-state-write :try nil))
         (when (and try (>= (getf try :tries) 2))
           (%lv-say "build ~D did not pass its trial: left out" (getf try :build))
@@ -434,7 +447,10 @@
       (case *lv-doing*
         (:ready (row 34 :buttons (list (if (eq (getf o :how) :live) "Update now" "Use at next start") :apply)))
         (:restart (row 34 :buttons (list "Restart now" :restart)))
-        (:idle (unless wants (row 34 :buttons (list "Look now" :look))))
+        (:idle (let ((back (%lv-back-to)))
+                 (when (or back (not wants))
+                   (apply #'row 34 :buttons (append (unless wants (list (list "Look now" :look)))
+                                                    (when back (list (list (format nil "Go back to build ~D" back) :back))))))))
         (t (row 6 :gap)))
       (when (and o (plusp (length (getf o :text)))) (row 22 :dim (getf o :text)))
       (row 26 :head "New releases")
@@ -458,6 +474,7 @@
     (:apply (setq *lv-ask* nil)
      (handler-case (pc-live-apply) (serious-condition (e) (%lv-bad e))))
     (:restart (pc-restart))
+    (:back (pc-live-back))
     ((:off :ask :auto) (unless (t4-setting-keep :updates what) (%lv-say "the setting could not be kept")) (unless (eq what :off) (setq *lv-ask* t)))
     ((:windows :fresh) (unless (t4-setting-keep :session (if (eq what :windows) :on :off)) (%lv-say "the setting could not be kept")))
     ((:yes :no) (unless (t4-setting-keep :update-root what) (%lv-say "the setting could not be kept"))))
