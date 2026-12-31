@@ -516,7 +516,7 @@
 (defun %t4-yuv-fn ()
   (or *t4x-yuv*
       (setf *t4x-yuv*
-            (let ((a (ignore-errors (modus-int::%mmap-exec-page 4096))) (i 0))
+            (let ((a (ignore-errors (modus-int::%jit-ovf-or (modus-int::%mmap-exec-page 4096) 4096))) (i 0))
               (if (and (integerp a) (> a 4096))
                   (progn (dolist (b *t4x-yuv-code*) (setf (mem-ref (+ a i) :u8) b) (setq i (+ i 1)))
                          (modus-int::%word->val (logior a 3)))
@@ -628,7 +628,7 @@
     #x00 #x00 #x0F #x30 #x0F #x09 #x0F #x20 #xD8 #x0F #x22 #xD8 #x5A #x59 #x58 #x31 #xC0 #xC3))
 (defun %t4x-install-code (bytes)
   "BYTES into a page of the JIT's exec arena, as a function; NIL where there is no arena."
-  (let ((a (ignore-errors (modus-int::%mmap-exec-page 4096))) (i 0))
+  (let ((a (ignore-errors (modus-int::%jit-ovf-or (modus-int::%mmap-exec-page 4096) 4096))) (i 0))
     (when (and (integerp a) (> a 4096))
       (dolist (b bytes) (setf (mem-ref (+ a i) :u8) b) (setq i (+ i 1)))
       (modus-int::%word->val (logior a 3)))))
