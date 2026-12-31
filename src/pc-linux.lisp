@@ -149,6 +149,7 @@
   (consoles nil)                                   ; PCLCONs, the one opened last first; changed on the desk's thread only
   (starts nil) (guests nil)                        ; programs with windows of their own: those to start, the oldest first; PCLGUESTs that run
   (apps nil) (sum nil) (looks 0)                   ; programs that were installed, as in PROGRAMS, by their .desktop files; those files' sum; how often they were read for one that was not whole
+  (droid nil) (why nil)                            ; pc-android.lisp's, of one that is a whole Android; what was wrong when STATE is :SORRY
   (menu nil) (hits nil))                           ; the desk's menu of it; what can be pressed in the settings drawn last: ((KIND ARGUMENT) X Y WIDTH HEIGHT) each
 (defstruct (pclcon (:conc-name pcc-))
   "A console: a window with a terminal, and the program in it, which stays when the window is closed."
@@ -175,8 +176,8 @@
 ;;; Those two are always there; others are made by who uses the desk, each like one of the two: the same programs at first,
 ;;; and files, a login, a network and settings of its own.  The setting :SPACES has (NAME LIKE SHARED ...) for each, LIKE being
 ;;; :LINUX or :WINDOWS, SHARED the directories that it has in common with that one.
-(defun %pcl-like (s) "Which of the first two S is like: :LINUX or :WINDOWS." (if (eq (pcs-archive s) :linux-programs) :linux :windows))
-(defun %pcl-added-p (s) (not (member (pcs-key s) '(:linux :windows))))
+(defun %pcl-like (s) "Which of the first ones S is like: :LINUX, :WINDOWS or :ANDROID." (case (pcs-archive s) (:linux-programs :linux) (:windows-programs :windows) (t :android)))
+(defun %pcl-added-p (s) (not (member (pcs-key s) '(:linux :windows :android))))
 (defun %pcl-more-space (name like shared)
   "An environment called space/NAME."
   (let* ((s (find like *pcl-spaces* :key #'pcs-key)) (key (concatenate 'string "SPACE-" (string-upcase name))) (own (concatenate 'string "/spaces/" (string-downcase key))))
@@ -184,7 +185,7 @@
                   :shares (loop for (path . at) in (pcs-shares s) collect (cons path (if (member path shared :test #'equal) at (concatenate 'string own path)))))))
 (defun %pcl-space-name-p (s)
   (and (stringp s) (<= 1 (length s) 20) (every (lambda (c) (or (char<= #\a c #\z) (char<= #\0 c #\9) (char= c #\-))) s) (char/= #\- (char s 0))
-       (not (member s '("linux" "windows") :test #'string=))))
+       (not (member s '("linux" "windows" "android") :test #'string=))))
 (defun %pcl-mine-p (s path)
   "Whether what is kept at PATH is S's alone, and not another's that it shares."
   (let ((own (concatenate 'string "/spaces/" (string-downcase (symbol-name (pcs-key s))) "/")))
@@ -501,7 +502,8 @@
   0)
 (defun %pcl-ssh-put (chan &optional (n "0")) (%pcl-put-archive chan (parse-integer n) :linux-programs "LINUX.IMG"))
 (defun %pcl-ssh-put-windows (chan &optional (n "0")) (%pcl-put-archive chan (parse-integer n) :windows-programs "WINDOWS.IMG"))
-(dolist (c '(("put-linux" . %pcl-ssh-put) ("put-windows" . %pcl-ssh-put-windows) ("make-state" . %pcl-make-state) ("make-store" . %pcl-make-store)))
+(defun %pcl-ssh-put-android (chan &optional (n "0")) (%pcl-put-archive chan (parse-integer n) :android-programs "ANDROID.IMG"))
+(dolist (c '(("put-linux" . %pcl-ssh-put) ("put-windows" . %pcl-ssh-put-windows) ("put-android" . %pcl-ssh-put-android) ("make-state" . %pcl-make-state) ("make-store" . %pcl-make-store)))
   (setq *t4h-commands* (cons c (remove (car c) *t4h-commands* :key #'car :test #'string=))))
 
 ;;; ---- memory and files --------------------------------------------------------------------------------
@@ -541,7 +543,7 @@
   ;; not the ports of before a restart by force: the other side may still have those connections
   (setq *tcp-port-next* (logand (%pcl-u32) #x3FFF))
   (setq *pcl-store* (let ((f (%pcl-desk (lambda () (%pcl-file :linux-store))))) (and f (> (fourth f) 0) f)))
-  (let* ((big 2097152) (rooms (mapcar (lambda (s) (let ((f (if *pcl-store* nil (%pcl-desk (lambda () (%pcl-file (pcs-archive s))))))) (if (and f (> (fourth f) 4096)) (* big (ceiling (fourth f) big)) 0))) *pcl-spaces*))
+  (let* ((big 2097152) (rooms (mapcar (lambda (s) (let ((f (if (or *pcl-store* (pcs-droid s)) nil (%pcl-desk (lambda () (%pcl-file (pcs-archive s))))))) (if (and f (> (fourth f) 4096)) (* big (ceiling (fourth f) big)) 0))) *pcl-spaces*))
          (fonts (%pcl-fonts)) (at (%pcl-memory (reduce #'+ fonts :key (lambda (f) (* 4096 (ceiling (length (cdr f)) 4096))) :initial-value (reduce #'+ rooms)))))
     (setq *pcl-at* at)
     (loop for s in *pcl-spaces* for room in rooms when (> room 0) do (setf (pcs-at s) at) (incf at room))
@@ -589,6 +591,7 @@
         t))))
 (defun %pcl-read-programs ()
   "Half a MB more of the environment's archive; at its end, its files.  Whether that was the end."
+  (when (pcs-droid *pcl*) (return-from %pcl-read-programs (%pca-read)))
   (when *pcl-store* (return-from %pcl-read-programs (%pcl-read-tree)))
   (let* ((file (%pcl-desk (lambda () (%pcl-file (pcs-archive *pcl*))))) (at (pcs-at *pcl*)) (s (pcs-got *pcl*)) (bytes (if file (fourth file) 0)) (sectors (ceiling bytes 512)))
     (when (and (null at) (> bytes 4096)) (error "~A came after the first of these windows was opened: restart the desk" (pcs-put *pcl*)))
@@ -614,7 +617,7 @@
 (defun %pcl-rest (ns)
   "Nothing in the programs can go on, for NS so far: sleep, longer the longer it lasts, but look at once at a key."
   (let ((end (cond ((< ns 50000000) 1) ((< ns 1000000000) 4) (t 10))))
-    (loop repeat end until (or modus-int::*lx-stop* (some (lambda (s) (some (lambda (c) (or (pcc-keys c) (pcc-size c))) (pcs-consoles s))) *pcl-spaces*) (modus-int::wl-news-p) modus-int::*db-news* modus-int::*snd-news*) do (modus-int::%sleep-ms 1))))
+    (loop repeat end until (or modus-int::*lx-stop* (some (lambda (s) (some (lambda (c) (or (pcc-keys c) (pcc-size c))) (pcs-consoles s))) *pcl-spaces*) (modus-int::wl-news-p) (modus-int::android-news-p) modus-int::*db-news* modus-int::*snd-news*) do (modus-int::%sleep-ms 1))))
 (defun %pcl-past-p ()
   "Whether there is a conversation to go on with."
   (let ((n (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts "/home/.claude/projects/-work") nil)))
@@ -740,7 +743,7 @@
     (values (sort l (lambda (a b) (string-lessp (second a) (second b)))) whole)))
 (defun %pcl-look-for-apps ()
   "The desk's menu follows the environment's files."
-  (when (eq :up (pcs-state *pcl*))
+  (when (and (eq :up (pcs-state *pcl*)) (not (pcs-droid *pcl*)))
     (let* ((s *pcl*) (sum (loop for d in '("/home/.local/share/applications" "/usr/local/share/applications" "/usr/share/applications") for i from 1
                                 sum (* i (%pcl-desktop-sum (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts d) t))))))
       (unless (eql sum (pcs-sum s))
@@ -758,7 +761,8 @@
   "What the environment's programs live in, from its first to a :NEXT."
   (%pcl-wayland *kiln-desk*)
   (setq modus-int::*snd-host* (and glass.desk::*media-mixer* '%pcq-sound))      ; no speaker, no sound
-  (setf (pcs-net *pcl*) nil (pcs-sum *pcl*) nil (pcs-looks *pcl*) 0 *pcl-linux* (modus-int::linux-session *pcl-tree*)))
+  (setf (pcs-net *pcl*) nil (pcs-sum *pcl*) nil (pcs-looks *pcl*) 0)
+  (if (pcs-droid *pcl*) (%pca-session) (setq *pcl-linux* (modus-int::linux-session *pcl-tree*))))
 (defun %pcl-run (program &rest how)
   "Start PROGRAM, an entry of the menu's: its first process."
   (let ((s *pcl*) (path (fourth program)))
@@ -829,7 +833,7 @@
           ;; where Claude Code keeps it, or a key made with it
           (cons "/home/.claude/.credentials.json"
                 (remove-if-not (lambda (p) (search "/.claude.json" p)) (%pcl-paths "/home" "/home/.claude" "/home/.claude/backups")))))
-    (when (eq what :erase) (if *pcl-store* (%pcl-read-tree t) (%pcl-files)))                                  ; as it was at first
+    (when (and (eq what :erase) (not (pcs-droid *pcl*))) (if *pcl-store* (%pcl-read-tree t) (%pcl-files)))                                  ; as it was at first
     (%pcl-line "Done.")))
 (defun %pcl-calm ()
   "The screen of the console at hand as a program finds it, whatever the last one made of it."
@@ -837,6 +841,7 @@
 (defun %pcl-all-over ()
   "End everything in the environment."
   (when *pcl-linux* (let ((lx (shiftf *pcl-linux* nil))) (modus-int::linux-stop lx) (modus-int::db-forget lx)))
+  (%pca-over *pcl*)
   (setf (pcs-guests *pcl*) nil)
   (dolist (c (pcs-consoles *pcl*)) (setf (pcc-lx c) nil) (%pcl-with (c) (%pcl-calm) (%pcl-line ""))))
 (defun %pcl-ended (how)
@@ -900,14 +905,14 @@
                  (when next
                    (%pcl-all-over) (%pcl-chore next) (%pcl-session)
                    (dolist (c (pcs-consoles s)) (unless (eq :over (pcc-state c)) (setf (pcc-past c) t (pcc-state c) :start)))))
-               (let ((l (%pcl-locked (shiftf (pcs-starts s) nil)))) (dolist (p l) (%pcl-start-guest p)))
+               (let ((l (%pcl-locked (shiftf (pcs-starts s) nil)))) (dolist (p l) (unless (eq :screen (third p)) (%pcl-start-guest p))))
                (dolist (c (pcs-consoles s)) (when (%pcl-console-wants-p c) (%pcl-console-step c))))
           (:sorry (dolist (c (pcs-consoles s)) (setf (pcc-keys c) nil))
                   (when (and *pcl-tree* (null *pcl-linux*)) (%pcl-session))
                   (setf (pcs-state s) (if *pcl-tree* :up :new))))
       (error (e)
         (let ((why (or (ignore-errors (princ-to-string e)) "an error")))
-          (t4-log "~A: ~A" (pcs-name s) why)
+          (t4-log "~A: ~A" (pcs-name s) why) (setf (pcs-why s) why)
           (ignore-errors (%pcl-all-over))
           (%pcl-locked (setf (pcs-starts s) nil))
           (dolist (c (pcs-consoles s)) (unless (member (pcc-state c) '(:over :end)) (setf (pcc-state c) :start)))
@@ -998,6 +1003,7 @@
                      (text 120 (+ y 18) much :color +t4s-dim+ :size 12)
                      (unless (string= much "") (button 120 (+ y 38) (if (sure-p :restart) "Sure?  Restart all" "Restart all") :restart :warn (sure-p :restart)) (incf y 24)))
                    (incf y 46)
+                   (when (pcs-droid *pcl*) (setq hosts nil))
                    (text 16 y "Network" :bold t)
                    (when (> (length hosts) 8)                       ; eight at a time
                      (setq from (max 0 (min from (- (length hosts) 8))))
@@ -1094,10 +1100,10 @@
               (= 1 (count (modus-int::lx-session (pcc-lx c)) (modus-int::lx-all (modus-int::lx-top (pcc-lx c))) :key #'modus-int::lx-session)))
          (setf (pcc-state c) :end))
         (t (%pcl-menu-now (pcc-space c)))))
-(defun %pcl-open-window (label app width height)
+(defun %pcl-open-window (label app width height &optional format)
   "A window of the desk's that no menu has.  It, or NIL."
   (let ((desk *kiln-desk*))
-    (glass.wm:wm-register-app desk label app :width (min width (glass.wm::screen-w desk)) :height (min height (- (glass.wm::screen-h desk) 80)))
+    (glass.wm:wm-register-app desk label app :width (min width (glass.wm::screen-w desk)) :height (min height (- (glass.wm::screen-h desk) 80)) :format format)
     (unwind-protect (glass.wm:wm-open desk label)
       (setf (glass.wm::wm-apps desk) (remove label (glass.wm::wm-apps desk) :key #'first :test #'equal)))))
 (defun %pcl-front (w) (glass.wm::wm-raise *kiln-desk* w) (glass.wm::%focus *kiln-desk* w) w)
@@ -1116,9 +1122,11 @@
   "On the desk's thread: start PROGRAM, an entry of the menu of S or its key."
   (let ((program (if (consp program) program (or (assoc program (append (pcs-programs s) (pcs-apps s)) :test #'equal) (error "no such program: ~A" program)))) (*pcl* s) (*pcl-con* nil))
     (%pcl-wake s)
-    (if (eq :console (third program)) (%pcl-console s program)
-        (progn (%pcl-locked (setf (pcs-starts s) (append (pcs-starts s) (list program))))
-               (%pcl-word (format nil "~A: starting ~A..." (pcs-name s) (second program)) 90)))
+    (case (third program)
+      (:console (%pcl-console s program))
+      (:screen (when (eq :sorry (pcs-state s)) (setf (pcs-starts s) (list program))) (%pca-window s))
+      (t (progn (%pcl-locked (setf (pcs-starts s) (append (pcs-starts s) (list program))))
+               (%pcl-word (format nil "~A: starting ~A..." (pcs-name s) (second program)) 90))))
     t))
 (defun %pcl-settings-window (s) (%pcl-panel-window s (concatenate 'string (pcs-name s) ": settings") #'%pcl-panel 760 640))
 (defun %pcl-panel-window (s label panel width height)
@@ -1216,7 +1224,7 @@
                    (append (mapcar (lambda (p) (item p (second p))) (subseq apps 0 n))
                            (when (< n (length apps)) (list (list* "More" :submenu (some-of (nthcdr n apps)))))))))
         (append (nreverse l) (some-of (pcs-apps s)) (list (cons "Settings" (lambda () (%pcl-settings-window s))))
-                (when (and (not (%pcl-added-p s)) (%pcl-more-p))
+                (when (and (not (%pcl-added-p s)) (not (pcs-droid s)) (%pcl-more-p))
                   (list (cons "New space..." (lambda () (%pcl-panel-window s (format nil "New space like ~A" (pcs-name s)) #'%pcl-new-panel 700 230))))))))))
 (defun %pcl-menu-now (s) (when (pcs-menu s) (setf (cdr (pcs-menu s)) (%pcl-menu s))))
 (defun %pcl-app-of (c)
@@ -1362,7 +1370,7 @@ left, 8 the right, or two of them.  Only while its window has the pressed button
   (when (typep desk 'glass.wm::wm)
     (%pcl-add-spaces)
     (dolist (s *pcl-spaces*)
-      (when (and (ignore-errors (%pcl-file (pcs-archive s))) (%pcl-file :linux-files)) (%pcl-register desk s)))))
+      (when (and (ignore-errors (%pcl-file (pcs-archive s))) (%pcl-file :linux-files) (or (not (pcs-droid s)) (%pcl-more-p))) (%pcl-register desk s)))))
 (defun %pcl-apps-kept (l)
   "Those of L, from the settings file, that are entries of a menu."
   (and (listp l) (remove-if-not (lambda (p) (and (consp p) (listp (cdr p)) (null (cdr (last p))) (> (length p) 3) (member (third p) '(:console :window)) (every #'stringp (list* (first p) (second p) (cdddr p))))) l)))
