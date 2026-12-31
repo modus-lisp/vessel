@@ -451,7 +451,7 @@
 (defun %lv-rows ()
   "The window's rows: (Y KIND . DATA)."
   (let* ((mode (%lv-mode)) (wants (%lv-wants)) (o *lv-offer*) (y 14) (out nil)
-         (build (max *lv-build* (or (getf (getf *lv-state* :good) :build) 0) (or (getf (getf *lv-state* :try) :build) 0))))
+         (build (max *lv-build* (or (getf (getf *lv-state* :good) :build) 0) (if (eq *lv-doing* :trial) (or (getf (getf *lv-state* :try) :build) 0) 0))))
     (flet ((row (h kind &rest data) (push (list* y kind data) out) (incf y h)))
       (row 24 :head (format nil "Build ~D~@[ of ~A~]" build *lv-channel*))
       (row 30 :text (if (and wants (eq *lv-doing* :idle)) (concatenate 'string (string-upcase (subseq wants 0 1)) (subseq wants 1))
