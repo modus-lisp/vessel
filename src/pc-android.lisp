@@ -132,18 +132,19 @@
   (let ((a (pcs-droid s))) (and a (pca-ready a) (some (lambda (w) (or (member (pcap-state w) '(:wanted :close)) (%pca-resized-p w) (and (not (eq :asked (pcap-bare w))) (or (pcap-bare w) (%pca-bare-p w))))) (pca-open a)))))
 (defun %pca-step ()
   "On the programs' thread: what windows were opened, closed, or have another size."
+  (mapc #'%pca-step-window (copy-list (pca-open (pcs-droid *pcl*)))))
+(defun %pca-step-window (w)
   (let ((a (pcs-droid *pcl*)))
-    (dolist (w (copy-list (pca-open a)))
-      (case (pcap-state w)
-        (:wanted
+    (case (pcap-state w)
+      (:wanted
           (let ((d (modus-int::android-plug (modus-int::dr-of (pcs-linux *pcl*)) (car (pcap-size w)) (cdr (pcap-size w)))))
             (if (null d) (setf (pcap-why w) "too many are open" (pcap-state w) :sorry)
                 (progn (setf (pcap-screen w) d (pcap-view w) (modus-int::android-view d) (pcap-state w) :run)
                        (modus-int::android-open d (first (pcap-program w)) (lambda (said) (when (search "Error" said) (setf (pcap-why w) (%pcl-shown (substitute #\Space #\Newline said) 100)))))))))
-        (:close (setf (pcap-state w) :closing)
+      (:close (setf (pcap-state w) :closing)
                 (let ((over (lambda (&rest x) (declare (ignore x)) (setf (pcap-state w) :over (pca-open a) (remove w (pca-open a))))))
                   (if (pcap-screen w) (progn (setf (pcap-view w) nil) (modus-int::android-close (pcap-screen w) over)) (funcall over))))
-        (:run (cond ((not (%pca-bare-p w)) (setf (pcap-bare w) nil))
+      (:run (cond ((not (%pca-bare-p w)) (setf (pcap-bare w) nil))
                     ((null (pcap-bare w)) (setf (pcap-bare w) (get-internal-real-time)))
                     ((and (integerp (pcap-bare w)) (> (- (get-internal-real-time) (pcap-bare w)) (floor internal-time-units-per-second 2)))
                      (setf (pcap-bare w) :asked)
@@ -152,7 +153,7 @@
                                          ;; it ended by itself, or was put away with the key for that
                                          (if (pcap-shown w) (%pcl-desk (lambda () (when (pcap-surf w) (glass.wm::wm-close *kiln-desk* (pcap-surf w)))))
                                              (setf (pcap-why w) (or (pcap-why w) "it ended before it showed anything"))))))))
-              (when (%pca-resized-p w) (modus-int::android-size (pcap-screen w) (car (pcap-size w)) (cdr (pcap-size w)))))))))
+              (when (%pca-resized-p w) (modus-int::android-size (pcap-screen w) (car (pcap-size w)) (cdr (pcap-size w))))))))
 (defun %pca-list ()
   "The desk's menu gets what can be started."
   (let ((s *pcl*))

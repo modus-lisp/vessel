@@ -21,6 +21,8 @@
 ;;;; it opens is a plist with three functions: :READ and :WRITE (LBA NSEC), between the disk and the
 ;;;; desk's buffer at #x30000, up to 64 sectors of 512 bytes, T when it all went; and :FLUSH, T when
 ;;;; everything written is on the disk.  Each has made its own tries again before it answers NIL.
+;;;; It may have :STRAIGHT (:READ or :WRITE, LBA NSEC ADDRESS) too: up to 1024 sectors at once between the disk
+;;;; and memory where a page begins, past that buffer; :NO, this driver cannot reach that memory.
 ;;;; A write that fails is said once and is the last: each costs seconds, and the log alone asks for
 ;;;; one every two.
 
@@ -68,6 +70,17 @@
        (progn (setf (getf *pcd* :dirty) t)
               (or (funcall (getf *pcd* :write) lba nsec)
                   (%pcd-give-up (format nil "writing ~D sector~:P at ~D" nsec lba))))))
+
+(defun %pcd-straight (what lba nsec address)
+  "As %PCD-READ and %PCD-WRITE, but with the memory at ADDRESS, and up to 1024 sectors.  :NO: do it their way."
+  (let ((f (getf *pcd* :straight)))
+    (cond ((or (null f) (logtest address 4095)) :no)
+          ((not (and (<= 0 lba) (<= 1 nsec 1024) (<= (+ lba nsec) (getf *pcd* :sectors)))) nil)
+          ((eq what :read) (funcall f :read lba nsec address))
+          ((getf *pcd* :read-only) nil)
+          ((not (%pcd-ours-p lba nsec)) (incf *pcf-refused*) nil)
+          (t (setf (getf *pcd* :dirty) t)
+             (or (funcall f :write lba nsec address) (%pcd-give-up (format nil "writing ~D sectors at ~D" nsec lba)))))))
 
 (defun pc-disk-sync ()
   "What was written is on the disk when this answers T."

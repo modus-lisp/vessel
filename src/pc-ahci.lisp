@@ -11,7 +11,7 @@
 ;;;; reset: the firmware has just been using it.
 ;;;;
 ;;;; MEMORY: 4 KB at +PCD-AHCI-AREA+: +0 the command list (1 KB), +#x400 the drive's answers (256
-;;;; bytes), +#x500 the one command table (the command, and at +#x580 its one place for data).
+;;;; bytes), +#x500 the one command table (the command, and at +#x580 its one place for data: 4 MB at most).
 
 (in-package :cl-user)
 
@@ -35,14 +35,14 @@
     (and (%px-wait (lambda () (zerop (logand (%ahc-r (+ p #x20)) #x88))) 10000)      ; neither busy nor in a transfer
          (progn (%ahc-w (+ p #x18) (logior (%ahc-r (+ p #x18)) 1)) t))))
 
-(defun %ahc-command (p command lba nsec bytes write &optional (ms 10000))
-  "COMMAND (48-bit) on port P, BYTES of data at #x30000.  T when the drive says it went well."
+(defun %ahc-command (p command lba nsec bytes write &optional (ms 10000) (at #x30000))
+  "COMMAND (48-bit) on port P, BYTES of data at AT.  T when the drive says it went well."
   (let* ((m +pcd-ahci-area+) (f (+ m #x500)))
     (%ahc-w f (logior #x8027 (ash command 16)))                                ; host to device, a command
     (%ahc-w (+ f 4) (logior (logand lba #xFFFFFF) (ash #x40 24)))
     (%ahc-w (+ f 8) (logand (ash lba -24) #xFFFFFF))
     (%ahc-w (+ f 12) nsec) (%ahc-w (+ f 16) 0)
-    (%ahc-w (+ m #x580) #x30000) (%ahc-w (+ m #x584) 0) (%ahc-w (+ m #x588) 0) (%ahc-w (+ m #x58C) (max 0 (- bytes 1)))
+    (%ahc-w (+ m #x580) at) (%ahc-w (+ m #x584) (ash at -32)) (%ahc-w (+ m #x588) 0) (%ahc-w (+ m #x58C) (max 0 (- bytes 1)))
     (%ahc-w (+ m 4) 0) (%ahc-w (+ m 8) f) (%ahc-w (+ m 12) 0)
     (%ahc-w m (logior 5 (if write #x40 0) (if (plusp bytes) #x10000 0)))         ; five words of command, one place
     (%ahc-w (+ p #x10) #xFFFFFFFF)
@@ -62,8 +62,8 @@
     (%px-wait (lambda () (= (logand (%ahc-r (+ p #x28)) 15) 3)) 1000))
   (%ahc-start p))
 
-(defun %ahc-open (bdf n p)
-  "The disk on port N (its registers at P), as pc-disk.lisp has it, or NIL."
+(defun %ahc-open (bdf n p far)
+  "The disk on port N (its registers at P), as pc-disk.lisp has it, or NIL.  FAR: the controller reaches memory past 4 GB."
   (when (and (%ahc-stop p) (%ahc-start p) (%ahc-command p #xEC 0 0 512 nil))        ; IDENTIFY DEVICE
     (flet ((w (i) (mem-ref (+ #x30000 (* 2 i)) :u16)))
       (let ((sectors (+ (w 100) (ash (w 101) 16) (ash (w 102) 32))) (d (list :last)))
@@ -72,6 +72,9 @@
           (list :model (%pcd-text #x30036 40 t) :sectors sectors :where (format nil "~{~X:~X.~X~} SATA port ~D" bdf n)
                 :read (lambda (lba k) (%pcd-tries (lambda () (%ahc-command p #x25 lba k (* 512 k) nil)) (lambda () (%ahc-again p d))))
                 :write (lambda (lba k) (%pcd-tries (lambda () (%ahc-command p #x35 lba k (* 512 k) t)) (lambda () (%ahc-again p d))))
+                :straight (lambda (what lba k at)
+                            (if (and (not far) (> (+ at (* 512 k)) #xFFFFFFFF)) :no
+                                (%pcd-tries (lambda () (%ahc-command p (if (eq what :read) #x25 #x35) lba k (* 512 k) (eq what :write) 10000 at)) (lambda () (%ahc-again p d)))))
                 :flush (lambda () (%pcd-tries (lambda () (%ahc-command p #xEA 0 0 0 nil 30000)) (lambda () (%ahc-again p d))))
                 :close (lambda () (%ahc-stop p))
                 :why (lambda () (format nil "~(~{~A ~X~^, ~}~)" (cdr d)))))))))
@@ -91,5 +94,5 @@
                          when (and (logbitp n (%ahc-r (+ b #xC)))                          ; a port here
                                    (= (logand (%ahc-r (+ p #x28)) 15) 3)                    ; a drive, talking
                                    (= (%ahc-r (+ p #x24)) #x101))                           ; a disk, not a CD drive
-                           collect (let ((n n) (p p)) (lambda () (%ahc-open bdf n p))))))))
+                           collect (let ((n n) (p p)) (lambda () (%ahc-open bdf n p (logbitp 31 (%ahc-r b))))))))))
 (pcd-driver '(#x12 1) '%ahc-disks)

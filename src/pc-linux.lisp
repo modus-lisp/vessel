@@ -360,8 +360,10 @@
 (defun %pcl-transfer (what lba sectors address)
   "On the desk's thread: SECTORS at LBA of the disk from or to ADDRESS."
   (loop while (> sectors 0)
-        do (let ((n (min sectors 64)))
-             (ecase what
+        do (let* ((n (min sectors 1024)) (went (if (> n 8) (%pcd-straight what lba n address) :no)))
+             (when (null went) (error "sector ~D was not ~A" lba (if (eq what :read) "read" "written")))
+             (when (eq :no went) (setq n (min sectors 64)))
+             (case (if (eq :no went) what :done)
                (:read (unless (%pcd-read lba n) (error "sector ~D was not read" lba)) (modus-int::sp-copy address #x30000 (* 512 n)))
                (:write (modus-int::sp-copy #x30000 address (* 512 n)) (unless (%pcd-write lba n) (error "sector ~D was not written" lba))))
              (incf lba n) (incf address (* 512 n)) (decf sectors n))))

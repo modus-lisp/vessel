@@ -55,12 +55,12 @@
            (%nv-command c 0 1 0 (%nv-page 2) 0 :dw10 #xF0001 :dw11 #x10001)     ; ... and the Submission Queue onto it
            c))))
 
-(defun %nv-io (c op nsid lba nsec most)
-  "NSEC sectors at LBA, read (OP 2) or written (1), MOST sectors a command."
+(defun %nv-io (c op nsid lba nsec most &optional (at #x30000))
+  "NSEC sectors at LBA, read (OP 2) to AT, where a page begins, or written (1), MOST sectors a command, 4096 at most."
   (let ((done 0))
     (loop
       (when (>= done nsec) (return t))
-      (let* ((n (min most (- nsec done))) (a (+ #x30000 (* 512 done))) (pages (ceiling n 8)))
+      (let* ((n (min most (- nsec done))) (a (+ at (* 512 done))) (pages (ceiling n 8)))
         (loop for k from 1 below pages do (%nv-w64 (+ (%nv-page 5) (* 8 (- k 1))) (+ a (* 4096 k))))
         (unless (%nv-command c 1 op nsid a (case pages (1 0) (2 (+ a 4096)) (t (%nv-page 5)))
                              :dw10 (logand (+ lba done) #xFFFFFFFF) :dw11 (ash (+ lba done) -32) :dw12 (- n 1))
@@ -78,7 +78,7 @@
   (let ((c (%nv-start b)) (id (%nv-page 4)))
     (when (and c (%nv-command c 0 6 0 id 0 :dw10 1))                          ; Identify: the controller
       (let* ((model (%pcd-text (+ id 24) 40)) (mdts (mem-ref (+ id 77) :u8))
-             (most (if (zerop mdts) 64 (min 64 (ash 8 mdts)))) (cache (logbitp 0 (mem-ref (+ id 525) :u8))) (nsid 1))
+             (much (if (zerop mdts) 1024 (min 1024 (ash 8 mdts)))) (most (min 64 much)) (cache (logbitp 0 (mem-ref (+ id 525) :u8))) (nsid 1))
         ;; the namespaces there are (one, on a PC's disk), and the first's size and sectors
         (when (%nv-command c 0 6 0 id 0 :dw10 2) (setq nsid (max 1 (mem-ref id :u32))))
         (when (%nv-command c 0 6 nsid id 0 :dw10 0)
@@ -91,6 +91,7 @@
                   (list :model model :sectors sectors :where (format nil "~{~X:~X.~X~} NVMe" bdf)
                         :read (lambda (lba n) (io 2 lba n))
                         :write (lambda (lba n) (io 1 lba n))
+                        :straight (lambda (what lba n at) (%pcd-tries (lambda () (%nv-io c (if (eq what :read) 2 1) nsid lba n much at)) #'again))
                         :flush (lambda () (or (not cache) (%pcd-tries (lambda () (%nv-command c 1 0 nsid 0 0 :ms 30000)) #'again)))
                         :close (lambda () (%nv-stop b))
                         :why (lambda () (format nil "status ~X~:[~;, no answer~]" (svref c 9) (svref c 11)))))
