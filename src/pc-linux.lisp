@@ -298,7 +298,7 @@
 (defun %pcl-wants-p (s)
   "Whether the environment S has something for the programs' thread to do, besides running."
   (case (pcs-state s) ((nil) nil) (:sorry (or (pcs-next s) (pcs-starts s) (some #'pcc-keys (pcs-consoles s))))
-        (:up (or (pcs-next s) (pcs-starts s) (some #'%pcl-console-wants-p (pcs-consoles s)))) (t t)))
+        (:up (or (pcs-next s) (pcs-starts s) (%pca-wants-p s) (some #'%pcl-console-wants-p (pcs-consoles s)))) (t t)))
 (defun %pcl-tick ()
   "On the desk's thread, every millisecond or so: the job, and what the programs wrote into the terminals."
   (setq *pcl-desk-thread* sb-thread:*current-thread*)
@@ -911,6 +911,7 @@
                    (%pcl-all-over) (%pcl-chore next) (%pcl-session)
                    (dolist (c (pcs-consoles s)) (unless (eq :over (pcc-state c)) (setf (pcc-past c) t (pcc-state c) :start)))))
                (let ((l (%pcl-locked (shiftf (pcs-starts s) nil)))) (dolist (p l) (unless (eq :screen (third p)) (%pcl-start-guest p))))
+               (when (%pca-wants-p s) (%pca-step))
                (dolist (c (pcs-consoles s)) (when (%pcl-console-wants-p c) (%pcl-console-step c))))
           (:sorry (dolist (c (pcs-consoles s)) (setf (pcc-keys c) nil))
                   (when (and *pcl-tree* (null *pcl-linux*)) (%pcl-session))
@@ -1130,6 +1131,7 @@
     (case (third program)
       (:console (%pcl-console s program))
       (:screen (when (eq :sorry (pcs-state s)) (setf (pcs-starts s) (list program))) (%pca-window s))
+      (:app (when (eq :sorry (pcs-state s)) (setf (pcs-starts s) (list '(nil nil :screen)))) (%pca-open-app s program))
       (t (progn (%pcl-locked (setf (pcs-starts s) (append (pcs-starts s) (list program))))
                (%pcl-word (format nil "~A: starting ~A..." (pcs-name s) (second program)) 90))))
     t))
@@ -1168,6 +1170,7 @@
             (setq *pcl-spaces* (append *pcl-spaces* (list (%pcl-more-space (first x) (second x) (cddr x)))))))))))
 (defun %pcl-register (desk s)
   (unless (pcs-apps s) (setf (pcs-apps s) (%pcl-apps-kept (t4-setting (%pcl-apps-key s)))))
+  (when (and (pcs-droid s) (pcs-apps s)) (setf (pcs-programs s) nil))
   (setf (pcs-menu s) (cons :submenu (%pcl-menu s)))
   (%kiln-desk-register-action desk (pcs-name s) (pcs-menu s)))
 (defun %pcl-new-space (name like shared)
@@ -1378,5 +1381,5 @@ left, 8 the right, or two of them.  Only while its window has the pressed button
       (when (and (ignore-errors (%pcl-file (pcs-archive s))) (%pcl-file :linux-files) (or (not (pcs-droid s)) (%pcl-more-p))) (%pcl-register desk s)))))
 (defun %pcl-apps-kept (l)
   "Those of L, from the settings file, that are entries of a menu."
-  (and (listp l) (remove-if-not (lambda (p) (and (consp p) (listp (cdr p)) (null (cdr (last p))) (> (length p) 3) (member (third p) '(:console :window)) (every #'stringp (list* (first p) (second p) (cdddr p))))) l)))
+  (and (listp l) (remove-if-not (lambda (p) (and (consp p) (listp (cdr p)) (null (cdr (last p))) (or (and (> (length p) 3) (member (third p) '(:console :window))) (and (= 3 (length p)) (eq :app (third p)))) (every #'stringp (list* (first p) (second p) (cdddr p))))) l)))
 (setq *kiln-desk-setup-hooks* (append (remove '%pcl-on-desk *kiln-desk-setup-hooks*) (list '%pcl-on-desk)))

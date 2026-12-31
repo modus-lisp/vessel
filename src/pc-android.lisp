@@ -1,12 +1,13 @@
-;;;; pc-android.lisp -- "space/android": Android in a window of the x64 desk, all of it, with no Linux under it.
+;;;; pc-android.lisp -- "space/android": Android's applications in windows of the x64 desk, with no Linux under them.
 ;;;;
 ;;;; It is one more environment of pc-linux.lisp's, whose thread, store and settings it has; modus's x64-linux-android*.lisp
-;;;; are the rest of what Android finds here.  It is not a program with windows but a whole system with a display: that is
-;;;; the window.  A mouse button is a finger, the wheel pulls, the right button and Escape are Back, Command is Home.
-;;;; Closing the window leaves Android running; the menu shows it again.
+;;;; are the rest of what Android finds here.  Android itself is never seen: each application that is chosen in the menu has
+;;;; a screen of its own, as large as its window, which is plugged in with the window and unplugged when that is closed.
+;;;; A mouse button is a finger, the wheel pulls, the right button and Escape are Back.
 ;;;;
 ;;;; THE DISK.  ANDROID.IMG (kiln/bin/desk-android makes it) has Android's own files.  They are never written, and are new
 ;;;; at each start; /data, where the applications are and all they know, is in the store with LINUX.DAT.  So it needs LINUX.STO.
+;;;; The first start takes a minute; how things are after it is kept there too, and every later one goes on from that.
 ;;;;
 ;;;; WHAT IT REACHES.  Nobody: there is no network in it yet.
 
@@ -14,17 +15,19 @@
 
 (pushnew '("ANDROID IMG" . :android-programs) *pcu-names* :key #'cdr)
 (defun %pca-size ()
-  "On the desk's thread: (WIDTH . HEIGHT) of the display, a telephone's that this screen has room for."
+  "On the desk's thread: (WIDTH . HEIGHT) of a new application's window, a telephone's that this screen has room for."
   (let ((h (* 16 (floor (max 480 (min 864 (- (glass.wm::screen-h *kiln-desk*) 100))) 16)))) (cons (* 16 (floor h 32)) h)))
+(defparameter +pca-first+ '(480 . 864) "Android's first screen, which nobody sees.")
 (defstruct (pcandroid (:conc-name pca-))
-  "What an environment's Android is seen by."
-  (size nil) (view nil) (init nil) (surf nil)               ; its display's; modus's DRVIEW and INIT, while it runs; its window, or NIL
-  (since 0) (shown nil)                            ; when it was started; whether there was a picture
+  "What the desk has of an environment's Android."
+  (size nil) (init nil) (surf nil)                          ; a telephone's; modus's INIT, while it runs; the window that shows how it gets ready, or NIL
+  (since 0)                                        ; when it was started
   (id nil) (frozen nil) (calm nil) (why nil)       ; which system this is; whether it is frozen on the disk; since when it has been calm; why it could not be frozen
+  (ready nil) (open nil) (tries 0)                 ; whether applications can start; the PCAPPs that are open; how often it could not be frozen
   (disk nil))                                      ; ANDROID.IMG: what the desk says of the file, and the function that reads it
 (unless (find :android *pcl-spaces* :key #'pcs-key)
   (setq *pcl-spaces* (append *pcl-spaces* (list (make-pcspace :key :android :name "space/android" :archive :android-programs :put "ANDROID.IMG" :droid (make-pcandroid)
-                                                              :programs '((:android "Android" :screen)) :cwd "/" :shares '(("/data" . "/spaces/android/data")))))))
+                                                              :programs '((:android "Get Android ready" :screen)) :cwd "/" :shares '(("/data" . "/spaces/android/data")))))))
 
 (defun %pca-text (tree path) (let ((n (modus-int::lx-walk tree (modus-int::lx-parts path) t))) (and n (map 'string #'code-char (modus-int::lx-node-bytes n 0 (modus-int::lxn-size n))))))
 (defun %pca-read ()
@@ -44,7 +47,7 @@
 ;;; is as it was when it was frozen.
 (defvar *pcl-sources* "" "Which programs of ours this image has, a sum of them: kiln says it.  What another image froze is of no use.")
 (defun %pca-frozen-files () (let ((d (modus-int::linux-kept-directory *pcl-kept* "/spaces/android/frozen"))) (list (gethash "pages" (modus-int::lxn-kids d)) (gethash "state" (modus-int::lxn-kids d)) d)))
-(defun %pca-id (a) (format nil "~A ~D ~Dx~D" *pcl-sources* (modus-int::linux-base-sum 3) (car (pca-size a)) (cdr (pca-size a))))
+(defun %pca-id () (format nil "~A ~D" *pcl-sources* (modus-int::linux-base-sum 3)))
 (defun %pca-live (top tree)
   "Which paths are the applications' own: their files, and the directories of those that do not run in TOP."
   (let ((uids nil) (l (list "/data/app" "/data/media")))
@@ -80,64 +83,117 @@
       (when (and pages state)
         (handler-case
             (let* ((data (modus-int::linux-kept-directory *pcl-kept* "/spaces/android/data"))
-                   (top (modus-int::linux-thaw pages state :id (pca-id a) :kept (lambda (path) (values (modus-int::lx-walk data (cdr (modus-int::lx-parts path)) nil)))))
-                   (d (modus-int::android-again top)))
-              (setf (pcs-linux *pcl*) top (pcs-tree *pcl*) (modus-int::lx-root top) (pca-view a) (modus-int::android-view d) (pca-frozen a) t)
+                   (top (modus-int::linux-thaw pages state :id (pca-id a) :kept (lambda (path) (values (modus-int::lx-walk data (cdr (modus-int::lx-parts path)) nil))))))
+              (modus-int::android-again top)
+              (setf (pcs-linux *pcl*) top (pcs-tree *pcl*) (modus-int::lx-root top) (pca-frozen a) t)
               (t4-log "~A: thawed, ~D ms" (pcs-name *pcl*) (floor (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))
               t)
           (error (e) (t4-log "~A: what was frozen is of no use: ~A" (pcs-name *pcl*) e) nil))))))
 (defun %pca-turn ()
   "Every few seconds, on the programs' thread: is it time to freeze it?"
   (let ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)))
-    (when (and top (pca-view a) (not (pca-frozen a)) (string/= *pcl-sources* ""))
-      (cond ((not (modus-int::android-calm-p top)) (setf (pca-calm a) nil))
+    (when (and top (not (pca-ready a)))
+      (cond ((or (pca-frozen a) (> (pca-tries a) 3)) (setf (pca-ready a) t) (%pca-list))
+            ((not (modus-int::android-calm-p top)) (setf (pca-calm a) nil))
             ((null (pca-calm a)) (setf (pca-calm a) now))
             ((> (- now (pca-calm a)) (* 15 internal-time-units-per-second))
-             (loop repeat 40 until (%pca-freeze) do (modus-int::linux-go-on (list top) :seconds 1/20)))))))
+             (loop repeat 40 until (or (string= *pcl-sources* "") (%pca-freeze)) do (modus-int::linux-go-on (list top) :seconds 1/20))
+             (setf (pca-tries a) (+ 1 (pca-tries a)))
+             (if (pca-frozen a) (%pca-turn) (t4-log "~A: it could not be frozen: ~A" (pcs-name *pcl*) (pca-why a))))))))
 (defun %pca-session ()
   "Android starts."
   (let ((a (pcs-droid *pcl*)))
-    (setf (pca-shown a) nil (pca-since a) (get-internal-real-time) (pca-frozen a) nil (pca-calm a) nil (pca-id a) (%pca-id a))
-    (unless (%pca-thaw) (%pca-boot))))
+    (setf (pca-since a) (get-internal-real-time) (pca-frozen a) nil (pca-calm a) nil (pca-id a) (%pca-id))
+    (setf (pca-tries a) 0)
+    (if (%pca-thaw) (%pca-turn) (%pca-boot))))
 (defun %pca-boot ()
-  (let* ((a (pcs-droid *pcl*)) (tree (modus-int::linux-tree (append (modus-int::android-files) (modus-int::linux-base 3)))) (d nil))
+  (let* ((a (pcs-droid *pcl*)) (tree (modus-int::linux-tree (append (modus-int::android-files) (modus-int::linux-base 3)))))
     (modus-int::linux-share tree "/data" *pcl-kept* "/spaces/android/data")
     (setf (pcs-tree *pcl*) tree
           modus-int::*an-properties* (append (modus-int::android-properties (or (%pca-text tree "/system/build.prop.all") (error "ANDROID.IMG is not one of desk-android's"))) '(("ro.property_service.version" . "2")))
           (pcs-linux *pcl*) (modus-int::linux-session tree))
     (modus-int::android-begin (pcs-linux *pcl*))
-    (setq d (modus-int::android-screen (pcs-linux *pcl*) (car (pca-size a)) (cdr (pca-size a))))
+    (modus-int::android-screen (pcs-linux *pcl*) (car +pca-first+) (cdr +pca-first+))
     (modus-int::an-packages (pcs-linux *pcl*)) (modus-int::an-spares (pcs-linux *pcl*))
-    (setf (pca-shown a) nil (pca-since a) (get-internal-real-time) (pca-view a) (modus-int::android-view d))
     (setf (pca-init a) (modus-int::android-start (pcs-linux *pcl*)))))
-(defun %pca-over (s) (let ((a (pcs-droid s))) (when a (setf (pca-view a) nil (pca-init a) nil (pca-shown a) nil))))
+(defun %pca-over (s)
+  (let ((a (pcs-droid s)))
+    (when a
+      (setf (pca-init a) nil (pca-ready a) nil)
+      (dolist (w (pca-open a)) (setf (pcap-view w) nil (pcap-screen w) nil) (unless (eq :over (pcap-state w)) (setf (pcap-state w) :wanted))))))
 
-(defun %pca-waiting (fb s)
-  "What the window has before there is a picture."
-  (let* ((a (pcs-droid s)) (t0 (floor (- (get-internal-real-time) (pca-since a)) internal-time-units-per-second)) (w (glass:fb-width fb)) (y (- (floor (glass:fb-height fb) 2) 20)))
+;;; ---- an application ----
+(defstruct (pcapp (:conc-name pcap-)) space program (state :wanted) (size nil) (sized 0) surf (screen nil) (view nil) (since (get-internal-real-time)) (shown nil) (why nil))
+;; STATE: :WANTED, it has no screen yet; :RUN; :CLOSE, its window is gone; :CLOSING; :OVER.  SIZE: its window's, since SIZED; the desk's thread sets those, and :CLOSE
+(defun %pca-resized-p (w) (let ((d (pcap-screen w)) (z (pcap-size w))) (and d (eq :run (pcap-state w)) (> (- (get-internal-real-time) (pcap-sized w)) (floor internal-time-units-per-second 5)) (not (and (= (car z) (modus-int::dr-wide d)) (= (cdr z) (modus-int::dr-high d)))))))
+(defun %pca-wants-p (s)
+  (let ((a (pcs-droid s))) (and a (pca-ready a) (some (lambda (w) (or (member (pcap-state w) '(:wanted :close)) (%pca-resized-p w))) (pca-open a)))))
+(defun %pca-step ()
+  "On the programs' thread: what windows were opened, closed, or have another size."
+  (let ((a (pcs-droid *pcl*)))
+    (dolist (w (copy-list (pca-open a)))
+      (case (pcap-state w)
+        (:wanted
+          (let ((d (modus-int::android-plug (modus-int::dr-of (pcs-linux *pcl*)) (car (pcap-size w)) (cdr (pcap-size w)))))
+            (if (null d) (setf (pcap-why w) "too many are open" (pcap-state w) :sorry)
+                (progn (setf (pcap-screen w) d (pcap-view w) (modus-int::android-view d) (pcap-state w) :run)
+                       (modus-int::android-open d (first (pcap-program w)) (lambda (said) (when (search "Error" said) (setf (pcap-why w) (%pcl-shown (substitute #\Space #\Newline said) 100)))))))))
+        (:close (setf (pcap-state w) :closing)
+                (let ((over (lambda (&rest x) (declare (ignore x)) (setf (pcap-state w) :over (pca-open a) (remove w (pca-open a))))))
+                  (if (pcap-screen w) (progn (setf (pcap-view w) nil) (modus-int::android-close (pcap-screen w) over)) (funcall over))))
+        (:run (when (%pca-resized-p w) (modus-int::android-size (pcap-screen w) (car (pcap-size w)) (cdr (pcap-size w)))))))))
+(defun %pca-list ()
+  "The desk's menu gets what can be started."
+  (let ((s *pcl*))
+    (modus-int::android-applications (pcs-linux s)
+      (lambda (l) (when l (let ((apps (mapcar (lambda (x) (list (first x) (second x) :app)) l)))
+                            (%pcl-desk (lambda () (unless (equal apps (pcs-apps s)) (setf (pcs-apps s) apps) (t4-setting-keep (%pcl-apps-key s) apps)) (setf (pcs-programs s) nil) (%pcl-menu-now s) (%pca-got-ready s)))))))))
+(defun %pca-got-ready (s)
+  "On the desk's thread: what was only open to see it get ready is not needed any more."
+  (let ((w (pca-surf (pcs-droid s)))) (when (and w (member w (glass.wm::wm-surfaces *kiln-desk*))) (glass.wm::wm-close *kiln-desk* w) (%pcl-word "Android is ready: its applications are in the menu." 20))))
+
+(defun %pca-waiting (fb s since why)
+  "What a window has before there is a picture."
+  (let* ((t0 (floor (- (get-internal-real-time) since) internal-time-units-per-second)) (w (glass:fb-width fb)) (y (- (floor (glass:fb-height fb) 2) 20)) (a (pcs-droid s)))
     (flet ((line (y s color size) (glass:fb-text fb (floor (- w (glass:text-width s :size size :font (glass:default-font nil))) 2) y s :size size :color color :font (glass:default-font nil))))
       (glass:fb-fill fb (glass:look :well))
-      (cond ((eq :sorry (pcs-state s)) (line y "Android does not run here:" (glass:look :ink) 13) (line (+ y 24) (or (pcs-why s) "") (glass:look :busy) 11))
-            (t (line y "Android is starting" (glass:look :ink) 15)
-               (when (pca-view a) (line (+ y 26) (format nil "~D:~2,'0D" (floor t0 60) (mod t0 60)) (glass:look :dim) 13)))))))
-(defun %pca-app (s)
+      (cond (why (line y "It does not start:" (glass:look :ink) 13) (line (+ y 24) why (glass:look :busy) 11))
+            ((eq :sorry (pcs-state s)) (line y "Android does not run here:" (glass:look :ink) 13) (line (+ y 24) (or (pcs-why s) "") (glass:look :busy) 11))
+            ((or (pca-ready a) (< t0 3)) (when (> t0 1) (line y "Starting" (glass:look :dim) 13)))
+            (t (line y "Android is getting ready, this once" (glass:look :ink) 15)
+               (line (+ y 26) (format nil "~D:~2,'0D" (floor t0 60) (mod t0 60)) (glass:look :dim) 13))))))
+(defun %pca-app (s view since why shown closed sized)
+  "The app of a window: VIEW, SINCE and WHY are functions; SHOWN is called when there is a picture, CLOSED when the window is, SIZED, if at all, with a new size."
   (lambda (fb)
-    (let ((a (pcs-droid s)) (at nil) (seen nil) (said nil))
-      (values (lambda (down ks) (let ((v (pca-view a))) (when v (modus-int::android-tell v :key down ks))))
-              (lambda (mask x y) (let ((v (pca-view a)) (now (list mask x y)))
+    (let ((at nil) (seen nil) (said nil) (drawn nil))
+      (values (lambda (down ks) (let ((v (funcall view))) (when v (modus-int::android-tell v :key down ks))))
+              (lambda (mask x y) (let ((v (funcall view)) (now (list mask x y)))
                                    ;; where a mouse is that holds nothing down is nothing to a telephone
                                    (when (and v (not (equal now at)) (or (plusp mask) (and at (plusp (first at))))) (modus-int::android-tell v :pointer mask x y))
                                    (setq at now)))
               (lambda ()
-                (let ((v (pca-view a)) (second (floor (get-internal-real-time) internal-time-units-per-second)))
-                  (when (and v (not (eq v seen))) (setq seen v) (modus-int::android-tell v :look))
-                  (cond ((and v (modus-int::android-draw v (glass:fb-pixels fb) (glass:fb-width fb) (glass:fb-height fb))) (setf (pca-shown a) t) (glass:fb-touch fb) t)
-                        ((or (pca-shown a) (eql second said)) nil)
-                        (t (setq said second) (%pca-waiting fb s) t))))
-              nil (lambda () (setf (pca-surf a) nil)) nil t nil nil nil nil (lambda () (pcs-name s)) (lambda () (%pcl-settings-window s))))))
+                (let ((v (funcall view)) (second (floor (get-internal-real-time) internal-time-units-per-second)))
+                  (unless (eq v seen) (setq seen v drawn nil) (when v (modus-int::android-tell v :look)))
+                  (cond ((and v (modus-int::android-draw v (glass:fb-pixels fb) (glass:fb-width fb) (glass:fb-height fb))) (funcall shown) (setq drawn t) (glass:fb-touch fb) t)
+                        ((or drawn (eql second said)) nil)
+                        (t (setq said second) (%pca-waiting fb s (funcall since) (funcall why)) t))))
+              nil closed (and sized (lambda (w h) (funcall sized w h) (when seen (modus-int::android-tell seen :look)))) t nil nil nil nil nil (lambda () (%pcl-settings-window s))))))
 (defun %pca-window (s)
-  "On the desk's thread: S's window, raised if it is open."
+  "On the desk's thread: S's first screen, on which nothing is; raised if it is open.  It shows how Android gets ready."
   (let* ((a (pcs-droid s)) (w (pca-surf a)))
     (unless (pca-size a) (setf (pca-size a) (%pca-size)))
     (if (and w (member w (glass.wm::wm-surfaces *kiln-desk*))) (%pcl-front w)
-        (setf (pca-surf a) (%pcl-open-window (pcs-name s) (%pca-app s) (car (pca-size a)) (cdr (pca-size a)) :xrgb)))))
+        (setf (pca-surf a) (%pcl-open-window (pcs-name s) (%pca-app s (lambda () nil) (lambda () (pca-since a)) (lambda () nil) (lambda () nil) (lambda () (setf (pca-surf a) nil)) nil) (car (pca-size a)) (cdr (pca-size a)) :xrgb)))))
+(defun %pca-open-app (s program)
+  "On the desk's thread: the window of the application PROGRAM, raised if it is open."
+  (let* ((a (pcs-droid s)) (w (find-if (lambda (w) (and (equal (first program) (first (pcap-program w))) (pcap-surf w))) (pca-open a))))
+    (unless (pca-size a) (setf (pca-size a) (%pca-size)))
+    (if w (%pcl-front (pcap-surf w))
+        (let ((w (make-pcapp :space s :program program :size (cons (car (pca-size a)) (cdr (pca-size a))))))
+          (flet ((sized (x y) (setf (pcap-size w) (cons (max 64 x) (max 64 y)) (pcap-sized w) (get-internal-real-time))))
+            (setf (pcap-surf w) (%pcl-open-window (format nil "~A: ~A" (pcs-name s) (second program))
+                                                  (let ((app (%pca-app s (lambda () (pcap-view w)) (lambda () (if (pca-ready a) (pcap-since w) (pca-since a))) (lambda () (pcap-why w)) (lambda () (setf (pcap-shown w) t))
+                                                                       (lambda () (setf (pcap-surf w) nil (pcap-state w) (if (eq :over (pcap-state w)) :over :close))) #'sized)))
+                                                    (lambda (fb) (sized (glass:fb-width fb) (glass:fb-height fb)) (funcall app fb)))
+                                                  (car (pca-size a)) (cdr (pca-size a)) :xrgb)))
+          (setf (pca-open a) (append (pca-open a) (list w)))))))
