@@ -24,10 +24,11 @@
 (defun t4-data-delete (path) (remhash path *disk*))
 (defun t4-data-list (dir) (loop for k being the hash-keys of *disk* using (hash-value v)
                                 when (eql 0 (search dir k)) collect (list (subseq k (length dir)) nil (length v))))
-(defvar *settings* nil) (defun t4-setting (k &optional d) (getf *settings* k d)) (defun t4-remote-setting (k) (declare (ignore k)) nil)
+(defvar *settings* nil) (defvar *off-desk* nil "On another thread than the desk's, which alone reads the settings file.")
+(defun t4-setting (k &optional d) (if *off-desk* d (getf *settings* k d))) (defun t4-remote-setting (k) (declare (ignore k)) nil)
 (defun %t4r-words (s) (uiop:split-string s)) (defun t4-log (&rest r) (declare (ignore r)))
-(defun %t4fs-thread-p () nil) (defun pc-restart () (throw :start :restart)) (defun t4-entropy-ready () 0)
-(defvar *t4h-lock* nil) (defun %t4h-desk (f) (funcall f)) (defvar *t4-ip* '(nil)) (defvar *t4-idle-hooks* nil)
+(defun %t4fs-thread-p () *off-desk*) (defun pc-restart () (throw :start :restart)) (defun t4-entropy-ready () 0)
+(defvar *t4h-lock* nil) (defun %t4h-desk (f) (let ((*off-desk* nil)) (funcall f))) (defvar *t4-ip* '(nil)) (defvar *t4-idle-hooks* nil)
 (defvar *kiln-loop-errors* 0) (defvar *kiln-input-at* 0) (defvar *kiln-desk* nil) (defvar *kiln-desk-size* '(1 . 1)) (defvar *kiln-desk-setup-hooks* nil)
 (defun %wm-desk-p (d) d) (defun %wm-call (&rest r) (declare (ignore r))) (defun %wm-sym (n) (declare (ignore n)))
 (defun %kiln-desk-register-app (&rest r) (declare (ignore r)))
@@ -45,6 +46,12 @@
                            (maphash (lambda (k v) (when (and (not (member k out :test #'string=)) (intersection (getf v :depends-on) (append names out) :test #'string=)) (push k out))) *pea-installed*)
                            (when (= n (length out)) (return out))))))
 (load (merge-pathnames "../src/pc-live.lisp" *load-truename*))
+
+;;; ---- whose, and from where: the settings file is read for the updates' thread too
+(let* ((key (make-string 64 :initial-element #\a)) (*settings* (list :update-owners (list key) :update-relays '("ws://relay") :updates :ask)))
+  (flet ((seen () (list (%lv-owners) (%lv-relays) (%lv-mode) (cl-nostr.release:trust-keys (%lv-trust)))))
+    (check "the settings on the desk's thread" (equal (seen) (list (list key) '("ws://relay") :ask (list key))))
+    (check "and the same on another" (let ((*off-desk* t)) (equal (seen) (list (list key) '("ws://relay") :ask (list key)))))))
 
 ;;; ---- which peas
 (defun entry (name id deps) (list :name name :id id :source-id id :depends-on deps :size 1 :sha256 (%lv-sha (octets (list name id deps)))))

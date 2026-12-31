@@ -62,7 +62,8 @@
 
 ;;; ---- settings ------------------------------------------------------------------------------------------------
 (defun %lv-setting (key)
-  (let ((v (t4-setting key))
+  "KEY from the settings file, else from CONFIG.TXT.  Any thread may ask: only the desk's can read the file."
+  (let ((v (%lv-on-desk (lambda () (t4-setting key))))
         (c (and (fboundp 'pc-config) (funcall 'pc-config (string-downcase (symbol-name key))))))
     (cond (v v)
           ((null c) nil)
@@ -76,8 +77,8 @@
                    (and (= 64 (length h)) (every (lambda (c) (digit-char-p c 16)) h) h))))
 (defun %lv-list (v) (if (listp v) v (list v)))
 (defun %lv-owners ()
-  (remove nil (mapcar #'%lv-hex (%lv-list (or (%lv-setting :update-owners) (t4-remote-setting :owner))))))
-(defun %lv-relays () (%lv-list (or (%lv-setting :update-relays) (t4-remote-setting :relays))))
+  (remove nil (mapcar #'%lv-hex (%lv-list (or (%lv-setting :update-owners) (%lv-on-desk (lambda () (t4-remote-setting :owner))))))))
+(defun %lv-relays () (%lv-list (or (%lv-setting :update-relays) (%lv-on-desk (lambda () (t4-remote-setting :relays))))))
 (defun %lv-trust ()
   "Whose releases are taken: the settings, and the owners' lists kept from before."
   (cl-nostr.release:make-trust :owners (%lv-owners) :root (and (eq (%lv-setting :update-root) :yes) *lv-root*)
