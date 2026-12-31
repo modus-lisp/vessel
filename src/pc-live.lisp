@@ -369,7 +369,9 @@
     (setq *lv-trial-at* nil)
     (%lv-say "build ~D does not work here (~A): starting without it" (getf try :build) why)
     (%lv-state-write :try nil :bad (adjoin (getf try :build) (getf *lv-state* :bad)))
-    (pc-restart)))
+    ;; PC-RESTART may be of what does not work: the reset port alone then
+    (ignore-errors (pc-restart))
+    (modus-int::io-out-byte #xCF9 2) (modus-int::io-out-byte #xCF9 6)))
 
 (defun %lv-back-to ()
   "The build there would be without the one in place, or NIL: it is the image's own."

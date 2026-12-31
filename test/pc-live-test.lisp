@@ -10,7 +10,7 @@
 (defun check (name ok) (format t "~&LIVE ~:[FAIL~;ok  ~] ~A~%" ok name) (unless ok (incf *fails*)))
 
 ;;; ---- what the desk has
-(defpackage :modus-int (:use :cl)) (defun modus-int::%become-p () t)
+(defpackage :modus-int (:use :cl)) (defun modus-int::%become-p () t) (defun modus-int::io-out-byte (p v) (list p v))
 (defun modus-int::live-structs-begin () :before) (defun modus-int::live-structs-finish (b) (assert (eq b :before)) nil)
 (defvar *disk* (make-hash-table :test 'equal)) (defvar *writes* 0) (defvar *cut* nil "Cut the power at this write.")
 (defun t4-data-kept-p () t) (defun t4-data-mkdir (d) d) (defun pc-disk-sync ())
@@ -37,7 +37,7 @@
 (defun pea-sha256 (o) (natrium:sha256 o)) (defun %pea-hex (o) (cl-nostr.util:bytes->hex o))
 (defun pea-name (p) (first p)) (defun pea-source-id (p) (second p)) (defun pea-id (p) (second p)) (defun pea-signers (p) (declare (ignore p)))
 (defun pea-vouch (id) id) (defun pea-preload-clear ())
-(defun pea-install-in-memory (p) (when (member (second p) *breaks* :test #'equal) (error "it breaks")) (setf (gethash (first p) *pea-installed*) (list :source-id (second p) :depends-on (third p))))
+(defun pea-install-in-memory (p &key quiet) (declare (ignore quiet)) (when (member (second p) *breaks* :test #'equal) (error "it breaks")) (setf (gethash (first p) *pea-installed*) (list :source-id (second p) :depends-on (third p))))
 (defun pea-layers (p) (declare (ignore p))) (defun pea-image-class (x) x) (defun pea-missing-needs (x) x) (defun pea-struct-changes (p) p)
 (defun pea-dependents (names)
   (let ((out nil)) (loop (let ((n (length out)))
