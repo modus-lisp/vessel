@@ -194,11 +194,27 @@
   (and *kiln-desk* (%wm-desk-p *kiln-desk*)
        (some (lambda (s) (eql 0 (search "space/" (or (ignore-errors (%wm-call "SURF-LABEL" s)) "")))) (%wm-call "WM-SURFACES" *kiln-desk*))))
 
-(defun %lvs-rows ()
-  "((HEIGHT KIND . DATA) ...) for %LV-ROWS."
+(defun %lvs-given-up (here)
+  "The newest system given up here, if nothing newer than its build is in place; HERE is what is."
+  (let ((n (reduce #'max (getf *lv-state* :bad-systems) :initial-value 0)))
+    (and (> n *lv-build*) (>= n here) n)))
+
+(defun %lvs-again ()
+  "The system given up is wanted after all."
+  (let ((n (%lvs-given-up 0)))
+    (when n
+      (%lv-state-write :bad-systems (remove n (getf *lv-state* :bad-systems)))
+      (setq *lvs* nil *lvs-wanted* n *lv-looked* nil *lv-ask* t))))
+
+(defun %lvs-rows (here)
+  "((HEIGHT KIND . DATA) ...) for %LV-ROWS; HERE is the build it shows."
   (let ((build (getf *lvs* :build)))
     (ecase (getf *lvs* :stage)
-      ((nil))
+      ((nil) (when (%lvs-given-up here)
+               `((26 :head "New system")
+                 (20 :text ,(format nil "Build ~D has one, which is not used here" (%lvs-given-up here)))
+                 (22 :dim "It did not start, or somebody went back from it")
+                 (34 :buttons ("Try it again" :again)))))
       (:found `((26 :head "New system")
                 (20 :text ,(format nil "Build ~D also has a new system, for the next start" build))
                 (22 :dim "It takes the place of the older version on this disk")

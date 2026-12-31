@@ -493,7 +493,7 @@
                                                     (when back (list (list (if (eql back build) "Go back to the system before" (format nil "Go back to build ~D" back)) :back))))))))
         (t (row 34 :gap)))                       ; as high as the buttons: nothing moves under the hand
       (when (and o (plusp (length (getf o :text)))) (row 22 :dim (getf o :text)))
-      (dolist (r (%lvs-rows)) (apply #'row r))
+      (dolist (r (%lvs-rows build)) (apply #'row r))
       (row 26 :head "New releases")
       (row 34 :choice mode (list "Ignore" :off) (list "Fetch, then ask" :ask) (list "Use by themselves" :auto))
       (row 26 :head "Trusted")
@@ -516,6 +516,7 @@
     (:apply (setq *lv-ask* nil)
      (handler-case (pc-live-apply) (serious-condition (e) (%lv-bad e))))
     (:system (setq *lvs-wanted* (getf *lvs* :build) *lv-ask* t))
+    (:again (%lvs-again))
     (:restart (pc-restart))
     (:back (pc-live-back))
     ((:off :ask :auto) (unless (t4-setting-keep :updates what) (%lv-say "the setting could not be kept")) (unless (eq what :off) (setq *lv-ask* t)))
