@@ -490,7 +490,7 @@
         (:idle (let ((back (%lv-back-to)))
                  (when (or back (not wants))
                    (apply #'row 34 :buttons (append (unless wants (list (list "Look now" :look)))
-                                                    (when back (list (list (format nil "Go back to build ~D" back) :back))))))))
+                                                    (when back (list (list (if (eql back build) "Go back to the system before" (format nil "Go back to build ~D" back)) :back))))))))
         (t (row 34 :gap)))                       ; as high as the buttons: nothing moves under the hand
       (when (and o (plusp (length (getf o :text)))) (row 22 :dim (getf o :text)))
       (dolist (r (%lvs-rows)) (apply #'row r))

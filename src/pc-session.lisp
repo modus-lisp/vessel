@@ -9,7 +9,8 @@
 ;;;;
 ;;;; /SESSION/WINDOWS1.LSP and WINDOWS2.LSP are written in turn, so one is whole whenever the power goes.
 ;;;; Windows that bring the desk down must not do so for ever: each start counts itself in the file until it has
-;;;; run for a minute, and a third in a row opens the usual windows instead; the file is then LAST.LSP.
+;;;; run for a minute, and a third in a row opens the usual windows instead; the file is then LAST.LSP.  Starts
+;;;; that try a new system do not count: if that is what is wrong, the next start is the old one's.
 ;;;;
 ;;;; With them, where the hand last left each application's window and at what size (glass.wm's WM-PLACES), open now
 ;;;; or not: the next one opens there.  These are kept whatever is chosen below.
@@ -83,7 +84,8 @@
                  (t4-data-write (concatenate 'string *ps-dir* "LAST.LSP") text)
                  (%ps-write "nil" places 0)
                  nil)
-                (t (%ps-write text places (+ 1 tries))
+                ;; a new system's first minute has a way back of its own (pc-live-system.lisp), and no part in this count
+                (t (%ps-write text places (if (and (boundp '*lvs-trial*) (symbol-value '*lvs-trial*)) tries (+ 1 tries)))
                    (let ((n (%wm-call "WM-WINDOWS-REOPEN" desk windows)))
                      (t4-log "session: ~D of ~D windows open again" n (length windows))
                      (plusp n)))))))))
