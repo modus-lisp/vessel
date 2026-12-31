@@ -24,7 +24,7 @@
   (since 0)                                        ; when it was started
   (id nil) (frozen nil) (calm nil) (why nil)       ; which system this is; whether it is frozen on the disk; since when it has been calm; why it could not be frozen
   (ready nil) (open nil) (tries 0)                 ; whether applications can start; the PCAPPs that are open; how often it could not be frozen
-  (trial nil)                                      ; how far its trial is before it is frozen, %PCA-TRIAL
+  (trial nil) (woken nil)                          ; how far its trial is before it is frozen, %PCA-TRIAL; whether that was after it had been frozen once
   (disk nil))                                      ; ANDROID.IMG: what the desk says of the file, and the function that reads it
 (unless (find :android *pcl-spaces* :key #'pcs-key)
   (setq *pcl-spaces* (append *pcl-spaces* (list (make-pcspace :key :android :name "space/android" :archive :android-programs :put "ANDROID.IMG" :droid (make-pcandroid)
@@ -91,45 +91,55 @@
               (t4-log "~A: thawed, ~D ms" (pcs-name *pcl*) (floor (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))
               t)
           (error (e) (t4-log "~A: what was frozen is of no use: ~A" (pcs-name *pcl*) e) nil))))))
-;;; Before that its applications are compiled, and one is started, on a screen that nobody sees, and closed again: so that all
-;;; that Android only does the first time is done, and what a start needs is known and comes from the disk all at once.
-;;; The steps, each begun by the one before: :APPS, :COMPILE, (SCREEN PACKAGE SINCE SEEN) while one runs, :CLOSE, :DONE.
+;;; It is frozen twice.  Before the first time its applications are compiled.  Then it is woken as it will be ever after, and an
+;;; application is started at once, on a screen that nobody sees, and closed again: so all that Android only does the first time
+;;; is done, and it is known which pages a start needs, waking up included.  The second time those come first, and from the
+;;; disk all at once.  The steps, each begun by the one before: :APPS, :COMPILE, :DONE; when it has been woken :WOKEN,
+;;; (SCREEN PACKAGE SINCE SEEN) while one runs, :CLOSE, :DONE.
 (defun %pca-trial ()
-  "On the programs' thread, again and again while Android is calm: true when it can be frozen."
+  "On the programs' thread, again and again while Android is calm, or always in the second trial: true when it can be frozen."
   (let* ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)) (x (pca-trial a)))
-    (cond ((null x)
-           (setf (pca-trial a) :apps)
-           (modus-int::android-applications top
-             (lambda (l)
-               (if (null l) (setf (pca-trial a) :done)
-                   (progn
-                     (setf (pca-trial a) :compile)
-                     (modus-int::android-compile top (modus-int::android-packages-of l)
-                       (lambda (said) (declare (ignore said))
-                         (modus-int::linux-watch top)
-                         (let ((d (modus-int::android-plug (modus-int::dr-of top) (car +pca-first+) (cdr +pca-first+))))
-                           (setf (pca-trial a) (list d (first (modus-int::android-packages-of l)) (get-internal-real-time) nil))
-                           (modus-int::android-open d (first (first l)) nil)))))))))
-          ((consp x)
-           (destructuring-bind (d package since seen) x
-             (when (and (null seen) (plusp (modus-int::dr-shown d))) (setf (fourth x) now))
-             (when (or (and seen (> (- now seen) (* 4 internal-time-units-per-second))) (> (- now since) (* 60 internal-time-units-per-second)))
-               (setf (pca-trial a) :close)
-               (modus-int::android-close d (lambda (said) (declare (ignore said)) (modus-int::android-do top (concatenate 'string "cmd activity kill " package) (lambda (said) (declare (ignore said)) (setf (pca-trial a) :done (pca-calm a) nil)))))))))
+    (flet ((done (said) (declare (ignore said)) (setf (pca-trial a) :done (pca-calm a) nil)))
+      (cond ((null x)
+             (setf (pca-trial a) :apps)
+             (modus-int::android-applications top
+               (lambda (l) (setf (pca-trial a) :compile) (modus-int::android-compile top (modus-int::android-packages-of l) #'done))))
+            ((eq x :woken)
+             (setf (pca-trial a) :apps)
+             (modus-int::android-applications top
+               (lambda (l)
+                 (if (null l) (done nil)
+                     (let ((d (modus-int::android-plug (modus-int::dr-of top) (car +pca-first+) (cdr +pca-first+))))
+                       (setf (pca-trial a) (list d (first (modus-int::android-packages-of l)) (get-internal-real-time) nil))
+                       (modus-int::android-open d (first (first l)) nil))))))
+            ((consp x)
+             (destructuring-bind (d package since seen) x
+               (when (and (null seen) (plusp (modus-int::dr-shown d))) (setf (fourth x) now))
+               (when (or (and seen (> (- now seen) (* 4 internal-time-units-per-second))) (> (- now since) (* 60 internal-time-units-per-second)))
+                 (setf (pca-trial a) :close)
+                 (modus-int::android-close d (lambda (said) (declare (ignore said)) (modus-int::android-ask top "activity" (list "kill" package) #'done))))))))
     (eq x :done)))
+(defun %pca-wake ()
+  "It has been frozen for the first time: it is what was frozen from now on, and watched.  NIL if that is of no use."
+  (let ((a (pcs-droid *pcl*)))
+    (setf (pca-woken a) t (pca-frozen a) nil (pca-trial a) :woken (pca-calm a) nil)
+    (let ((lx (shiftf (pcs-linux *pcl*) nil))) (modus-int::linux-stop lx) (modus-int::db-forget lx))
+    (when (%pca-thaw) (setf (pca-frozen a) nil) (modus-int::linux-watch (pcs-linux *pcl*)) t)))
 (defun %pca-turn ()
   "Every few seconds, on the programs' thread: is it time to freeze it?"
   (let ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)))
     (when (and top (not (pca-ready a)))
       (cond ((or (pca-frozen a) (> (pca-tries a) 3)) (setf (pca-ready a) t) (%pca-list))
-            ((consp (pca-trial a)) (%pca-trial))
+            ((or (consp (pca-trial a)) (eq :woken (pca-trial a))) (%pca-trial))
             ((not (modus-int::android-calm-p top)) (setf (pca-calm a) nil))
             ((null (pca-calm a)) (setf (pca-calm a) now))
             ((< (- now (pca-calm a)) (* (if (eq :done (pca-trial a)) 5 15) internal-time-units-per-second)))
             ((%pca-trial)
              (loop repeat 40 until (or (string= *pcl-sources* "") (%pca-freeze)) do (modus-int::linux-go-on (list top) :seconds 1/20))
              (setf (pca-tries a) (+ 1 (pca-tries a)))
-             (if (pca-frozen a) (%pca-turn) (t4-log "~A: it could not be frozen: ~A" (pcs-name *pcl*) (pca-why a))))))))
+             (cond ((not (pca-frozen a)) (t4-log "~A: it could not be frozen: ~A" (pcs-name *pcl*) (pca-why a)))
+                   ((pca-woken a) (%pca-turn))
+                   ((not (%pca-wake)) (setf (pca-trial a) nil) (%pca-boot))))))))
 (defun %pca-net ()
   "Whom Android's programs may reach: the settings say it, of each name and at any time."
   (setf (pcs-net *pcl*) (multiple-value-list (%pcl-net)))
@@ -138,7 +148,7 @@
   "Android starts."
   (let ((a (pcs-droid *pcl*)))
     (setf (pca-since a) (get-internal-real-time) (pca-frozen a) nil (pca-calm a) nil (pca-id a) (%pca-id))
-    (setf (pca-tries a) 0 (pca-trial a) nil)
+    (setf (pca-tries a) 0 (pca-trial a) nil (pca-woken a) nil)
     (if (%pca-thaw) (%pca-turn) (%pca-boot))))
 (defun %pca-boot ()
   (let* ((a (pcs-droid *pcl*)) (tree (modus-int::linux-tree (append (modus-int::android-files) (modus-int::linux-base 3)))))
