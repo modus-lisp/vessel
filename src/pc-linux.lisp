@@ -109,7 +109,7 @@
                (case ok
                  ((nil))
                  (:no (setf (pcy-said way) more) (say-goodbye) (gone) (return-from %pcl-poll nil))
-                 (t (setf (lxf-busy f) nil (lxf-gen f) (+ 1 (lxf-gen f)))
+                 (t (setf (lxf-busy f) nil) (lx-news f)
                     (when ask (setq ask nil) (setf (pcy-said way) nil) (when (> (length head) more) (lx-give f (subseq head more))) (setq head nil))))))
            (unless (lxf-busy f)
              (when (and (plusp (fill-pointer (tc-rx c))) (< (reduce #'+ (mapcar #'length (lxf-data f))) 200000)) (lx-give f (tcpc-read c :timeout-ms 0)))
