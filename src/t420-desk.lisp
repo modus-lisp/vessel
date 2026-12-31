@@ -419,6 +419,10 @@
   (when (and (fboundp 'pc-files-peas) (fboundp 'pea-install-in-memory))
     (handler-case (funcall 'pc-files-peas) (serious-condition (e) (t4-log "card: peas: ~A" e))))
   (%t4-phase "card")
+  ;; ... and the last update taken (pc-live.lisp), which outlives a restart
+  (when (fboundp 'pc-live-boot)
+    (handler-case (funcall 'pc-live-boot) (serious-condition (e) (t4-log "updates: ~A" e)))
+    (%t4-phase "updates"))
   ;; GENERATIONAL GC (modus docs/generational-gc.md), where the image was built with it
   ;; (MODUS_X64_GEN=1): the restored core -- fonts, glyph caches, the desk's code and tables,
   ;; most of the heap -- becomes the OLD space, so a collection copies only what is young

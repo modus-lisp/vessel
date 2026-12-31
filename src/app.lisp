@@ -271,6 +271,8 @@
   (when *kiln-tap* (%kiln-tap frame))
   (%kiln-sys 1011 (+ (modus-int::%gc-word-of frame (modus-int::%conv-addr #x100050A0)) 7) (length frame) 0))
 
+(defvar *kiln-loop-errors* 0 "Errors the main loop has caught: an update that makes them is taken back (pc-live.lisp).")
+(defvar *kiln-input-at* 0 "When the last pointer or key event came (internal real time).")
 (defvar *kiln-phase* :input "Which step of the main loop is running: an error names it.")
 (defvar *kiln-audio-frame* nil "The frame last written to the speaker, filled again for the next.")
 (defun %kiln-pump-audio (mixer sink)
@@ -1429,6 +1431,7 @@
             (let ((type (logand (floor e 1099511627776) #xFF))
                   (y (logand (floor e 1048576) #xFFFFF))
                   (x (logand e #xFFFFF)))
+              (setq *kiln-input-at* (get-internal-real-time))
               (cond
                 ;; THE KEYBOARD (type 7): it covers X device pixels at the bottom of the screen.
                 ;; What it hides of the desk, in desk pixels, goes to the window manager, which
@@ -1496,5 +1499,6 @@
                                           (floor (- x x0) mag) (floor (- y y0) mag))))))))))
        ;; SERIOUS-CONDITION, not ERROR: a condition that is not an ERROR (a STORAGE-CONDITION, say) escaped
        ;; this loop, KILN-APP-MAIN returned, and the app ended with exit code 0 and nothing said
-       (serious-condition (c) (format t "~&kiln: [~A] ~A: ~A~%" *kiln-phase* (type-of c)
+       (serious-condition (c) (incf *kiln-loop-errors*)
+                              (format t "~&kiln: [~A] ~A: ~A~%" *kiln-phase* (type-of c)
                                       (if (fboundp 'modus-int::%escape-describe) (modus-int::%escape-describe c) c))))))))
