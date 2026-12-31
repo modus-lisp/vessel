@@ -442,7 +442,10 @@
             (row 18 :text (format nil "~A  ~A" (%lv-key-name k) (cond ((eq w :owner) "owner") ((eq w :root) "made this system") (t "on an owner's list"))))))
         (unless (and trust (cl-nostr.release:trust-keys trust)) (row 18 :dim "Nobody")))
       (when *lv-root* (row 30 :choice (if (eq (%lv-setting :update-root) :yes) :yes :no)
-                           (list "The key that made this system" :yes) (list "Not that key" :no))))
+                           (list "The key that made this system" :yes) (list "Not that key" :no)))
+      (when (fboundp 'pc-session-p)
+        (row 26 :head "After a restart")
+        (row 34 :choice (if (pc-session-p) :windows :fresh) (list "Open the same windows" :windows) (list "Start afresh" :fresh))))
     (nreverse out)))
 
 (defun %lv-do (what)
@@ -452,6 +455,7 @@
      (handler-case (pc-live-apply) (serious-condition (e) (%lv-bad e))))
     (:restart (pc-restart))
     ((:off :ask :auto) (unless (t4-setting-keep :updates what) (%lv-say "the setting could not be kept")) (unless (eq what :off) (setq *lv-ask* t)))
+    ((:windows :fresh) (unless (t4-setting-keep :session (if (eq what :windows) :on :off)) (%lv-say "the setting could not be kept")))
     ((:yes :no) (unless (t4-setting-keep :update-root what) (%lv-say "the setting could not be kept"))))
   (incf *lv-version*))
 
@@ -492,6 +496,6 @@
 
 (defun %lv-on-desk-setup (desk dw dh)
   (when *lv-channel*
-    (%kiln-desk-register-app desk "Updates" #'pc-updates-app :width (min dw 520) :height (min (- dh 60) 340))))
+    (%kiln-desk-register-app desk "Updates" #'pc-updates-app :width (min dw 520) :height (min (- dh 60) 420))))
 (pushnew '%lv-on-desk-setup *kiln-desk-setup-hooks*)
 (pushnew 'pc-live-tick *t4-idle-hooks*)

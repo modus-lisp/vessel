@@ -681,6 +681,9 @@
    put its contents' top left at X, Y of the desk, in points (the frame is around them).  NIL: the desk's own
    choice.  A platform's desk setup hook (*KILN-DESK-SETUP-HOOKS*) sets it; it knows the screen.")
 
+(defvar *kiln-desk-restore* nil
+  "NIL, or a function of the desk that opens the windows of the last time, and answers whether it did.")
+
 (defun %kiln-desk-open-at (desk spec)
   "Open SPEC, a label or (LABEL X Y) (*KILN-DESK-FIRST-WINDOWS*).  A label the desk has no app for
    opens nothing."
@@ -1288,9 +1291,11 @@
     ;; THE FIRST WINDOWS: the platform's (*KILN-DESK-FIRST-WINDOWS*), else Actions, where the image has
     ;; it (a phone's first look is what it can do); else the media player, else the Clock.  An autoplay
     ;; opens the player too, below.
-    (dolist (spec (or *kiln-desk-first-windows*
-                      (list (cond ((fboundp '%kiln-actions-app) "Actions") (media "Media") (t "Clock")))))
-      (%kiln-desk-open-at desk spec))
+    ;; Before any of them, the windows of the last time, where a platform keeps them (pc-session.lisp).
+    (unless (and *kiln-desk-restore* (ignore-errors (funcall *kiln-desk-restore* desk)))
+      (dolist (spec (or *kiln-desk-first-windows*
+                        (list (cond ((fboundp '%kiln-actions-app) "Actions") (media "Media") (t "Clock")))))
+        (%kiln-desk-open-at desk spec)))
     (format t "~&kiln: ~:[no speaker~;speaker at ~D Hz~]~%" speaker +kiln-rate+)
     (when lib (setf *kiln-stats-player* (funcall (find-symbol "LIBRARY-PLAYER" "WARP-MEDIA") lib)))
     (when (%kiln-stats-on-p)

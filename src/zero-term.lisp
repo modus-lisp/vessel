@@ -71,8 +71,8 @@
                      do (when (char= ch #\Newline) (glass-term::feed-cp tm 13))
                         (glass-term::feed-cp tm (char-code ch))))
              (drain () (feed (get-output-stream-string qo)))
-             (prompt ()
-               (setf session (quill:start-line :prompt "> " :continuation "  " :history history
+             (prompt (&optional (begun ""))
+               (setf session (quill:start-line :prompt "> " :continuation "  " :history history :initial begun
                                                :keymap (%kiln-vt-keymap) :output qo
                                                :width (glass-term::terminal-cols tm)))
                (drain))
@@ -138,9 +138,31 @@
       (setf (glass-term:terminal-fb tm) fb
             (glass-term::terminal-drawn-chars tm) nil)
       (glass:fb-fill fb (glass:look :well))
-      (feed (format nil "Lisp, edited with quill: Emacs keys, Up and C-r for history.~%~
-                         (ssh \"user@host\") makes this window that host's terminal.~%"))
-      (prompt)
+      ;; back after a restart (GLASS:KEPT): what was on it, what had been typed, and the line begun
+      (let ((kept (glass:kept :terminal)))
+        (if kept
+            (destructuring-bind (&key text history-lines begun was &allow-other-keys) kept
+              (dolist (l text) (feed l) (feed (string #\Newline)))
+              (dolist (l history-lines) (quill:history-add history l))
+              (when was (feed (format nil "[the connection to ~A ended when this system restarted]~%" was)))
+              (prompt (or begun "")))
+            (progn
+              (feed (format nil "Lisp, edited with quill: Emacs keys, Up and C-r for history.~%~
+                                 (ssh \"user@host\") makes this window that host's terminal.~%"))
+              (prompt))))
+      (glass:keep-with
+       (lambda ()
+         (let* ((begun (if remote "" (quill:editor-text (quill:session-buffer session))))
+                (text (reverse (member "" (reverse (glass-term::terminal-scrollback tm)) :test-not #'string=)))
+                (cols (glass-term::terminal-cols tm)))
+           ;; without the prompt and what is typed at it: those rows are drawn again
+           (unless remote
+             (setf text (butlast text (loop with rows = 0 with start = 0
+                                            for nl = (position #\Newline begun :start start)
+                                            do (incf rows (max 1 (ceiling (+ 2 (- (or nl (length begun)) start)) cols)))
+                                               (if nl (setf start (1+ nl)) (return rows))))))
+           (list :terminal :text text :history-lines (let ((h (coerce (quill:history-entries history) 'list))) (last h 100))
+                 :begun begun :was (and remote (princ-to-string (third remote)))))))
       (values (lambda (down ks)
                 ;; a control code (the Zero's keyboard applies Ctrl itself) is sent as it is;
                 ;; glass/term makes them only from a held Control key and a letter
