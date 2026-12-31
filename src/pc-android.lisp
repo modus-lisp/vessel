@@ -19,7 +19,8 @@
 (defstruct (pcandroid (:conc-name pca-))
   "What an environment's Android is seen by."
   (size nil) (view nil) (init nil) (surf nil)               ; its display's; modus's DRVIEW and INIT, while it runs; its window, or NIL
-  (since 0) (shown nil))                           ; when it was started; whether there was a picture
+  (since 0) (shown nil)                            ; when it was started; whether there was a picture
+  (disk nil))                                      ; ANDROID.IMG: what the desk says of the file, and the function that reads it
 (unless (find :android *pcl-spaces* :key #'pcs-key)
   (setq *pcl-spaces* (append *pcl-spaces* (list (make-pcspace :key :android :name "space/android" :archive :android-programs :put "ANDROID.IMG" :droid (make-pcandroid)
                                                               :programs '((:android "Android" :screen)) :cwd "/" :shares '(("/data" . "/spaces/android/data")))))))
@@ -30,7 +31,9 @@
   (let ((file (%pcl-desk (lambda () (%pcl-file :android-programs)))))
     (unless *pcl-store* (error "Android needs LINUX.STO, a store, on this disk"))
     (unless (and file (> (fourth file) 4096)) (error "ANDROID.IMG is not on this disk"))
-    (setq modus-int::*lxs-bases* (cons (cons 3 (%pcl-disk file)) (remove 3 modus-int::*lxs-bases* :key #'car)))
+    (let ((a (pcs-droid *pcl*)))
+      (unless (equal file (car (pca-disk a))) (setf (pca-disk a) (cons file (modus-int::linux-unpacked (%pcl-disk file)))))
+      (setq modus-int::*lxs-bases* (cons (cons 3 (cdr (pca-disk a))) (remove 3 modus-int::*lxs-bases* :key #'car))))
     (%pcl-read-kept)
     t))
 (defun %pca-session ()
