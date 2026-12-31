@@ -289,18 +289,19 @@
   (when (fboundp 'nvm-follow) (funcall 'nvm-follow fast))
   (unless fast (nvp-speed 0)))
 
-(defun nvp-tick ()
-  "The speed after the work: the desk calls this whenever it is idle.  Too hot or unable to tell, and the card is slow."
+(defun nvp-tick (&optional coming)
+  "The speed after the work: the desk calls this whenever it is idle.  Too hot or unable to tell, and the card is slow.
+COMING: work that the desk itself waits for is about to start, so it is not idle before that is over."
   (when (and (eq *nvp-auto* t) *nvg*)
     (handler-case
         (let ((now (get-internal-real-time)) (seq (getf *nvg* :seq)))
-          (unless (eql seq *nvp-seen*)
+          (when (or coming (/= seq *nvp-seen*))
             (setf *nvp-seen* seq *nvp-until* (+ now (* 5 internal-time-units-per-second)))
             (when (and (not (%nvp-fast-p)) (>= now *nvp-look*))
               (if (progn (nvp-ready) (< (nvp-temperature) (- *nvp-hot* 10))) (%nvp-go t)
                   (setf *nvp-look* (+ now internal-time-units-per-second)))))
           (when (%nvp-fast-p)
-            (cond ((> now *nvp-until*) (%nvp-go nil))
+            (cond ((> now *nvp-until*) (%nvp-go nil) (setf *nvp-look* 0))
                   ((>= now *nvp-look*)
                    (setf *nvp-look* (+ now internal-time-units-per-second))
                    (when (>= (nvp-temperature) *nvp-hot*)

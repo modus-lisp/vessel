@@ -89,8 +89,13 @@
   (let* ((b (loop for i below 4 sum (ash (aref v (+ at i)) (* 8 i)))) (e (ldb (byte 8 23) b)))
     (if (zerop e) 0.0 (* (if (logbitp 31 b) -1.0 1.0) (logior (ldb (byte 23 0) b) (ash 1 23)) (expt 2.0 (- e 150))))))
 
+(defun %gb-fast ()
+  "The card at its full speed, core and memory: a GeForce 600 rests until the desk, idle, sees work, and here it waits."
+  (unless *nvq* (nvp-tick t)))
+
 (defun %gb-run (kernel buffers constants groups times)
   "KERNEL, or those of a list in turn, TIMES over GROUPS: seconds."
+  (%gb-fast)
   (nvg-sync)
   (let ((t0 (get-internal-real-time)))
     (kiln-gpu:with-gpu-compute (p)
@@ -99,7 +104,7 @@
         (loop for b in buffers for k from 0 do (kiln-gpu:gpu-bind p b k))
         (kiln-gpu:gpu-constants p constants 1)
         (kiln-gpu:gpu-dispatch p groups)))
-    (nvg-sync)
+    (nvg-sync (getf (or *nvq* *nvg*) :seq) 20000)          ; a card that is hot stays slow: a low number, not an error
     (/ (float (- (get-internal-real-time) t0) 1.0) internal-time-units-per-second)))
 
 (defun %gb-kernel (name function &rest args)
@@ -185,6 +190,7 @@
 
 (defun %gb-measure (step card)
   "(what value unit published whose) of STEP; the value is a text when it could not be measured."
+  (%gb-fast)
   (destructuring-bind (what function key whose) step
     (destructuring-bind (value unit) (handler-case (funcall function) (error (c) (list (format nil "~A" c) "")))
       (list what value unit (and key (getf (cdr (assoc card *gb-published* :test #'string=)) key)) whose))))
