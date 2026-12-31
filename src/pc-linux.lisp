@@ -273,7 +273,10 @@
   (when (eq sb-thread:*current-thread* *pcl-desk-thread*) (return-from %pcl-desk (funcall thunk)))
   (let ((job (list (let ((s *pcl*) (c *pcl-con*)) (lambda () (let ((*pcl* s) (*pcl-con* c)) (funcall thunk)))) nil nil nil)))
     (setq *pcl-job* job)
-    (loop until (second job) do (modus-int::%sleep-ms 1))
+    ;; the desk's turn, now: to sleep even a moment is to sleep till the clock's next tick, and a program that starts reads
+    ;; its files a thousand times
+    (let ((late (+ (get-internal-real-time) (floor internal-time-units-per-second 250))))
+      (loop until (second job) do (if (< (get-internal-real-time) late) (sb-thread:thread-yield) (modus-int::%sleep-ms 1))))
     (if (fourth job) (error "~A" (fourth job)) (third job))))
 (defparameter *pcl-sign-in* (map 'vector #'char-code "/oauth/authorize?"))
 (defun %pcl-look (v)
