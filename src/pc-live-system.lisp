@@ -27,9 +27,11 @@
 
 (defparameter *lvs-step* 131072 "Octets written in one go of the desk's thread.")
 
+(defvar *lvs-told* nil "A function of nothing called when *LVS* changes, or NIL (pc-bootstrap.lisp's progress).")
 (defun %lvs-stage (stage &rest more)
   (setq *lvs* (append (list :stage stage) more (loop for (k v) on *lvs* by #'cddr unless (or (eq k :stage) (getf more k)) collect k and collect v)))
-  (incf *lv-version*))
+  (incf *lv-version*)
+  (when *lvs-told* (funcall *lvs-told*)))
 
 ;;; ---- what a set says of it ------------------------------------------------------------------------------------
 (defun %lvs-read (set build)

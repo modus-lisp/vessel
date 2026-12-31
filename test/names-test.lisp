@@ -1,9 +1,10 @@
 ;;;; names-test.lisp -- no function has two definitions in the PC desk's own files, src/pc-*.lisp: they are
 ;;;; all in one image and one package, where the later one silently takes the place of the other.
+;;;; pc-bootstrap.lisp is not looked at: it is the end of a small system of its own, without the desk (kiln bootstrap).
 ;;;;   sbcl --script test/names-test.lisp
 (let ((seen (make-hash-table :test 'equal)) (bad 0) (files 0)
       (src (merge-pathnames "../src/" (make-pathname :name nil :type nil :defaults (or *load-truename* *default-pathname-defaults*)))))
-  (dolist (file (directory (merge-pathnames "pc-*.lisp" src)))
+  (dolist (file (remove "pc-bootstrap" (directory (merge-pathnames "pc-*.lisp" src)) :key #'pathname-name :test #'equal))
     (incf files)
     (with-open-file (in file :external-format :utf-8)
       (loop for line = (read-line in nil) while line

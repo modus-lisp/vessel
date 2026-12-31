@@ -62,14 +62,20 @@
       (setf (aref *t4e-ring* k) (logand c 255) (aref *t4e-ring* (+ k 1)) (ash c -8)
             *t4e-last* e *t4e-events* (+ 1 *t4e-events*)))))
 
+(defun %t4e-random32 ()
+  "32 bits from RDRAND, or NIL: none here, or it failed ten times in a row.  Boot leaves a routine for it and
+   its tagged address at #x1D100, 0 where the processor has none (modus boot-x64.lisp).  Called directly:
+   modus' own %HW-RANDOM32 is only in an image built with modus' SSH, which a desk's is not."
+  (when (= (logand (mem-ref #x1D100 :u32) 15) 3)
+    (funcall (mem-ref #x1D100 :u64))))
+
 (defun %t4e-rdrand (n)
   "4N bytes from RDRAND, or none: no RDRAND here, or it failed."
   (let ((out (make-array (* 4 n) :element-type '(unsigned-byte 8))))
-    (if (and (fboundp 'modus-int::%hw-random32)
-             (dotimes (i n t)
-               (let ((w (funcall 'modus-int::%hw-random32)))
-                 (unless w (return nil))
-                 (dotimes (k 4) (setf (aref out (+ (* 4 i) k)) (logand (ash w (* -8 k)) 255))))))
+    (if (dotimes (i n t)
+          (let ((w (%t4e-random32)))
+            (unless w (return nil))
+            (dotimes (k 4) (setf (aref out (+ (* 4 i) k)) (logand (ash w (* -8 k)) 255)))))
         out
         #())))
 

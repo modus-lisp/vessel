@@ -109,6 +109,18 @@
     (unless (and p (= (second p) (second b))) (error "the partition the desk was started from is not in the table"))
     p))
 
+;;; An image written to a disk larger than it: the second table is where the image ended, and the first says the
+;;; disk ends there too.
+(defun %pcg-to-the-end ()
+  "The partition table for all of the disk."
+  (destructuring-bind (h1 h2 e &rest mend) (%pcg-table)
+    (declare (ignore mend))
+    (let ((last (- (getf *pcd* :sectors) 1)))
+      (when (> last (%pcg-u64 h1 32))
+        (%pcg-put h1 32 8 last) (%pcg-put h2 24 8 last) (%pcg-put h2 72 8 (- last 32))
+        (dolist (h (list h1 h2)) (%pcg-put h 48 8 (- last 33)))
+        (%pcg-table-write (list h1 h2 e nil))))))
+
 ;;; ---- a partition to another place ------------------------------------------------------------------------
 (defun %pcg-pieces (sectors function)
   "FUNCTION of (OFFSET SECTORS) for each 32 KB, on the desk's thread, which draws between two megabytes."

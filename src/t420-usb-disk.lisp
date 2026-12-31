@@ -285,12 +285,39 @@
   "What the desk was booted from (pc-disk.lisp PC-BOOT-PARTITION), or NIL: not known, or not that image."
   (and (fboundp 'pc-boot-partition) (funcall 'pc-boot-partition)))
 
+(defun %t4d-one-unit-p ()
+  "Whether the disk is one unit, a stick, and not the rig's Zero, whose data volume is its second."
+  (not (with-t4d-bus
+         (and (= (%t4u-ctl (getf *t4d* :dev) #xA1 #xFE 0 (getf *t4d* :iface) 1) 1)          ; Get Max LUN
+              (plusp (%t4u-byte (%t4u-data-buf) 0))))))
+
+(defun %t4d-flush ()
+  "SYNCHRONIZE CACHE.  A stick without one refuses the command, and says so when it is asked why."
+  (with-t4d-bus (or (%t4d-scsi '(#x35 0 0 0 0 0 0 0 0 0) :in 0)
+                    (%t4d-scsi '(3 0 0 0 18 0) :in 18)
+                    (progn (%t4d-recover) nil))))
+
+(defun %t4d-hand-over ()
+  "The disk just opened as pc-disk.lisp's: what grows the partition and writes an update knows only that
+   file's.  Before it is known to have the desk's files (PC-CARD-FIND)."
+  (let ((sectors (t4d-lun-capacity 0)))
+    (when sectors
+      (setf (symbol-value '*pcd*)
+            (list :model (or (getf (getf *t4d* :dev) :name) "USB disk") :where (format nil "~{~X:~X.~X~} USB 2" *t4d-controller*)
+                  :sectors sectors
+                  :read (lambda (lba n) (%t4d-move #x28 :in 0 lba n)) :write (lambda (lba n) (%t4d-move #x2A :out 0 lba n))
+                  :flush '%t4d-flush)
+            (getf *t4d* :own) t))))
+
 (defun %t4d-ours-p ()
   "Whether the disk T4D-READ reads is the desk's own: the one it was booted from, where that is known, and
    its partition has the files a desk writes (pc-files.lisp PC-CARD-FIND, which also says where they are)."
   (let ((part (%t4d-boot-partition)))
     (and (or (null part) (funcall 'pc-boot-disk-p part (lambda (lba n) (t4d-lun-read 0 lba n))))
-         (fboundp 'pc-card-find) (funcall 'pc-card-find))))
+         (fboundp 'pc-card-find)
+         (let ((handed (and part (boundp '*pcd*) (%t4d-one-unit-p) (%t4d-hand-over))))
+           (or (funcall 'pc-card-find)
+               (progn (when handed (setf (symbol-value '*pcd*) nil (getf *t4d* :own) nil)) nil))))))
 
 (defun %t4d-open (dev msc)
   "*T4D*: the mass storage device DEV, MSC its interface (%T4D-MSC-SCAN's)."
@@ -331,10 +358,7 @@
              ;; one unit only (a stick, not the rig's Zero): its data volume is a file on the partition
              (when (and (eq mbr :no-bios) (boundp '*pcf-extents*))
                (let ((data (cdr (assoc :data (symbol-value '*pcf-extents*)))))
-                 (when (and data
-                            (not (with-t4d-bus
-                                   (and (= (%t4u-ctl (getf *t4d* :dev) #xA1 #xFE 0 (getf *t4d* :iface) 1) 1)   ; Get Max LUN
-                                        (plusp (%t4u-byte (%t4u-data-buf) 0))))))
+                 (when (and data (%t4d-one-unit-p))
                    (setf (getf *t4d* :data) data))))
              (%t4d-mark 5)
              t)
