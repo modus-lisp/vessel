@@ -26,6 +26,7 @@
   (ready nil) (open nil) (tries 0)                 ; whether applications can start; the PCAPPs that are open; how often it could not be frozen
   (trial nil) (woken nil)                          ; how far its trial is before it is frozen, %PCA-TRIAL; whether that was after it had been frozen once
   (jobs nil) (mark nil) (stale nil)                ; packages to install, (name . bytes) each; ANDROID-CHANGED as it is frozen; since when it is not that any more, or :KILL, or (time) since it was cleared
+  (others nil)                                     ; what it was told last about who may install others: (the setting . packages)
   (disk nil))                                      ; ANDROID.IMG: what the desk says of the file, and the function that reads it
 (unless (find :android *pcl-spaces* :key #'pcs-key)
   (setq *pcl-spaces* (append *pcl-spaces* (list (make-pcspace :key :android :name "space/android" :archive :android-programs :put "ANDROID.IMG" :droid (make-pcandroid)
@@ -150,7 +151,7 @@
   "Android starts."
   (let ((a (pcs-droid *pcl*)))
     (setf (pca-since a) (get-internal-real-time) (pca-frozen a) nil (pca-calm a) nil (pca-id a) (%pca-id))
-    (setf (pca-tries a) 0 (pca-trial a) nil (pca-woken a) nil (pca-mark a) nil (pca-stale a) nil)
+    (setf (pca-tries a) 0 (pca-trial a) nil (pca-woken a) nil (pca-mark a) nil (pca-stale a) nil (pca-others a) nil)
     (if (%pca-thaw) (%pca-turn) (%pca-boot))))
 (defun %pca-boot ()
   (let* ((a (pcs-droid *pcl*)) (tree (modus-int::linux-tree (append (modus-int::android-files) (modus-int::linux-base 3)))))
@@ -196,10 +197,18 @@
           (lambda (said)
             (if (and said (search "Success" said)) (word (format nil "~A is installed, and in the menu of ~A." name (pcs-name s)))
                 (word (format nil "~A was not installed: ~A" name (%pcl-shown (substitute #\Space #\Newline (or said "Android has no installer")) 200))))))))))
+(defun %pca-others ()
+  "On the programs' thread: Android is told which applications may ask to install others, all or none as the settings say.  Its own
+   settings, where a telephone's user says it of each, are not in the file."
+  (let* ((a (pcs-droid *pcl*)) (may (%pcl-get :others)) (now (cons may (modus-int::android-packages-of (pcs-apps *pcl*)))))
+    (when (and (rest now) (not (equal now (pca-others a))))
+      (setf (pca-others a) now)
+      (dolist (p (rest now)) (modus-int::android-ask (pcs-linux *pcl*) "appops" (list "set" p "REQUEST_INSTALL_PACKAGES" (if may "allow" "default")) #'list)))))
 (defun %pca-keep ()
   "Every few seconds, on the programs' thread, when Android is ready: if it has other applications than when it was frozen,
    the menu follows, and as soon as no window is open it is cleared of what still runs and frozen again."
   (let* ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)) (mark (modus-int::android-changed top)) (x (pca-stale a)))
+    (%pca-others)
     (flet ((later (seconds) (> (- now (if (consp x) (car x) x)) (* seconds internal-time-units-per-second))))
       (cond ((null (pca-mark a)) (setf (pca-mark a) mark))
             ((not (equal mark (pca-mark a))) (setf (pca-mark a) mark (pca-stale a) now) (%pca-list))
