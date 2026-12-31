@@ -844,7 +844,7 @@
           ;; where Claude Code keeps it, or a key made with it
           (cons "/home/.claude/.credentials.json"
                 (remove-if-not (lambda (p) (search "/.claude.json" p)) (%pcl-paths "/home" "/home/.claude" "/home/.claude/backups")))))
-    (when (and (eq what :erase) (not (pcs-droid *pcl*))) (if *pcl-store* (%pcl-read-tree t) (%pcl-files)))                                  ; as it was at first
+    (when (eq what :erase) (cond ((pcs-droid *pcl*) (%pca-erase)) (*pcl-store* (%pcl-read-tree t)) (t (%pcl-files))))                                  ; as it was at first
     (%pcl-line "Done.")))
 (defun %pcl-calm ()
   "The screen of the console at hand as a program finds it, whatever the last one made of it."

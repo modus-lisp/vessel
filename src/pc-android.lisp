@@ -90,6 +90,11 @@
   (dolist (dir '("/data/data" "/data/user_de/0"))
     (let ((to (modus-int::linux-kept-directory *pcl-kept* (concatenate 'string "/spaces/android" dir))) (now (%pca-kids tree dir)))
       (dolist (name (loop for name being the hash-keys of (modus-int::lxn-kids to) unless (gethash name now) collect name)) (%pca-unname to name)))))
+(defun %pca-erase ()
+  "Android as it is in its file: it has to start from the beginning."
+  (dolist (path '("/spaces/android/data" "/spaces/android/frozen"))
+    (let ((d (modus-int::linux-kept-directory *pcl-kept* path)))
+      (dolist (name (loop for name being the hash-keys of (modus-int::lxn-kids d) collect name)) (%pca-unname d name)))))
 (defun %pca-live (paths)
   (let ((l paths))
     (lambda (path) (some (lambda (x) (let ((n (length x))) (and (>= (length path) n) (string= x path :end2 n) (or (= n (length path)) (char= #\/ (char path n)))))) l))))
