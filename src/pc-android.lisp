@@ -20,6 +20,7 @@
   "What an environment's Android is seen by."
   (size nil) (view nil) (init nil) (surf nil)               ; its display's; modus's DRVIEW and INIT, while it runs; its window, or NIL
   (since 0) (shown nil)                            ; when it was started; whether there was a picture
+  (id nil) (frozen nil) (calm nil) (why nil)       ; which system this is; whether it is frozen on the disk; since when it has been calm; why it could not be frozen
   (disk nil))                                      ; ANDROID.IMG: what the desk says of the file, and the function that reads it
 (unless (find :android *pcl-spaces* :key #'pcs-key)
   (setq *pcl-spaces* (append *pcl-spaces* (list (make-pcspace :key :android :name "space/android" :archive :android-programs :put "ANDROID.IMG" :droid (make-pcandroid)
@@ -36,8 +37,69 @@
       (setq modus-int::*lxs-bases* (cons (cons 3 (cdr (pca-disk a))) (remove 3 modus-int::*lxs-bases* :key #'car))))
     (%pcl-read-kept)
     t))
+;;; ---- frozen ----
+;;; Android takes most of a minute to start, and always ends up the same.  So when it first has, all of it is written to the
+;;; store as it is there, programs and memory, with no application in it yet (modus x64-linux-freeze.lisp); and from then on it
+;;; starts from that.  What applications have of their own is not in it: that is as they left it.  Everything else of /data
+;;; is as it was when it was frozen.
+(defvar *pcl-sources* "" "Which programs of ours this image has, a sum of them: kiln says it.  What another image froze is of no use.")
+(defun %pca-frozen-files () (let ((d (modus-int::linux-kept-directory *pcl-kept* "/spaces/android/frozen"))) (list (gethash "pages" (modus-int::lxn-kids d)) (gethash "state" (modus-int::lxn-kids d)) d)))
+(defun %pca-id (a) (format nil "~A ~D ~Dx~D" *pcl-sources* (modus-int::linux-base-sum 3) (car (pca-size a)) (cdr (pca-size a))))
+(defun %pca-live (top tree)
+  "Which paths are the applications' own: their files, and the directories of those that do not run in TOP."
+  (let ((uids nil) (l (list "/data/app" "/data/media")))
+    (dolist (p (modus-int::lx-all top)) (unless (modus-int::lx-dead p) (pushnew (modus-int::lx-uid p) uids)))
+    (dolist (dir '("/data/data" "/data/user_de/0"))
+      (let ((d (modus-int::lx-walk tree (modus-int::lx-parts dir) nil)))
+        (when (and d (modus-int::lxn-kids d))
+          (loop for name being the hash-keys of (modus-int::lxn-kids d) using (hash-value n)
+                do (let ((who (car (or (modus-int::lxn-who n) '(0 . 0))))) (when (and (>= who 10000) (not (member who uids))) (push (concatenate 'string dir "/" name) l)))))))
+    (lambda (path) (some (lambda (x) (let ((n (length x))) (and (>= (length path) n) (string= x path :end2 n) (or (= n (length path)) (char= #\/ (char path n)))))) l))))
+(defun %pca-unname (d name) (when (gethash name (modus-int::lxn-kids d)) (remhash name (modus-int::lxn-kids d)) (modus-int::lx-kept :unname d name)))
+(defun %pca-name (d name n) (%pca-unname d name) (setf (gethash name (modus-int::lxn-kids d)) n) (modus-int::lx-kept :name d name n) n)
+(defun %pca-freeze ()
+  "All of Android to the store, as it is now: true, or NIL when it has to be tried later."
+  (let* ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (d (third (%pca-frozen-files))) (by (modus-int::linux-session *pcl-kept*)) (files nil) (t0 (get-internal-real-time)) (r nil))
+    (unwind-protect
+         (progn
+           (setq files (mapcar (lambda (name) (%pca-name d name (modus-int::lx-new-node :data (vector)))) '("new-pages" "new-state"))
+                 r (handler-case (modus-int::linux-freeze top (first files) (second files) :by by :id (pca-id a) :kept (gethash "data" (modus-int::lxn-kids (pcs-tree *pcl*))) :at "/data" :live (%pca-live top (pcs-tree *pcl*)))
+                     (modus-int::lx-not-now (e) (setf (pca-why a) (princ-to-string e)) nil)))
+           (when r
+             (loop for n in files for name in '("pages" "state") do (%pca-name d name n))
+             (t4-log "~A: frozen, ~S, ~D ms" (pcs-name *pcl*) r (floor (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))
+             (setf (pca-frozen a) t)))
+      (%pca-unname d "new-pages") (%pca-unname d "new-state")
+      (modus-int::linux-stop by))
+    r))
+(defun %pca-thaw ()
+  "Android as it was frozen: true, or NIL when there is nothing to thaw."
+  (let ((a (pcs-droid *pcl*)) (t0 (get-internal-real-time)))
+    (destructuring-bind (pages state d) (%pca-frozen-files)
+      (declare (ignore d))
+      (when (and pages state)
+        (handler-case
+            (let* ((data (modus-int::linux-kept-directory *pcl-kept* "/spaces/android/data"))
+                   (top (modus-int::linux-thaw pages state :id (pca-id a) :kept (lambda (path) (values (modus-int::lx-walk data (cdr (modus-int::lx-parts path)) nil)))))
+                   (d (modus-int::android-again top)))
+              (setf (pcs-linux *pcl*) top (pcs-tree *pcl*) (modus-int::lx-root top) (pca-view a) (modus-int::android-view d) (pca-frozen a) t)
+              (t4-log "~A: thawed, ~D ms" (pcs-name *pcl*) (floor (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))
+              t)
+          (error (e) (t4-log "~A: what was frozen is of no use: ~A" (pcs-name *pcl*) e) nil))))))
+(defun %pca-turn ()
+  "Every few seconds, on the programs' thread: is it time to freeze it?"
+  (let ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)))
+    (when (and top (pca-view a) (not (pca-frozen a)) (string/= *pcl-sources* ""))
+      (cond ((not (modus-int::android-calm-p top)) (setf (pca-calm a) nil))
+            ((null (pca-calm a)) (setf (pca-calm a) now))
+            ((> (- now (pca-calm a)) (* 15 internal-time-units-per-second))
+             (loop repeat 40 until (%pca-freeze) do (modus-int::linux-go-on (list top) :seconds 1/20)))))))
 (defun %pca-session ()
   "Android starts."
+  (let ((a (pcs-droid *pcl*)))
+    (setf (pca-shown a) nil (pca-since a) (get-internal-real-time) (pca-frozen a) nil (pca-calm a) nil (pca-id a) (%pca-id a))
+    (unless (%pca-thaw) (%pca-boot))))
+(defun %pca-boot ()
   (let* ((a (pcs-droid *pcl*)) (tree (modus-int::linux-tree (append (modus-int::android-files) (modus-int::linux-base 3)))) (d nil))
     (modus-int::linux-share tree "/data" *pcl-kept* "/spaces/android/data")
     (setf (pcs-tree *pcl*) tree

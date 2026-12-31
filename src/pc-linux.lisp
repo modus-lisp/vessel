@@ -747,6 +747,7 @@
     (values (sort l (lambda (a b) (string-lessp (second a) (second b)))) whole)))
 (defun %pcl-look-for-apps ()
   "The desk's menu follows the environment's files."
+  (when (and (eq :up (pcs-state *pcl*)) (pcs-droid *pcl*)) (%pca-turn))
   (when (and (eq :up (pcs-state *pcl*)) (not (pcs-droid *pcl*)))
     (let* ((s *pcl*) (sum (loop for d in '("/home/.local/share/applications" "/usr/local/share/applications" "/usr/share/applications") for i from 1
                                 sum (* i (%pcl-desktop-sum (modus-int::lx-walk *pcl-tree* (modus-int::lx-parts d) t))))))
