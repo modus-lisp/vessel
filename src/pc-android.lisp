@@ -180,7 +180,7 @@
 (defun %pca-turn ()
   "Every few seconds, on the programs' thread: is it time to freeze it?"
   (let ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)))
-    (when (and top (pca-ready a)) (%pca-keep))
+    (when (and top (pca-ready a)) (%pca-refreeze))
     (when (and top (not (pca-ready a)))
       (cond ((or (pca-frozen a) (> (pca-tries a) 3)) (setf (pca-ready a) t) (%pca-list))
             ((or (consp (pca-trial a)) (eq :woken (pca-trial a))) (%pca-trial))
@@ -254,7 +254,7 @@
     (when (and (rest now) (not (equal now (pca-others a))))
       (setf (pca-others a) now)
       (dolist (p (rest now)) (modus-int::android-ask (pcs-linux *pcl*) "appops" (list "set" p "REQUEST_INSTALL_PACKAGES" (if may "allow" "default")) #'list)))))
-(defun %pca-keep ()
+(defun %pca-refreeze ()
   "Every few seconds, on the programs' thread, when Android is ready: if it has other applications than when it was frozen,
    the menu follows, and as soon as no window is open it is cleared of what still runs and frozen again."
   (let* ((a (pcs-droid *pcl*)) (top (pcs-linux *pcl*)) (now (get-internal-real-time)) (mark (modus-int::android-changed top)) (x (pca-stale a)))
