@@ -205,12 +205,15 @@
 ;;; lib/cabinet-fs.lisp's two caches: writes go to a per-file buffer, and reads of one file are
 ;;; served from one cached copy.  A file's buffer reaches the volume when that file is next asked
 ;;; about, when any directory is listed or changed, when T4-DATA-* is called, and from the desk's
-;;; idle hook within about a second -- so nothing written stays only in memory for long.
+;;; idle hook when nothing was written for a second -- so nothing written stays only in memory for
+;;; long.  A flush writes the whole file: one that is written all the time is flushed after a time
+;;; that grows with its size, a second for each 256 KB, or a large one would take minutes.
 
 (defvar *t4fs-wcache* nil "Files being written: alist (PATH . (BYTES . LENGTH)).")
 (defvar *t4fs-rpath* nil "The path whose bytes *T4V-RBYTES* holds.")
 (defvar *t4fs-rbytes* nil)
 (defvar *t4fs-dirty-at* nil "When the oldest unflushed write was made (internal real time), or NIL.")
+(defvar *t4fs-put-at* 0 "When the latest write was made.")
 
 (defun %t4fs-norm (path)
   "PATH as the volume names it: absolute, no trailing slash (the root is \"/\")."
@@ -261,6 +264,7 @@
 (defun %t4fs-put (path pos seq start end)
   "SEQ[START,END) into PATH's buffer at POS."
   (%t4fs-rdrop path)
+  (setq *t4fs-put-at* (get-internal-real-time))
   (let* ((cell (%t4fs-cell path)) (v (car cell)) (top (+ pos (- end start))))
     (when (> top (length v))
       (let ((nv (make-array (max 256 (* 2 top)) :element-type '(unsigned-byte 8) :initial-element 0)))
@@ -477,7 +481,11 @@
     t))
 
 (defun %t4fs-idle ()
-  "The desk's idle hook: buffered writes reach the volume a second after they were made."
+  "The desk's idle hook: buffered writes reach the volume a second after the last was made, or after
+   a second for each 256 KB there are."
   (when (and *t4fs-dirty-at*
-             (> (- (get-internal-real-time) *t4fs-dirty-at*) internal-time-units-per-second))
+             (let ((now (get-internal-real-time)))
+               (or (> (- now *t4fs-put-at*) internal-time-units-per-second)
+                   (> (- now *t4fs-dirty-at*)
+                      (* internal-time-units-per-second (+ 1 (ash (loop for (nil . cell) in *t4fs-wcache* sum (cdr cell)) -18)))))))
     (%t4fs-alone #'%t4fs-flush-all)))

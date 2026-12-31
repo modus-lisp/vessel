@@ -302,11 +302,22 @@
   "A file that Files opens: true if it is a package, which is installed then."
   (let ((s (find-if #'pcs-droid *pcl-spaces*)))
     (when (and s (%pca-package-p path) (pcs-menu s))
+      (sb-thread:make-thread (lambda () (%pca-read-package s path)) :name "package")
+      t)))
+(defun %pca-read-package (s path)
+  "In a thread of its own, a piece at a time, for the desk goes on meanwhile: the package in the file PATH is read and installed."
+  (let ((name (file-namestring path)))
+    (flet ((word (text) (%lv-on-desk (lambda () (%pcl-word text 30)))))
       (handler-case
           (with-open-file (f path :element-type '(unsigned-byte 8))
-            (let ((b (make-array (file-length f) :element-type '(unsigned-byte 8)))) (read-sequence b f) (%pca-install s (file-namestring path) b)))
-        (error (e) (%pcl-word (format nil "~A was not read: ~A" path e))))
-      t)))
+            (let* ((n (file-length f)) (b (make-array n :element-type '(unsigned-byte 8))) (at 0) (said (get-internal-real-time)))
+              (loop while (< at n)
+                    do (let ((k (read-sequence b f :start at :end (min n (+ at 65536)))))
+                         (when (<= k at) (error "it ends early"))
+                         (setq at k)
+                         (when (> (- (get-internal-real-time) said) (* 2 internal-time-units-per-second)) (setq said (get-internal-real-time)) (word (format nil "Reading ~A: ~D of ~D KB" name (floor at 1000) (floor n 1000))))))
+              (%lv-on-desk (lambda () (%pca-install s name b)))))
+        (error (e) (word (format nil "~A was not read: ~A" name e)))))))
 (defun %pca-install-panel (done)
   "Where a package is: the values of %PCL-PANEL."
   (let ((address "") (said nil) (hits nil) (s *pcl*))
