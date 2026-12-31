@@ -11,6 +11,7 @@
 
 ;;; ---- what the desk has
 (defpackage :modus-int (:use :cl)) (defun modus-int::%become-p () t) (defun modus-int::io-out-byte (p v) (list p v))
+(defun modus-int::live-function-names (fs) (declare (ignore fs))) (defun modus-int::live-function-now (n) n)
 (defun modus-int::live-structs-begin () :before) (defun modus-int::live-structs-finish (b) (assert (eq b :before)) nil)
 (defvar *disk* (make-hash-table :test 'equal)) (defvar *writes* 0) (defvar *cut* nil "Cut the power at this write.")
 (defun t4-data-kept-p () t) (defun t4-data-mkdir (d) d) (defun pc-disk-sync ())

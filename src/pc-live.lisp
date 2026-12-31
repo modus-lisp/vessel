@@ -309,21 +309,11 @@
 ;;; ---- taking it, on the desk's thread ---------------------------------------------------------------------------
 (defun %lv-try (o) (list :build (getf o :build) :sha256 (getf o :sha256) :peas (getf o :keep) :tries 0))
 
-(defun %lv-functions-named (functions)
-  "((FUNCTION . SYMBOL) ...) for those of FUNCTIONS that are some symbol's."
-  (let ((left (make-hash-table :test 'eq)) (out nil))
-    (dolist (f functions) (when (functionp f) (setf (gethash f left) t)))
-    (do-all-symbols (s)
-      (when (and (fboundp s) (not (macro-function s)) (not (special-operator-p s)))
-        (let ((f (symbol-function s)))
-          (when (gethash f left) (remhash f left) (push (cons f s) out)))))
-    out))
-
 (defun %lv-menu-refresh (named)
   "The desk's menu opens the new functions where it had the old ones of the same name."
   (when (and *kiln-desk* (%wm-desk-p *kiln-desk*))
     (dolist (a (%wm-call "WM-APPS" *kiln-desk*))
-      (let ((s (cdr (assoc (second a) named)))) (when s (setf (second a) (symbol-function s)))))))
+      (let* ((name (cdr (assoc (second a) named))) (f (and name (modus-int::live-function-now name)))) (when f (setf (second a) f))))))
 
 (defun %lv-install (peas)
   "PEAS, in this order, over what is here."
@@ -346,11 +336,14 @@
     (%lv-now :applying)
     (%lv-state-write :try (let ((x (copy-list (%lv-try o)))) (setf (getf x :tries) 1) x))
     (let* ((t0 (get-internal-real-time))
-           (named (%lv-functions-named (and (%wm-desk-p *kiln-desk*) (mapcar #'second (%wm-call "WM-APPS" *kiln-desk*)))))
+           ;; an update has this file in it too: what is called after it, with what was made before it, is
+           ;; this version's
+           (finish #'modus-int::live-structs-finish) (refresh #'%lv-menu-refresh)
+           (named (modus-int::live-function-names (and (%wm-desk-p *kiln-desk*) (mapcar #'second (%wm-call "WM-APPS" *kiln-desk*)))))
            (before (modus-int::live-structs-begin))
            (new-hooks (%lv-install (getf o :run)))
-           (structs (modus-int::live-structs-finish before)))
-      (%lv-menu-refresh named)
+           (structs (funcall finish before)))
+      (funcall refresh named)
       (dolist (f new-hooks)
         (handler-case (funcall f *kiln-desk* (car *kiln-desk-size*) (cdr *kiln-desk-size*))
           (serious-condition (e) (t4-log "updates: setup hook ~A: ~A" f e))))
