@@ -233,11 +233,28 @@
                   ((string/= sha (%lv-sha v)) (setq why (format nil "~A gives something else" s)))
                   (t (return v))))))))
 
+(defun %lv-room ()
+  "Octets free on the data volume, by its own count, or NIL: not known."
+  (ignore-errors
+   (let* ((v (getf *t4-data* :volume)) (n (%t4fs-fs "%FAT-READ-LE" v (+ (%t4fs-fs "%FAT-FSINFO" v) #x1E8) 4)))
+     (and (< n #xFFFFFFFF) (* n (%t4fs-fs "%FAT-CLUSTER-BYTES" v))))))
+(defun %lv-make-room (build keep)
+  "On the desk's thread: an error unless the data volume can take the peas KEEP.  The build before the good one goes
+   first, if that is what it takes."
+  (flet ((short ()
+           (let ((there (mapcar #'first (ignore-errors (t4-data-list *lv-dir*)))) (room (%lv-room)))
+             (and room
+                  (let ((need (+ 1000000 (loop for e in keep unless (member (file-namestring (%lv-file (getf e :sha256))) there :test #'string-equal)
+                                               sum (getf e :size)))))
+                    (and (> need room) (list (ceiling need 1000000) (floor room 1000000))))))))
+    (when (and (short) (getf *lv-state* :prior)) (%lv-state-write :prior nil) (%lv-sweep))
+    (let ((s (short))) (when s (error "build ~D needs ~D MB, and the data volume has ~D MB free" build (first s) (second s))))))
 (defun %lv-fetch (r)
   "Release R's peas that matter here, checked and kept; *LV-OFFER*."
   (let* ((servers (getf r :servers))
          (set (%lv-set-read (%lv-blob (getf r :sha256) servers (getf r :size))))
          (run (%lv-differ set (%lv-peas-here))) (keep (%lv-differ set *lv-image*)) (n 0) (parsed nil))
+    (%lv-on-desk (lambda () (%lv-make-room (getf r :build) keep)))
     (dolist (e (getf set :peas))
       (when (or (member e run) (member e keep))
         (incf n)

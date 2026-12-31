@@ -94,6 +94,12 @@
   (start)
   (check "back to the one before" (and (eql 2 (%lv-back-to)) (eq :restart (catch :start (pc-live-back))) (eq :good (start)) (equal "a2" (here "a")) (member 3 (getf *lv-state* :bad))))
   (check "and to the image" (and (eql 1 (%lv-back-to)) (eq :restart (catch :start (pc-live-back))) (progn (start) (equal "a1" (here "a"))) (null (%lv-back-to)))))
+(let ((*disk* (let ((h (make-hash-table :test 'equal))) (maphash (lambda (k v) (setf (gethash k h) v)) *disk*) h)) (free 5000000) (big (list* :size 9000000 (entry "a" "a77" ()))))
+  (defvar *t4-data* nil) (setf (symbol-function '%lv-room) (lambda () (+ free (if (getf *lv-state* :prior) 0 6000000))))
+  (start)
+  (check "no room: the build before goes" (and (getf *lv-state* :prior) (progn (%lv-make-room 8 (list big)) t) (null (getf *lv-state* :prior))))
+  (setq free 1000000)
+  (check "still none: said, and nothing fetched" (handler-case (progn (%lv-make-room 8 (list big)) nil) (error () t))))
 ;; the power cut at every write there is on the way
 (let ((ok t))
   (loop for cut from 1 to 6
