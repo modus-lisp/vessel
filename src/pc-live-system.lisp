@@ -252,5 +252,7 @@
       (:ready `((26 :head "New system")
                 (20 :text ,(format nil "Build ~D is on the disk and starts next time" build))
                 ,@(when (eq (%lv-mode) :auto) `((22 :dim ,(%lv-by-itself))))
-                (22 :dim ,(if (%lvs-programs-p) "Linux and Windows programs end at a restart; the desk's windows come back" "The desk's windows come back after a restart"))
+                (22 :dim ,(cond ((%lvs-programs-p) "Linux and Windows programs end at a restart; the desk's windows come back")
+                                ((fboundp 'pc-session-p) "The desk's windows come back after a restart")
+                                (t "Windows that are open close at a restart")))
                 (34 :buttons ("Restart now" :restart)))))))
