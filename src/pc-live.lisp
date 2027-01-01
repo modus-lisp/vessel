@@ -418,6 +418,39 @@
   (let ((now (get-internal-real-time)) (at (and (boundp '*kiln-input-at*) (symbol-value '*kiln-input-at*))))
     (> (- now (or at 0)) (* 10 internal-time-units-per-second))))
 
+(defparameter *lv-alone* 300 "Seconds without a hand or a sound before the desk restarts by itself.")
+(defvar *lv-heard-at* 0 "When something last sounded, by the look at it each second (internal real time).")
+(defun %lv-sounding-p ()
+  "Does the desk's mixer play anything now?  (A player that stands, or a silence, is not a sound.)"
+  (let ((m (and (find-package "GLASS.DESK") (find-symbol "*MEDIA-MIXER*" "GLASS.DESK"))))
+    (and m (boundp m) (symbol-value m) (> (glass:mix-level (glass:mixer-default-mix (symbol-value m))) 0.001d0))))
+(defun %lv-unsaved-p ()
+  "Does Lem have a file changed and not written?  (Its text is not kept with its window.)"
+  (let ((f (and (find-package "LEM-CORE") (find-symbol "ANY-MODIFIED-BUFFER-P" "LEM-CORE"))))
+    (and f (fboundp f) (handler-case (funcall f) (error () nil)))))
+(defun %lv-there (s) (and (boundp s) (symbol-value s)))
+(defun %lv-held-p ()
+  "What keeps the desk from restarting by itself now, in words for the window, or NIL: nothing is open that a
+   restart would end, and nobody has touched it or listened to it for *LV-ALONE*."
+  (let ((now (get-internal-real-time)) (alone (* *lv-alone* internal-time-units-per-second)))
+    (cond ((%lvs-programs-p) "when no Linux or Windows program is open")
+          ((%lv-unsaved-p) "when the editor's files are saved")
+          ((or (%lv-there '*film*) (%lv-there '*film-wanted*)) "when the recording is done")
+          ((or (< (- now *lv-heard-at*) alone) (< (- now *kiln-input-at*) alone)) "once it has been left alone for a while"))))
+(defun %lv-by-itself () (format nil "The desk restarts by itself ~A" (or (%lv-held-p) "now")))
+(defun %lv-restart-tick ()
+  "With updates = auto, what waits for a start gets one: a new system that is on the disk, or libraries that
+   can only be put in at a start.  Each second."
+  (when (zerop (mod *lv-beat* 60))
+    (when (%lv-sounding-p) (setq *lv-heard-at* (get-internal-real-time)))
+    (when (and (eq (%lv-mode) :auto)
+               (or (and (eq *lv-doing* :restart) (not (eq (getf *lvs* :stage) :fetching)))
+                   (and (eq *lv-doing* :idle) (eq (getf *lvs* :stage) :ready)))
+               (not (%lv-held-p)))
+      (%lv-say "restarting into build ~D" (if (eq *lv-doing* :restart) (getf (getf *lv-state* :try) :build) (getf *lvs* :build)))
+      (when (and (fboundp 'pc-session-p) (pc-session-p)) (ignore-errors (pc-session-save)))
+      (pc-restart))))
+
 (defun pc-live-tick ()
   "An idle hook of the desk's."
   (incf *lv-beat*)
@@ -428,7 +461,8 @@
                                              :name "updates")))
   (when (and (eq *lv-doing* :ready) *lv-offer* (zerop (mod *lv-beat* 60)) (%lv-quiet-p) (eq (%lv-mode) :auto))
     (handler-case (pc-live-apply)
-      (serious-condition (e) (%lv-bad e)))))
+      (serious-condition (e) (%lv-bad e))))
+  (%lv-restart-tick))
 
 ;;; ---- at the start -------------------------------------------------------------------------------------------------
 (defun %lv-kept-peas (u)
@@ -486,7 +520,8 @@
                         (if (plusp (length *lv-note*)) (concatenate 'string (string-upcase (subseq *lv-note* 0 1)) (subseq *lv-note* 1)) "Not looked yet")))
       (case *lv-doing*
         (:ready (row 34 :buttons (list (if (eq (getf o :how) :live) "Update now" "Use at next start") :apply)))
-        (:restart (row 34 :buttons (list "Restart now" :restart)))
+        (:restart (when (eq mode :auto) (row 22 :dim (%lv-by-itself)))
+                  (row 34 :buttons (list "Restart now" :restart)))
         (:idle (let ((back (%lv-back-to)))
                  (when (or back (not wants))
                    (apply #'row 34 :buttons (append (unless wants (list (list "Look now" :look)))

@@ -9,8 +9,9 @@
 ;;;;
 ;;;; WHEN IT IS WANTED: the release's peas need it (%LV-HOW says :IMAGE), or its ID is not this image's, *LV-CORE*.  Then,
 ;;;; with updates = auto, it is fetched as it is found; with ask, when you say so, since it takes the place of
-;;;; the version kept there.  Either way it starts at the next start, whenever that is: NOTHING HERE RESTARTS the
-;;;; machine by itself, for what runs in a Linux window ends with it.
+;;;; the version kept there.  It starts at the next start, whenever that is; with auto the desk makes that start
+;;;; itself (%LV-RESTART-TICK), once it has been left alone for five minutes and has nothing open that would end
+;;;; with it: a Linux or Windows program, a file changed in the editor, a recording.
 ;;;;
 ;;;; IF IT DOES NOT START, or its loop fails in its first minute, the next start is the old version's, which
 ;;;; is untouched, with what was kept over it; a desk that dies on its way up restarts by itself, one that hangs
@@ -246,5 +247,6 @@
                    (56 :dim "It starts next time; the desk goes on meanwhile")))
       (:ready `((26 :head "New system")
                 (20 :text ,(format nil "Build ~D is on the disk and starts next time" build))
+                ,@(when (eq (%lv-mode) :auto) `((22 :dim ,(%lv-by-itself))))
                 (22 :dim ,(if (%lvs-programs-p) "Linux and Windows programs end at a restart; the desk's windows come back" "The desk's windows come back after a restart"))
                 (34 :buttons ("Restart now" :restart)))))))
