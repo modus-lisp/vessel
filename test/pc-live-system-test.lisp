@@ -6,7 +6,7 @@
 (asdf:initialize-source-registry `(:source-registry (:exclude "vendor" "deps" ".git" "test-data") (:tree ,(uiop:ensure-directory-pathname (sb-ext:posix-getenv "LISP_WORKSPACE"))) :inherit-configuration))
 (handler-bind ((warning #'muffle-warning))
   (let ((*standard-output* (make-broadcast-stream))) (dolist (s '("cl-nostr/release" "glass/text" "cram")) (asdf:load-system s))))
-(dolist (p '((:cl-nostr.pool "MAKE-POOL" "FETCH-EVENTS" "CLOSE-POOL") (:cl-nostr.blossom "BLOSSOM-FETCH" "BLOSSOM-URL") (:modus-int) (:conch "CHAN-WRITE")))
+(dolist (p '((:cl-nostr.pool "MAKE-POOL" "FETCH-EVENTS" "CLOSE-POOL" "POOL-UNREACHABLE") (:cl-nostr.blossom "BLOSSOM-FETCH" "BLOSSOM-URL") (:modus-int) (:conch "CHAN-WRITE")))
   (unless (find-package (first p)) (make-package (first p) :use '(:cl)))
   (dolist (n (rest p)) (export (intern n (first p)) (first p))))
 (defvar *fails* 0)
