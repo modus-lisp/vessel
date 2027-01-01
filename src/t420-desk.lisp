@@ -137,7 +137,7 @@
 (defvar *t4-gc-majors* nil "How many major collections there had been when the reserve was set last.")
 (defun %t4-gen-gc-keep ()
   "An idle hook: a major collection is due when half of what the last one left free is used up."
-  (let ((majors (modus-int::%gc-gen-meta-ref 5)))
+  (let ((majors (if (modus-int::%gc-old-space-p) (modus-int::%gc-gen-meta-ref 5) *t4-gc-majors*)))
     (unless (eql majors *t4-gc-majors*)
       (setq *t4-gc-majors* majors)
       (when (modus-int::%gc-gen-meta)
@@ -282,7 +282,7 @@
             (mapcar (lambda (s) (+ now (* s internal-time-units-per-second))) '(15 45 120))))
     (pushnew '%t4-mouse-retry *t4-idle-hooks*))
   (when *t4-ntp-server* (pushnew '%t4-clock-retry *t4-idle-hooks*))
-  (when (and (fboundp 'gc-gen-reserve) (modus-int::%gc-old-space-p)) (pushnew '%t4-gen-gc-keep *t4-idle-hooks*))
+  (when (fboundp 'gc-gen-reserve) (pushnew '%t4-gen-gc-keep *t4-idle-hooks*))   ; the old space is made after this
   (when (fboundp '%t4-fault-watch) (pushnew '%t4-fault-watch *t4-idle-hooks*))   ; x64
   (when (fboundp 't4-ssh-tick) (pushnew 't4-ssh-tick *t4-idle-hooks*))   ; SSH, updates (pc-update.lisp)
   (when (and *t4-wired* (integerp (first *t4-ip*))) (pushnew '%t4-net-idle *t4-idle-hooks*))

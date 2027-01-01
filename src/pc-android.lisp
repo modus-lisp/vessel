@@ -28,6 +28,7 @@
   (id nil) (frozen nil) (calm nil) (why nil)       ; which system this is; whether it is frozen on the disk; since when it has been calm; why it could not be frozen
   (ready nil) (open nil) (tries 0)                 ; whether applications can start; the PCAPPs that are open; how often it could not be frozen
   (trial nil) (woken nil)                          ; how far its trial is before it is frozen, %PCA-TRIAL; whether that was after it had been frozen once
+  (busy nil)                                       ; true while one package is fetched or installed: the next one waits, for the desk's memory holds each whole
   (jobs nil) (mark nil) (stale nil)                ; packages to install, (name . bytes) each; ANDROID-CHANGED as it is frozen; since when it is not that any more, or :KILL, or (time) since it was cleared
   (others nil)                                     ; what it was told last about who may install others: (the setting . packages)
   (disk nil))                                      ; ANDROID.IMG: what the desk says of the file, and the function that reads it
@@ -201,7 +202,7 @@
   "Android starts."
   (let ((a (pcs-droid *pcl*)))
     (setf (pca-since a) (get-internal-real-time) (pca-frozen a) nil (pca-calm a) nil (pca-id a) (%pca-id))
-    (setf (pca-tries a) 0 (pca-trial a) nil (pca-woken a) nil (pca-mark a) nil (pca-stale a) nil (pca-others a) nil)
+    (setf (pca-tries a) 0 (pca-trial a) nil (pca-woken a) nil (pca-mark a) nil (pca-stale a) nil (pca-others a) nil (pca-busy a) nil)
     (if (%pca-thaw) (%pca-turn) (%pca-boot))))
 (defun %pca-boot ()
   (let* ((a (pcs-droid *pcl*)) (tree (modus-int::linux-tree (append (modus-int::android-files) (modus-int::linux-base 3)))))
@@ -239,12 +240,18 @@
   "On the programs' thread: JOB, a name and the bytes of a package, or the address where it is."
   (destructuring-bind (name . bytes) job
     (when (stringp bytes)
-      (let ((s *pcl*) (roots (%pca-roots (pcs-tree *pcl*)))) (sb-thread:make-thread (lambda () (%pca-fetch s name bytes roots)) :name "package"))
+      (let ((s *pcl*) (roots (%pca-roots (pcs-tree *pcl*))))
+        (setf (pca-busy (pcs-droid s)) t)
+        (sb-thread:make-thread (lambda () (let ((b (%pca-fetch name bytes roots)))
+                                            (%pcl-locked (when b (push (cons name b) (pca-jobs (pcs-droid s)))) (setf (pca-busy (pcs-droid s)) nil))))
+                               :name "package"))
       (return-from %pca-put nil))
     (let ((s *pcl*))
+      (setf (pca-busy (pcs-droid s)) t)
       (flet ((word (text) (%pcl-desk (lambda () (%pcl-word text 20)))))
         (modus-int::android-install (pcs-linux s) bytes
           (lambda (said)
+            (setf (pca-busy (pcs-droid s)) nil)
             (if (and said (search "Success" said)) (word (format nil "~A is installed, and in the menu of ~A." name (pcs-name s)))
                 (word (format nil "~A was not installed: ~A" name (%pcl-shown (substitute #\Space #\Newline (or said "Android has no installer")) 200))))))))))
 (defun %pca-others ()
@@ -263,7 +270,7 @@
       (cond ((null (pca-mark a)) (setf (pca-mark a) mark))
             ((not (equal mark (pca-mark a))) (setf (pca-mark a) mark (pca-stale a) now) (%pca-list))
             ((null x))
-            ((or (pca-open a) (pca-jobs a)) (setf (pca-stale a) now))
+            ((or (pca-open a) (pca-jobs a) (pca-busy a)) (setf (pca-stale a) now))
             ((eq x :kill))
             ((integerp x) (when (later 5) (setf (pca-stale a) :kill)
                             (dolist (p (%pca-added (pcs-tree *pcl*))) (modus-int::android-ask top "activity" (list "stop-app" p) #'list))
@@ -280,31 +287,35 @@
   (%pcl-word (format nil "~A: installing ~A..." (pcs-name s) name) 120)
   (%pcl-locked (setf (pca-jobs (pcs-droid s)) (append (pca-jobs (pcs-droid s)) (list (cons name bytes)))))
   (unless (eq :up (pcs-state s)) (%pcl-launch s '(:android "Get Android ready" :screen))) t)
-(defun %pca-fetch (s name address roots)
-  "In a thread of its own: the package at ADDRESS, which begins with https://, is fetched and installed."
-  (let ((parts nil) (n 0) (said 0) (seal.http:*trust-store* roots))
+(defun %pca-fetch (name address roots)
+  "In a thread of its own: the bytes of the package at ADDRESS, which begins with https://, or NIL.  Its server says how
+   long it is, and it is fetched into one vector of that size: what does not fit is refused before it is fetched."
+  (let ((seal.http:*trust-store* roots) (said 0))
     (flet ((word (text) (%lv-on-desk (lambda () (%pcl-word text 30)))))
       (handler-case
           (progn
             (word (format nil "Fetching ~A..." name))
             (loop with url = address repeat 6
-                  do (multiple-value-bind (code headers)
-                         (seal.http:request-into :get url
-                           (lambda (b from to)
-                             (push (subseq b from to) parts) (incf n (- to from))
-                             (when (> n 600000000) (error "it is too large"))
-                             (when (> (- (get-internal-real-time) said) (* 2 internal-time-units-per-second)) (setq said (get-internal-real-time)) (word (format nil "Fetching ~A: ~D KB" name (floor n 1000))))))
-                       (cond ((<= 200 code 299) (return))
-                             ((member code '(301 302 303 307 308))
-                              (setq url (seal.http::url-string (seal.http::merge-location (seal.http::parse-url url) (or (seal.http:header headers "location") (error "it is somewhere else, and nobody says where")))))
-                              (unless (eql 0 (search "https://" url)) (error "it is sent to an address that is not https")))
-                             (t (error "the server says ~D" code))))
-                  finally (error "it is sent from one address to another"))
-            (let ((bytes (make-array n :element-type '(unsigned-byte 8))) (at 0))
-              (dolist (p (nreverse parts)) (replace bytes p :start1 at) (incf at (length p)))
-              (unless (and (> n 4) (= 80 (aref bytes 0)) (= 75 (aref bytes 1))) (error "it is no package"))
-              (%lv-on-desk (lambda () (%pca-install s name bytes)))))
-        (error (e) (word (format nil "~A was not fetched: ~A" name e)))))))
+                  do (multiple-value-bind (read code headers close) (seal.http:open-body-reader :get url)
+                       (unwind-protect
+                            (cond ((<= 200 code 299)
+                                   (let* ((n (or (ignore-errors (parse-integer (seal.http:header headers "content-length"))) (error "nobody says how large it is")))
+                                          (bytes (if (< 4 n 600000000) (make-array n :element-type '(unsigned-byte 8)) (error "it is too large"))) (at 0))
+                                     (loop while (< at n)
+                                           do (let ((k (funcall read bytes at (min n (+ at 65536)))))
+                                                (unless (plusp k) (error "it ended early"))
+                                                (incf at k)
+                                                (when (> (- (get-internal-real-time) said) (* 2 internal-time-units-per-second))
+                                                  (setq said (get-internal-real-time)) (word (format nil "Fetching ~A: ~D of ~D KB" name (floor at 1000) (floor n 1000))))))
+                                     (unless (and (= 80 (aref bytes 0)) (= 75 (aref bytes 1))) (error "it is no package"))
+                                     (return bytes)))
+                                  ((member code '(301 302 303 307 308))
+                                   (setq url (seal.http::url-string (seal.http::merge-location (seal.http::parse-url url) (or (seal.http:header headers "location") (error "it is somewhere else, and nobody says where")))))
+                                   (unless (eql 0 (search "https://" url)) (error "it is sent to an address that is not https")))
+                                  (t (error "the server says ~D" code)))
+                         (funcall close)))
+                  finally (error "it is sent from one address to another")))
+        (error (e) (word (format nil "~A was not fetched: ~A" name e)) nil)))))
 (defun %pca-package-p (path) (let ((n (length path))) (and (> n 4) (string-equal ".apk" (subseq path (- n 4))))))
 (defun %pca-opened (path)
   "A file that Files opens: true if it is a package, which is installed then."
@@ -363,7 +374,7 @@
   (let ((a (pcs-droid s))) (and a (pca-ready a) (or (pca-jobs a) (some (lambda (w) (or (member (pcap-state w) '(:wanted :close)) (%pca-resized-p w) (and (not (eq :asked (pcap-bare w))) (or (pcap-bare w) (%pca-bare-p w))))) (pca-open a))))))
 (defun %pca-step ()
   "On the programs' thread: what windows were opened, closed, or have another size; and packages to install."
-  (let ((job (%pcl-locked (pop (pca-jobs (pcs-droid *pcl*)))))) (when job (%pca-put job)))
+  (let ((job (%pcl-locked (and (not (pca-busy (pcs-droid *pcl*))) (pop (pca-jobs (pcs-droid *pcl*))))))) (when job (%pca-put job)))
   (mapc #'%pca-step-window (copy-list (pca-open (pcs-droid *pcl*)))))
 (defun %pca-step-window (w)
   (let ((a (pcs-droid *pcl*)))
