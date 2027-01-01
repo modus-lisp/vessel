@@ -423,12 +423,20 @@
 (defconstant +ink+ #xDCE4EE) (defconstant +dim+ #x8593A6) (defconstant +panel+ #x0B0F17)
 (defun %fluid-inset (w) "The insets' x and width in a picture W wide, or NIL." (when (>= w 900) (let ((iw (min 340 (floor w 5)))) (list (- w iw 24) iw))))
 
+(defun %fluid-room (w h)
+  "What fits in a picture W by H beside the numbers, which are 312 tall and 286 wide: the scale at the bottom left
+   (or NIL), and the help's middle and text."
+  (let* ((scale (>= h 412)) (from (cond (scale 364) ((>= h 344) 12) (t 298))) (to (- w 12))
+         (long "drag: turn    wheel: nearer    arrows: lean the wind    S: smoke    R: again    H: hide") (short "drag: turn    S: smoke    R: again    H: hide"))
+    (flet ((fits (wide) (cond ((and (>= (- (floor w 2) (floor wide 2)) from)) (floor w 2)) ((>= (- to from) wide) (floor (+ from to) 2)))))
+      (cond ((fits 590) (list scale (fits 590) long)) ((fits 300) (list scale (fits 300) short)) (t (list scale nil nil))))))
+
 (defun %fluid-static (fl w h)
   "What stays: titles, names, the insets and their scales."
-  (let ((m (fluid-static-marks fl)) (x 24) (y 20) (inset (%fluid-inset w)))
+  (let ((m (fluid-static-marks fl)) (x 24) (y 20) (inset (%fluid-inset w)) (room (%fluid-room w h)))
     (marks-clear m)
     (mark m (- x 12) (- y 8) 274 300 +panel+ :alpha 0.72)
-    (mark m (- x 12) (- h 96) 340 86 +panel+ :alpha 0.72)
+    (when (first room) (mark m (- x 12) (- h 96) 340 86 +panel+ :alpha 0.72))
     (mark-text m x y "Flow past a sphere" #xFFFFFF :size 24 :bold t)
     (mark-text m x (+ y 33) (nv-card-name) #x9BE36A :size 14 :bold t)
     (mark-text m x (+ y 54) "Lattice Boltzmann D3Q19, Smagorinsky LES" +dim+)
@@ -436,13 +444,13 @@
     (loop for name in '("Reynolds number" "Mach number" "Cells" "Cell updates / s" "Time  t U/D" "Peak speed / U" "Kinetic energy" "Drag coefficient" "Pictures / s" "GPU temperature") for i from 0
           do (mark-text m x (+ y 82 (* i 20)) name +dim+ :size 14))
     ;; the surfaces' scale, at the bottom left
-    (let ((y (- h 62)))
+    (when (first room) (let ((y (- h 62)))
       (mark-text m x (- y 22) (if (fluid-smoke fl) "Smoke: vorticity magnitude" "Vortices: Q = 4 (U/D)², coloured by speed |u| / U") +ink+)
       (unless (fluid-smoke fl)
         (mark m x y 250 10 0 :kind 4)
-        (loop for s in '("0" "0.5" "1.0" "1.5") for i from 0 do (mark m (+ x (* i 83)) (+ y 10) 1 4 +dim+) (mark-text m (+ x (* i 83)) (+ y 16) s +dim+ :align (case i (0 :left) (3 :right) (t :center))))))
-    (when (fluid-help fl)
-      (mark-text m (floor w 2) (- h 26) "drag: turn    wheel: nearer    arrows: lean the wind    S: smoke    R: again    H: hide" +dim+ :align :center :alpha 0.8))
+        (loop for s in '("0" "0.5" "1.0" "1.5") for i from 0 do (mark m (+ x (* i 83)) (+ y 10) 1 4 +dim+) (mark-text m (+ x (* i 83)) (+ y 16) s +dim+ :align (case i (0 :left) (3 :right) (t :center)))))))
+    (when (and (fluid-help fl) (second room))
+      (mark-text m (second room) (- h 26) (third room) +dim+ :align :center :alpha 0.8))
     (when inset
       (destructuring-bind (x iw) inset
         (let ((ih (floor iw 2)))
