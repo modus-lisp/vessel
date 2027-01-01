@@ -418,7 +418,7 @@
       (:wanted
           (let ((d (modus-int::android-plug (modus-int::dr-of (pcs-linux *pcl*)) (car (pcap-size w)) (cdr (pcap-size w)) :dpi (%pca-dpi (or (pca-size a) (pcap-size w))) :fine (if (%pcl-get :fine) 2 1))))
             (if (null d) (setf (pcap-why w) "too many are open" (pcap-state w) :sorry)
-                (progn (setf (pcap-screen w) d (pcap-view w) (modus-int::android-view d) (pcap-state w) :run)
+                (progn (setf (pcap-screen w) d (pcap-view w) (modus-int::android-view d) (pcap-since w) (get-internal-real-time) (pcap-state w) :run)   ; its time to show something begins here, however long Android took
                        (modus-int::android-open d (first (pcap-program w)) (lambda (said) (when (search "Error" said) (setf (pcap-why w) (%pcl-shown (substitute #\Space #\Newline said) 100)))))))))
       (:close (setf (pcap-state w) :closing)
                 (let ((over (lambda (&rest x) (declare (ignore x)) (setf (pcap-state w) :over (pca-open a) (remove w (pca-open a))))))
