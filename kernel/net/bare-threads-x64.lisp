@@ -32,7 +32,7 @@
 ;;;; MEMORY: one block A carved from the JIT exec arena (identity RAM the UEFI stub
 ;;;; backed with pages of its own), so nothing here needs a free physical range:
 ;;;;   A + i*0x20000          record i's handler frames (FS:#x0FD00000 = W - 0x300000)
-;;;;   A + 0x300000 + i*0x20000  record i's window W (0x11000 used)
+;;;;   A + 0x300000 + i*0x20000  record i's window W (0x11000 used), its wide filter after it (0x1000)
 ;;;;   A + 0x500000 + i*0x4000   record i's per-CPU block (GS)
 ;;;;   A + 0x540000           the thread page (table at +0x13000)
 ;;;;   A + 0x560000           the sync-cell arena (512 KB)
@@ -51,7 +51,7 @@
 ;;;;   B + 0x018000           result buffer, 64 KB
 ;;;;   B + 0x028000..0x2F0000 stack, about 2.8 MB (the room the window's distance from
 ;;;;                          its frames leaves anyway)
-;;;;   B + 0x300000           window W (0x11000 used)
+;;;;   B + 0x300000           window W (0x11000 used), its wide filter after it (0x1000)
 ;;;; The records themselves are in the thread page after record 15; the collector walks
 ;;;; as many as the table's +0xF8 word says (translate-x64 EMIT-STW-LOAD-NRECS).
 
@@ -222,7 +222,7 @@
    registers, all zero) and then that address, then the DEAD stub's."
   (declare (ignore core))
   (let ((w (%bt-window i)) (pc (%bt-percpu i)) (rec (%bt-rec i)) (top (%bt-stack-top i)))
-    (dotimes (k 8704) (%gc-write64 (+ w (* k 8)) 0))
+    (dotimes (k 9216) (%gc-write64 (+ w (* k 8)) 0))  ; and the filter after it
     (dotimes (k 2048) (%gc-write64 (+ pc (* k 8)) 0))
     ;; its handler frames, when the image keeps them at FS:#x0FD00000 (32 KB)
     (dotimes (k 4096) (%gc-write64 (+ (- w #x300000) (* k 8)) 0))
@@ -236,6 +236,11 @@
     ;; gateway's start died on an illegal instruction.
     (setf (mem-ref (+ (%bt-dynb-stack i) 8) :u64) 959)
     (setf (mem-ref (+ w #xC60) :u64) (+ (%bt-dynb-stack i) 16))
+    ;; ITS WIDE FILTER, 4096 counters in the page after the window (modus prelude %DYNB-FILTER), as
+    ;; a hosted thread has one.  With the narrow one's 256 and the forty or so specials a thread
+    ;; starts with, a read of one it never bound often walked them all: 670 ns on an i3 where the
+    ;; main thread needs 4, and 32 with this.
+    (setf (mem-ref (+ w #xC70) :u64) (+ w #x11000))
     (setf (mem-ref (+ pc 16) :u64) i)                 ; CPU id = record index (2i raw)
     (dotimes (k 16) (%gc-write64 (+ rec (* k 8)) 0))
     (setf (mem-ref (+ rec #x20) :u32) 0)              ; home: core 0
