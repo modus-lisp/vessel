@@ -10,7 +10,7 @@
       (loop for line = (read-line in nil) while line
             do (when (and (> (length line) 7) (string= "(defun " line :end2 7))
                  (let* ((name (string-downcase (subseq line 7 (position #\Space line :start 7)))) (old (gethash name seen)))
-                   (when (and old (not (equal old (pathname-name file))))
+                   (when old
                      (incf bad) (format t "FAIL ~A is defined in ~A and in ~A~%" name old (pathname-name file)))
                    (setf (gethash name seen) (pathname-name file)))))))
   (format t "names-test: ~D functions of ~D files, ~D defined twice: ~:[FAIL~;PASS~]~%" (hash-table-count seen) files bad (and (zerop bad) (> files 10)))

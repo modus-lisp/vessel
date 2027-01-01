@@ -423,7 +423,7 @@
 (defconstant +ink+ #xDCE4EE) (defconstant +dim+ #x8593A6) (defconstant +panel+ #x0B0F17)
 (defun %fluid-inset (w) "The insets' x and width in a picture W wide, or NIL." (when (>= w 900) (let ((iw (min 340 (floor w 5)))) (list (- w iw 24) iw))))
 
-(defun %fluid-room (w h)
+(defun %fluid-beside (w h)
   "What fits in a picture W by H beside the numbers, which are 312 tall and 286 wide: the scale at the bottom left
    (or NIL), and the help's middle and text."
   (let* ((scale (>= h 412)) (from (cond (scale 364) ((>= h 344) 12) (t 298))) (to (- w 12))
@@ -433,7 +433,7 @@
 
 (defun %fluid-static (fl w h)
   "What stays: titles, names, the insets and their scales."
-  (let ((m (fluid-static-marks fl)) (x 24) (y 20) (inset (%fluid-inset w)) (room (%fluid-room w h)))
+  (let ((m (fluid-static-marks fl)) (x 24) (y 20) (inset (%fluid-inset w)) (room (%fluid-beside w h)))
     (marks-clear m)
     (mark m (- x 12) (- y 8) 274 300 +panel+ :alpha 0.72)
     (when (first room) (mark m (- x 12) (- h 96) 340 86 +panel+ :alpha 0.72))
@@ -599,21 +599,28 @@
 
 (defun %fluid-window (desk fb)
   "The app: a picture is begun when the one before is done, and nothing of the desk waits for it.  Covered, it rests."
-  (let* ((w (glass:fb-width fb)) (h (glass:fb-height fb)) (k (%fluid-points)) (view nil) (fl nil) (end nil) (painted nil))
-    (glass:fb-fill fb #x0B0F17)
-    (glass:fb-text fb 24 20 "Fluid: asking the card ..." :size 14 :color #x8593A6)
-    (values (lambda (down key) (when fl (fluid-key fl down key)))
+  (let* ((w (glass:fb-width fb)) (h (glass:fb-height fb)) (k (%fluid-points)) (view nil) (fl nil) (end nil) (painted nil) (why nil))
+    (flet ((say (text) (glass:fb-fill fb #x0B0F17) (glass:fb-text fb 24 20 text :size 14 :color #x8593A6)))
+     (say "Fluid: asking the card ...")
+     (values (lambda (down key) (when fl (fluid-key fl down key)))
             (lambda (mask x y) (when fl (fluid-pointer fl mask x y)))
             (lambda ()
               (cond ((null painted) (setq painted 1) t)
                     ((eql painted 1) (setq painted 2) nil)   ; that is on the screen: the kernels are made now
                     ((eql painted 2)
-                     (setq painted 3 view (kiln-gpu:gpu-window-view (* k w) (* k h)) fl (fluid-up view) end (nvw-window-show desk fb view)) nil)
+                     (setq painted 3)
+                     (handler-case (progn (setq view (kiln-gpu:gpu-window-view (* k w) (* k h)) fl (fluid-up view) end (nvw-window-show desk fb view)) nil)
+                       (error (e)                                  ; it is said once, and the window stays as it is
+                         (setq why (substitute #\Space #\Newline (format nil "Fluid does not start: ~A" e)))
+                         (t4-log "~A" why)
+                         (when fl (fluid-down fl) (setq fl nil))
+                         (say why) t)))
+                    (why nil)
                     ((and (kiln-gpu:gpu-view-ready view) (%nvw-window-boxes desk fb)) (fluid-frame fl) nil)))
             nil
             (lambda () (when end (funcall end)) (when fl (fluid-down fl) (setq fl nil)))
             (lambda (nw nh)
-              (setq w (min nw (floor *t4-w* k)) h (min nh (floor *t4-h* k))) (glass:fb-resize fb w h #x0B0F17) (when view (kiln-gpu:gpu-view-resize view (* k w) (* k h)))))))
+              (setq w (min nw (floor *t4-w* k)) h (min nh (floor *t4-h* k))) (glass:fb-resize fb w h #x0B0F17) (if why (say why) (when view (kiln-gpu:gpu-view-resize view (* k w) (* k h)))))))))
 
 (defun %fluid-on-desk (desk dw dh)
   "On the menu of every card KILN-GPU works on."
