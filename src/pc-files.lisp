@@ -185,7 +185,7 @@
 (defun pc-install-peas (files)
   "Install the peas FILES, each (NAME . THUNK giving its octets), each once what it depends on is
    here; what became of each goes in the Startup report."
-  (let ((todo nil) (hooks (copy-list *kiln-desk-setup-hooks*)))
+  (let ((todo nil) (hooks (copy-list *kiln-desk-setup-hooks*)) (calls (or modus-int::*jit-bridge-count* 0)))
     (dolist (f files)
       (handler-case
           (let ((p (pea-from-octets (funcall (cdr f)))))
@@ -202,6 +202,8 @@
           (serious-condition (c) (%pcf-say :fail (cdr x) (format nil "~A" c))))))
     (dolist (x todo)
       (%pcf-say :fail (cdr x) (format nil "needs ~{~A~^, ~}" (remove-if #'pea-installed (pea-depends-on (car x))))))
+    ;; the calls in what came, to what came after them, go straight from now on (modus mvm-eval SETTLING)
+    (when (fboundp 'modus-int::%jit-settle-bridges) (funcall 'modus-int::%jit-settle-bridges calls))
     ;; an app installed after the desk is up (Lem's Editor) registers itself through a setup hook,
     ;; which the desk ran at its start: run the new ones now
     (when (and *kiln-desk* *kiln-desk-size*)
