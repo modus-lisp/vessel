@@ -152,6 +152,11 @@
               (modus-int::%sleep-ms 500) (modus-int::io-out-byte #x64 #xFE)))))
       (kiln-t420-main)))
 
+;;; A heap with no room left for the error that says so: the desk could only stand still.  Modus starts the
+;;; machine again instead, and the desk comes back with the windows it had.
+(let ((s (find-symbol "*HEAP-FULL-RESTART*" "MODUS-INT")))
+  (when s (setf (symbol-value s) t)))
+
 ;;; ---- each start ----------------------------------------------------------------------------------------------------
 (defun %lvs-on-trial-p ()
   "Is this start the first of the system that was to start?"
