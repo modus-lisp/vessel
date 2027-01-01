@@ -34,6 +34,8 @@
   (incf *lv-version*)
   (when *lvs-told* (funcall *lvs-told*)))
 
+(defvar *lvs-parts* '(:efi :sum :core) "The files a version of this disk is made of: a PC's.  A Mac's is one, (:core).")
+
 ;;; ---- what a set says of it ------------------------------------------------------------------------------------
 (defun %lvs-read (set build)
   "SET's system, checked for sense, or NIL: it brings none."
@@ -50,14 +52,16 @@
                                      ;; each starts on a sector, or it could not be written by itself
                                      (every (lambda (p) (zerop (mod (third p) 512))) (butlast (getf f :pieces)))
                                      (= (getf f :size) (reduce #'+ (getf f :pieces) :key #'third)))))
-                            '(:efi :sum :core)))
+                            *lvs-parts*))
           (error "the system it brings is not described right")))
       s)))
 
 (defun %lvs-place ()
   "The version a new system can go to, or NIL: this disk has one version only."
-  (let ((r (pc-slot-running)))
-    (and r (progn (pc-slots-find) (assoc :slot *pcu*)) (ignore-errors (and (%pcu-file :core) (%pcu-file :efi) (%pcu-file :sum))) (- 3 r))))
+  (if (fboundp 'mac-slot-idle)
+      (ignore-errors (funcall 'mac-slot-idle))           ; modus ppcmac-slots.lisp: also when it came from the network
+      (let ((r (pc-slot-running)))
+        (and r (progn (pc-slots-find) (assoc :slot *pcu*)) (ignore-errors (every #'%pcu-file *lvs-parts*)) (- 3 r)))))
 
 (defun %lvs-look (r set how)
   "Release R's SET, whose peas here are HOW: is there a system in it to have?  On the thread."

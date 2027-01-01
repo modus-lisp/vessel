@@ -192,6 +192,20 @@
   (setq dies t *running* '(1 nil))
   (check "the good one never" (and (handler-case (progn (kiln-t420-start) nil) (error () t)) (= resets 2))))
 
+;;; ---- a Mac's: a version is one file, a release a system and no peas (modus scripts/ppcmac/ppcmac-slots.lisp)
+(let ((*lvs-parts* '(:core)))
+  (flet ((mac-release (build)
+           (let ((s (octets (list :pea-set 1 :peas nil :system (list :build build :core (format nil "modus-~D" build) :files (remove :core (files (image build)) :key #'car :test-not #'eq))))))
+             (list :build build :sha256 (up s) :size (length s) :servers '("s") :text ""))))
+    (new-machine) (setq *newest* (mac-release 3)) (%lv-look)
+    (check "a system alone is offered, and no peas" (and (eq :found (getf *lvs* :stage)) (null *lv-offer*) (eq :idle *lv-doing*) (search "new system" *lv-note*)))
+    (setq *fetched* nil) (%lv-look) (check "looked at again: its set, and nothing more" (and (equal *fetched* (list (getf *newest* :sha256))) (eq :found (getf *lvs* :stage))))
+    (%lv-do :system) (%lv-look)
+    (check "asked for, it is fetched and tried" (and (eq :ready (getf *lvs* :stage)) (equal *slot* '(1 2)) (eql 3 (built 2)) (eq :system (start)) (eql 3 *lv-build*)))
+    (minute) (check "and is the good one" (and (equal *slot* '(2 0)) (eql 1 (%lvs-back-to)) (eq :idle *lv-doing*)))
+    (setq *newest* (mac-release 4)) (setf (getf *settings* :updates) :auto) (%lv-look)
+    (check "by itself too" (and (eq :ready (getf *lvs* :stage)) (equal *slot* '(2 1)) (eq :system (start)) (eql 4 *lv-build*))))
+  (check "neither peas nor a system is no release" (handler-case (progn (%lv-set-read (octets '(:pea-set 1 :peas nil))) nil) (error () t))))
 ;; the power cut at every write there is, from the look to the good one
 (let ((ok t) (starts 0) (cuts 0))
   (loop for cut from 1 to 200
