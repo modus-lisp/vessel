@@ -96,9 +96,42 @@
       (dolist (name (loop for name being the hash-keys of (modus-int::lxn-kids to) unless (gethash name now) collect name)) (%pca-unname to name)))))
 (defun %pca-erase ()
   "Android as it is in its file: it has to start from the beginning."
-  (dolist (path '("/spaces/android/data" "/spaces/android/frozen"))
+  (dolist (path '("/spaces/android/data" "/spaces/android/frozen" "/spaces/android/lists"))
     (let ((d (modus-int::linux-kept-directory *pcl-kept* path)))
       (dolist (name (loop for name being the hash-keys of (modus-int::lxn-kids d) collect name)) (%pca-unname d name)))))
+;;; What another Modus froze is of no use, and after each new system of the desk's Android starts from the beginning.  But it
+;;; believes only its own lists, and those of /data are as they were when it first started: it removes each application that
+;;; was installed later.  So whenever it is frozen its lists are copied too, and it gets them back before it starts so.
+(defparameter +pca-lists+ '("/system" "/system_de" "/system_ce" "/misc" "/misc_de" "/misc_ce" "/property") "Where in /data Android has what it knows of its applications.")
+(defparameter +pca-no-lists+ '("dropbox" "package_cache" "snapshots" "recent_images") "What of that is only large.")
+(defun %pca-copy (n)
+  "N, a file or a directory with all that is in it, once more; NIL if it is neither, nor a link."
+  (let ((new (case (modus-int::lxn-kind n)
+               (:dir (let ((d (modus-int::lx-new-dir)))
+                       (loop for name being the hash-keys of (modus-int::lxn-kids n) using (hash-value x)
+                             do (let ((y (and (not (member name +pca-no-lists+ :test #'equal)) (%pca-copy x)))) (when y (setf (gethash name (modus-int::lxn-kids d)) y))))
+                       d))
+               (:link (modus-int::lx-new-node :kind :link :target (modus-int::lxn-target n)))
+               (:file (let ((size (modus-int::lxn-size n))) (modus-int::lx-new-node :data (modus-int::lx-node-bytes n 0 size) :size size))))))
+    (when new
+      (setf (modus-int::lxn-mode new) (modus-int::lxn-mode n) (modus-int::lxn-mtime new) (modus-int::lxn-mtime n)
+            (modus-int::lxn-who new) (modus-int::lxn-who n) (modus-int::lxn-notes new) (copy-list (modus-int::lxn-notes n))))
+    new))
+(defun %pca-weight (n) (if (modus-int::lxn-kids n) (loop for x being the hash-values of (modus-int::lxn-kids n) sum (%pca-weight x)) (* 4096 (ceiling (modus-int::lxn-size n) 4096))))
+(defun %pca-keep-lists (tree)
+  "It has been frozen: what it knows of its applications is copied, all of it or, if there is no room, nothing."
+  (let ((new (modus-int::lx-new-dir)) (to (modus-int::linux-kept-directory *pcl-kept* "/spaces/android")))
+    (dolist (path +pca-lists+)
+      (let* ((n (modus-int::lx-walk tree (modus-int::lx-parts (concatenate 'string "/data" path)) nil)) (c (and n (%pca-copy n))))
+        (when c (setf (gethash (subseq path 1) (modus-int::lxn-kids new)) c))))
+    (if (modus-int::lxs-room-p (%pca-weight new)) (%pca-name to "lists" new)
+        (t4-log "~A: no room to copy its lists" (pcs-name *pcl*)))))
+(defun %pca-give-lists ()
+  "Before Android starts from the beginning: it knows the applications that were there when it was last frozen."
+  (let ((to (modus-int::linux-kept-directory *pcl-kept* "/spaces/android/data")) (from (gethash "lists" (modus-int::lxn-kids (modus-int::linux-kept-directory *pcl-kept* "/spaces/android")))))
+    (when (and from (plusp (hash-table-count (modus-int::lxn-kids to))))
+      (loop for name being the hash-keys of (modus-int::lxn-kids from) using (hash-value n) do (%pca-name to name (%pca-copy n)))
+      (t4-log "~A: it gets its lists back" (pcs-name *pcl*)))))
 (defun %pca-live (paths)
   (let ((l paths))
     (lambda (path) (some (lambda (x) (let ((n (length x))) (and (>= (length path) n) (string= x path :end2 n) (or (= n (length path)) (char= #\/ (char path n)))))) l))))
@@ -119,6 +152,7 @@
              (loop for n in files for name in '("pages" "state") do (%pca-name d name n))
              (t4-log "~A: frozen, ~S, ~D ms" (pcs-name *pcl*) r (floor (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))
              (%pca-drop tree)
+             (%pca-keep-lists tree)
              (setf (pca-frozen a) t)))
       (%pca-unname d "new-pages") (%pca-unname d "new-state")
       (modus-int::linux-stop by))
@@ -154,7 +188,8 @@
             ((eq x :woken)
              (setf (pca-trial a) :apps)
              (modus-int::android-applications top
-               (lambda (l)
+               (lambda (l &aux (added (%pca-added (pcs-tree *pcl*))))     ; one that was installed is not started for this
+                 (setq l (remove-if (lambda (x) (member (subseq (first x) 0 (position #\/ (first x))) added :test #'string=)) l))
                  (if (null l) (done nil)
                      (let ((d (modus-int::android-plug (modus-int::dr-of top) (car +pca-first+) (cdr +pca-first+))))
                        (setf (pca-trial a) (list d (first (modus-int::android-packages-of l)) (get-internal-real-time) nil))
@@ -206,6 +241,7 @@
     (if (%pca-thaw) (%pca-turn) (%pca-boot))))
 (defun %pca-boot ()
   (let* ((a (pcs-droid *pcl*)) (tree (modus-int::linux-tree (append (modus-int::android-files) (modus-int::linux-base 3)))))
+    (%pca-give-lists)
     (modus-int::linux-share tree "/data" *pcl-kept* "/spaces/android/data")
     (setf (pcs-tree *pcl*) tree
           modus-int::*an-properties* (append (modus-int::android-properties (or (%pca-text tree "/system/build.prop.all") (error "ANDROID.IMG is not one of desk-android's"))) '(("ro.property_service.version" . "2")))
