@@ -111,21 +111,29 @@
   (when (%kiln-stats-on-p) (%kiln-radio-stats-reset))
   (setf *kiln-gen-last* nil)
   (setf *kiln-stats* (and (%kiln-stats-on-p)
-                          (list :t0 (get-internal-real-time) :passes 0 :sum 0 :max 0 :paint 0 :dry 0
+                          (list :t0 (%kiln-now) :passes 0 :sum 0 :max 0 :paint 0 :dry 0
                                 :gc (modus-int::%gc-epoch) :frame (%kiln-stats-frame-no) :gap 0
-                                :last-change (get-internal-real-time) :last-frame (%kiln-stats-frame-no)
+                                :last-change (%kiln-now) :last-frame (%kiln-stats-frame-no)
                                 :tick 0 :scale 0 :blit 0 :hooks 0 :px 0 :blits 0 :self 0 :input 0 :events 0 :wait 0
                                 :qmin most-positive-fixnum
                                 :underruns (max 0 (%kiln-sys 1013 0 0 0))))))
 (defun %kiln-stats-add (key us)
   "Add US microseconds (or a count) to the stats' KEY, when stats are on."
   (when *kiln-stats* (incf (getf *kiln-stats* key) us)))
+;;; THE LOOP'S CLOCK.  A 32-bit machine whose fixnums the microseconds since its start do not fit answers with
+;;; its own here (the PowerPC Mac's timebase: modus scripts/ppcmac/ppcmac-desk.lisp): every look at
+;;; GET-INTERNAL-REAL-TIME would be garbage there.
+(defun %kiln-now () "A moment, for %KILN-SINCE." (get-internal-real-time))
+(defun %kiln-since (then) "Microseconds since the moment THEN: a few seconds at most." (- (get-internal-real-time) then))
 (defmacro %kiln-timed ((key) &body body)
-  "BODY, its time added to the stats' KEY (microseconds)."
+  "BODY, its time added to the stats' KEY (microseconds), when stats are on."
   (let ((t0 (gensym)))
-    `(let ((,t0 (get-internal-real-time)))
+    `(let ((,t0 (and *kiln-stats* (%kiln-now))))
        (multiple-value-prog1 (progn ,@body)
-         (%kiln-stats-add ,key (- (get-internal-real-time) ,t0))))))
+         (when ,t0 (%kiln-stats-add ,key (%kiln-since ,t0)))))))
+(defvar *kiln-activity-more* nil
+  "NIL, or a function of a second's sample (a plist) that answers the sample to keep: a platform's own figures in
+   front of ours, and under :LINES more lines of text for Activity.")
 (defun %kiln-stats-frame-no ()
   (if *kiln-stats-player* (funcall (find-symbol "PLAYER-FRAME-NO" "WARP-MEDIA") *kiln-stats-player*) 0))
 ;;; THE GENERATIONAL COLLECTOR's figures, where the image has one (modus MODUS_X64_GEN=1, after
@@ -155,12 +163,12 @@
     (when (and queued (< queued 960)) (incf (getf s :dry)))
     (when queued (setf (getf s :qmin) (min (getf s :qmin) queued)))
     ;; the longest the picture stood still: the gap between one new frame and the next
-    (let ((f (%kiln-stats-frame-no)) (now (get-internal-real-time)))
+    (let ((f (%kiln-stats-frame-no)) (now (%kiln-now)))
       (when (/= f (getf s :last-frame))
-        (setf (getf s :gap) (max (getf s :gap) (floor (- now (getf s :last-change)) 1000))
+        (setf (getf s :gap) (max (getf s :gap) (floor (%kiln-since (getf s :last-change)) 1000))
               (getf s :last-change) now (getf s :last-frame) f)))
-    (when (>= (- (get-internal-real-time) (getf s :t0)) 1000000)
-      (let ((us (max 1 (- (get-internal-real-time) (getf s :t0)))))
+    (when (>= (%kiln-since (getf s :t0)) 1000000)
+      (let ((us (max 1 (%kiln-since (getf s :t0)))))
         (let ((sm (list :busy (max 0 (min 100 (round (* 100 (- us (getf s :wait))) us)))
                         :passes (getf s :passes) :mean (floor (getf s :sum) (max 1 (getf s :passes)))
                         :max (getf s :max) :events (getf s :events) :input (floor (getf s :input) 1000)
@@ -179,6 +187,7 @@
                 (setf *kiln-gen-last* (list majors promoted)
                       sm (list* :old old :old-cap cap :majors dmaj :all-majors majors
                                 :minors (max 0 (- (getf sm :gc) dmaj)) :promoted dpro sm)))))
+          (when *kiln-activity-more* (setf sm (or (ignore-errors (funcall *kiln-activity-more* sm)) sm)))
           (setf (aref *kiln-activity* (mod *kiln-activity-n* +kiln-activity-len+)) sm))
         (incf *kiln-activity-n*))
       (when (%kiln-stats-print-p)
@@ -321,6 +330,20 @@
        (let ((surfs (find-symbol "WM-SURFACES" "GLASS.WM")) (title (find-symbol "SURF-TITLE" "GLASS.WM")))
          (mapcar (lambda (sf) (funcall title sf)) (funcall surfs desk)))))))
 
+(defvar *kiln-clock-fps* nil
+  "How often a second the Station Clock is drawn; NIL, every frame.  (Every frame was all a PowerBook G4 did.)")
+(defun %kiln-slowed (fps values)
+  "VALUES, a window's (glass.wm's surface contract), with its look at whether it must be drawn -- the third -- asked
+   at most FPS times a second."
+  (let ((draw (third values)) (at nil))
+    (when (and fps draw)
+      (setf (third values)
+            (lambda ()
+              (when (or (null at) (>= (%kiln-since at) (floor 1000000 fps)))
+                (setf at (%kiln-now))
+                (funcall draw)))))
+    (values-list values)))
+
 (defun %kiln-activity-app (fb)
   "Activity: the processor, the heap and the loop, redrawn as each second's sample comes."
   (incf *kiln-stats-viewers*)
@@ -382,6 +405,9 @@
                           (glass:fb-text fb 12 (+ y 18)
                                          (format nil "Up ~D:~2,'0D:~2,'0D" (floor up 3600) (mod (floor up 60) 60) (mod up 60))
                                          :size 12 :color fg)
+                          (dolist (line (getf sm :lines))       ; the platform's (*KILN-ACTIVITY-MORE*)
+                            (glass:fb-text fb 12 (+ y 36) line :size 12 :color fg)
+                            (incf y 18))
                           (let ((ws (%kiln-activity-windows)) (y (+ y 42)))
                             (when ws
                               (glass:fb-text fb 12 y "Windows" :size 13 :color dim)
@@ -600,6 +626,15 @@
           (when s (push (cons name s) *wm-syms*))
           s))))
 (defun %wm-call (name &rest args) (apply (symbol-function (%wm-sym name)) args))
+;; What runs every frame: %WM-SYM compares its way through the list each time, 30-100 us on a G4 and most of an idle
+;; pass there.  Here each name has a symbol of its own whose value is the one it found.
+(defun %wm-known (cell name)
+  (if (boundp cell)
+      (symbol-value cell)
+      (let ((s (%wm-sym name))) (when s (setf (symbol-value cell) s)) s)))
+(defmacro %wm-there (name) "(%WM-SYM NAME), NAME a literal, quickly."
+  `(%wm-known ',(intern (concatenate 'string "%WM>" name) "COMMON-LISP-USER") ,name))
+(defmacro %wm-do (name &rest args) "(%WM-CALL NAME ...), NAME a literal, quickly." `(funcall (%wm-there ,name) ,@args))
 (defvar *wm-desk-last* nil "The last desk %WM-DESK-P said yes to.")
 (defun %wm-desk-p (desk)
   (or (and desk (eq desk *wm-desk-last*))
@@ -638,7 +673,7 @@
       (glass.desk:make-desk fb)))
 
 (defun %kiln-desk-fb (desk)
-  (if (%wm-desk-p desk) (%wm-call "WM-FB" desk) (glass.desk:desk-fb desk)))
+  (if (%wm-desk-p desk) (%wm-do "WM-FB" desk) (glass.desk:desk-fb desk)))
 
 (defvar *kiln-desk-place* '(1 0 0)
   "(MAG X0 Y0): where the running desk is on the screen -- each desk pixel MAG x MAG screen
@@ -693,10 +728,25 @@
       (%kiln-desk-open desk (if (consp spec) (first spec) spec))))
 
 (defun %kiln-desk-key (desk down keysym)
-  (if (%wm-desk-p desk) (%wm-call "WM-KEY" desk down keysym) (glass.desk:desk-key desk down keysym)))
+  (if (%wm-desk-p desk) (%wm-do "WM-KEY" desk down keysym) (glass.desk:desk-key desk down keysym)))
 
 (defun %kiln-desk-pointer (desk mask x y)
-  (if (%wm-desk-p desk) (%wm-call "WM-POINTER" desk mask x y) (glass.desk:desk-pointer desk mask x y)))
+  (if (%wm-desk-p desk) (%wm-do "WM-POINTER" desk mask x y) (glass.desk:desk-pointer desk mask x y)))
+
+(defvar *kiln-take-input* nil
+  "NIL, or a function of the desk that gives it every event that waits (%KILN-DESK-POINTER, %KILN-DESK-TYPED) and
+   answers how many there were.  For a machine where pseudo-syscall 1004's packed events are bignums; the loop
+   then asks this once a frame, and 1004 never.")
+
+(defun %kiln-desk-typed (desk down ks)
+  "A key of the machine's keyboard, KS, pressed (DOWN) or released."
+  (cond ((not down) (%kiln-desk-key desk nil ks))
+        ;; ~ or / with no text window focused opens a Terminal (typed into one, they are just characters)
+        ((and (or (= ks #x7e) (= ks #x2f)) (not (%kiln-desk-focus-text-p desk)))
+         (%kiln-desk-open desk "Terminal"))
+        (t (when (and (= ks #xff0d) *kiln-present-changes*)
+             (funcall *kiln-present-changes*))             ; the line is drawn before it runs
+           (%kiln-desk-key desk t ks))))
 
 (defun %kiln-desk-keyboard (desk fn)
   "FN (lambda (on)) raises and lowers the host's keyboard as the focus takes text or not."
@@ -722,7 +772,7 @@
   "Poll the windows and composite; (values CHANGED X Y W H), the rectangle to show.  glass.wm
    reports its damage on the screen framebuffer (FB-MARK-FRAME), as its RFB sender reads it."
   (if (%wm-desk-p desk)
-      (let ((fb (%wm-call "WM-FB" desk)))
+      (let ((fb (%wm-do "WM-FB" desk)))
         ;; THE MOVES the events since the last tick made, first, before the windows' own changes
         ;; join them: a frame of moves alone goes to *KILN-SHOW-MOVE*; anything else is put back
         (when *kiln-show-move*
@@ -732,7 +782,7 @@
               (unless (and exact copy (consp d)
                            (ignore-errors (funcall *kiln-show-move* fb d copy)))
                 (glass:fb-mark-frame fb d copy)))))
-        (%wm-call "WM-TICK" desk)
+        (%wm-do "WM-TICK" desk)
         (let ((d (nth-value 1 (glass:fb-take-frame fb)))
               (fw (glass:fb-width fb)) (fh (glass:fb-height fb)))
           (cond ((null d) nil)
@@ -1211,8 +1261,10 @@
       (when (and app (fboundp app))
         (%kiln-desk-register-app desk "Station Clock"
                                  (lambda (fb)
-                                   (funcall app fb :zone (and (boundp '*kiln-time-zone*)
-                                                              (symbol-value '*kiln-time-zone*))))
+                                   (%kiln-slowed *kiln-clock-fps*
+                                                 (multiple-value-list
+                                                  (funcall app fb :zone (and (boundp '*kiln-time-zone*)
+                                                                             (symbol-value '*kiln-time-zone*))))))
                                  :width 300 :height 300 :density-aware t)))
     (%kiln-desk-register-app desk "Notes" #'glass.desk:notes-app
                                   :width (min dw 520) :height (min dh 400))
@@ -1350,7 +1402,15 @@
         (format t "~&kiln: video in ~:[reel~;the platform's decoder, reel where it declines~]~%" (symbol-value s))))
     (loop
      (handler-case
-      (let ((e (if (shiftf frame-next nil) 0 (or (shiftf held nil) (%kiln-sys 1004 0 0 0)))))
+      (let ((e (cond ((shiftf frame-next nil) 0)
+                     (*kiln-take-input*
+                      (setf *kiln-phase* :events)
+                      (let ((n (%kiln-timed (:input) (funcall *kiln-take-input* desk))))
+                        (when (plusp n)
+                          (setq *kiln-input-at* (get-internal-real-time))
+                          (%kiln-stats-add :events n)))
+                      0)
+                     (t (or (shiftf held nil) (%kiln-sys 1004 0 0 0))))))
         ;; MOVES COALESCE: of a run of finger moves waiting together only the last matters -- a
         ;; drag recomposited the window for every one, and a 120 Hz touch screen reports two or
         ;; more a frame.  The first event that is not a move is held for the next pass.
@@ -1364,13 +1424,13 @@
                           ((eql (%kiln-move-kind n) kind) (setq e n))
                           (t (setq held n) (return)))))))
         (if (zerop e)
-            (let ((t0 (get-internal-real-time))
-                  (queued (and *kiln-stats* mixer (%kiln-sys 1012 0 0 0)))
-                  (tp 0))
+            (let* ((t0 (%kiln-now))
+                   (queued (and *kiln-stats* mixer (%kiln-sys 1012 0 0 0)))
+                   (tp t0))
               ;; FULL SCREEN: a unit filling a turned screen asks for all of it (Media's theater):
               ;; the desk goes over the safe area's margins, and comes back inside them after
-              (when (and (%wm-desk-p desk) (%wm-sym "WM-WANTS-FULLSCREEN"))
-                (let ((want (and (%wm-call "WM-WANTS-FULLSCREEN" desk) t)))
+              (when (and (%wm-desk-p desk) (%wm-there "WM-WANTS-FULLSCREEN"))
+                (let ((want (and (%wm-do "WM-WANTS-FULLSCREEN" desk) t)))
                   (unless (eq want full)
                     (setq full want)
                     (let ((lay (%kiln-layout sw sh k top full bottom)))
@@ -1381,7 +1441,7 @@
               (setf *kiln-phase* :audio)
               (when mixer (%kiln-pump-audio mixer sink))
               (setf *kiln-phase* :tick)
-              (setf tp (get-internal-real-time))
+              (when *kiln-stats* (setf tp (%kiln-now)))
               ;; ONLY WHAT CHANGED is magnified and shown: a video window is a fifth of the
               ;; screen, and the whole of it 2x was most of a frame
               (multiple-value-bind (changed x y w h) (%kiln-timed (:tick) (%kiln-desk-tick desk))
@@ -1405,8 +1465,7 @@
                       (%kiln-timed (:blit) (%kiln-show-i420 (%kiln-desk-fb desk) mag x0 y0 x y w h)))))
               (setq *kiln-activity-drew* nil)
               (when *kiln-stats*
-                (%kiln-stats-pass (floor (- (get-internal-real-time) t0) 1000)
-                                  (floor (- (get-internal-real-time) tp) 1000) queued))
+                (%kiln-stats-pass (floor (%kiln-since t0) 1000) (floor (%kiln-since tp) 1000) queued))
               (setf *kiln-phase* :hooks)
               (%kiln-run-queued-frame)
               (%kiln-timed (:hooks) (%kiln-run-frame-hooks))
@@ -1420,7 +1479,7 @@
               ;; a drag stuttered.  Elsewhere the sleep stays.
               (if vsync
                   (%kiln-timed (:wait) (if *kiln-vsync-wait* (funcall *kiln-vsync-wait*) (%kiln-sys 1008 34 0 0)))
-                  (let ((left (- 16 (floor (- (get-internal-real-time) t0) 1000))))
+                  (let ((left (- 16 (floor (%kiln-since t0) 1000))))
                     ;; A platform frame wait (the T420's) runs even with no time left: it is where
                     ;; that desk ticks its gateway, reads its command channel and lets its threads
                     ;; run, and a desk whose frames all ran long did none of it.
@@ -1481,17 +1540,8 @@
                   ;; keyboard, text typed in); 8 a press alone and 9 a release (a Mac's keys, the
                   ;; modifiers among them)
                   (let ((ks (logand e #xFFFFFFFFFF)))
-                    ;; ~ or / with no text window focused opens a Terminal (typed into one,
-                    ;; they are just characters)
-                    (cond ((and (or (= ks #x7e) (= ks #x2f))
-                                (/= type 9)
-                                (not (%kiln-desk-focus-text-p desk)))
-                           (%kiln-desk-open desk "Terminal"))
-                          ((= type 9) (%kiln-desk-key desk nil ks))
-                          (t (when (and (= ks #xff0d) *kiln-present-changes*)
-                               (funcall *kiln-present-changes*))   ; the line is drawn before it runs
-                             (%kiln-desk-key desk t ks)
-                             (when (= type 4) (%kiln-desk-key desk nil ks)))))
+                    (%kiln-desk-typed desk (/= type 9) ks)
+                    (when (= type 4) (%kiln-desk-typed desk nil ks)))
                   (progn
                     (%kiln-stats-add :events 1)
                     (%kiln-timed (:input)
@@ -1504,5 +1554,5 @@
                                       (if (fboundp 'modus-int::%escape-describe) (modus-int::%escape-describe c) c))
                               ;; A PASS THAT FAILS BEFORE ITS WAIT, every time: the wait is where the platform's own work
                               ;; is done, and without it nobody could reach the machine or take back what broke it
-                              (when (and (member *kiln-phase* '(:audio :tick :hooks)) (fboundp '%kiln-frame-wait))
+                              (when (and (member *kiln-phase* '(:events :audio :tick :hooks)) (fboundp '%kiln-frame-wait))
                                 (ignore-errors (funcall '%kiln-frame-wait 16)))))))))
