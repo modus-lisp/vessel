@@ -56,20 +56,25 @@
   (list windows places))
 
 (defvar *ps-on-desk* nil
-  "NIL where the idle hooks run on the desk's thread; else a function that has its argument called there.")
+  "NIL where the idle hooks run on the desk's thread; else a function that has its argument called there and answers
+   its value (NIL: it was not called).  Looking at the windows takes the desk some milliseconds; the disk, which can take
+   half a second, is the caller's to wait for.")
+
+(defun %ps-look ()
+  "(WINDOWS PLACES) as they are, printed."
+  (list (%ps-print (and (pc-session-p)
+                        (remove-if (lambda (w) (member (getf w :app) *ps-not* :test #'equal))
+                                   (%wm-call "WM-WINDOWS-KEPT" *kiln-desk*))))
+        (%ps-print (%ps-places *kiln-desk*))))
+
 (defun pc-session-save ()
   "The windows, on the disk, if they are not there as they are.  True if it wrote."
-  (if *ps-on-desk* (funcall *ps-on-desk* #'%ps-save) (%ps-save)))
-(defun %ps-save ()
   (let ((now (get-internal-real-time)))
     (setq *ps-seen* *kiln-input-at* *ps-at* now)
     (when (and *kiln-desk* (%wm-desk-p *kiln-desk*) (%wm-sym "WM-WINDOWS-KEPT") (t4-data-kept-p))
-      (let ((windows (%ps-print (and (pc-session-p)
-                                     (remove-if (lambda (w) (member (getf w :app) *ps-not* :test #'equal))
-                                                (%wm-call "WM-WINDOWS-KEPT" *kiln-desk*)))))
-            (places (%ps-print (%ps-places *kiln-desk*))))
-        (unless (equal (list windows places) *ps-text*)
-          (setq *ps-text* (%ps-write windows places 0)
+      (let ((found (funcall (or *ps-on-desk* #'funcall) #'%ps-look)))
+        (when (and found (not (equal found *ps-text*)))
+          (setq *ps-text* (%ps-write (first found) (second found) 0)
                 *ps-ms* (round (* 1000 (- (get-internal-real-time) now)) internal-time-units-per-second))
           t)))))
 
