@@ -26,8 +26,10 @@
 (defvar *bs-shown* 0 "How many of them were on the screen when it was last drawn whole.")
 ;; Modus' console puts them at #x1B100 when a machine starts from MODUS.EFI alone (pc-console.lisp).  A saved
 ;; core does not bring low memory back, so they are taken when this is loaded, on the machine that saves it.
-(defvar *bs-letters* (let ((v (make-array 760 :element-type '(unsigned-byte 8))))
-                       (dotimes (i 760 v) (setf (aref v i) (mem-ref (+ #x1B100 i) :u8))))
+(defun %bs-take-letters ()
+  (let ((v (make-array 760 :element-type '(unsigned-byte 8))))
+    (dotimes (i 760 v) (setf (aref v i) (mem-ref (+ #x1B100 i) :u8)))))
+(defvar *bs-letters* (%bs-take-letters)
   "95 letters from the space on, a byte to a row, 8 rows.")
 (defparameter *bs-paper* #x282828)
 (defparameter *bs-ink* #xE6E6E6)
