@@ -109,6 +109,39 @@
     (setq *t4-shares* (remove name *t4-shares* :key #'car :test #'string=))
     (when e (ignore-errors (funcall (cddr e))) t)))
 
+;;; What Settings' Shares tab does (desk-settings.lisp): the :SMB setting, a server more or less.
+
+(defun %t4sh-list (key)
+  (let ((v (t4-setting key))) (if (and v (keywordp (first v))) (list v) v)))
+
+(defun t4-share-add (name host share &optional (user "") (password ""))
+  "An SMB server into the settings, in the place of one of that name.  HOST can end in a port, \"10.0.0.1:4450\".  T, or
+   (values NIL why)."
+  (flet ((trim (s) (string-trim '(#\Space #\Tab) s)))
+    (let* ((name (trim name)) (share (string-trim "/" (trim share))) (user (trim user))
+           (at (string-left-trim "/" (trim host))) (colon (position #\: at)) (host (subseq at 0 colon))
+           (port (and colon (ignore-errors (parse-integer at :start (+ colon 1))))))
+      (cond ((or (zerop (length name)) (find #\/ name) (char= #\. (char name 0))) (values nil "a name without a / is needed"))
+            ((or (zerop (length host)) (find #\/ host) (find #\Space host)) (values nil "the server is an address or a name"))
+            ((and colon (not (and port (< 0 port 65536)))) (values nil "a port is a number, after the one colon"))
+            ((zerop (length share)) (values nil "the share's name is needed"))
+            ((find-if (lambda (s) (equal name (getf s :name))) (%t4sh-list :blossom)) (values nil "that name is taken"))
+            (t (when (t4-share-mounted-p name) (t4-share-unmount name))
+               (if (t4-setting-keep :smb (append (remove name (%t4sh-list :smb) :key (lambda (s) (getf s :name)) :test #'equal)
+                                                 (list (append (list :name name :host host :share share)
+                                                               (when port (list :port port))
+                                                               (when (plusp (length user)) (list :user user))
+                                                               (when (plusp (length password)) (list :password password))))))
+                   t
+                   (values nil "it could not be kept: is there a data volume?")))))))
+
+(defun t4-share-forget (name)
+  "Disconnect NAME, and take it out of the settings."
+  (t4-share-unmount name)
+  (dolist (key '(:smb :blossom) t)
+    (let* ((old (%t4sh-list key)) (new (remove name old :key (lambda (s) (getf s :name)) :test #'equal)))
+      (unless (= (length old) (length new)) (t4-setting-keep key new)))))
+
 (defun t4-share-places ()
   "Each server as a Network place in Files (warren's ADD-PLACE), connecting when chosen."
   (let ((add (%t4sh-fn "WARREN" "ADD-PLACE")))
