@@ -4,7 +4,7 @@
 (require :asdf)
 (asdf:initialize-source-registry `(:source-registry (:exclude "vendor" "deps" ".git" "test-data") (:tree ,(uiop:ensure-directory-pathname (sb-ext:posix-getenv "LISP_WORKSPACE"))) :inherit-configuration))
 (handler-bind ((warning #'muffle-warning)) (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system "cl-nostr/release") (asdf:load-system "glass/text") (asdf:load-system "cram")))
-(unless (find-package "CL-NOSTR.POOL") (defpackage :cl-nostr.pool (:export #:make-pool #:fetch-events #:close-pool)))
+(unless (find-package "CL-NOSTR.POOL") (defpackage :cl-nostr.pool (:export #:make-pool #:fetch-events #:close-pool #:pool-unreachable)))
 (unless (find-package "CL-NOSTR.BLOSSOM") (defpackage :cl-nostr.blossom (:export #:blossom-fetch #:blossom-url)))
 (defvar *fails* 0)
 (defun check (name ok) (format t "~&LIVE ~:[FAIL~;ok  ~] ~A~%" ok name) (unless ok (incf *fails*)))
@@ -55,6 +55,17 @@
   (flet ((seen () (list (%lv-owners) (%lv-relays) (%lv-mode) (cl-nostr.release:trust-keys (%lv-trust)))))
     (check "the settings on the desk's thread" (equal (seen) (list (list key) '("ws://relay") :ask (list key))))
     (check "and the same on another" (let ((*off-desk* t)) (equal (seen) (list (list key) '("ws://relay") :ask (list key)))))))
+
+;;; ---- nothing found is not the same as nobody asked
+(let ((*settings* '(:update-relays ("ws://one" "ws://two"))) (out nil) (found nil))
+  (handler-bind ((warning #'muffle-warning))
+    (setf (fdefinition 'cl-nostr.pool:make-pool) (lambda (urls &key timeout) (declare (ignore timeout)) urls) (fdefinition 'cl-nostr.pool:close-pool) #'identity
+          (fdefinition 'cl-nostr.pool:fetch-events) (lambda (p f &key timeout) (declare (ignore p f timeout)) found) (fdefinition 'cl-nostr.pool:pool-unreachable) (lambda (p) (declare (ignore p)) out)))
+  (flet ((look () (handler-case (%lv-events '(:filter)) (error (e) (princ-to-string e)))))
+    (check "the relays have nothing" (null (look)))
+    (setq out '("ws://two")) (check "one of two answers, and has nothing" (null (look)))
+    (setq out '("ws://one" "ws://two")) (check "no relay answers: that is said" (equal (look) "ws://one, ws://two did not answer"))
+    (setq found '(:event)) (check "what came is used" (equal (look) '(:event)))))
 
 ;;; ---- which peas
 (defun entry (name id deps) (list :name name :id id :source-id id :depends-on deps :size 1 :sha256 (%lv-sha (octets (list name id deps)))))

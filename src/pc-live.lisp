@@ -210,7 +210,10 @@
 (defun %lv-events (filters)
   (and filters
        (let ((pool (cl-nostr.pool:make-pool (%lv-relays) :timeout 10)))
-         (unwind-protect (cl-nostr.pool:fetch-events pool filters :timeout 8)
+         (unwind-protect (or (cl-nostr.pool:fetch-events pool filters :timeout 8)
+                             ;; nothing, from nobody: not "there is nothing newer", and asked again sooner
+                             (let ((out (cl-nostr.pool:pool-unreachable pool)))
+                               (when (and out (= (length out) (length (%lv-relays)))) (error "~{~A~^, ~} did not answer" out))))
            (ignore-errors (cl-nostr.pool:close-pool pool))))))
 
 (defun %lv-newest-here ()
