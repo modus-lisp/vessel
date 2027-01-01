@@ -29,8 +29,8 @@
     (and (fboundp s) s)))
 
 (defun %threaded-p ()
-  "Whether this board runs threads (modus bare-threads.lisp is in the image)."
-  (and (%kernel-fn "BT-START-EXECUTOR") t))
+  "Whether this board runs threads (modus bare-threads.lisp is in the image, or a PowerPC Mac's ppcmac-threads.lisp)."
+  (and (or (%kernel-fn "BT-START-EXECUTOR") (%kernel-fn "CO-SPAWN")) t))
 
 (defun make-lock (&optional name) (sb-thread:make-mutex :name name))
 (defun make-recursive-lock (&optional name) (sb-thread:make-mutex :name name))
