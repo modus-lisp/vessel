@@ -55,8 +55,12 @@
   (when (fboundp 'pc-disk-sync) (funcall 'pc-disk-sync))
   (list windows places))
 
+(defvar *ps-on-desk* nil
+  "NIL where the idle hooks run on the desk's thread; else a function that has its argument called there.")
 (defun pc-session-save ()
-  "The windows, on the disk, if they are not there as they are.  On the desk's thread.  True if it wrote."
+  "The windows, on the disk, if they are not there as they are.  True if it wrote."
+  (if *ps-on-desk* (funcall *ps-on-desk* #'%ps-save) (%ps-save)))
+(defun %ps-save ()
   (let ((now (get-internal-real-time)))
     (setq *ps-seen* *kiln-input-at* *ps-at* now)
     (when (and *kiln-desk* (%wm-desk-p *kiln-desk*) (%wm-sym "WM-WINDOWS-KEPT") (t4-data-kept-p))
