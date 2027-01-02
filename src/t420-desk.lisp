@@ -267,6 +267,7 @@
       (setq *t4-mouse-retry-at*
             (mapcar (lambda (s) (+ now (* s internal-time-units-per-second))) '(15 45 120))))
     (pushnew '%t4-mouse-retry *t4-idle-hooks*))
+  (when (fboundp 't4-clock-settings) (funcall 't4-clock-settings))      ; the volume's settings may name a server, too
   (when *t4-ntp-server* (pushnew '%t4-clock-retry *t4-idle-hooks*))
   (when (fboundp 'gc-gen-reserve) (pushnew '%t4-gen-gc-keep *t4-idle-hooks*))   ; the old space is made after this
   (when (fboundp '%t4-fault-watch) (pushnew '%t4-fault-watch *t4-idle-hooks*))   ; x64

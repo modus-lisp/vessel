@@ -490,10 +490,13 @@
               t))))
 
 (defun %t4s-network-app (fb) (desk-settings-app fb :network))
+(defun t4-clock-settings ()
+  "The time zone and the time server the settings name, for the desk's start and for whoever asks that server first."
+  (let ((z (ignore-errors (t4-setting :time-zone)))) (when (and (realp z) (<= -14 z 12)) (setq *kiln-time-zone* z)))
+  (let ((s (ignore-errors (t4-setting :time-server)))) (when (stringp s) (setq *t4-ntp-server* s))))
 (defun %t4s-on-desk (desk dw dh)
   "app.lisp's desk-setup hook: Settings on the root menu, and Network, which is its Network tab."
-  (let ((z (ignore-errors (t4-setting :time-zone)))) (when (and (realp z) (<= -14 z 12)) (setq *kiln-time-zone* z)))
-  (let ((s (ignore-errors (t4-setting :time-server)))) (when (stringp s) (setq *t4-ntp-server* s)))
+  (t4-clock-settings)
   (%kiln-desk-register-app desk "Settings" #'desk-settings-app
                            :width (min dw 560) :height (min (- dh 60) 400))
   (%kiln-desk-register-app desk "Network" #'%t4s-network-app
