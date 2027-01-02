@@ -507,6 +507,7 @@
 (defvar *kiln-terminal-elsewhere* nil
   "Bound while a Terminal evaluates: a function of (name asker) that makes the window NAME's.  ASKER, a function of a
    text of forms, asks it and returns at once, a function of nothing that gives the answer once there is one.")
+(defvar *kiln-terminal-says* nil "A text of forms the next Terminal opened evaluates first, as if typed: for a button that opens one.")
 (defvar *kiln-terminal-takeover* nil
   "Bound while a Terminal evaluates: a function of (conn chan host) that turns it into a session.")
 (defvar *kiln-terminal-pty* nil

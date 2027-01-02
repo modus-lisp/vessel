@@ -8,11 +8,12 @@
 ;;;;     (desk-add "powerbook" "npub1...")    a desk to know, which may ask this one too; kept
 ;;;;     (desk-forget "powerbook")
 ;;;;     (desks)                              this one's npub, and those it knows
+;;;; The same with the hand: Settings' Other desks, and the Desks window (desk-desks.lisp).
 ;;;; Both ends must know each other: a desk answers the desks it knows and its owner, and is silent to the rest.  The
 ;;;; owner asks from any nostr client, in a private message to the desk's npub.
 ;;;;
 ;;;; WHO IS LISTED HAS THE WHOLE DESK.  A form does whatever one typed at the Terminal does.  So nothing of this runs
-;;;; until a desk is added (the setting :DESKS, ((NAME NPUB) ...)) or :EMISSARY is :YES.
+;;;; until a desk is added (the setting :DESKS, ((NAME NPUB) ...)) or :EMISSARY is :YES; and nothing while that is :NO.
 ;;;;
 ;;;; HOW.  No connection of its own: the questions go over the relays of the gateway's message bot (glass
 ;;;; START-NOSTR-BOT), so it runs while remote access does, and DESK-EMISSARY-TICK is one of glass's owner hooks, which
@@ -31,6 +32,7 @@
 (defvar *de-again* nil "T: who may ask has changed, and it starts anew.")
 (defvar *de-wants* '() "What is to be asked: (KEY TEXT SECONDS STATE ANSWER) each, newest first; STATE T once it is over.")
 (defvar *de-answers* '() "(REQUEST . TEXT) each, for the tick to send.")
+(defvar *de-strangers* '() "The npubs of desks that asked and are not known, the latest first, three at most: for whoever adds one.")
 
 (defvar *de-fns* '() "((NAME . SYMBOL) ...): looked up once, for the tick calls them all day and finding one makes garbage.")
 (defun %de (name &rest args)
@@ -69,13 +71,22 @@
   :later)
 
 ;;; ---- running -----------------------------------------------------------------------------------------------------
+(defun %de-refused (request)
+  "A desk not known asked something: who it was is all that is kept."
+  (when (%de "REQUEST-FROM-EMISSARY-P" request)
+    (let ((npub (%t4s-call "CL-NOSTR.BECH32" "NPUB-ENCODE" (%de "REQUEST-SENDER" request))))
+      (when npub
+        (let ((l (cons npub (remove npub *de-strangers* :test #'string=)))) (setq *de-strangers* (subseq l 0 (min 3 (length l)))))))))
+
 (defun %de-start (pool)
-  (cond ((not (or (%de-desks) (eq (t4-setting :emissary) :yes))) "it knows no desk: (desk-add \"name\" \"npub1...\")")
+  (cond ((eq (t4-setting :emissary) :no) "it is turned off")
+        ((not (or (%de-desks) (eq (t4-setting :emissary) :yes))) "it knows no desk: (desk-add \"name\" \"npub1...\")")
         ((not (t4-data-kept-p)) "nothing here keeps a key")
         ((< (t4-entropy-ready) 100) "it waits for randomness")
         ((null (%t4s-call "CL-NOSTR.POOL" "POOL-RELAY-URLS" pool)) "no relay is connected")
         (t (unless (probe-file (concatenate 'string *de-dir* "emissary.key")) (t4-entropy-renew))
            (let ((e (%de "MAKE-EMISSARY" :dir *de-dir* :pool pool :handler '%de-handle :catch-up nil :max-age *de-max-age*
+                                         :on-refused '%de-refused
                                          ;; the owner as the gateway knows them, a name looked up already
                                          :allow (append (%de-glass "*NOSTR-ALLOW*") (mapcar #'second (%de-desks)))
                                          :on-log (lambda (line) (t4-log "emissary: ~A" line)))))
@@ -169,7 +180,7 @@
   (unless (and (stringp npub) (not (find #\@ npub)) (%t4s-call "GLASS" "NORMALIZE-PUBKEY" npub)) (error "~A is not an npub" npub))
   (unless (t4-setting-keep :desks (append (remove name (%de-desks) :key #'first :test #'string-equal) (list (list name npub))))
     (error "nothing here keeps settings"))
-  (setq *de-again* t)
+  (setq *de-again* t *de-strangers* (remove (string-trim " " npub) *de-strangers* :test #'string-equal))
   (%de-desks))
 
 (defun desk-forget (name)

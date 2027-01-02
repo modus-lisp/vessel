@@ -172,7 +172,9 @@
             (progn
               (feed (format nil "Lisp, edited with quill: Emacs keys, Up and C-r for history.~%~
                                  (ssh \"user@host\") makes this window that host's terminal.~%"))
-              (prompt))))
+              (prompt)
+              (when *kiln-terminal-says*
+                (let ((text (shiftf *kiln-terminal-says* nil))) (feed (format nil "~A~%" text)) (accept text))))))
       (glass:keep-with
        (lambda ()
          (let* ((begun (if remote "" (quill:editor-text (quill:session-buffer session))))

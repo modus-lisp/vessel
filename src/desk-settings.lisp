@@ -13,6 +13,7 @@
 ;;;;            /settings.lisp (T4-SET-OWNER), the gateway's state, and Send link.
 ;;;;   Shares   the file servers Files shows under Network (t420-shares.lisp): connect, disconnect, forget,
 ;;;;            and a new one typed in.
+;;;;   Other desks  the desks this one knows, which may run anything here (desk-desks.lisp).
 ;;;;   Desk     dark or light (pc-look.lisp), and the time zone.
 ;;;; Registered on the desk through app.lisp's *KILN-DESK-SETUP-HOOKS*.
 
@@ -74,7 +75,8 @@
 
 (defvar *t4s-tabs* '()
   "The machine's own tabs, before the shared ones: (KEY LABEL WIDTH PANEL LIVE) each, PANEL a function of the y it
-   starts at, called to draw with the functions below; LIVE: each second while it is shown.")
+   starts at, called to draw with the functions below; LIVE: each second while it is shown.  A sixth, if there is
+   one, is a function of each keysym pressed there.")
 (defvar *t4s-first-tab* nil "The tab Settings opens with; NIL: the first.")
 (defvar *t4s-aside* nil
   "What is slow -- a name looked up, a server asked -- is given to this function to call.  NIL: the desk calls it after
@@ -83,7 +85,9 @@
 
 (defvar *t4s-fb* nil "While a panel draws: the window,")
 (defvar *t4s-hits* '() "what can be clicked in it, ((KIND . MORE) X Y W H) each,")
-(defvar *t4s-busy* nil "and whether something slow is under way.")
+(defvar *t4s-busy* nil "whether something slow is under way,")
+(defvar *t4s-said* nil "and what the last of that said, a string or NIL; an error begins with !.")
+(defvar *t4s-width* 560)
 (defun %t4s-text (x y s &key (size 13) (color +t4s-ink+) bold)
   (glass:fb-text *t4s-fb* x y s :size size :color color :font (glass:default-font bold)))
 (defun %t4s-button (x y w h label does &key on default)
@@ -139,9 +143,10 @@
         ;; into (:PASSWORD or :NAME), whether it shows, and the list's first row
         (picked nil) (name (make-array 0 :element-type 'character :adjustable t :fill-pointer 0))
         (into :password) (show nil) (top 0) (width 560) (height 400) (asked-at nil) (retype nil)
-        (tabs (append *t4s-tabs* '((:network "Network" 90) (:remote "Remote" 80))
-                      (when (fboundp 't4-share-servers) '((:shares "Shares" 74)))
-                      '((:desk "Desk" 64 %t4s-desk-panel t)))))
+        (tabs (append *t4s-tabs* '((:network "Network" 72) (:remote "Remote" 66))
+                      (when (fboundp 't4-share-servers) '((:shares "Shares" 64)))
+                      (when (fboundp '%t4s-desks-panel) '((:desks "Other desks" 92 %t4s-desks-panel t %t4s-desks-key)))
+                      '((:desk "Desk" 52 %t4s-desk-panel t)))))
     (labels ((text (x y s &key (size 13) (color +t4s-ink+) bold)
                (glass:fb-text fb x y s :size size :color color :font (glass:default-font bold)))
              (button (x y w h label kind &key on default)
@@ -399,7 +404,7 @@
                  (:network (network-panel 48))
                  (:remote (remote-panel 48))
                  (:shares (shares-panel 52))
-                 (t (let ((*t4s-fb* fb) (*t4s-hits* '()) (*t4s-busy* busy))
+                 (t (let ((*t4s-fb* fb) (*t4s-hits* '()) (*t4s-busy* busy) (*t4s-said* said) (*t4s-width* width))
                       (funcall (fourth (assoc tab tabs)) 48)
                       (setf hits (append *t4s-hits* hits))))))
              (wipe () (fill typed #\Nul) (setf (fill-pointer typed) 0))
@@ -419,6 +424,7 @@
              (key (down ks)
                (when (and down (eq tab :network) picked) (network-key ks) (setf dirty t))
                (when (and down (eq tab :shares) (not busy)) (form-key ks) (setf dirty t))
+               (let ((f (sixth (assoc tab tabs)))) (when (and down f (not busy)) (funcall f ks) (setf dirty t)))
                (when (and down (eq tab :remote) editing (not busy))
                  (cond ((= ks #xff0d) (save))
                        ((= ks #xff08) (when (plusp (fill-pointer typed))
