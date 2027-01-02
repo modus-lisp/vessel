@@ -1352,7 +1352,7 @@
         (%kiln-desk-open-at desk spec)))
     (format t "~&kiln: ~:[no speaker~;speaker at ~D Hz~]~%" speaker +kiln-rate+)
     (when lib (setf *kiln-stats-player* (funcall (find-symbol "LIBRARY-PLAYER" "WARP-MEDIA") lib)))
-    (when (%kiln-stats-on-p)
+    (when (and media (%kiln-stats-on-p))
       ;; master's player has no worker stats (they were the modus-threads branch's): ask, don't assume
       (let ((s (find-symbol "*WORKER-STATS*" "WARP-MEDIA"))) (when s (setf (symbol-value s) t))))
     (%kiln-stats-init)

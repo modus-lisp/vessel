@@ -168,7 +168,7 @@
           (t (pop *t4-clock-retry-at*) (t4-set-clock t)))))
 
 (defun %t4-media-p ()
-  "Whether this image has warp's media player (not only t420.lisp's stand-in packages)."
+  "Whether this image has warp's media player."
   (let ((mk (and (find-package "WARP-MEDIA") (find-symbol "MAKE-LIBRARY" "WARP-MEDIA"))))
     (and mk (fboundp mk) t)))
 
@@ -349,7 +349,7 @@
          (let ((s (and (find-package "GLASS.WM") (find-symbol "*DRAG-ADAPTIVE*" "GLASS.WM"))))
            (when s (setf (symbol-value s) nil)))
          ;; MEDIA where the image has warp's player (kiln t420 installs warp-media/glass with the
-         ;; desk; t420.lisp's stand-in packages have no functions): glass's Media -- Music, Pictures,
+         ;; desk): glass's Media -- Music, Pictures,
          ;; Documents -- over the data volume, /Media/ when there is one
          (let ((media (%t4-media-p)))
            (when media (unless (t4-data-mounted-p) (ignore-errors (t4-data-mount))))

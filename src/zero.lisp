@@ -22,16 +22,6 @@
 
 (in-package :cl-user)
 
-;;; app.lisp names the media player's symbols; without the player (kiln zero without --media)
-;;; the packages still have to exist for the file to read.  With it they already do.
-(unless (find-package "WARP-MEDIA")
-  (make-package "WARP-MEDIA" :use nil)
-  (dolist (n '("FOLDER-TRACKS" "LIBRARY-PLAYER" "MAKE-LIBRARY" "PLAY-PATH"))
-    (export (intern n "WARP-MEDIA") "WARP-MEDIA")))
-(unless (find-package "WARP-MEDIA-GLASS")
-  (make-package "WARP-MEDIA-GLASS" :use nil)
-  (export (intern "MAKE-MEDIA-WINDOW" "WARP-MEDIA-GLASS") "WARP-MEDIA-GLASS"))
-
 ;;; --- pointer -------------------------------------------------------------------------------
 
 (defparameter *zero-arrow*
