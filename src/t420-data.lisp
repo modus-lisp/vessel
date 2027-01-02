@@ -385,6 +385,12 @@
     (:mtime 0)
     (t (error "the card's Media folder is read-only (~S ~A)" op path))))
 
+(defun %t4fs-not-connected (path)
+  "PATH is in a share's folder (t420-shares.lisp) and came here, so that share is not connected: its name, or NIL.
+   Written here, a file would be on this disk, and out of sight once the share is."
+  (let* ((at "/Volumes/") (n (length at)))
+    (and (> (length path) n) (string= at path :end2 n) (subseq path n (position #\/ path :start n)))))
+
 (defun %t4fs-cab-here (op &rest args)
   "%T4FS-CAB's work, on the main thread."
   ;; the file layer's reading by parts (cl-fileio %CAB-FD-PART): (BYTES START END).  The whole file is
@@ -404,7 +410,10 @@
   (let ((m (and args (stringp (first args)) (%t4fs-card-media (%t4fs-norm (first args))))))
     (when m (return-from %t4fs-cab-here (%t4fs-card-op op m (first args)))))
   (let* ((a (and args (stringp (first args)) (%t4fs-norm (first args))))
-         (vol (getf *t4-data* :volume)))
+         (vol (getf *t4-data* :volume))
+         (off (and a (member op '(:create :write-byte :write-bytes :mkdir :rename))
+                   (%t4fs-not-connected (if (eq op :rename) (%t4fs-norm (second args)) a)))))
+    (when off (error "~A is not connected: nothing was written" off))
     (case op
       ;; a trailing slash asks for a directory (DIRECTORY's */ glob, on a modus without :DIR-P)
       (:exists (%t4fs-flush a)
