@@ -516,9 +516,16 @@
       (error "no SSH client in this desk (kiln zero --with=conch installs conch)"))
     (symbol-function sym)))
 
+(defun %kiln-ssh-package ()
+  "This desk's side of SSH: its identity and the host keys it knows.  A desk with sockets (desk-ssh.lisp), the
+   phone's (ios-ssh.lisp), a board's (zero-ssh.lisp), or NIL."
+  (or (let ((ready (and (find-package "KILN-DESK-SSH") (find-symbol "READY-P" "KILN-DESK-SSH"))))
+        (and ready (funcall ready) (find-package "KILN-DESK-SSH")))
+      (find-package "KILN-IOS-SSH") (find-package "KILN-ZERO-SSH")))
+
 (defun %kiln-ssh-poll-fn ()
   "The SSH transport's look for waiting bytes that does not block (kiln-zero-ssh:SSH-POLL), or NIL."
-  (let* ((zs (or (find-package "KILN-IOS-SSH") (find-package "KILN-ZERO-SSH")))
+  (let* ((zs (%kiln-ssh-package))
          (s (and zs (find-symbol "SSH-POLL" zs))))
     (and s (fboundp s) (symbol-function s))))
 
@@ -589,8 +596,8 @@
 
 (defun %kiln-ssh-session (host user port)
   (%kiln-c "CONNECT")                   ; no conch: say so, before anything else complains
-  (let ((zs (or (find-package "KILN-IOS-SSH") (find-package "KILN-ZERO-SSH"))))
-    (unless zs (error "no kiln-zero-ssh in this desk"))
+  (let ((zs (%kiln-ssh-package)))
+    (unless zs (error "no SSH identity in this desk (desk-ssh.lisp)"))
     (funcall (find-symbol "SSH-INSTALL" zs))
     (let* ((conn (funcall (%kiln-c "CONNECT") host :port port :user user
                           :identity (funcall (find-symbol "%IDENTITY" zs))

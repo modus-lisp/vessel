@@ -74,7 +74,7 @@
 (click 230 60)                                          ; no desk: no look to choose, the zone first
 (check "the time zone, an hour east, kept" (and (= *kiln-time-zone* -1) (= -1 (getf *settings* :time-zone))) *kiln-time-zone*)
 (check "zones are said as people do" (equal (mapcar #'%t4s-zone-text '(0 5 -1 -11/2 7/2)) '("UTC" "UTC-5" "UTC+1" "UTC+5:30" "UTC-3:30")) (mapcar #'%t4s-zone-text '(0 5 -1 -11/2 7/2)))
-(setq *kiln-time-zone* 0) (funcall (first *kiln-desk-setup-hooks*) nil 1024 768)
+(setq *kiln-time-zone* 0) (funcall '%t4s-on-desk nil 1024 768)
 (check "and there after a start" (= *kiln-time-zone* -1))
 (format t "~&SETTINGS ~D failure~:P~%" *fails*)
 (sb-ext:exit :code (if (zerop *fails*) 0 1))

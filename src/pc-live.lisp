@@ -108,8 +108,7 @@
 ;;; The desk's thread owns the disk; the updates' thread asks it.
 (defun %lv-on-desk (thunk)
   (if (%t4fs-thread-p)
-      (progn (unless *t4h-lock* (setq *t4h-lock* (sb-thread:make-mutex :name "ssh jobs")))
-             (%t4h-desk thunk))
+      (%t4h-desk thunk)
       (funcall thunk)))
 (defun %lv-state-file (seq) (format nil "~ASTATE~D.LSP" *lv-dir* (+ 1 (mod seq 2))))
 (defun %lv-state-read ()
