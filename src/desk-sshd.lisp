@@ -93,7 +93,6 @@
               ((>= b 32) (push b line)
                (conch:chan-write chan (make-array 1 :element-type '(unsigned-byte 8) :initial-element b))))))))
 
-(defvar *t4h-commands* nil "((NAME . FUNCTION of the channel and the words after it) ...): other files' commands.")
 (defun %t4h-session (command chan)
   (handler-case
       (let* ((text (string-trim '(#\Space #\Newline #\Return) (or command ""))) (w (%t4r-words text '(#\Space))))

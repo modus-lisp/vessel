@@ -43,3 +43,7 @@
   (or (t4-setting key) (and (fboundp 'pc-config) (funcall 'pc-config name))))
 (defun %t4h-yes-p (key name)
   (let ((v (%t4h-setting key name))) (or (eq v :yes) (and (stringp v) (string-equal v "yes")))))
+
+;;; Here, and not with the SSH server that runs them: an image without one (kiln bootstrap) loads the files that add some.
+(defvar *t4h-commands* nil
+  "((NAME . FUNCTION of the channel and the words after it) ...): other files' commands over SSH (desk-sshd.lisp).")
