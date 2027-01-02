@@ -504,6 +504,9 @@
 ;;; shows what you typed itself.  conch reads block, so a core-0 thread reads the session and
 ;;; hands text to the window, which takes it each frame -- or, with no threads, the window pumps
 ;;; the session itself each frame (%KILN-SSH-READER).
+(defvar *kiln-terminal-elsewhere* nil
+  "Bound while a Terminal evaluates: a function of (name asker) that makes the window NAME's.  ASKER, a function of a
+   text of forms, asks it and returns at once, a function of nothing that gives the answer once there is one.")
 (defvar *kiln-terminal-takeover* nil
   "Bound while a Terminal evaluates: a function of (conn chan host) that turns it into a session.")
 (defvar *kiln-terminal-pty* nil

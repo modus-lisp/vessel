@@ -4,6 +4,7 @@
 ;;;; the desks it knows.  One asks another by name, from a Terminal, over SSH or in a program:
 ;;;;     (ask "powerbook" '(room))            the form, read and evaluated on that desk; its answer as a string
 ;;;;     (ask "powerbook" "(room) (+ 1 2)")   the same, from text
+;;;;     (ask "powerbook")                    this Terminal is that desk's from here on; exit, or Ctrl-D, ends it
 ;;;;     (desk-add "powerbook" "npub1...")    a desk to know, which may ask this one too; kept
 ;;;;     (desk-forget "powerbook")
 ;;;;     (desks)                              this one's npub, and those it knows
@@ -122,19 +123,39 @@
                  (t (or *de-why* "it starts in a moment"))))))
 
 ;;; ---- asking ------------------------------------------------------------------------------------------------------
-(defun ask (who what &key (seconds 20))
-  "WHO's answer to WHAT, a form or a text of forms: WHO is a desk this one knows, or an npub."
+(defun %de-want (who text seconds)
+  "Ask WHO, a desk this one knows or an npub, TEXT: the entry of *DE-WANTS* that will hold the answer."
+  (let ((w (list (%de-key who) text seconds nil nil)))
+    (sb-thread:with-mutex ((%t4h-lock)) (push w *de-wants*))
+    w))
+(defun %de-silent (who seconds) (format nil "~A did not answer in ~D s: it is off, or does not know this desk" who seconds))
+
+(defun ask (who &optional (what nil given) &key (seconds 20))
+  "WHO's answer to WHAT, a form or a text of forms: WHO is a desk this one knows, or an npub.  (ask \"powerbook\") alone,
+   in a Terminal, makes that window the other desk's: each form typed there is asked of it, and this desk waits for
+   none of them."
   (%de-must-run)
+  (unless given
+    (unless *kiln-terminal-elsewhere* (error "(ask ~S FORM): what is to be asked" who))
+    (return-from ask
+      (funcall *kiln-terminal-elsewhere* who
+               (lambda (text)
+                 (%de-must-run)
+                 (let ((w (%de-want who text seconds)))
+                   (lambda () (and (fourth w) (or (fifth w) (%de-silent who seconds)))))))))
   (let* ((text (if (stringp what) what
                    (let ((*package* (find-package :cl-user)) (*print-length* nil) (*print-level* nil)) (prin1-to-string what))))
-         (w (list (%de-key who) text seconds nil nil))
+         (w (%de-want who text seconds))
          (end (+ (get-internal-real-time) (* (+ seconds 5) internal-time-units-per-second))))
-    (sb-thread:with-mutex ((%t4h-lock)) (push w *de-wants*))
-    ;; the thread whose the relays are does their work while it waits; on another it goes on without
-    (loop with here = (and (null *t4h-here-p*) (sb-thread:main-thread-p))
+    ;; The desk's thread, where what it waits for is its own work, does that meanwhile: the relays' where they are its
+    ;; own (not on a Mac), and what others ask of it -- the one asked may have to ask something here to answer.
+    (loop with desk = (if *t4h-here-p* (funcall *t4h-here-p*) (sb-thread:main-thread-p))
           until (or (fourth w) (> (get-internal-real-time) end))
-          do (when here (desk-emissary-tick)) (modus-int::%sleep-ms 5))
-    (or (fifth w) (error "~A did not answer in ~D s: it is off, or does not know this desk" who seconds))))
+          do (when desk
+               (unless *t4h-here-p* (desk-emissary-tick))
+               (%t4h-serve))
+             (modus-int::%sleep-ms 5))
+    (or (fifth w) (error (%de-silent who seconds)))))
 
 ;;; ---- who is known ------------------------------------------------------------------------------------------------
 (defun desks ()

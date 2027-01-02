@@ -12,6 +12,9 @@
 ;;;;   REMOTE  keys go to the SSH channel byte for byte, the channel was opened with a pty
 ;;;;           (xterm-256color at the window's size), and what comes back is fed to the parser.
 ;;;;           ~. at the start of a line hangs up, as in ssh(1).
+;;;;   ELSEWHERE  what is accepted is asked of another desk ((ask "powerbook"), desk-emissary.lisp) instead of
+;;;;           evaluated here; the prompt is its name, and comes back with the answer.  Ctrl-C stops waiting for one;
+;;;;           exit, or Ctrl-D, ends it.
 ;;;;
 ;;;; quill is driven by events (START-LINE / FEED-LINE), not by its blocking reader: the window's
 ;;;; key handler must return, and evaluation must stay on the desk's thread.
@@ -65,14 +68,15 @@
          (tm nil) (session nil) (history (quill:make-history))
          (qo (make-string-output-stream))
          (remote nil) (inbox (list nil)) (pump nil) (line-start t) (tilde nil)
-         (esc-held nil))
+         (esc-held nil)
+         (elsewhere nil) (awaited nil))           ; (NAME . ASKER); the function that will have its answer
     (labels ((feed (string)                       ; text for the screen (LF as CR LF, as a tty)
                (loop for ch across string
                      do (when (char= ch #\Newline) (glass-term::feed-cp tm 13))
                         (glass-term::feed-cp tm (char-code ch))))
              (drain () (feed (get-output-stream-string qo)))
              (prompt (&optional (begun ""))
-               (setf session (quill:start-line :prompt "> " :continuation "  " :history history :initial begun
+               (setf session (quill:start-line :prompt (format nil "~@[~A~]> " (car elsewhere)) :continuation "  " :history history :initial begun
                                                :keymap (%kiln-vt-keymap) :output qo
                                                :width (glass-term::terminal-cols tm)))
                (drain))
@@ -106,14 +110,32 @@
                  (let ((s (get-output-stream-string out)))
                    (when (plusp (length s))
                      (funcall (%kiln-c "CHAN-WRITE") (second remote) (%kiln-utf8 s))))))
+             (go-elsewhere (name asker)
+               (setf elsewhere (cons name asker))
+               (values (format nil "each form is asked of ~A now; exit ends that" name)))
+             (ask-elsewhere (text)
+               (let ((word (string-trim '(#\Space #\Tab #\Newline #\Return) text)))
+                 (cond ((zerop (length word)) (prompt))
+                       ((member word '("exit" "(exit)" "(quit)") :test #'string-equal) (come-back))
+                       (t (handler-case (setf awaited (funcall (cdr elsewhere) text))
+                            (error (c) (feed (format nil "! ~A~%" c)) (prompt)))))))
+             (come-back () (setf elsewhere nil awaited nil) (prompt))
+             (take-answer ()
+               (let ((a (funcall awaited)))
+                 (when a (setf awaited nil) (feed (format nil "~A~%" a)) (prompt))))
              (accept (text)
-               (let ((*kiln-terminal-takeover* #'take-over)
+               (when elsewhere (return-from accept (ask-elsewhere text)))
+               (let ((*kiln-terminal-takeover* #'take-over) (*kiln-terminal-elsewhere* #'go-elsewhere)
                      (*kiln-terminal-pty* (list (glass-term::terminal-cols tm) (glass-term::terminal-rows tm))))
                  (dolist (l (handler-case (%kiln-terminal-eval text)
                               (error (c) (list (format nil "(:ERROR ~S)" (princ-to-string c))))))
                    (feed l) (feed (string #\Newline))))
                (unless remote (prompt)))
              (local-keys (string)
+               ;; no line to edit while an answer is awaited: Ctrl-C stops waiting, and the rest is let go
+               (when awaited
+                 (when (find (code-char 3) string) (setf awaited nil) (feed (format nil "^C~%")) (prompt))
+                 (return-from local-keys))
                ;; Alt arrives as ESC and then the key, two events; quill reads a lone ESC as
                ;; Escape, so an ESC is held for the key after it (ESC b is M-b)
                (when (string= string (string (code-char 27)))
@@ -125,7 +147,8 @@
                  (drain)
                  (case status
                    (:ok (accept text))
-                   ((:interrupt :eof) (prompt)))))
+                   (:eof (if elsewhere (come-back) (prompt)))
+                   (:interrupt (prompt)))))
              (sink (string)
                (if remote
                    (handler-case (send-remote string)
@@ -172,6 +195,7 @@
               nil
               (lambda ()
                 (when remote (take-remote))
+                (when awaited (take-answer))
                 (glass-term::render tm)
                 (glass-term:terminal-take-dirty tm))
               nil
