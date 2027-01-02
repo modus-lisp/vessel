@@ -2,10 +2,12 @@
 # added here is in all of them: kiln's (kiln t420: the ThinkPad T420 and other PCs) and the PowerPC Mac's (modus
 # scripts/ppcmac-glass-payload.lisp).  A line is a group; between the groups each build loads what is its machine's.
 #
+#   base   first of all, before the machine's own files
 #   desk   over app.lisp, the data volume (t420-data.lisp) and the libraries; on every desk
 #   net    with the nostr gateway: access from outside, and the desk's own updates.  The machine's two versions of
 #          itself come before it (pc-update.lisp, ppcmac-slots.lisp)
 #   more   with what a desk of 64 MB and up has room for
+base: desk-base
 desk: desk-jobs desk-ssh zero-term memory-app t420-remote desk-settings t420-shares t420-files
 net: t420-gateway desk-sshd pc-live pc-live-system
 more: pc-power-menu pc-look pc-session pc-screenshot

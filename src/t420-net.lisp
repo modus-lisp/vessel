@@ -4,8 +4,6 @@
 
 (in-package :cl-user)
 
-(defvar *t4-ip* nil "The address the network pipeline got at boot (four octets), or why not.")
-
 (defun %t4-dhcp-wait (ms)
   "Poll the NIC for a DHCP reply (BOOTREPLY with the magic cookie) for up to MS by the clock:
    DHCP-PARSE-OFFER's answer (the offered address), or NIL."
@@ -28,9 +26,6 @@
 (defvar *t4-nic-probes* nil
   "Drivers of the desk's own for a wired NIC: functions of nothing that find theirs, bind MODUS.NET's NIC
    functions to it and answer true, or NIL.")
-(defvar *t4-wired* nil
-  "Whether MODUS.NET's NIC functions are a wired NIC's: PC-WIRED-KEEP (pc-usb-net.lisp) asks for an address
-   there once a cable is in, when the start got none.")
 (defvar *t4-carrier* nil "A function of nothing for the NIC bound by one of *T4-NIC-PROBES*: whether it has a link.")
 
 (defun %t4-net-up (&optional (total-ms 16000) (window-ms 2000))

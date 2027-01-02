@@ -31,9 +31,6 @@
 
 (in-package :cl-user)
 
-(defvar *t4-remote-default* t
-  "Whether access is on where nothing says: the rig's desk has an owner only because somebody put
-   one on its data volume.  NIL in an image for other people's machines.")
 (defvar *t4r-later* nil "(internal-real-time . function) the gateway is to call then, or NIL.")
 (defvar *t4r-told* nil "What the Remote tab was told since the start, a plist.")
 

@@ -24,9 +24,6 @@
   "Where the boot disk's controller has its schedules: another when it is not *T4D-CONTROLLER* as set here
    (T4D-TAKE).")
 (defvar *t4d-walk* nil "The last walk of the boot disk's bus: (controller devices).")
-(defvar *t4d* nil
-  "The disk once taken: a plist (:ctl :devices :dev :in :out :mps :tag :blocks :ok :errors).")
-
 (defun %t4d-main-only ()
   "Signal when a thread (not the main one) reaches the boot disk's controller.  Every transfer
    goes through ONE schedule and the one buffer at #x30000, and core-0 threads switch at

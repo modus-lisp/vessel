@@ -158,20 +158,6 @@
            (t4-log-flush)))))
 
 (defvar *t4-nvidia* t "Take an NVIDIA card (pc-kepler-desk.lisp) to its monitor's own size?  CONFIG.TXT: nvidia = no.")
-(defvar *t4-clock-retry-at* '(10 60 300 1800) "Seconds after the start to ask for the time again.")
-(defun %t4-clock-retry ()
-  "An idle hook: a desk whose clock no server has set asks again, a few times."
-  (when (and *t4-clock-retry-at*
-             (>= (get-internal-real-time) (* (first *t4-clock-retry-at*) internal-time-units-per-second)))
-    (cond ((or (eq *t4-clock-source* :sntp) (null *t4-ntp-server*)) (setq *t4-clock-retry-at* nil))
-          ((not (integerp (first *t4-ip*))) (pop *t4-clock-retry-at*))
-          (t (pop *t4-clock-retry-at*) (t4-set-clock t)))))
-
-(defun %t4-media-p ()
-  "Whether this image has warp's media player."
-  (let ((mk (and (find-package "WARP-MEDIA") (find-symbol "MAKE-LIBRARY" "WARP-MEDIA"))))
-    (and mk (fboundp mk) t)))
-
 (defun kiln-t420-main (&key max-w max-h)
   "The desk on this PC's screen, until Ctrl-Alt-Del.  MAX-W / MAX-H bound the VBE mode.
    Answers :NO-VBE where there is no VBE (QEMU's -kernel boot has no BIOS shim)."

@@ -23,6 +23,10 @@
 
 (in-package :cl-user)
 
+;;; the rig's own machines: UTC-5, a time server, and remote access for who put an owner on the data volume.  An image
+;;; for other people's has none of the three (kiln t420 --public)
+(setq *kiln-time-zone* 5 *t4-ntp-server* "pool.ntp.org" *t4-remote-default* t *t4-remote-on* t)
+
 ;;; --- the screen ------------------------------------------------------------------------------
 
 (defvar *t4-w* 0)
@@ -252,9 +256,6 @@
   "The patch the pointer is drawn in changed, for a screen shown by flips: its part on the screen."
   (let ((x (max 0 *t4-under-x*)) (y (max 0 *t4-under-y*)))
     (%t4-drawn x y (- (min *t4-w* (+ *t4-under-x* (* 11 *t4-scale*))) x) (- (min *t4-h* (+ *t4-under-y* (* 16 *t4-scale*))) y))))
-
-(defvar *t4-pointer-off* nil
-  "True while something draws a pointer of its own on the desk (glass.wm's WM-CAPTURE: pc-screenshot.lisp).")
 
 (defun %t4-pointer-show ()
   (when *t4-hw-pointer*                     ; the display engine draws it: one register write
@@ -612,10 +613,6 @@
           (%t4-noticed e)
           (setf *t4-events* (nconc *t4-events* (list e))))))))
 
-(defvar *t4-key-filter* nil
-  "A function of (KEYSYM TYPE) asked about every key before the desk or a game has it, TYPE 4, 8 or 9 (see above); true
-   when it takes the key for itself (Print Screen: pc-screenshot.lisp).")
-
 (defvar *t4-pointer-filter* nil
   "A function of (event), asked about every pointer event (type 12) before the desk: the event the desk gets, or NIL for
    none.  While a program's window holds the pointer (pc-linux-ask.lisp).")
@@ -630,8 +627,6 @@
              (let ((e (funcall *t4-pointer-filter* e))) (when e (return e))))
             (t (return e))))))
 
-(defvar *t4-remote-on* t
-  "Whether remote access is on (t420-remote.lisp): while NIL, *T4-REMOTE-TICK* is not called.")
 (defvar *t4-remote-tick* nil
   "A function the desk calls once a frame, or NIL: a remote viewer's sender (zero-rfbs.lisp
    RFBS-TICK, set by whoever attached one), so it sends what the frame drew.")
@@ -755,9 +750,6 @@
     (%t4-log-udp s)
     nil))
 
-(defvar *t4-disk-own* nil
-  "(read . write): the desk's own driver for the boot disk (t420-usb-disk.lisp), once it has
-   taken the disk's controller from the BIOS; NIL: INT 13h.")
 ;;; A 64-BIT DESK HAS NO BIOS: the x64 image boots through UEFI and calls ExitBootServices, so
 ;;; there is no INT 13h and the disk is the desk's own driver's or nobody's.  %T4-BIOS-P asks
 ;;; whether this image has the pcboot shim at all (a symbol the x64 image does not define).
@@ -848,11 +840,6 @@
   (t4-log "kiln t420: commands after ~D" (or *t4-cmd-seq* 0))
   (unless *t4-cmd-seq* (setq *t4-cmd-seq* 0)))
 
-(defvar *t4-idle-hooks* nil
-  "Functions of no arguments the desk's idle wait calls every pass, before the command channel
-   (each under IGNORE-ERRORS): a driver that must be drained while nothing else runs (the 6205's
-   RX ring: its firmware asserts when the ring stays full).")
-
 (defun %t4-cmd-poll ()
   "Run the idle hooks, then the command in the command sectors if it is new (at most once a
    second)."
@@ -938,23 +925,8 @@
              (setq *t4-ring-read* (+ *t4-ring-read* 1)))))
 
 ;;; --- the date -------------------------------------------------------------------------------
-;;; Modus counts GET-UNIVERSAL-TIME from boot until something sets it (SET-UNIVERSAL-TIME).  A PC
-;;; has a battery clock, the CMOS RTC, which the BIOS keeps in LOCAL time (the Windows habit) --
-;;; read at boot, so the clock is right before the network answers -- and SNTP sets it properly
-;;; once the network is up.  The desk shows *KILN-TIME-ZONE* (app.lisp's clock): hours west of
-;;; Greenwich, as CL counts them.  5: the rig's own machines run at UTC-5.
-
-(defvar *kiln-time-zone* 5)
-(defvar *t4-clock-source* nil)        ; :sntp, :rtc or NIL
-
-(defun %t4-kfn (name)
-  "The kernel function NAME (a string), from whichever kernel package holds it, or NIL."
-  (dolist (p '("MODUS-INT" "MODUS.NET" "MODUS.MVM" "MODUS.RUNTIME" "COMMON-LISP-USER") nil)
-    ;; INTERN, not FIND-SYMBOL: a baked kernel function's symbol exists only once something has
-    ;; read its name (as the REPL does for modus-int::udp-send), and the call resolves by name.
-    (let ((sym (and (find-package p)
-                    (if (string= p "MODUS-INT") (intern name p) (find-symbol name p)))))
-      (when (and sym (fboundp sym)) (return (symbol-function sym))))))
+;;; desk-base.lisp sets it.  A PC has a battery clock, the CMOS RTC, which the BIOS keeps in LOCAL
+;;; time (the Windows habit).
 
 (defun %t4-cmos (reg)
   (modus-int::io-out-byte #x70 reg)
@@ -980,64 +952,6 @@
          (yr (+ 2000 (funcall conv (%t4-cmos #x09)))))
     (when (and (<= 2020 yr 2099) (<= 1 mon 12) (<= 1 day 31) (< hr 24) (< min 60) (< sec 60))
       (encode-universal-time sec min hr day mon yr *t4-rtc-zone*))))
-
-(defvar *t4-ntp-server* "pool.ntp.org" "The time server asked at the desk's start; NIL: none, the CMOS clock.")
-(defun t4-sntp (&key (server *t4-ntp-server*) (tries 3))
-  "Universal time from SNTP (RFC 4330) over modus's own UDP (net/ip.lisp), or NIL.  Needs the
-   network up (KILN-T420-MAIN brings it up first)."
-  (let ((dns (%t4-kfn "DNS-RESOLVE")) (send (%t4-kfn "UDP-SEND")) (recv (%t4-kfn "UDP-RECEIVE"))
-        (ref (%t4-kfn "UDP-RX-DATA-REF")) (base (%t4-kfn "E1000-STATE-BASE")))
-    (unless (and dns send recv ref base)
-      (t4-log "sntp: missing ~S" (list :dns dns :send send :recv recv :ref ref :base base))
-      (return-from t4-sntp nil))
-    (let* ((n (length server)) (name (make-array n)))
-      (dotimes (i n) (setf (aref name i) (char-code (char server i))))
-      ;; the first lookup after DHCP can go unanswered (one boot logged DNS:F): try again
-      (let ((ip (dotimes (k 3 nil)
-                  (let ((a (ignore-errors (funcall dns name n))))
-                    (when (and a (not (eql a 0))) (return a))
-                    (modus-int::%sleep-ms 500)))))
-        (if (or (null ip) (zerop ip))
-            (progn (t4-log "sntp: no address for ~A" server) nil)
-            (let ((q (make-array 48 :initial-element 0)))
-              (setf (aref q 0) #x23)                               ; LI 0, VN 4, mode 3
-              (dotimes (k tries (progn (t4-log "sntp: no answer from ~A" server) nil))
-                (funcall send ip 123 12399 q 48)
-                ;; a second by the clock: RECV counts polls, 2000 of them 25 ms on a fast PC, and an
-                ;; answer from the Internet took 58
-                (let* ((end (+ (get-internal-real-time) internal-time-units-per-second))
-                       (got (loop (let ((n (funcall recv 200)))
-                                    (cond ((and n (>= n 48)
-                                                (= (mem-ref (+ (funcall base) #x74) :u16) 123))   ; from port 123
-                                           (return n))
-                                          ((> (get-internal-real-time) end) (return nil)))))))
-                  (when got
-                    (let ((ut (logior (ash (funcall ref 40) 24) (ash (funcall ref 41) 16)
-                                      (ash (funcall ref 42) 8) (funcall ref 43))))
-                      (when (> ut 3900000000) (return ut))))))))))))
-
-;;; The bare i386 image has no SET-UNIVERSAL-TIME (its GET-UNIVERSAL-TIME answers 0: no RTC is
-;;; read).  GET-UNIVERSAL-TIME is a CL symbol, so redefining it reaches every caller compiled at
-;;; run time -- the desk's clock among them: UT now, counted on by GET-INTERNAL-REAL-TIME.
-(defun %t4-set-ut (ut)
-  (let ((base (- ut (floor (get-internal-real-time) internal-time-units-per-second))))
-    (setf (fdefinition 'get-universal-time)
-          (lambda () (+ base (floor (get-internal-real-time) internal-time-units-per-second))))
-    ut))
-
-(defun t4-set-clock (&optional network-up)
-  "Set the date: SNTP when the network is up, else the CMOS clock.  The source, or NIL."
-  (let ((set (%t4-kfn "SET-UNIVERSAL-TIME"))
-        (ut nil) (src nil))
-    (when (and network-up *t4-ntp-server*) (setq ut (ignore-errors (t4-sntp)) src :sntp))
-    (unless ut (setq ut (ignore-errors (t4-rtc-time)) src :rtc))
-    (cond ((null ut) (t4-log "clock: neither SNTP nor the RTC answered") nil)
-          (t (if set (funcall set ut) (%t4-set-ut ut))
-             (setf *t4-clock-source* src)
-             (multiple-value-bind (s m h d mo y) (decode-universal-time ut *kiln-time-zone*)
-               (t4-log "clock: ~4,'0d-~2,'0d-~2,'0d ~2,'0d:~2,'0d:~2,'0d (UTC-~d) from ~(~a~)"
-                       y mo d h m s *kiln-time-zone* src))
-             src))))
 
 ;;; --- app.lisp's platform calls ---------------------------------------------------------------
 
