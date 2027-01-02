@@ -493,6 +493,7 @@
 (defun %t4s-on-desk (desk dw dh)
   "app.lisp's desk-setup hook: Settings on the root menu, and Network, which is its Network tab."
   (let ((z (ignore-errors (t4-setting :time-zone)))) (when (and (realp z) (<= -14 z 12)) (setq *kiln-time-zone* z)))
+  (let ((s (ignore-errors (t4-setting :time-server)))) (when (stringp s) (setq *t4-ntp-server* s)))
   (%kiln-desk-register-app desk "Settings" #'desk-settings-app
                            :width (min dw 560) :height (min (- dh 60) 400))
   (%kiln-desk-register-app desk "Network" #'%t4s-network-app
