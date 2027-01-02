@@ -258,10 +258,12 @@
   (let* ((up (floor (get-internal-real-time) internal-time-units-per-second))
          (ip (and (boundp '*t4-ip*) (symbol-value '*t4-ip*))) (turn (t4-remote-setting :turn))
          (bot (%t4s-call "GLASS" "BOT-RELAYS-LINE")))
-    (format nil "Remote access: ~A~%Running for: ~D h ~2,'0D min~%Address: ~A~%TURN server: ~A~@[~%Relays: ~A~]"
+    (format nil "Remote access: ~A~%Running for: ~D h ~2,'0D min~%Address: ~A~%TURN server: ~A~@[~%Relays: ~A~]~@[~%Ask it in Lisp: ~A~]"
             (t4-remote-line) (floor up 3600) (mod (floor up 60) 60)
             (if (and (consp ip) (integerp (first ip))) (format nil "~{~D~^.~}" ip) "none")
-            (if turn (first (%t4r-words turn)) "none") (and (stringp bot) bot))))
+            (if turn (first (%t4r-words turn)) "none") (and (stringp bot) bot)
+            ;; (desk-emissary.lisp)
+            (let ((e (and (boundp '*de*) (symbol-value '*de*)))) (and e (%t4s-call "EMISSARY" "EMISSARY-NPUB" e))))))
 
 (defun t4-remote-commands ()
   "For glass *SESSION-COMMANDS*."

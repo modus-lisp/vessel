@@ -9,5 +9,5 @@
 #   more   with what a desk of 64 MB and up has room for
 base: desk-base
 desk: desk-jobs desk-ssh zero-term memory-app t420-remote desk-settings t420-shares t420-files
-net: t420-gateway desk-sshd pc-live pc-live-system
+net: t420-gateway desk-sshd desk-emissary pc-live pc-live-system
 more: pc-power-menu pc-look pc-session pc-screenshot
